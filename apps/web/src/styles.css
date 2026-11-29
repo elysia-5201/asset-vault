@@ -602,7 +602,7 @@ input[type=color] { background: #0f141b; border: 1px solid var(--line); border-r
 .brand { align-items: center; }
 .main-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .more-tools { position: relative; }
-.more-tools > summary { list-style: none; white-space: nowrap; }
+.more-tools > summary { display: flex; align-items: center; list-style: none; white-space: nowrap; }
 .more-tools > summary::-webkit-details-marker { display: none; }
 .more-tools[open] > summary { border-color: var(--accent); color: #fff; }
 .more-menu {
