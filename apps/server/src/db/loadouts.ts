@@ -10,6 +10,10 @@
  * - 证据只读派生（project_imports / project_refs / import_runs），不因证据变化写 state。
  */
 import type Database from "better-sqlite3";
+import { lstatSync } from "node:fs";
+import { basename } from "node:path";
+import type { LoadoutPackagePin } from "../../../../packages/core/src/loadout-outfit";
+import { parseVersionKey } from "../../../../packages/core/src/dedupe";
 import { AppError } from "../../../../packages/core/src/contracts";
 import { now } from "../util";
 import type { Repo } from "./repo";
@@ -27,6 +31,8 @@ export interface LoadoutRow {
   avatarId: number;
   name: string;
   note: string | null;
+  coverImageId: number | null;
+  avatarVersion: string | null;
   sort: number;
   version: number;
   createdAt: string;
@@ -34,6 +40,7 @@ export interface LoadoutRow {
 }
 
 export interface LoadoutSummaryRow extends LoadoutRow {
+  coverPreviewImageId: number | null;
   itemCount: number;
   stateCounts: LoadoutStateCounts;
   trashedCount: number;
@@ -53,6 +60,7 @@ export interface LoadoutItemRow {
   itemId: number;
   state: LoadoutState;
   note: string | null;
+  packagePin: LoadoutPackagePin | null;
   position: number;
   version: number;
   createdAt: string;
@@ -79,12 +87,16 @@ export interface LoadoutQuery {
 export interface CreateLoadoutInput {
   name: string;
   note?: string | null;
+  coverImageId?: number | null;
+  avatarVersion?: string | null;
 }
 
 export interface PatchLoadoutInput {
   name?: string;
   note?: string | null;
   sort?: number;
+  coverImageId?: number | null;
+  avatarVersion?: string | null;
   expectedVersion: number;
 }
 
@@ -98,6 +110,8 @@ export interface PatchLoadoutItemInput {
   state?: LoadoutState;
   note?: string | null;
   position?: number;
+  packageUnitId?: number | null;
+  confirmAvatarVersion?: boolean;
   expectedVersion: number;
 }
 
@@ -112,6 +126,8 @@ interface RawLoadoutRow {
   avatar_id: number;
   name: string;
   note: string | null;
+  cover_image_id: number | null;
+  avatar_version: string | null;
   sort: number;
   version: number;
   created_at: string;
@@ -123,6 +139,7 @@ interface RawItemRow {
   item_id: number;
   state: LoadoutState;
   note: string | null;
+  package_pin_json: string | null;
   position: number;
   version: number;
   created_at: string;
@@ -145,6 +162,8 @@ function toLoadoutRow(r: RawLoadoutRow): LoadoutRow {
     avatarId: r.avatar_id,
     name: r.name,
     note: r.note,
+    coverImageId: r.cover_image_id,
+    avatarVersion: r.avatar_version,
     sort: r.sort,
     version: r.version,
     createdAt: r.created_at,
@@ -158,6 +177,7 @@ function toItemRow(r: RawItemRow, evidence: LoadoutEvidence): LoadoutItemRow {
     itemId: r.item_id,
     state: r.state,
     note: r.note,
+    packagePin: r.package_pin_json ? JSON.parse(r.package_pin_json) as LoadoutPackagePin : null,
     position: r.position,
     version: r.version,
     createdAt: r.created_at,
@@ -195,6 +215,23 @@ function validateState(v: unknown): LoadoutState {
 function validateSort(v: unknown): number {
   if (typeof v !== "number" || !Number.isInteger(v)) throw invalid("sort 必须是整数");
   return v;
+}
+
+function validateAvatarVersion(v: unknown): string | null {
+  if (v === null || v === undefined) return null;
+  if (typeof v !== "string" || Array.from(v).length > 80) throw invalid("avatarVersion must be a string up to 80 characters or null");
+  return v;
+}
+
+function validateCoverImage(db: Database.Database, loadoutId: number, imageId: unknown): number | null {
+  if (imageId === null || imageId === undefined) return null;
+  const id = requirePositiveInt(imageId, "coverImageId");
+  const found = db.prepare(
+    "SELECT 1 FROM item_images im JOIN items i ON i.id=im.item_id JOIN loadout_items li ON li.item_id=i.id " +
+    "WHERE im.id=? AND i.status<>'trashed' AND li.loadout_id=? AND li.deleted_at IS NULL",
+  ).get(id, loadoutId);
+  if (!found) throw invalid("coverImageId must belong to an active item in this outfit");
+  return id;
 }
 
 function validatePosition(v: unknown): number {
@@ -250,7 +287,14 @@ function countsFor(db: Database.Database, loadoutId: number): {
 
 function summaryOf(db: Database.Database, raw: RawLoadoutRow): LoadoutSummaryRow {
   const c = countsFor(db, raw.id);
-  return { ...toLoadoutRow(raw), itemCount: c.itemCount, stateCounts: c.stateCounts, trashedCount: c.trashedCount };
+  const preview = db.prepare(
+    "SELECT COALESCE((SELECT im.id FROM item_images im JOIN items i ON i.id=im.item_id JOIN loadout_items li ON li.item_id=i.id " +
+    "WHERE im.id=? AND li.loadout_id=? AND li.deleted_at IS NULL AND i.status<>'trashed' LIMIT 1), " +
+    "(SELECT COALESCE(i.cover_image_id,(SELECT im.id FROM item_images im WHERE im.item_id=i.id ORDER BY im.position,im.id LIMIT 1)) " +
+    "FROM loadout_items li JOIN items i ON i.id=li.item_id WHERE li.loadout_id=? AND li.deleted_at IS NULL AND i.status<>'trashed' " +
+    "AND (i.cover_image_id IS NOT NULL OR EXISTS(SELECT 1 FROM item_images im WHERE im.item_id=i.id)) ORDER BY li.position,li.item_id LIMIT 1)) AS image_id",
+  ).get(raw.cover_image_id, raw.id, raw.id) as { image_id: number | null };
+  return { ...toLoadoutRow(raw), coverPreviewImageId: preview.image_id ?? null, itemCount: c.itemCount, stateCounts: c.stateCounts, trashedCount: c.trashedCount };
 }
 
 /** 证据按 item_id 聚合（不按清单）；三张表各一次 IN 查询，避免 N+1。 */
@@ -310,12 +354,15 @@ export function createLoadout(repo: Repo, avatarId: number, input: CreateLoadout
   const db = repo.connection;
   return repo.transaction(() => {
     if (!db.prepare("SELECT 1 FROM avatars WHERE id=?").get(avatar)) throw notFound("模型不存在");
+    if (input?.coverImageId !== undefined && input.coverImageId !== null) throw invalid("Set coverImageId after adding an item to the outfit");
+    const coverImageId = null;
+    const avatarVersion = validateAvatarVersion(input?.avatarVersion);
     const at = now();
     let id: number;
     try {
       id = Number(db.prepare(
-        "INSERT INTO loadouts(avatar_id,name,note,sort,version,created_at,updated_at) VALUES (?,?,?,0,1,?,?)",
-      ).run(avatar, name, note, at, at).lastInsertRowid);
+        "INSERT INTO loadouts(avatar_id,name,note,cover_image_id,avatar_version,sort,version,created_at,updated_at) VALUES (?,?,?,?,?,0,1,?,?)",
+      ).run(avatar, name, note, coverImageId, avatarVersion, at, at).lastInsertRowid);
     } catch (e) {
       const code = String((e as { code?: string }).code ?? "");
       if (code.startsWith("SQLITE_CONSTRAINT") && code.includes("UNIQUE")) {
@@ -325,6 +372,43 @@ export function createLoadout(repo: Repo, avatarId: number, input: CreateLoadout
     }
     repo.logAudit("loadout.create", "loadout", String(id), null, { avatarId: avatar, name, note });
     return getLoadoutRow(db, id);
+  });
+}
+
+/** Clone the source list's active, non-trashed entries, retaining state, notes and order. */
+export function cloneLoadout(repo: Repo, id: number, input: { name: string; note?: string | null }): { loadout: LoadoutRow; copied: number } {
+  const lid = requirePositiveInt(id, "id");
+  const name = validateName(input?.name);
+  const db = repo.connection;
+  return repo.transaction(() => {
+    const source = requireLoadout(db, lid);
+    const note = input?.note === undefined ? source.note : validateNote(input.note);
+    const at = now();
+    let newId: number;
+    try {
+      newId = Number(db.prepare(
+        "INSERT INTO loadouts(avatar_id,name,note,cover_image_id,avatar_version,sort,version,created_at,updated_at) VALUES (?,?,?,?,?,?,1,?,?)",
+      ).run(source.avatar_id, name, note, source.cover_image_id, source.avatar_version, source.sort, at, at).lastInsertRowid);
+    } catch (e) {
+      const code = String((e as { code?: string }).code ?? "");
+      if (code.startsWith("SQLITE_CONSTRAINT") && code.includes("UNIQUE")) throw conflict("Loadout name already exists", "LOADOUT_NAME_TAKEN");
+      throw e;
+    }
+    const entries = db.prepare(
+      "SELECT li.item_id, li.state, li.note, li.position, li.package_pin_json FROM loadout_items li JOIN items i ON i.id=li.item_id " +
+      "WHERE li.loadout_id=? AND li.deleted_at IS NULL AND i.status<>'trashed' ORDER BY li.position, li.item_id",
+    ).all(lid) as { item_id: number; state: LoadoutState; note: string | null; position: number; package_pin_json: string | null }[];
+    const insert = db.prepare(
+      "INSERT INTO loadout_items(loadout_id,item_id,state,note,position,package_pin_json,version,created_at,updated_at,deleted_at) " +
+      "VALUES (?,?,?,?,?,?,1,?,?,NULL)",
+    );
+    for (const entry of entries) insert.run(newId, entry.item_id, entry.state, entry.note, entry.position, entry.package_pin_json, at, at);
+    if (source.cover_image_id !== null) {
+      try { validateCoverImage(db, newId, source.cover_image_id); }
+      catch { db.prepare("UPDATE loadouts SET cover_image_id=NULL WHERE id=?").run(newId); }
+    }
+    repo.logAudit("loadout.clone", "loadout", String(newId), { sourceLoadoutId: lid }, { name, copied: entries.length });
+    return { loadout: getLoadoutRow(db, newId), copied: entries.length };
   });
 }
 
@@ -379,13 +463,15 @@ export function patchLoadout(repo: Repo, id: number, input: PatchLoadoutInput): 
     const nextName = input?.name !== undefined ? validateName(input.name) : cur.name;
     const nextNote = input?.note !== undefined ? validateNote(input.note) : cur.note;
     const nextSort = input?.sort !== undefined ? validateSort(input.sort) : cur.sort;
-    if (nextName === cur.name && nextNote === cur.note && nextSort === cur.sort) return toLoadoutRow(cur);
+    const nextCoverImageId = input?.coverImageId !== undefined ? validateCoverImage(db, lid, input.coverImageId) : cur.cover_image_id;
+    const nextAvatarVersion = input?.avatarVersion !== undefined ? validateAvatarVersion(input.avatarVersion) : cur.avatar_version;
+    if (nextName === cur.name && nextNote === cur.note && nextSort === cur.sort && nextCoverImageId === cur.cover_image_id && nextAvatarVersion === cur.avatar_version) return toLoadoutRow(cur);
     const at = now();
     const nextVersion = cur.version + 1;
     try {
       const res = db.prepare(
-        "UPDATE loadouts SET name=?, note=?, sort=?, version=?, updated_at=? WHERE id=? AND version=?",
-      ).run(nextName, nextNote, nextSort, nextVersion, at, lid, expectedVersion) as { changes: number };
+        "UPDATE loadouts SET name=?, note=?, sort=?, cover_image_id=?, avatar_version=?, version=?, updated_at=? WHERE id=? AND version=?",
+      ).run(nextName, nextNote, nextSort, nextCoverImageId, nextAvatarVersion, nextVersion, at, lid, expectedVersion) as { changes: number };
       if (res.changes !== 1) throw conflict("清单已被修改（CAS 失败）", "LOADOUT_VERSION_CONFLICT");
     } catch (e) {
       if (e instanceof AppError) throw e;
@@ -475,6 +561,7 @@ export function patchLoadoutItem(repo: Repo, loadoutId: number, itemId: number, 
   const expectedVersion = requirePositiveInt(input?.expectedVersion, "expectedVersion");
   const nextStateInput = input?.state === undefined ? undefined : validateState(input.state);
   const nextPositionInput = input?.position === undefined ? undefined : validatePosition(input.position);
+  if (input?.confirmAvatarVersion !== undefined && typeof input.confirmAvatarVersion !== "boolean") throw invalid("confirmAvatarVersion must be boolean");
   const db = repo.connection;
   return repo.transaction(() => {
     requireLoadout(db, lid);
@@ -485,17 +572,51 @@ export function patchLoadoutItem(repo: Repo, loadoutId: number, itemId: number, 
     const nextState = nextStateInput ?? cur.state;
     const nextNote = input?.note !== undefined ? validateNote(input.note) : cur.note;
     const nextPosition = nextPositionInput ?? cur.position;
-    if (nextState === cur.state && nextNote === cur.note && nextPosition === cur.position) return toItemRow(cur, evidenceFor(db, [iid]).get(iid) ?? { ...EMPTY_EVIDENCE });
+    let packagePin = cur.package_pin_json;
+    if (input?.packageUnitId !== undefined) {
+      if (input.packageUnitId === null) packagePin = null;
+      else {
+        const unitId = requirePositiveInt(input.packageUnitId, "packageUnitId");
+        const unit = db.prepare(
+          "SELECT u.asset_id,u.rel_path,u.name,u.policy,u.importable,a.sha256,a.sha256_state,a.status,a.size,a.path,a.mtime,a.item_id AS owner_item_id,s.version_key " +
+          "FROM asset_units u JOIN assets a ON a.id=u.asset_id JOIN items i ON i.id=u.item_id AND i.status<>'trashed' LEFT JOIN asset_signatures s ON s.asset_id=a.id " +
+          "WHERE u.id=? AND u.item_id=? AND a.item_id=u.item_id AND NOT EXISTS (SELECT 1 FROM item_avatars ia WHERE ia.item_id=u.item_id AND ia.avatar_id=(SELECT avatar_id FROM loadouts WHERE id=?) AND ia.match='exclude')",
+        ).get(unitId, iid, lid) as { asset_id: number; rel_path: string; name: string; policy: string; importable: number; sha256: string | null; sha256_state: string; status: string; size: number; path: string; mtime: string | null; owner_item_id: number; version_key: string | null } | undefined;
+        if (!unit) throw notFound("package unit does not belong to this item");
+        if (!unit.importable || unit.policy === "incompatible" || unit.status !== "present") throw invalid("package unit is unavailable for import");
+        if (unit.sha256_state !== "ok" || !unit.sha256 || !/^[a-f0-9]{64}$/i.test(unit.sha256)) throw conflict("package source has no current verified SHA-256", "PACKAGE_HASH_UNVERIFIED");
+        let sourceStat;
+        try { sourceStat = lstatSync(unit.path); } catch { throw conflict("package source file is unavailable", "PACKAGE_SOURCE_STALE"); }
+        if (!sourceStat.isFile() || sourceStat.size !== Number(unit.size) || unit.mtime === null || sourceStat.mtime.toISOString() !== unit.mtime) throw conflict("package source changed since it was verified", "PACKAGE_SOURCE_STALE");
+        const avatar = db.prepare("SELECT avatar_version FROM loadouts WHERE id=?").get(lid) as { avatar_version: string | null };
+        requireLoadout(db, lid);
+        const pin: LoadoutPackagePin = {
+          assetId: unit.asset_id,
+          relPath: unit.rel_path,
+          sha256: unit.sha256.toLowerCase(),
+          size: Number(unit.size),
+          label: basename(unit.path) + " › " + unit.rel_path,
+          versionKey: unit.version_key ?? parseVersionKey(basename(unit.path)),
+          avatarVersion: avatar.avatar_version,
+          ...(input.confirmAvatarVersion === true && avatar.avatar_version !== null ? { confirmedForAvatarVersion: true } : {}),
+        };
+        packagePin = JSON.stringify(pin);
+      }
+    }
+    if (nextState === cur.state && nextNote === cur.note && nextPosition === cur.position && packagePin === cur.package_pin_json) return toItemRow(cur, evidenceFor(db, [iid]).get(iid) ?? { ...EMPTY_EVIDENCE });
     const at = now();
     const nextVersion = cur.version + 1;
     const res = db.prepare(
-      "UPDATE loadout_items SET state=?, note=?, position=?, version=?, updated_at=? " +
+      "UPDATE loadout_items SET state=?, note=?, position=?, package_pin_json=?, version=?, updated_at=? " +
       "WHERE loadout_id=? AND item_id=? AND version=? AND deleted_at IS NULL",
-    ).run(nextState, nextNote, nextPosition, nextVersion, at, lid, iid, expectedVersion) as { changes: number };
+    ).run(nextState, nextNote, nextPosition, packagePin, nextVersion, at, lid, iid, expectedVersion) as { changes: number };
+    if (packagePin !== cur.package_pin_json) {
+      db.prepare("UPDATE loadouts SET version=version+1,updated_at=? WHERE id=?").run(at, lid);
+    }
     if (res.changes !== 1) throw conflict("清单项已被修改（CAS 失败）", "LOADOUT_ITEM_VERSION_CONFLICT");
     repo.logAudit("loadout.item.update", "loadout_item", lid + ":" + iid,
-      { state: cur.state, note: cur.note, position: cur.position, version: cur.version },
-      { state: nextState, note: nextNote, position: nextPosition, version: nextVersion });
+      { state: cur.state, note: cur.note, position: cur.position, packagePin: cur.package_pin_json ? JSON.parse(cur.package_pin_json) : null, version: cur.version },
+      { state: nextState, note: nextNote, position: nextPosition, packagePin: packagePin ? JSON.parse(packagePin) : null, version: nextVersion });
     return itemRow(db, lid, iid);
   });
 }
@@ -521,6 +642,15 @@ export function removeLoadoutItem(repo: Repo, loadoutId: number, itemId: number)
     repo.logAudit("loadout.item.remove", "loadout_item", lid + ":" + iid, null, { deletedAt: at });
     return { removed: 1 };
   });
+}
+
+/** Return the immutable selected source snapshot for the loadout collector. */
+export function getLoadoutPackagePin(repo: Repo, loadoutId: number, itemId: number): LoadoutPackagePin | null {
+  const raw = repo.connection.prepare(
+    "SELECT package_pin_json FROM loadout_items WHERE loadout_id=? AND item_id=? AND deleted_at IS NULL",
+  ).get(requirePositiveInt(loadoutId, "loadoutId"), requirePositiveInt(itemId, "itemId")) as { package_pin_json: string | null } | undefined;
+  if (!raw) throw notFound("loadout item not found");
+  return raw.package_pin_json ? JSON.parse(raw.package_pin_json) as LoadoutPackagePin : null;
 }
 
 /**
@@ -576,9 +706,17 @@ export interface MergeLoadoutItemsResult {
 
 /** 合并审计快照：只取六格表关心的字段（原始值，供 before/after 对照）。 */
 function mergeSnapshot(r: RawItemRow | undefined): {
-  state: LoadoutState; note: string | null; position: number; version: number; deletedAt: string | null;
+  state: LoadoutState; note: string | null; position: number; version: number; deletedAt: string | null; packagePin: LoadoutPackagePin | null;
 } | null {
-  return r ? { state: r.state, note: r.note, position: r.position, version: r.version, deletedAt: r.deleted_at } : null;
+  return r ? { state: r.state, note: r.note, position: r.position, version: r.version, deletedAt: r.deleted_at, packagePin: r.package_pin_json ? JSON.parse(r.package_pin_json) as LoadoutPackagePin : null } : null;
+}
+
+function mergePinForTarget(db: Database.Database, raw: string | null, targetItemId: number): string | null {
+  if (!raw) return null;
+  try {
+    const pin = JSON.parse(raw) as LoadoutPackagePin;
+    return db.prepare("SELECT 1 FROM assets WHERE id=? AND item_id=? AND status='present'").get(pin.assetId, targetItemId) ? raw : null;
+  } catch { return null; }
 }
 
 /** 合并 CAS：version 必须仍是读到的值，活跃/墓碑状态也必须仍是读到的状态；0 行 → 409，不覆盖。 */
@@ -645,10 +783,12 @@ export function mergeLoadoutItemsTx(
         }
         // target 无行 + source 活跃：新建 target（取 source state/note/position），source 转墓碑。
         try {
+          const transferredPin = mergePinForTarget(db, s.package_pin_json, targetId);
           db.prepare(
-            "INSERT INTO loadout_items(loadout_id,item_id,state,note,position,version,created_at,updated_at,deleted_at) " +
-            "VALUES (?,?,?,?,?,?,?,?,NULL)",
-          ).run(lid, targetId, s.state, s.note, s.position, s.version + 1, at, at);
+            "INSERT INTO loadout_items(loadout_id,item_id,state,note,position,package_pin_json,version,created_at,updated_at,deleted_at) " +
+            "VALUES (?,?,?,?,?,?,?,?,?,NULL)",
+          ).run(lid, targetId, s.state, s.note, s.position, transferredPin, s.version + 1, at, at);
+          if (transferredPin !== null) db.prepare("UPDATE loadouts SET version=version+1,updated_at=? WHERE id=?").run(at, lid);
         } catch (e) {
           const code = String((e as { code?: string }).code ?? "");
           if (code.startsWith("SQLITE_CONSTRAINT")) throw conflict("清单项已被修改（合并并发插入）", "LOADOUT_ITEM_VERSION_CONFLICT");
@@ -663,7 +803,9 @@ export function mergeLoadoutItemsTx(
       const nextVersion = Math.max(t.version, s.version) + 1;
       if (t.deleted_at === null && s.deleted_at === null) {
         // 冲突：target 赢 state/note/position；source 转墓碑。
-        mergeCas(db, lid, targetId, t.version, true, "version=?, updated_at=?", [nextVersion, at]);
+        const targetPin = t.package_pin_json ?? mergePinForTarget(db, s.package_pin_json, targetId);
+        mergeCas(db, lid, targetId, t.version, true, "version=?, updated_at=?, package_pin_json=?", [nextVersion, at, targetPin]);
+        if (t.package_pin_json === null && targetPin !== null) db.prepare("UPDATE loadouts SET version=version+1,updated_at=? WHERE id=?").run(at, lid);
         mergeCas(db, lid, sourceId, s.version, true, "deleted_at=?, version=?, updated_at=?", [at, s.version + 1, at]);
         out.conflicts += 1;
         mergeAudit(db, at, "loadout.merge_conflict", lid, sourceId, targetId, before,
@@ -676,9 +818,11 @@ export function mergeLoadoutItemsTx(
         const pos = Number((db.prepare(
           "SELECT COALESCE(MAX(position),-1)+1 AS p FROM loadout_items WHERE loadout_id=? AND deleted_at IS NULL",
         ).get(lid) as { p: number }).p);
+        const targetPin = t.package_pin_json ?? mergePinForTarget(db, s.package_pin_json, targetId);
         mergeCas(db, lid, targetId, t.version, false,
-          "deleted_at=NULL, state=?, note=?, position=?, version=?, updated_at=?",
-          [s.state, s.note, pos, nextVersion, at]);
+          "deleted_at=NULL, state=?, note=?, position=?, version=?, updated_at=?, package_pin_json=?",
+          [s.state, s.note, pos, nextVersion, at, targetPin]);
+        if (t.package_pin_json === null && targetPin !== null) db.prepare("UPDATE loadouts SET version=version+1,updated_at=? WHERE id=?").run(at, lid);
         mergeCas(db, lid, sourceId, s.version, true, "deleted_at=?, version=?, updated_at=?", [at, s.version + 1, at]);
         out.revived += 1;
         mergeAudit(db, at, "loadout.merge_revive", lid, sourceId, targetId, before,

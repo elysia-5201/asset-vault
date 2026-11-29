@@ -145,7 +145,7 @@ function walkProjectAssets(projectPath: string, deadline: number): WalkResult {
   const root = join(projectPath, "Assets");
   let files = 0;
   let truncated = false;
-  if (!existsSync(root)) return { guidMap, files, truncated };
+  if (!existsSync(root)) return { guidMap, files, truncated: true };
 
   const stack: Array<{ dir: string; depth: number }> = [{ dir: root, depth: 0 }];
   let sinceCheck = 0;
@@ -153,7 +153,7 @@ function walkProjectAssets(projectPath: string, deadline: number): WalkResult {
     const cur = stack.pop();
     if (!cur) break;
     let entries;
-    try { entries = readdirSync(cur.dir, { withFileTypes: true }); } catch { continue; } // 权限/坏挂载：跳过这一个目录，不中断整次扫描
+    try { entries = readdirSync(cur.dir, { withFileTypes: true }); } catch { truncated = true; continue; }
     for (const e of entries) {
       if (sinceCheck++ >= 256) { sinceCheck = 0; if (Date.now() > deadline) { truncated = true; break; } }
       if (files >= MAX_FILES) { truncated = true; break; }
@@ -176,7 +176,7 @@ function walkProjectAssets(projectPath: string, deadline: number): WalkResult {
       try {
         if (statSync(full).size > MAX_META_BYTES) { truncated = true; continue; }
         text = readFileSync(full, "utf8");
-      } catch { continue; }
+      } catch { truncated = true; continue; }
       const guid = parseMetaGuid(text);
       if (guid) guidMap.set(guid, assetRel);
     }
@@ -259,8 +259,9 @@ export async function scanProjectUsage(repo: Repo, projectId: number, opts: Scan
 
   const scannedAt = now();
   const replace = db.transaction((rows: typeof hits) => {
-    db.prepare("DELETE FROM project_refs WHERE project_id=?").run(projectId);
-    const ins = db.prepare("INSERT OR IGNORE INTO project_refs(project_id, item_id, asset_id, guid, file_path, scanned_at) VALUES (?,?,?,?,?,?)");
+    if (!walk.truncated && !remaining) db.prepare("DELETE FROM project_refs WHERE project_id=?").run(projectId);
+    const ins = db.prepare("INSERT INTO project_refs(project_id, item_id, asset_id, guid, file_path, scanned_at) VALUES (?,?,?,?,?,?)"
+      + " ON CONFLICT(project_id, item_id, guid) DO UPDATE SET file_path=excluded.file_path, scanned_at=excluded.scanned_at");
     for (const h of rows) ins.run(projectId, h.itemId, h.assetId, h.guid, h.filePath, scannedAt);
   });
   replace(hits);

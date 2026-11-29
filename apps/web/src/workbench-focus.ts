@@ -11,6 +11,7 @@
  * **不预选**，由 focusNotice 显式说明；绝不自动生成/执行计划。
  */
 import type { WorkbenchItem } from "./types";
+import type { ReproductionRecoverySource } from "@core/project-reproduction";
 
 /** 详情页勾选的一个包 → 期望的工作台单元定位。 */
 export interface FocusUnitRef { assetId: number; relPath: string }
@@ -23,6 +24,7 @@ export interface WorkbenchFocus {
   assetIds: number[];
   /** 详情页勾选的包（assetId + 期望 relPath）；空数组 = 只定位条目、不预选 */
   units: FocusUnitRef[];
+  recovery?: { projectPath: string; source: ReproductionRecoverySource };
 }
 
 export interface FocusMap {

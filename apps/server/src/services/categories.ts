@@ -12,8 +12,10 @@ import {
   type CategoryEvidenceInput, type CategoryRecommendation, type CategoryThresholds,
 } from "../../../../packages/core/src/categories/classify";
 import type { CategoryLevel } from "../../../../packages/core/src/categories/taxonomy";
+import { splitFacetKey } from "../../../../packages/core/src/categories/facets";
 import type { ItemDetail } from "../../../../packages/core/src/contracts";
 import type { Repo } from "../db/repo";
+import { cachedUnityPackagePathsOf } from "./unity";
 
 export interface CategoryServiceOptions { auto?: boolean; log?: (m: string) => void }
 
@@ -85,13 +87,16 @@ export function collectEvidence(repo: Repo, itemId: number, preloaded?: ItemDeta
   const fileNames: string[] = [];
   const archivePaths: string[] = [];
   const unitypackagePaths: string[] = [];
-  for (const a of detail.assets.slice(0, MAX_ASSETS)) {
+  for (const a of detail.assets.filter((asset) => asset.status === "present").slice(0, MAX_ASSETS)) {
     const name = String(a.path).split(/[\\/]/).pop();
     if (name) fileNames.push(name);
     if (a.container === "unitypackage") {
-      for (const u of (repo.getUnityPackageAssets(a.id) as any[]).slice(0, MAX_PATHS_PER_ASSET)) unitypackagePaths.push(String(u?.assetPath ?? ""));
+      for (const u of repo.getUnityPackageAssets(a.id, MAX_PATHS_PER_ASSET)) unitypackagePaths.push(String(u?.assetPath ?? ""));
     } else {
-      for (const e of (repo.getArchiveEntries(a.id) as any[]).slice(0, MAX_PATHS_PER_ASSET)) archivePaths.push(String(e?.path ?? ""));
+      for (const e of repo.getArchiveEntries(a.id, MAX_PATHS_PER_ASSET)) archivePaths.push(String(e?.path ?? ""));
+      // Matching may have parsed inner zip/.unitypackage files already. Reuse that path cache;
+      // category evidence collection stays synchronous and never reopens archive payloads.
+      unitypackagePaths.push(...cachedUnityPackagePathsOf(a as any).slice(0, MAX_PATHS_PER_ASSET));
     }
   }
   return {
@@ -99,7 +104,7 @@ export function collectEvidence(repo: Repo, itemId: number, preloaded?: ItemDeta
     titleJa: item.title_ja,
     description: item.description,
     notes: item.notes,
-    tags: detail.tags.slice(0, MAX_TAGS),
+    tags: detail.tags.filter((tag) => !splitFacetKey(tag)).slice(0, MAX_TAGS),
     shopName: item.shop_name,
     boothCategory: item.category_name || item.category_parent ? { name: item.category_name, parent: item.category_parent } : null,
     fileNames: fileNames.filter(Boolean),

@@ -15,9 +15,13 @@
 import { statSync } from "node:fs";
 import { basename } from "node:path";
 import { normalizePath } from "../../../../packages/core/src/pathnorm";
-import { missingWriteGate, walkCandidates, type ScanIssue, type ScanStats, type ScannedFile } from "./scan";
+import { missingWriteGate, SKIP_DIR, walkCancelledError, walkCandidates, type ScanIssue, type ScanStats, type ScannedFile, type ScanWalkProgress } from "./scan";
+import { createAssetPathInspector } from "./item-asset-scan";
+import { scanChangedPaths, scanRelativeParts, type ScanChanges } from "./scan-changes";
 import { now, sha256Text } from "../util";
 import type { Repo } from "../db/repo";
+import type { ScanApplyEntry } from "../../../../packages/core/src/scan-ownership";
+import { planScanOwnership, readScanOwnership } from "./scan-ownership";
 
 export const PREVIEW_GENERATOR_VERSION = 1;
 
@@ -32,19 +36,14 @@ export interface PreviewRow {
 const emptyCounts = (): PreviewCounts => ({ total: 0, new: 0, unchanged: 0, changed: 0, missing: 0, duplicate_suspected: 0, unreadable: 0, error: 0 });
 
 /** 预览生成进度（v0.6.0 阶段 A：给上层报进度，不改变任何落库语义）。 */
-export interface PreviewProgress {
-  phase: "walk" | "classify" | "commit";
-  /** 已扫到的候选文件数（累计）。 */
-  files: number;
-  /** 已枚举目录数（累计）。 */
-  dirs: number;
-  /** 已扫到候选的字节数（累计）。 */
-  bytes: number;
-  /** 已分类出的预览行数（累计）。 */
+export interface PreviewProgress extends ScanWalkProgress {
+  phase: "walk" | "verify" | "classify" | "commit";
   rows: number;
 }
 
 export interface PreviewGenerateOptions {
+  strategy?: "quick" | "full";
+  changes?: ScanChanges;
   /** 每批扫描回调后、分类完成时、落库完成时各调一次；异常被吞掉（进度不许拖垮预览）。 */
   onProgress?: (p: PreviewProgress) => void;
   /** 透传给 walkCandidates 的批大小。 */
@@ -67,7 +66,9 @@ export interface PreviewClassifier {
   /** 喂入一批候选文件（行序 = 喂入顺序，与一次性 classifyPreview 完全一致）。 */
   push(files: ScannedFile[]): void;
   /** 收尾：判缺（过 missingWriteGate）+ 读取失败行 + 计数。 */
-  finish(scan: Pick<ScanStats, "truncated" | "errorCount" | "readability" | "errors">): { rows: PreviewRow[]; counts: PreviewCounts; gate: { allowed: boolean; reasons: string[] } };
+  finish(scan: Pick<ScanStats, "truncated" | "errorCount" | "readability" | "errors">, options?: {
+    maxDepth: number; changesOnly: boolean; verifiedMissing?: ReadonlySet<number>;
+  }): { rows: PreviewRow[]; counts: PreviewCounts; gate: { allowed: boolean; reasons: string[] } };
 }
 
 /**
@@ -79,6 +80,7 @@ export function createPreviewClassifier(repo: Repo, scanPath: string): PreviewCl
   const root = normalizePath(scanPath);
   const existing = repo.presentAssetsUnderPath(root);
   const byPath = new Map(existing.map((a) => [a.path_norm, a]));
+  const retired = new Map(repo.safeCleanupRetiredUnderPath(root).map((a) => [a.path_norm, a]));
   const existingByNameSize = new Map<string, typeof existing>();
   for (const a of existing) {
     const key = Number(a.size) + "|" + basename(normalizePath(a.path));
@@ -93,6 +95,8 @@ export function createPreviewClassifier(repo: Repo, scanPath: string): PreviewCl
     for (const f of files) {
       const pn = normalizePath(f.path);
       seen.add(pn);
+      const suppressed = retired.get(pn);
+      if (suppressed && Number(suppressed.size) === f.size && (suppressed.mtime ?? "") === f.mtime) continue;
       const cur = byPath.get(pn);
       if (cur) {
         const same = Number(cur.size) === f.size && (cur.mtime ?? "") === f.mtime;
@@ -113,12 +117,17 @@ export function createPreviewClassifier(repo: Repo, scanPath: string): PreviewCl
     }
   };
 
-  const finish = (scan: Pick<ScanStats, "truncated" | "errorCount" | "readability" | "errors">) => {
+  const finish: PreviewClassifier["finish"] = (scan, options) => {
     // 判缺沿用 M0 门控：不完整的一轮不提出 missing（"没看到"可能只是"没读到"）
-    const gate = missingWriteGate(scan);
+    const gate = options?.verifiedMissing ? { allowed: true, reasons: [] } : missingWriteGate(scan);
     if (gate.allowed) {
       for (const a of existing) {
         if (seen.has(a.path_norm)) continue;
+        if (options) {
+          const parts = scanRelativeParts(scanPath, a.path);
+          if (!parts || parts.length > options.maxDepth + 1 || parts.some((segment) => SKIP_DIR.has(segment))) continue;
+          if (options.verifiedMissing && !options.verifiedMissing.has(a.id)) continue;
+        }
         rows.push({ path: a.path, path_norm: a.path_norm, change: "missing", prevSize: a.size, prevMtime: a.mtime, assetId: a.id, itemId: a.item_id });
       }
     }
@@ -126,8 +135,9 @@ export function createPreviewClassifier(repo: Repo, scanPath: string): PreviewCl
     for (const e of scan.errors) pushIssue(rows, e);
 
     const counts = emptyCounts();
-    for (const r of rows) { counts.total++; counts[r.change] = (counts[r.change] ?? 0) + 1; }
-    return { rows, counts, gate };
+    const result = options?.changesOnly ? rows.filter((r) => r.change !== "unchanged") : rows;
+    for (const r of result) { counts.total++; counts[r.change] = (counts[r.change] ?? 0) + 1; }
+    return { rows: result, counts, gate };
   };
 
   return { rows, push, finish };
@@ -152,6 +162,27 @@ function pushIssue(rows: PreviewRow[], e: ScanIssue): void {
   });
 }
 
+async function verifiedScopedMissing(repo: Repo, root: string, maxDepth: number, scopes: string[], files: ScannedFile[], limit: number, signal?: AbortSignal) {
+  const seen = new Set(files.map((file) => normalizePath(file.path)));
+  const verified = new Set<number>();
+  const inspect = createAssetPathInspector(repo);
+  for (const scope of scopes) {
+    for (const found of repo.presentAssetsUnderPath(normalizePath(scope))) {
+      if (signal?.aborted) throw walkCancelledError();
+      if (verified.has(found.id) || seen.has(found.path_norm)) continue;
+      const parts = scanRelativeParts(root, found.path);
+      if (!parts || parts.length > maxDepth + 1 || parts.some((name) => SKIP_DIR.has(name))) continue;
+      const asset = repo.getAsset(found.id);
+      if (!asset || asset.path_norm !== found.path_norm || asset.status !== "present") continue;
+      const current = await inspect(asset);
+      if (current.state === "unavailable") return null;
+      if (current.state === "missing") verified.add(asset.id);
+      if (verified.size + files.length > limit) return null;
+    }
+  }
+  return verified;
+}
+
 /**
  * 生成预览（在 scan job 里跑）：遍历 → 对齐 → 落库 → 状态 ready/partial/failed + planHash。
  * v0.6.0 阶段 A：走 walkCandidates 的 onBatch 流式分类（每批一次 push），可选 onProgress 报进度；
@@ -170,24 +201,51 @@ export async function generateScanPreview(
   const p = repo.getScanPreview(previewId);
   if (!p) throw new Error("预览不存在: " + previewId);
   const deep = !!p.deep;
+  let priorScan: any = {};
+  try { priorScan = p.scan_json ? JSON.parse(p.scan_json) : {}; } catch { priorScan = {}; }
+  const partition = priorScan.partition && typeof priorScan.partition === "object" ? priorScan.partition : null;
+  const maxDepth = Number.isInteger(partition?.maxDepth) ? Math.max(0, Math.min(10, partition.maxDepth)) : deep ? 10 : 6;
+  const walkMaxDepth = partition?.rootFilesOnly === true ? 0 : maxDepth;
   const notify = (q: PreviewProgress): void => { try { opts.onProgress?.(q); } catch { /* 进度回调不许拖垮预览 */ } };
+  notify({ phase: "walk", path: p.path, files: 0, dirs: 0, bytes: 0, errors: 0, rows: 0 });
+  const tracked = !partition && opts.strategy ? (await opts.changes?.open(p.path, maxDepth) ?? null) : null;
+  const pending = opts.strategy === "quick" && tracked?.pending();
+  const limit = opts.limit ?? 20000;
+  const delta = pending && tracked && await scanChangedPaths(p.path, tracked.canonical, pending, maxDepth, limit, opts.signal,
+    (progress) => notify({ ...progress, phase: "verify", rows: 0 }));
+  const verifiedMissing = delta && await verifiedScopedMissing(repo, p.path, maxDepth, delta.scopes, delta.stats.filesOut, limit, opts.signal);
+  const quick = !!(verifiedMissing && tracked && await tracked.current());
+  const fallbackReason = opts.strategy === "quick" && !quick
+    ? !tracked ? "watch_unavailable"
+      : !pending ? "no_current_process_baseline"
+        : !delta ? "changed_paths_unverified"
+          : !verifiedMissing ? "missing_scope_unverified" : "watch_continuity_lost"
+    : null;
   const classifier = createPreviewClassifier(repo, p.path);
-  const scan = await walkCandidates(p.path, {
-    maxDepth: deep ? 10 : 6,
+  let linked = false;
+  if (!quick) tracked?.reset();
+  const scan = quick && delta ? delta.stats : await walkCandidates(p.path, {
+    maxDepth: walkMaxDepth,
     batchSize: opts.batchSize,
     signal: opts.signal,
     ...(opts.limit === undefined ? {} : { limit: opts.limit }),
-    onBatch: (files, st) => {
-      classifier.push(files);
-      notify({ phase: "walk", files: st.files, dirs: st.dirs, bytes: st.bytes, rows: classifier.rows.length });
-    },
+    onLink: () => { linked = true; },
+    onProgress: (progress) => notify({ ...progress, phase: "walk", rows: classifier.rows.length }),
+    onBatch: (files) => classifier.push(files),
   });
-  const { rows, counts, gate } = classifier.finish(scan);
-  notify({ phase: "classify", files: scan.files, dirs: scan.dirs, bytes: scan.bytes, rows: rows.length });
+  if (quick) classifier.push(scan.filesOut);
+  if (opts.signal?.aborted) throw walkCancelledError();
+  const summaryProgress = { path: p.path, files: scan.files, dirs: scan.dirs, bytes: scan.bytes, errors: scan.errorCount };
+  notify({ ...summaryProgress, phase: "classify", rows: classifier.rows.length });
+  const { rows, counts, gate } = classifier.finish(scan, { maxDepth: walkMaxDepth, changesOnly: quick,
+    verifiedMissing: quick && verifiedMissing ? verifiedMissing : undefined,
+  });
+  notify({ ...summaryProgress, phase: "commit", rows: rows.length });
   const rootReadable = scan.readability.rootReadable;
-  const state = !rootReadable ? "failed" : scan.complete ? "ready" : "partial";
+  const state = !rootReadable ? "failed" : scan.complete || quick ? "ready" : "partial";
+  planScanOwnership(repo, previewId, p.path, rows);
   const planHash = sha256Text(JSON.stringify({
-    v: PREVIEW_GENERATOR_VERSION, path: normalizePath(p.path), deep, state,
+    v: PREVIEW_GENERATOR_VERSION, path: normalizePath(p.path), deep, maxDepth: walkMaxDepth, rootFilesOnly: partition?.rootFilesOnly === true, state,
     items: rows.map((r) => [r.path_norm, r.change]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
   }));
   // v0.6.1 FIX-01：终态 CAS（scanning→ready/partial/failed）。被取消/被清扫后迟到的结果整体丢弃，
@@ -198,7 +256,9 @@ export async function generateScanPreview(
     files: scan.files, dirs: scan.dirs, bytes: scan.bytes, error_count: scan.errorCount,
     counts_json: JSON.stringify(counts),
     scan_json: JSON.stringify({
+      ...(partition ? { partition } : {}),
       readability: scan.readability, missingProposed: gate.allowed, reasons: gate.reasons,
+      ...(opts.strategy && { strategy: quick ? "quick" : "full", fallback: opts.strategy === "quick" && !quick, ...(fallbackReason ? { fallbackReason } : {}) }),
       // opt-in 上限说明：只有调用方显式传 limit 才写这两个字段（不传 = 旧行为，scan_json 不多任何键）
       ...(opts.limit === undefined ? {} : {
         limit: opts.limit,
@@ -217,7 +277,9 @@ export async function generateScanPreview(
   if (scan.errors.length) {
     repo.addScanPreviewErrors(previewId, scan.errors.map((e) => ({ stage: "walk:" + e.op, path: e.path, code: e.code, message: e.message })));
   }
-  notify({ phase: "commit", files: scan.files, dirs: scan.dirs, bytes: scan.bytes, rows: rows.length });
+  if (!quick && scan.complete && !linked) {
+    await tracked?.saveBaseline(rows.filter((row) => row.change !== "unchanged").map((row) => row.path));
+  }
   log("preview " + previewId + ": state=" + state + " files=" + scan.files + " counts=" + JSON.stringify(counts) + (gate.allowed ? "" : " missingSkipped(" + gate.reasons.join(",") + ")"));
   return { state, counts, gate };
 }
@@ -225,7 +287,7 @@ export async function generateScanPreview(
 export interface ApplyPlan {
   files: string[];
   missingIds: { id: number; pathNorm: string }[];
-  items: { id: number; pathNorm: string; change: string; assetId?: number }[];
+  items: ScanApplyEntry[];
   stale: { id: number; path: string; reason: string }[];
   requested: number;
 }
@@ -265,8 +327,13 @@ export function buildApplyPlan(repo: Repo, previewId: number, opts: { itemKeys?:
       plan.stale.push({ id: it.id, path: it.path, reason: "文件已变化（size/mtime 与预览不一致）" });
       continue;
     }
+    const ownership = readScanOwnership(it.detail_json);
+    if (ownership?.review && !ownership.confirmed) continue;
     plan.files.push(it.path);
-    plan.items.push({ id: it.id, pathNorm: it.path_norm, change: it.change });
+    plan.items.push({
+      id: it.id, pathNorm: it.path_norm, change: it.change, assetId: it.asset_id ?? undefined,
+      ownership: ownership ? { target: ownership.confirmed ?? ownership.proposed, size: st.size, mtime: st.mtime, confirmed: !!ownership.confirmed } : undefined,
+    });
   }
   return plan;
 }
@@ -278,14 +345,14 @@ export function buildApplyPlan(repo: Repo, previewId: number, opts: { itemKeys?:
  */
 export function finalizeApplyRun(
   repo: Repo,
-  payload: { applyRunId: number; previewId: number; applyItems?: { id: number; pathNorm: string; change: string; assetId?: number }[]; staleCount?: number },
+  payload: { applyRunId: number; previewId: number; applyItems?: ScanApplyEntry[]; staleCount?: number },
   visibleFailures: { kind: string; target: string; message: string }[],
   log: (m: string) => void = () => {},
 ): { applied: number; failed: number; state: string } {
   const failedAssets = new Set(visibleFailures.filter((f) => f.target.startsWith("asset:"))
     .map((f) => Number(f.target.slice("asset:".length))).filter((n) => Number.isFinite(n)));
-  const failedPreviewItems = new Set(visibleFailures.filter((f) => f.target.startsWith("scan_preview_item:"))
-    .map((f) => Number(f.target.slice("scan_preview_item:".length))).filter((n) => Number.isFinite(n)));
+  const failedPreviewItems = new Map(visibleFailures.filter((f) => f.target.startsWith("scan_preview_item:"))
+    .map((f) => [Number(f.target.slice("scan_preview_item:".length)), f.message] as const));
   let applied = 0; let failed = 0;
   for (const it of payload.applyItems ?? []) {
     if (it.change === "missing") {
@@ -296,9 +363,10 @@ export function finalizeApplyRun(
       continue;
     }
     const a = repo.getAssetByPathNorm(it.pathNorm);
-    if (a && !failedAssets.has(a.id)) { repo.setScanPreviewItemResult(it.id, true, null); applied++; }
+    const failure = failedPreviewItems.get(it.id);
+    if (a && !failedAssets.has(a.id) && !failure) { repo.setScanPreviewItemResult(it.id, true, null); applied++; }
     else {
-      repo.setScanPreviewItemResult(it.id, false, a ? "索引失败（见 job 事件的 partial_failures）" : "登记失败（文件可能在执行期间消失）");
+      repo.setScanPreviewItemResult(it.id, false, failure ?? (a ? "索引失败（见 job 事件的 partial_failures）" : "登记失败（文件可能在执行期间消失）"));
       failed++;
     }
   }

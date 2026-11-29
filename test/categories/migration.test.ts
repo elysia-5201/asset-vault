@@ -29,9 +29,9 @@ const SCHEMA_PATH = fileURLToPath(new URL("../../apps/server/src/db/schema.sql",
 const NOW = "2026-10-01T00:00:00.000Z";
 
 /** v3 契约：15 一级 + 80 子分类 = 95 节点。 */
-const V3_TOTAL = 95;
-const V3_TOPS = 15;
-const V3_SUBS = 80;
+const V4_TOTAL = 107;
+const V4_TOPS = 16;
+const V4_SUBS = 91;
 
 /** v2 新增列，逐字列出以便断言"齐全"。 */
 const V2_ITEM_COLUMNS = [
@@ -221,19 +221,19 @@ describe("migrate()：v1 → v3", () => {
     try {
       migrate(f.db);
       assert.ok(SCHEMA_VERSION >= 3, "schema 版本至少是 3（本次改动升到 4 也成立）");
-      assert.equal(TAXONOMY_VERSION, "3");
+      assert.equal(TAXONOMY_VERSION, "4");
       assert.equal((f.db.prepare("SELECT value FROM schema_meta WHERE key='version'").get() as { value: string }).value, String(SCHEMA_VERSION));
-      assert.equal(readTaxonomyVersion(f.db), "3");
+      assert.equal(readTaxonomyVersion(f.db), "4");
 
       const cols = itemColumns(f.db);
       for (const c of V2_ITEM_COLUMNS) assert.ok(cols.includes(c), "缺少新列 " + c);
       assert.deepEqual(cols.filter((n) => n.startsWith("cat_")).sort(), [...V2_ITEM_COLUMNS].sort(), "cat_* 列集合必须恰好是这 13 个");
 
-      assert.equal(count(f.db, "SELECT COUNT(*) n FROM categories"), V3_TOTAL);
-      assert.equal(count(f.db, "SELECT COUNT(*) n FROM categories WHERE parent_id IS NULL"), V3_TOPS);
-      assert.equal(count(f.db, "SELECT COUNT(*) n FROM categories WHERE parent_id IS NOT NULL"), V3_SUBS);
-      assert.equal(DEFAULT_TAXONOMY.length, V3_TOTAL);
-      assert.equal(topCategories().length, V3_TOPS);
+      assert.equal(count(f.db, "SELECT COUNT(*) n FROM categories"), V4_TOTAL);
+      assert.equal(count(f.db, "SELECT COUNT(*) n FROM categories WHERE parent_id IS NULL"), V4_TOPS);
+      assert.equal(count(f.db, "SELECT COUNT(*) n FROM categories WHERE parent_id IS NOT NULL"), V4_SUBS);
+      assert.equal(DEFAULT_TAXONOMY.length, V4_TOTAL);
+      assert.equal(topCategories().length, V4_TOPS);
 
       // 播种结果与冻结契约逐项一致（不只数数）
       const dbRows = (f.db.prepare("SELECT id, name, parent_id AS parentId, sort, enabled, builtin FROM categories").all() as any[])
@@ -283,13 +283,13 @@ describe("migrate()：v1 → v3", () => {
       migrate(f.db);
       const afterFirst = snapshot(f);
       assert.doesNotThrow(() => migrate(f.db));
-      assert.equal(count(f.db, "SELECT COUNT(*) n FROM categories"), V3_TOTAL, "第二次 migrate 不得重复播种");
+      assert.equal(count(f.db, "SELECT COUNT(*) n FROM categories"), V4_TOTAL, "第二次 migrate 不得重复播种");
       assert.equal(count(f.db, "SELECT COUNT(*) n FROM items"), 1);
       assert.deepEqual(snapshot(f), afterFirst, "第二次 migrate 后老行仍不变");
       assert.deepEqual(applyColumnMigrations(f.db), [], "列已存在 → 不再 ALTER（幂等）");
       assert.equal(migrateTaxonomy(f.db).ran, false, "已是最新 taxonomy → 不跑");
       assert.equal(seedCategories(f.db), 0, "第二次播种新增 0 行");
-      assert.equal(readTaxonomyVersion(f.db), "3");
+      assert.equal(readTaxonomyVersion(f.db), "4");
     } finally { f.close(); }
   });
 
@@ -308,7 +308,7 @@ describe("migrate()：v1 → v3", () => {
       assert.equal(rows.length, 2, "自建分类必须保留");
       assert.deepEqual(rows[0], { id: "my.custom", name: "我的自建分类", parentId: null, sort: 5000, enabled: 1, builtin: 0 });
       assert.deepEqual(rows[1], { id: "my.custom.sub", name: "自建子分类", parentId: "my.custom", sort: 10, enabled: 0, builtin: 0 });
-      assert.equal(count(f.db, "SELECT COUNT(*) n FROM categories"), V3_TOTAL + 2, "95 内置 + 2 自建");
+      assert.equal(count(f.db, "SELECT COUNT(*) n FROM categories"), V4_TOTAL + 2, "95 内置 + 2 自建");
       const clothing = catRow(f.db, "clothing");
       assert.equal(clothing.name, "服饰（我的叫法）", "第二次 migrate 不该跑（taxonomy 已是最新），用户改名保留");
       assert.equal(clothing.sort, 999);
@@ -321,9 +321,9 @@ describe("migrate()：v1 → v3", () => {
     try {
       migrate(f.db);
       f.db.prepare("DELETE FROM categories WHERE id='hair.bangs'").run();
-      assert.equal(count(f.db, "SELECT COUNT(*) n FROM categories"), V3_TOTAL - 1);
+      assert.equal(count(f.db, "SELECT COUNT(*) n FROM categories"), V4_TOTAL - 1);
       migrate(f.db);
-      assert.equal(count(f.db, "SELECT COUNT(*) n FROM categories"), V3_TOTAL - 1, "taxonomy_version 已是 3 → 不重新播种（不复活被删分类）");
+      assert.equal(count(f.db, "SELECT COUNT(*) n FROM categories"), V4_TOTAL - 1, "taxonomy_version 已是 3 → 不重新播种（不复活被删分类）");
       assert.equal(migrateTaxonomy(f.db).ran, false);
     } finally { f.close(); }
   });
@@ -336,12 +336,12 @@ describe("migrate()：v2 → v3", () => {
       const before = count(f.db, "SELECT COUNT(*) n FROM categories");
       migrate(f.db);
       assert.ok(SCHEMA_VERSION >= 3, "schema 版本至少是 3（本次改动升到 4 也成立）");
-      assert.equal(readTaxonomyVersion(f.db), "3");
+      assert.equal(readTaxonomyVersion(f.db), "4");
       assert.equal(before, 95, "v2 库：93 内置 + 2 自建");
-      assert.equal(count(f.db, "SELECT COUNT(*) n FROM categories WHERE builtin=1"), V3_TOTAL);
-      assert.equal(count(f.db, "SELECT COUNT(*) n FROM categories WHERE builtin=1 AND parent_id IS NULL"), V3_TOPS);
-      assert.equal(count(f.db, "SELECT COUNT(*) n FROM categories WHERE builtin=1 AND parent_id IS NOT NULL"), V3_SUBS);
-      assert.equal(count(f.db, "SELECT COUNT(*) n FROM categories"), V3_TOTAL + 2, "自建分类必须保留");
+      assert.equal(count(f.db, "SELECT COUNT(*) n FROM categories WHERE builtin=1"), V4_TOTAL);
+      assert.equal(count(f.db, "SELECT COUNT(*) n FROM categories WHERE builtin=1 AND parent_id IS NULL"), V4_TOPS);
+      assert.equal(count(f.db, "SELECT COUNT(*) n FROM categories WHERE builtin=1 AND parent_id IS NOT NULL"), V4_SUBS);
+      assert.equal(count(f.db, "SELECT COUNT(*) n FROM categories"), V4_TOTAL + 2, "自建分类必须保留");
       for (const legacy of ["clothing.swimwear", "clothing.shoes", "clothing.socks", "tools.upload", "tools.modular_avatar",
         "shaders.shader", "other.uncategorized", "other.review", "other.misc", "hair.model", "ui.component", "audio.music"]) {
         assert.equal(catRow(f.db, legacy), undefined, "v2 旧子分类必须已删除: " + legacy);
@@ -420,7 +420,7 @@ describe("migrate()：v2 → v3", () => {
       assert.equal(seedCategories(f.db), 0);
       assert.equal(count(f.db, "SELECT COUNT(*) n FROM categories"), cats);
       assert.deepEqual(f.db.prepare("SELECT id, cat_id, cat_sub_id, cat_source, cat_suggest_id, cat_suggest_sub_id FROM items ORDER BY id").all(), before);
-      assert.equal(readTaxonomyVersion(f.db), "3");
+      assert.equal(readTaxonomyVersion(f.db), "4");
     } finally { f.close(); }
   });
 
@@ -449,7 +449,7 @@ describe("migrate()：v2 → v3", () => {
       assert.equal(rec.before.items, 7);
       assert.equal(rec.after.items, rec.before.items, "迁移不得增删素材");
       assert.equal(rec.before.categories, 95);
-      assert.equal(rec.after.categories, V3_TOTAL + 2);
+      assert.equal(rec.after.categories, 95 + 2);
     } finally { f.close(); }
   });
 });

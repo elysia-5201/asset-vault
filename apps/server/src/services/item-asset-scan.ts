@@ -6,7 +6,7 @@ import type { Repo } from "../db/repo";
 type PathCheck = Pick<ItemAssetScanResult["files"][number], "state" | "reason">;
 
 export function createAssetPathInspector(repo: Repo): (asset: AssetRow) => Promise<PathCheck> {
-  const roots = new Map((repo.listRoots() as LibraryRootRow[]).map((root) => [root.id, root.path]));
+  const roots = new Map((repo.listRoots({ includeDisabled: true }) as LibraryRootRow[]).map((root) => [root.id, root.path]));
   const directoryChecks = new Map<string, Promise<boolean>>();
   const isDirectory = (path: string) => {
     let checked = directoryChecks.get(path);

@@ -7,7 +7,12 @@ Base: `http://127.0.0.1:7317/api`。所有响应 JSON；错误：`{ "error": { "
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/health` | `{ok, version, dbPath, roots, counts}` |
-| GET | `/items?q=&avatar=&avatarMatch=any|all&ownedOnly=&site=&status=&tag=&container=&imported=1|0&sort=updated|title|size&limit=&offset=&catIds=&catMatch=any|all&uncategorized=1&pendingCategory=1&tags=&tagsMatch=any|all&favoriteOnly=1` | `{total, items: ItemCard[]}`；`q` 为 FTS5 trigram 子串（<3 字符回退 LIKE），`avatar` 支持逗号分隔多值；`catIds`/`tags` 支持逗号分隔与重复键（见「物品分类」「分类体系 v3」） |
+| GET | `/items?q=&sort=relevance&limit=&offset=` | `{total, items, search?}`。统一搜索支持中日英关键词、商品号、路径及高级条件。已有 Avatar、分类、标签和状态参数继续生效。 |
+| GET | `/search/suggestions?q=` | 返回搜索建议。 |
+| GET | `/search/facets?dimension=avatar` | 返回指定筛选维度的值与计数。 |
+| GET | `/search/alternatives?q=` | 返回单独放宽条件后的数量与索引状态。 |
+| GET / POST | `/search/index` | 查看索引进度，或提交修复、重建、暂停等维护操作。 |
+| GET / PUT / DELETE | `/search/lexicon` | 查看自定义词库。写入和删除使用 `/search/lexicon/:id`。 |
 | GET | `/items/:id` | `ItemDetail`（item/images/assets/avatars/tags/updates） |
 | POST | `/items` `{title, sourceUrl?, notes?}` | 手动建条目 |
 | PATCH | `/items/:id` `{title?, status?, notes?, rating?, favorite?, shopName?, author?, categoryName?, tags?: string[]}` | `tags` 为**全量替换**；返回更新后的 ItemDetail |
@@ -34,7 +39,7 @@ Base: `http://127.0.0.1:7317/api`。所有响应 JSON；错误：`{ "error": { "
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/assets/:id` | AssetRow + 该资产的 avatar 关联 |
-| GET | `/assets/:id/tree` | `{container, entries: ArchiveEntry[]}`（zip/7z/rar 按需列目录并缓存） |
+| GET | `/assets/:id/tree?quick=1` | 优先返回已索引目录。未命中时，`quick=1` 可读取 zip/7z/rar 的有界目录预览，`quick:true` 表示临时结果，不写索引。省略参数时只返回缓存状态。 |
 | GET | `/assets/:id/unitypackage` | `{assets: UnityPackageAsset[]}`（不启动 Unity） |
 | GET | `/assets/:id/entry?path=` | 从压缩包内直读单个文件（图片/文本预览） |
 | POST | `/assets/:id/reindex` | 重列目录/重解析 → `{jobId}` |
@@ -151,6 +156,7 @@ Base: `http://127.0.0.1:7317/api`。所有响应 JSON；错误：`{ "error": { "
 |---|---|---|
 | GET | `/unity/status` | 探测当前编辑器。**连不上也返回 200**：`{ok:false, error, candidates[], dropped, allowRemote}`；成功时带 `editor:{projectPath, projectName, unityVersion, isPlaying, isCompiling, scenePath}`。`candidates` 是**边界过滤且已脱敏**的地址（非回环/非法地址被丢弃，只在 `dropped` 里计数，不回显主机/凭据）；`error` 文本里的 URL 也过脱敏（连接串里的 `?token=` 与旧库 userinfo 一律剥离） |
 | GET | `/unity/packages?itemId=` | 这个条目里可导入的 `.unitypackage`（压缩包内的、含一层 zip 套 zip 的也列）：`{itemId, packages:[{key, label, assetId, container, sourcePath, entryPath, innerEntryPath, size, note?}]}` |
+| POST | `/unity/selection-sources` | 读取已连接 Unity 的当前资源选择。无需请求体。返回 `{state,selection,matches,limited}`，状态有 `selected`、`empty` 和 `unsupported`。按 GUID 查询已有包索引和当前工程引用记录，并限量核对当前工程近期导入的包。候选带素材编号、原包和可识别的包内路径、BOOTH 链接。 |
 | POST | `/unity/import` | **已弃用**：永远 `409 {error:{code:"UNITY_IMPORT_REQUIRES_PLAN", message, migration:{plan,confirm,execute,workbench}}}`，**无任何副作用**（不连 Unity、不落 staging、不写 `project_imports`）。导入请走 `/import-plans`（见「头像工作台」） |
 
 行为要点：
@@ -342,9 +348,9 @@ v3 是 v2 之上的**增量**：一级分类 15 个（含系统分类「未分�
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/scan/previews` `{rootId?|path, deep?}` | 建预览；**同 path+deep 已有活跃预览时返回 200 `{existing:true, previewId}`**，否则 202 `{previewId, state, jobId}`。预览生成是一个 `scan` 作业（payload.mode=preview） |
+| POST | `/scan/previews` `{rootId?|path, deep?, strategy?: "quick"\|"full"}` | 建预览。在同一范围内复用执行中的预览或应用作业。显式选快速或完整扫描时，已生成的预览会保留为历史并由新预览取代。 |
 | GET | `/scan/previews?limit=` | 预览列表（自动把超过 TTL 的 ready/partial 标 `expired`） |
-| GET | `/scan/previews/:id` | `{preview:{…, counts, itemCounts, scan, plan_hash}, applies:[…], errors:[…]}` |
+| GET | `/scan/previews/:id` | `{preview:{…, counts, itemCounts, scan, plan_hash, progress?}, applies:[…], errors:[…]}`。扫描或应用执行中，`progress` 可返回阶段、当前路径、已检查文件及目录、已知总数和错误计数。作业列表也提供同一运行中进度。 |
 | GET | `/scan/previews/:id/items?cursor=&limit=&change=` | keyset 分页；`change` 可筛 new/changed/missing/duplicate_suspected/unchanged/unreadable/error |
 | POST | `/scan/previews/:id/items` `{keys[]|change, decision}` | 勾选（accept/skip/pending）；按 change 批量 |
 | POST | `/scan/previews/:id/apply` `{planHash?, mode:"all"?, itemKeys[]?, idempotencyKey?}` | 202 `{previewId, applyRunId, jobId, files, missing, stale, requested}`；`planHash` 不一致 409 `STALE_PREVIEW`；过期 410；applying 409；同 `idempotencyKey` 返回原批次 |
@@ -478,3 +484,37 @@ v0.5.1 可打开 v5 库（多出的表/列被忽略），但不会消费 `index_
 `POST /items/merge` 的响应在既有字段外追加 `loadoutMerge`（`{conflicts,revived,moved,bothTombstone,noop}`）
 与 `cleanupIgnoresMoved`（数字）。清单成员与整理忽略的迁移与资产/版本关系迁移在**同一事务**内完成：
 任一环节失败（CAS 0 行、审计写入失败、触发器 ABORT）整体回滚。
+
+## 本地备份与恢复
+
+备份文件保存在 `dataDir/backups/<uuid>`，不属于恢复内容。每个备份包含 SQLite 快照、`media/`、校验清单和独立摘要。可复制整个备份目录到另一个实例的 `backups/` 后再恢复。
+
+| Method | Path | Behavior |
+|---|---|---|
+| GET | `/backups` | 列出已保存备份的摘要（不扫描整个媒体树）。 |
+| POST | `/backups` | 创建一个一致备份。 |
+| GET | `/backups/restore` | 查询是否有排队恢复。 |
+| POST | `/backups/preflight` `{backupId}` | 校验 DB 完整性、外键、版本和每个媒体文件哈希，返回数据概要及五分钟确认令牌。 |
+| POST | `/backups/restore` `{backupId,confirmationToken}` | 二次校验确认后排队恢复；下次重启前不更改当前库。 |
+| DELETE | `/backups/restore` | 恢复准备阶段之前可取消。一旦备份已分阶段或开始移动，恢复会保留事务日志以便下次启动续传。 |
+
+恢复先完整准备并校验临时目录，然后按日志将原数据移入独立 `pre-restore-*` 保留目录。SQLite WAL/SHM/journal 侧车也随旧库保留。日志按组件记录阶段，启动中断时会继续而不是重复覆盖。
+
+## 批量整理撤销
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/items/tags/batch` `{itemIds,tagId,mode}` | 对所选素材添加或移除一个现有标签。仅为实际发生的变化生成撤销记录。 |
+| GET | `/undo` | 返回最近可撤销的扫描应用、分类和批量标签操作。扫描及其后台任务完成后才显示。 |
+| POST | `/undo/:id` `{confirm:true}` | 原子回退记录。受影响的字段或关系已变化时返回 409，保留后续更改。撤销扫描只回退库内登记，保留原文件和新建卡片。 |
+
+## 素材库迁移与目录导出
+
+| Method | Path | Behavior |
+|---|---|---|
+| GET | `/library-migration/roots` | 列出可选的已登记源库根目录，包含已停用根目录。 |
+| POST | `/library-migration/preview` `{sourceRootId,directory}` | 扫描目标目录，按源根目录下相对路径与 SHA-256 校验候选；只给出唯一且目标未登记的匹配项。 |
+| POST | `/library-migration/apply` `{previewId,selections:[assetId]}` | 对预览内所选项重新绑定数据库路径；不移动/复制/删除文件，旧源文件保留。预览 15 分钟有效，每次最多 100 项。 |
+| GET | `/export/catalog?format=json|csv&includeLocalPaths=0|1` | 下载只读目录导出。默认省略结构化的本机路径字段；设为 `1` 后包含素材、缩略图和库根路径。导出不包含媒体文件本体。 |
+
+迁移需要先复制整个源目录并保留相对结构。目标文件和仍可读取的源文件会在应用时重新计算 SHA-256；文件变化、路径冲突或预览外选择都会被拒绝。目标根会登记为活动库根，旧根与源文件保留，用户可在确认迁移完整后自行停用旧根。

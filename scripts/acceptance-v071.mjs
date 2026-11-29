@@ -17,6 +17,8 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { buildTarGz, buildZip } from "../packages/core/test/content/fixtures.ts";
 import { openTempDb, addAsset, addAvatar, addItem, addRoot } from "../test/schema/_db";
 import { Repo } from "../apps/server/src/db/repo";
 import { sha256File } from "../packages/core/src/hash.ts";
@@ -55,76 +57,37 @@ mkdirSync(FIX, { recursive: true });
 mkdirSync(STAGING, { recursive: true });
 
 // ---------------------------------------------------------------- 夹具（真实 tar.gz / zip，Python 生成）
-const PY = String.raw`
-import io, os, sys, tarfile, hashlib, zipfile
-
-out = sys.argv[1]
-
-def guid(path):
-    return hashlib.md5(path.encode("utf-8")).hexdigest()
-
-def asset_bytes(path):
-    low = path.lower()
-    if low.endswith(".cs"): return b"using UnityEditor;\npublic class Evil : EditorWindow {}\n"
-    if low.endswith(".dll"): return b"MZ\x90\x00\x03\x00\x00\x00" + b"\x00" * 64
-    if low.endswith(".so") or low.endswith(".dylib"): return b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 64
-    if low.endswith(".asmdef"): return b'{"name": "Evil", "references": []}'
-    if low.endswith(".pdf"): return b"PK\x03\x04" + b"\x00" * 32          # 伪装：pdf 里是 zip 魔数
-    if low.endswith(".png"): return b"MZ\x90\x00" + b"\x00" * 16          # 伪装：png 里是 PE 魔数
-    if low.endswith(".exe"): return b"MZ\x90\x00" + b"\x00" * 32
-    return path.encode("utf-8") + b" fixture content"
-
-def upkg(paths, preview=False):
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.USTAR_FORMAT) as tar:
-        for path in paths:
-            g = guid(path)
-            def add(name, data):
-                ti = tarfile.TarInfo(g + "/" + name)
-                ti.size = len(data); ti.mtime = 0; ti.mode = 0o644
-                tar.addfile(ti, io.BytesIO(data))
-            add("pathname", path.encode("utf-8"))
-            add("asset", asset_bytes(path))
-            add("asset.meta", ("fileFormatVersion: 2\nguid: " + g + "\npathname: " + path + "\n").encode("utf-8"))
-            if preview: add("preview.png", b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
-    return buf.getvalue()
-
-def write(name, data):
-    p = os.path.join(out, name)
-    with open(p, "wb") as f: f.write(data)
-    print(p)
-
-write("ok_single.unitypackage", upkg(["Assets/Manuka/Manuka_body.fbx"]))
-write("risky.unitypackage", upkg([
-    "Assets/Editor/EvilEditor.cs",
-    "Assets/Scripts/Evil.cs",
-    "Assets/Plugins/Native.dll",
-    "Assets/Data/Evil.asmdef",
-    "Assets/Textures/normal.png",
-]))
-write("casing.unitypackage", upkg([
-    "ASSETS\\EDITOR\\Bad.CS",
-    "assets/plugins/lib.DLL",
-]))
-write("disguised.unitypackage", upkg([
-    "Assets/readme.pdf",
-    "Assets/pic.png",
-]))
-def zip_bytes(entries):
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-        for name, data in entries:
-            z.writestr(name, data)
-    return buf.getvalue()
-
-# 计划级 magic：真实文件（扩展名 .pdf，内容其实是 zip，内含 upkg）→ computePlanRisk 的 magicReader 应读到 PK
-write("disguised_container.pdf", zip_bytes([("Manuka/manuka.unitypackage", upkg(["Assets/Manuka/Manuka_body.fbx"]))]))
-write("corrupt.unitypackage", b"this is not a gzip and not a tar")
-`;
-
 function buildFixtures() {
-  const r = spawnSync("python3", ["-c", PY, FIX], { encoding: "utf8" });
-  if (r.status !== 0) throw new Error("fixture generation failed: " + (r.stderr || r.stdout));
+  const assetBytes = (path) => {
+    const low = path.toLowerCase();
+    if (low.endsWith(".cs")) return Buffer.from("using UnityEditor;\npublic class Evil : EditorWindow {}\n");
+    if (low.endsWith(".dll")) return Buffer.concat([Buffer.from([0x4d,0x5a,0x90,0x00,0x03,0x00,0x00,0x00]), Buffer.alloc(64)]);
+    if (low.endsWith(".so") || low.endsWith(".dylib")) return Buffer.concat([Buffer.from([0x7f,0x45,0x4c,0x46,0x02,0x01,0x01,0x00]), Buffer.alloc(64)]);
+    if (low.endsWith(".asmdef")) return Buffer.from('{"name": "Evil", "references": []}');
+    if (low.endsWith(".pdf")) return Buffer.concat([Buffer.from([0x50,0x4b,0x03,0x04]), Buffer.alloc(32)]);
+    if (low.endsWith(".png")) return Buffer.concat([Buffer.from([0x4d,0x5a,0x90,0x00]), Buffer.alloc(16)]);
+    if (low.endsWith(".exe")) return Buffer.concat([Buffer.from([0x4d,0x5a,0x90,0x00]), Buffer.alloc(32)]);
+    return Buffer.from(path + " fixture content");
+  };
+  const upkg = (paths, preview = false) => {
+    const entries = [];
+    for (const path of paths) {
+      const guid = createHash("md5").update(path, "utf8").digest("hex"), base = guid + "/";
+      entries.push({ name: base + "pathname", data: Buffer.from(path) });
+      entries.push({ name: base + "asset", data: assetBytes(path) });
+      entries.push({ name: base + "asset.meta", data: Buffer.from("fileFormatVersion: 2\nguid: " + guid + "\npathname: " + path + "\n") });
+      if (preview) entries.push({ name: base + "preview.png", data: Buffer.concat([Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]), Buffer.alloc(16)]) });
+    }
+    return buildTarGz(entries);
+  };
+  const zip = (entries) => buildZip(entries.map(([name, data]) => ({ name, data, method: "deflate" })));
+  const write = (name, data) => writeFileSync(join(FIX, name), data);
+  write("ok_single.unitypackage", upkg(["Assets/Manuka/Manuka_body.fbx"]));
+  write("risky.unitypackage", upkg(["Assets/Editor/EvilEditor.cs", "Assets/Scripts/Evil.cs", "Assets/Plugins/Native.dll", "Assets/Data/Evil.asmdef", "Assets/Textures/normal.png"]));
+  write("casing.unitypackage", upkg(["ASSETS\\EDITOR\\Bad.CS", "assets/plugins/lib.DLL"]));
+  write("disguised.unitypackage", upkg(["Assets/readme.pdf", "Assets/pic.png"]));
+  write("disguised_container.pdf", zip([["Manuka/manuka.unitypackage", upkg(["Assets/Manuka/Manuka_body.fbx"])] ]));
+  write("corrupt.unitypackage", Buffer.from("this is not a gzip and not a tar"));
   const names = ["ok_single.unitypackage", "risky.unitypackage", "casing.unitypackage", "disguised.unitypackage", "corrupt.unitypackage", "disguised_container.pdf"];
   const missing = names.filter((n) => !existsSync(join(FIX, n)));
   if (missing.length) throw new Error("fixture files missing: " + missing.join(", "));
@@ -430,10 +393,10 @@ async function main() {
     const planId = repo.createImportPlan({ itemId: addItem(t.db, { title: "stg" }), projectPath: PROJECT, status: "ready", precheck: {} }).id;
     const run = repo.createImportRun({ planId });
     repo.registerStagingFile({ path: f, size: 8, planId, runId: run.id, state: "in_use" });
-    const keep = structure.cleanupStagingForRun(repo, run.id, "failed");
+    const keep = structure.cleanupStagingForRun(repo, run.id, "failed", root);
     check("G5", "STAGING", "cleanupStagingForRun(failed/unknown) 保留台账与文件（供 7 天 sweep）",
       keep.kept === 1 && keep.removed === 0 && existsSync(f) && !!repo.getStagingFileByPath(f), JSON.stringify(keep));
-    const del = structure.cleanupStagingForRun(repo, run.id, "partial_success");
+    const del = structure.cleanupStagingForRun(repo, run.id, "partial_success", root);
     check("G6", "STAGING", "cleanupStagingForRun(verified/partial_success) 删文件 + 删台账",
       del.removed === 1 && !existsSync(f) && repo.listStagingFiles({ runId: run.id }).length === 0, JSON.stringify(del));
     t.close();
@@ -496,12 +459,21 @@ async function main() {
       existsSync(active) && sw3.skipped >= 1 && !!repo.getStagingFileByPath(active), JSON.stringify({ skipped: sw3.skipped, removed: sw3.removed }));
 
     const link = join(stagingDir, "u3", "link.unitypackage"); mkdirSync(join(stagingDir, "u3"), { recursive: true });
-    symlinkSync(outside, link);
-    const rowLink = repo.registerStagingFile({ path: link, size: 1 });
-    repo.updateStagingFile(rowLink.id, { last_used_at: "2000-01-01T00:00:00.000Z", state: "cleanup_pending" });
-    const sw4 = structure.sweepStaging(repo, stagingDir, { olderThanDays: 0 });
-    check("G12", "STAGING", "符号链接拒绝清理（lstat isSymbolicLink）",
-      existsSync(outside) && sw4.errors.some((e2) => /符号链接/.test(e2)), JSON.stringify(sw4.errors).slice(0, 200));
+    let symlinkUnavailable = null;
+    try { symlinkSync(outside, link, "file"); }
+    catch (error) {
+      if (!["EPERM", "EACCES", "ENOTSUP", "ENOSYS"].includes(error?.code)) throw error;
+      symlinkUnavailable = error.code;
+    }
+    if (symlinkUnavailable) {
+      skip("G12", "STAGING", "符号链接拒绝清理", "当前环境不能创建测试符号链接（" + symlinkUnavailable + "）");
+    } else {
+      const rowLink = repo.registerStagingFile({ path: link, size: 1 });
+      repo.updateStagingFile(rowLink.id, { last_used_at: "2000-01-01T00:00:00.000Z", state: "cleanup_pending" });
+      const sw4 = structure.sweepStaging(repo, stagingDir, { olderThanDays: 0 });
+      check("G12", "STAGING", "符号链接拒绝清理（lstat isSymbolicLink）",
+        existsSync(outside) && sw4.errors.some((e2) => /符号链接/.test(e2)), JSON.stringify(sw4.errors).slice(0, 200));
+    }
     t.close();
   } catch (e) { fail("G8", "STAGING", "sweepStaging 流程异常", String(e && e.stack || e)); }
 

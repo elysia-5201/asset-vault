@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "AssetVault BOOTH 状态提示",
+  "version": "1.1.0",
+  "description": "在 BOOTH 商品页显示 AssetVault 入库状态，可打开本地条目或添加到收件箱。",
+  "host_permissions": [
+    "http://127.0.0.1/*"
+  ],
+  "background": { "service_worker": "worker.js" },
+  "content_scripts": [
+    {
+      "matches": ["https://*.booth.pm/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

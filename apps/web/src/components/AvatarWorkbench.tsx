@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { normalizePath } from "@core/pathnorm";
 import {
-  analyzeWorkbenchItem, confirmImportPlan, createImportPlans, describeError, executeImportPlan, getImportPlan, getImportRun,
-  getJob, listImportPlans, mediaUrl, scanAllWorkbench, unityStatus, workbenchAvatars, workbenchItems, type UnityStatusWeb,
+  analyzeWorkbenchItem, confirmImportPlan, createImportPlans, describeError, downloadImportRunReport, executeImportPlan, getImportPlan, getImportRun,
+  checkImportRunLocations, getJob, listImportPlans, locateImportRunAsset, mediaUrl, retryImportRunFolderRename, scanAllWorkbench, unityStatus, workbenchAvatars, workbenchItems, type ImportLocationStatus,
 } from "../api";
-import type { ImportPlan, PlanLatestRun, ImportRun, WorkbenchAvatar, WorkbenchItem } from "../types";
+import type { ImportPlan, PlanLatestRun, ImportRun, ImportRunUnit, WorkbenchAvatar, WorkbenchItem } from "../types";
 import { mapFocusToUnits, sameSlot, type WorkbenchFocus } from "../workbench-focus";
 import { defaultLoadoutPackage, loadLoadoutPackages, type LoadoutPackages, type LoadoutWorkbenchScope } from "../loadout-workbench";
 import {
@@ -12,6 +12,7 @@ import {
   runCountsText, runVerdictOf, verificationText,
 } from "../run-display";
 import { formatDate, shortenPath } from "../util";
+import type { UnityLiveStatus } from "../use-unity-live-status";
 import { Badge, Spinner, useDebounced } from "./ui";
 
 // 计划/校验的文案与 tone 规则放在纯函数模块（run-display）里，这里原样再导出，保持既有调用方/smoke 不变。
@@ -352,7 +353,7 @@ export function PlanLatestRunBlock(props: { plan: ImportPlan }) {
 }
 
 /** 执行记录卡：中文结论 + 原始状态原样透传 + 单元/GUID 计数分开 + 控制台消息可查看。 */
-export function RunCard(props: { run: ImportRun }) {
+export function RunCard(props: { run: ImportRun; onUpdate?: (run: ImportRun) => void }) {
   const run = props.run;
   const verdict = runVerdictOf(run.state);
   const ver = run.verification;
@@ -360,6 +361,7 @@ export function RunCard(props: { run: ImportRun }) {
     <div style={{ display: "flex", flexDirection: "column", gap: "4px" }} data-run-verdict={verdict.key}>
       <div className="row" style={{ gap: "6px" }}>
         <b className="mono">run #{run.id}</b>
+        <button className="btn tiny" onClick={() => downloadImportRunReport(run.id)}>导出报告</button>
         {run.planId > 0 ? <span className="hint mono">计划 #{run.planId}</span> : null}
         <Badge tone={verdict.tone} title={"status=" + run.state}>{verdict.label}</Badge>
         <span className="hint mono">{run.state || "—"}</span>
@@ -378,18 +380,100 @@ export function RunCard(props: { run: ImportRun }) {
         <div className="err">{UNKNOWN_STATE_HINT}</div>
       )}
       {run.units.map((u) => (
-        <div className="row" key={u.unitId} style={{ gap: "6px", alignItems: "flex-start" }}>
-          <Badge tone={UNIT_STATE_TONE[u.state]}>{UNIT_STATE_LABEL[u.state] ?? u.state}</Badge>
-          <span style={{ minWidth: 0, flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={u.title}>{u.title}</span>
-          <span className="hint mono" style={{ flex: "0 0 auto" }}>{u.state}</span>
-          {u.verification ? <span className="hint" style={{ flex: "0 0 auto" }} title={verificationText(u.verification)}>{verificationText(u.verification)}</span> : null}
-          {u.consoleErrors && u.consoleErrors.length > 0 ? <span className="hint" style={{ flex: "0 0 auto" }}>控制台 error {u.consoleErrors.length} 条</span> : null}
-          {u.error && <span className="err-text" style={{ flex: "0 0 auto" }}>{u.error.code}: {u.error.message}</span>}
+        <div key={u.unitId}>
+          <div className="row wrap" style={{ alignItems: "flex-start" }}>
+            <Badge tone={UNIT_STATE_TONE[u.state]}>{UNIT_STATE_LABEL[u.state] ?? u.state}</Badge>
+            <span style={{ minWidth: 0, flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={u.title}>{u.title}</span>
+            <span className="hint mono" style={{ flex: "0 0 auto" }}>{u.state}</span>
+            {u.verification ? <span className="hint" style={{ flex: "0 0 auto" }} title={verificationText(u.verification)}>{verificationText(u.verification)}</span> : null}
+            {u.consoleErrors && u.consoleErrors.length > 0 ? <span className="hint" style={{ flex: "0 0 auto" }}>控制台 error {u.consoleErrors.length} 条</span> : null}
+            {u.error && <span className="err-text" style={{ flex: "0 0 auto" }}>{u.error.code}: {u.error.message}</span>}
+          </div>
+          <RunUnitLocations key={run.id} runId={run.id} unit={u} retryFolderName={run.retryFolderName} onUpdate={props.onUpdate} />
         </div>
       ))}
       {!run.units.length && <div className="hint">这个 run 还没有单元</div>}
     </div>
   );
+}
+
+function RunUnitLocations(props: { runId: number; unit: ImportRunUnit; retryFolderName?: string; onUpdate?: (run: ImportRun) => void }) {
+  const [current, setCurrent] = useState<Record<string, ImportLocationStatus>>({});
+  const [errors, setErrors] = useState<Record<string, string>>({});
+  const [busyGuid, setBusyGuid] = useState("");
+  const [checking, setChecking] = useState(false);
+  const [checkError, setCheckError] = useState("");
+  const [renaming, setRenaming] = useState(false);
+  const [renameError, setRenameError] = useState("");
+  const { unit } = props;
+  const locations = unit.locations ?? [];
+  if (!locations.length && !unit.folderRename) return null;
+  async function checkLocations() {
+    setChecking(true);
+    setCheckError("");
+    setErrors({});
+    setCurrent({});
+    try {
+      const result = await checkImportRunLocations(props.runId, unit.unitId);
+      setCurrent(Object.fromEntries(result.locations.map((entry) => [entry.guid, entry])));
+    } catch (e) { setCheckError(describeError(e)); }
+    finally { setChecking(false); }
+  }
+  async function locate({ guid, path }: typeof locations[number]) {
+    setBusyGuid(guid);
+    try {
+      const result = await locateImportRunAsset(props.runId, guid);
+      setCurrent((before) => ({ ...before, [guid]: { guid, state: result.path === path ? "unchanged" : "moved", path: result.path } }));
+      setErrors((before) => ({ ...before, [guid]: "" }));
+    } catch (e) { setErrors((before) => ({ ...before, [guid]: describeError(e) })); }
+    finally { setBusyGuid(""); }
+  }
+  async function retryRename() {
+    setRenaming(true);
+    setRenameError("");
+    try {
+      const updated = await retryImportRunFolderRename(props.runId);
+      setCurrent({});
+      setCheckError("");
+      setErrors({});
+      props.onUpdate?.(updated);
+    } catch (e) { setRenameError(describeError(e)); }
+    finally { setRenaming(false); }
+  }
+  const busy = !!busyGuid || renaming || checking;
+  const renderLocation = (location: typeof locations[number]) => {
+    const status = current[location.guid];
+    return <div key={location.guid} className="row wrap">
+      <span className="mono" title={status?.state === "moved" ? "导入时位于 " + location.path : undefined} style={{ overflowWrap: "anywhere" }}>
+        {status && status.state !== "missing" ? status.path : location.path}
+      </span>
+      {status?.state === "unchanged" && <Badge tone="ok">仍在原位</Badge>}
+      {status?.state === "moved" && <Badge tone="violet">已移动</Badge>}
+      {status?.state === "missing" && <Badge tone="warn">工程中已找不到</Badge>}
+      {status?.state !== "missing" && <button className="btn tiny" disabled={busy} onClick={() => void locate(location)}>{busyGuid === location.guid ? "正在定位…" : "在 Unity 定位"}</button>}
+      {errors[location.guid] && <span className="err-text" role="alert">{errors[location.guid]}</span>}
+    </div>;
+  };
+  return <div style={{ display: "grid", gap: "5px", marginBlock: "5px" }}>
+    {unit.folderRename && <div className="hint">{unit.folderRename.message}{unit.folderRename.status === "renamed" ? " · " + unit.folderRename.to : ""}</div>}
+    {props.retryFolderName && props.onUpdate && <div className="row wrap">
+      <button className="btn tiny" disabled={busy} onClick={() => void retryRename()}>
+        {renaming ? "正在核对并改名…" : "重试改名为「" + props.retryFolderName + "」"}
+      </button>
+      {renameError && <span className="err-text" role="alert">{renameError}</span>}
+    </div>}
+    {!!locations.length && <div className="row wrap">
+      <button className="btn tiny" disabled={busy} onClick={() => void checkLocations()}>
+        {checking ? "正在检查位置…" : "检查当前 Unity 位置"}
+      </button>
+      {checkError && <span className="err-text" role="alert">{checkError}</span>}
+    </div>}
+    {locations[0] && renderLocation(locations[0])}
+    {locations.length > 1 && <details>
+      <summary>其他导入位置（{locations.length - 1}）</summary>
+      {locations.slice(1).map(renderLocation)}
+    </details>}
+  </div>;
 }
 
 /**
@@ -444,8 +528,14 @@ function packageTitle(unit: WorkbenchItem): string {
   return unit.packageName || unit.relPath || "包 #" + unit.unitId;
 }
 
+function matchesSavedPackage(row: LoadoutPackages | undefined, unit: WorkbenchItem): boolean {
+  const pin = row?.packagePin;
+  return !!pin && row?.compatibility !== "incompatible" && unit.assetId === pin.assetId && unit.relPath === pin.relPath;
+}
+
 function needsAck(plan: ImportPlan): boolean {
-  return plan.risk.state !== "clear" || anyMixed(plan.units);
+  return plan.risk.state !== "clear" || anyMixed(plan.units)
+    || !!plan.projectDiffs?.some((diff) => diff.state === "checked" && diff.existing > 0);
 }
 
 function isBlocked(plan: ImportPlan): boolean {
@@ -454,6 +544,47 @@ function isBlocked(plan: ImportPlan): boolean {
     || !plan.precheck.ok
     || !plan.units.length
     || plan.units.some((unit) => unit.state === "blocked" || unit.suggested);
+}
+
+const PROJECT_CHANGE_LABEL = {
+  new: "将新增", existing: "同路径同 GUID", moved: "GUID 已在其他位置",
+  occupied: "目标路径已占用", parent_file: "上级路径是文件",
+};
+
+export function ImportDiffDetails({ plan, busy, onExclude }: {
+  plan: ImportPlan; busy: boolean; onExclude: (unitId: string) => void;
+}) {
+  if (!plan.projectDiffs?.length) return null;
+  return <div className="wb-project-diff">
+    {plan.projectDiffs.map((diff) => <div className="wb-package-note" key={diff.unitId}>
+      <b>{plan.units.find((unit) => unit.unitId === diff.unitId)?.title ?? "素材包"}</b>
+      {diff.state === "unavailable" ? <div className="notice warn">未核对工程差异 · {diff.reason}
+        <button className="btn tiny" disabled={busy} onClick={() => onExclude(diff.unitId)}>本次跳过</button>
+      </div> : <>
+        <div className="row wrap">
+          <Badge tone="ok">将新增 {diff.added}</Badge>
+          <Badge tone={diff.existing ? "warn" : "muted"}>同路径同 GUID {diff.existing}{diff.existing > 0 ? "（可能覆盖）" : ""}</Badge>
+          <Badge tone={diff.conflicts ? "bad" : "muted"}>冲突 {diff.conflicts}</Badge>
+          <button className="btn tiny" disabled={busy} onClick={() => onExclude(diff.unitId)}>{diff.conflicts > 0 ? "排除这个包" : "本次跳过"}</button>
+        </div>
+        {diff.existing > 0 && <div className="hint">同 GUID 的现有文件也可能被更新。</div>}
+        {diff.examples.length > 0 && <details open={diff.conflicts > 0 || undefined}>
+          <summary>查看路径{diff.examples.length < diff.added + diff.existing + diff.conflicts ? "（部分）" : ""}</summary>
+          {diff.examples.map((entry) => <div className="row wrap" key={entry.path}>
+            <span className={entry.kind === "new" || entry.kind === "existing" ? "hint" : "err-text"}>{PROJECT_CHANGE_LABEL[entry.kind]}</span>
+            <span className="mono wb-path">{entry.path}{entry.currentPath ? " · 当前位于 " + entry.currentPath : ""}</span>
+          </div>)}
+        </details>}
+      </>}
+    </div>)}
+  </div>;
+}
+
+function recentFolderNames(project: string): string[] {
+  try {
+    const names: unknown = JSON.parse(localStorage.getItem("av.importFolders." + normalizePath(project)) ?? "[]");
+    return Array.isArray(names) ? names.filter((name): name is string => typeof name === "string").slice(0, 5) : [];
+  } catch { return []; }
 }
 
 export function recommendedPackages(units: WorkbenchItem[], avatarId: number | null): WorkbenchItem[] {
@@ -497,7 +628,7 @@ function RiskDetails({ plan }: { plan: ImportPlan }) {
   </div>;
 }
 
-function ImportResult({ plan }: { plan: ImportPlan }) {
+export function ImportResult({ plan }: { plan: ImportPlan }) {
   const [run, setRun] = useState<ImportRun | null>(null);
   const [expanded, setExpanded] = useState(false);
   const [error, setError] = useState("");
@@ -537,7 +668,7 @@ function ImportResult({ plan }: { plan: ImportPlan }) {
         <summary>查看各包与验证详情</summary>
         {plan.units.map((unit) => <div className="wb-package-note" key={unit.unitId}><b>{unit.title}</b>{unit.error && <span className="err-text">{unit.error.message}</span>}</div>)}
         {error && <div className="err">{error}</div>}
-        {run?.id === runId && run && <RunCard run={run} />}
+        {run?.id === runId && run && <RunCard run={run} onUpdate={setRun} />}
       </details>
     </div>
   );
@@ -549,11 +680,14 @@ export function AvatarWorkbench(props: {
   focus?: WorkbenchFocus | null;
   loadout?: LoadoutWorkbenchScope | null;
   projects?: { id: number; name: string; path: string }[];
+  unity: UnityLiveStatus;
   initialAvatarId?: number | null;
 }) {
   const focus = props.focus ?? null;
+  const recovery = focus?.recovery;
   const loadout = props.loadout ?? null;
   const targetProject = loadout?.project;
+  const pinnedProjectPath = recovery?.projectPath ?? targetProject?.path;
   const [page, setPage] = useState<WorkbenchPage>("pick");
   const [focusOnly, setFocusOnly] = useState(!!focus);
   const [avatars, setAvatars] = useState<WorkbenchAvatar[]>([]);
@@ -571,13 +705,20 @@ export function AvatarWorkbench(props: {
   const [analysisBusy, setAnalysisBusy] = useState(false);
   const [analysisStatus, setAnalysisStatus] = useState("");
   const [picked, setPicked] = useState<WorkbenchItem[]>([]);
+  const [renameDraft, setRenameDraft] = useState<{ unitId: string; name: string } | null>(null);
+  const folderSuggestionsId = useId();
+  const renameUnit = picked.length === 1 ? picked[0] : undefined;
+  const rootFolderName = renameDraft?.unitId === renameUnit?.unitId ? renameDraft?.name.trim() : undefined;
   const [conflict, setConflict] = useState<{ next: WorkbenchItem; previous: WorkbenchItem[] } | null>(null);
   const preferenceApplied = useRef(false);
   const loadoutDefaults = useRef(new Set<number>());
-  const [editor, setEditor] = useState<UnityStatusWeb | null>(null);
-  const [probing, setProbing] = useState(true);
-  const [selectedProjectPath, setProjectPath] = useState("");
-  const projectPath = targetProject?.path ?? selectedProjectPath;
+  const editor = props.unity.status;
+  const editorPath = editor?.ok ? editor.editor?.projectPath : undefined;
+  const [refreshingUnity, setRefreshingUnity] = useState(false);
+  const probing = props.unity.checking || refreshingUnity;
+  const [projectChoice, setProjectChoice] = useState<{ kind: "saved" | "custom"; path: string } | null>(null);
+  const [reviewProjectPath, setReviewProjectPath] = useState("");
+  const projectPath = pinnedProjectPath ?? (page === "pick" ? projectChoice?.path ?? editorPath ?? "" : reviewProjectPath);
   const [batch, setBatch] = useState<PlanBatch | null>(null);
   const [riskAck, setRiskAck] = useState(false);
   const [partialAck, setPartialAck] = useState(false);
@@ -588,22 +729,13 @@ export function AvatarWorkbench(props: {
   const [history, setHistory] = useState<ImportPlan[]>([]);
   const [historyError, setHistoryError] = useState("");
 
-  const editorPath = editor?.ok ? editor.editor?.projectPath : undefined;
   const matchesEditor = !!projectPath.trim() && !!editorPath && normalizePath(editorPath) === normalizePath(projectPath.trim());
 
-  const probeUnity = useCallback(async () => {
-    setProbing(true);
-    try {
-      const status = await unityStatus();
-      setEditor(status);
-      if (status.ok && status.editor?.projectPath) setProjectPath((path) => path || status.editor!.projectPath);
-      return status;
-    } catch {
-      setEditor(null);
-      return null;
-    } finally { setProbing(false); }
-  }, []);
-  useEffect(() => { void probeUnity(); }, [probeUnity]);
+  async function refreshUnity() {
+    setRefreshingUnity(true);
+    try { await props.unity.refresh(); }
+    finally { setRefreshingUnity(false); }
+  }
   useEffect(() => {
     if (loadout) return;
     let alive = true;
@@ -624,12 +756,13 @@ export function AvatarWorkbench(props: {
     }).then(({ items }) => {
       if (!alive) return;
       setHasMore(!focusOnly && items.length > PAGE_SIZE);
-      setUnits(focusOnly ? items : items.slice(0, PAGE_SIZE));
+      setUnits(recovery ? items.filter((unit) => unit.assetId === recovery.source.assetId && unit.relPath === recovery.source.relPath)
+        : focusOnly ? items : items.slice(0, PAGE_SIZE));
     }).catch((e) => {
       if (alive) { setUnits([]); setHasMore(false); setListError(describeError(e)); }
     }).finally(() => { if (alive) setLoading(false); });
     return () => { alive = false; };
-  }, [loadout, focus, focusOnly, avatarId, q, offset, revision]);
+  }, [loadout, focus, recovery, focusOnly, avatarId, q, offset, revision]);
 
   useEffect(() => {
     if (!loadout) return;
@@ -642,7 +775,7 @@ export function AvatarWorkbench(props: {
       const defaults = rows.flatMap((row) => {
         if (loadoutDefaults.current.has(row.id)) return [];
         const next = defaultLoadoutPackage(row, loadout.avatarId, currentUnits);
-        if (!next) return [];
+        if (!next || (loadout.expectedVersion != null && !matchesSavedPackage(row, next))) return [];
         loadoutDefaults.current.add(row.id);
         return [next];
       });
@@ -659,14 +792,15 @@ export function AvatarWorkbench(props: {
   }, [loadout, revision]);
 
   useEffect(() => {
-    if (!focus || !focusOnly || loading || probing || q || !units.length || preferenceApplied.current) return;
+    if (!focus || !focusOnly || loading || (!recovery && probing) || q || !units.length || preferenceApplied.current) return;
     const preferred = editor?.projectAvatar?.id ?? props.initialAvatarId ?? null;
     const mapped = new Set(focus.units.length ? mapFocusToUnits(focus, units).preselected : []);
     const candidates = focus.units.length ? units.filter((unit) => mapped.has(unit.unitId))
       : recommendedPackages(units, preferred);
     preferenceApplied.current = true;
-    setPicked((existing) => existing.length ? existing : candidates.filter((unit) => unit.importable && !unit.mixed && unit.policy === "single_unitypackage"));
-  }, [editor, focus, focusOnly, loading, probing, props.initialAvatarId, q, units]);
+    setPicked((existing) => existing.length ? existing : candidates.filter((unit) => unit.importable
+      && (recovery || (!unit.mixed && unit.policy === "single_unitypackage"))));
+  }, [editor, focus, recovery, focusOnly, loading, probing, props.initialAvatarId, q, units]);
 
   async function launchAnalysis(itemId?: number) {
     setAnalysisBusy(true); setAnalysisStatus("");
@@ -763,26 +897,42 @@ export function AvatarWorkbench(props: {
     }
   }
 
-  async function inspect() {
+  async function inspect(next = picked) {
     if (!canInspect) return;
+    const inspectedPath = projectPath.trim();
+    const requestedName = next.length === 1 && next[0]?.unitId === renameDraft?.unitId ? rootFolderName || undefined : undefined;
+    if (next !== picked) {
+      setPicked(next);
+      if (!requestedName) setRenameDraft(null);
+    }
     setBusy(true); setActionError(""); setRiskAck(false); setPartialAck(false); setBatch(null);
     try {
       const result = await createImportPlans({
-        unitIds: picked.map((u) => u.unitId), projectPath: projectPath.trim(), includeSuggested: false,
+        unitIds: next.map((u) => u.unitId), projectPath: inspectedPath, includeSuggested: false,
+        rootFolderName: requestedName, previewProjectDiff: true,
+        recoverySource: recovery?.source,
+        ...(loadout?.expectedVersion != null ? { outfit: { loadoutId: loadout.id, expectedVersion: loadout.expectedVersion } } : {}),
       });
-      const selected = new Map(picked.map((u) => [u.unitId, u.itemId]));
-      if (result.plans.some((plan) => !plan.projectPath || normalizePath(plan.projectPath) !== normalizePath(projectPath.trim())
-        || plan.units.some((unit) => selected.get(unit.unitId) !== plan.itemId))) {
-        throw new Error("检查返回的包或工程与导入清单不符，请重新检查。");
+      const selected = new Map(next.map((u) => [u.unitId, u.itemId]));
+      if (result.plans.some((plan) => !plan.projectPath || normalizePath(plan.projectPath) !== normalizePath(inspectedPath)
+        || plan.units.some((unit) => selected.get(unit.unitId) !== plan.itemId)
+        || plan.rootFolderName !== requestedName)) {
+        throw new Error("检查结果与导入设置不符，请重新检查。");
       }
       const covered = new Set(result.plans.flatMap((p) => p.units.map((u) => u.unitId)));
       const rejected = new Set(result.errors.map((e) => e.itemId));
-      for (const itemId of new Set(picked.filter((u) => !covered.has(u.unitId)).map((u) => u.itemId))) {
+      for (const itemId of new Set(next.filter((u) => !covered.has(u.unitId)).map((u) => u.itemId))) {
         if (!rejected.has(itemId)) result.errors.push({ itemId, message: "服务端未返回该素材的完整检查结果" });
       }
-      setBatch(result); setPage("review");
-    } catch (e) { setActionError(describeError(e)); }
+      setReviewProjectPath(inspectedPath); setBatch(result); setPage("review");
+    } catch (e) { setPage("pick"); setActionError(describeError(e)); }
     finally { setBusy(false); }
+  }
+
+  function excludePreviewUnit(unitId: string) {
+    const remaining = picked.filter((unit) => unit.unitId !== unitId);
+    if (remaining.length) void inspect(remaining);
+    else { setPicked([]); setRenameDraft(null); backToSelection(); }
   }
 
   const invalidItems = new Set(batch?.errors.map((e) => e.itemId));
@@ -792,14 +942,15 @@ export function AvatarWorkbench(props: {
   const omitted = loadoutPackages.filter((row) => !pickedItemIds.has(row.id));
   const skippedCount = loadout ? loadout.items.length - new Set(readyPlans.map((plan) => plan.itemId)).size : blockedCount;
   const wantsRiskAck = readyPlans.some(needsAck);
+  const needsDiffCheck = readyPlans.some((plan) => plan.projectDiffs?.some((diff) => diff.state === "unavailable"));
   const countToImport = readyPlans.reduce((n, plan) => n + plan.units.length, 0);
-  const canSubmit = !busy && !probing && matchesEditor && countToImport > 0 && (!skippedCount || partialAck) && (!wantsRiskAck || riskAck);
+  const canSubmit = !busy && !probing && matchesEditor && !needsDiffCheck && countToImport > 0 && (!skippedCount || partialAck) && (!wantsRiskAck || riskAck);
 
   async function importChecked() {
     if (!canSubmit) return;
     setBusy(true); setActionError(""); setSubmitted([]); setSubmitErrors([]);
     try {
-      const current = await probeUnity();
+      const current = await unityStatus().catch(() => null);
       const currentPath = current?.ok ? current.editor?.projectPath : undefined;
       if (!currentPath || normalizePath(currentPath) !== normalizePath(projectPath.trim())) {
         setActionError("Unity 当前打开的工程与本次检查的目标不一致。打开目标工程后重新检测，或返回更改工程。");
@@ -812,6 +963,12 @@ export function AvatarWorkbench(props: {
           const ack = await executeImportPlan(plan.id);
           if (ack.jobId === null && ack.runId === null) throw new Error("导入接口未返回作业状态，请查看导入记录");
           setSubmitted((before) => [...before, { ...plan, jobId: ack.jobId, runId: ack.runId }]);
+          if (plan.rootFolderName && plan.folderRenamePreview?.status === "ready") {
+            try {
+              const names = recentFolderNames(projectPath).filter((name) => name !== plan.rootFolderName);
+              localStorage.setItem("av.importFolders." + normalizePath(projectPath), JSON.stringify([plan.rootFolderName, ...names].slice(0, 5)));
+            } catch { /* optional folder suggestions */ }
+          }
         } catch (e) {
           setSubmitErrors((before) => [...before, titleOf(plan.itemId) + "：" + describeError(e)]);
         }
@@ -823,6 +980,7 @@ export function AvatarWorkbench(props: {
     if (submitted.length) {
       const sent = new Set(submitted.flatMap((plan) => plan.units.map((unit) => unit.unitId)));
       setPicked((before) => before.filter((unit) => !sent.has(unit.unitId)));
+      if (renameDraft && sent.has(renameDraft.unitId)) setRenameDraft(null);
       setSubmitted([]);
     }
     setPage("pick"); setBatch(null); setActionError(""); setPartialAck(false); setRiskAck(false);
@@ -841,8 +999,8 @@ export function AvatarWorkbench(props: {
   const titleOf = (itemId: number | null) => picked.find((u) => u.itemId === itemId)?.title
     ?? loadout?.items.find((item) => item.id === itemId)?.title
     ?? (itemId === focus?.itemId ? focus?.title : null) ?? (itemId ? "素材 #" + itemId : "部分素材");
-  const savedProjects = (props.projects ?? []).filter((p) => p.path && normalizePath(p.path) !== normalizePath(editorPath ?? ""));
-  const namedProject = (props.projects ?? []).find((p) => normalizePath(p.path) === normalizePath(projectPath));
+  const savedProjects = (props.projects ?? []).filter((p) => p.path);
+  const namedProject = savedProjects.find((p) => normalizePath(p.path) === normalizePath(projectPath));
   const projectLabel = targetProject?.name ?? (matchesEditor ? editor?.editor?.projectName : namedProject?.name);
   const selectedIds = new Set(picked.map((p) => p.unitId));
   const filteredLoadoutPackages = useMemo(() => {
@@ -859,47 +1017,54 @@ export function AvatarWorkbench(props: {
     id: units[0]!.itemId, title: units[0]!.title, units,
   }));
   const canInspect = !busy && picked.length > 0 && !!projectPath.trim() && !conflict
-    && (!loadout || (!loading && !analysisBusy && !analysis));
+    && (!(loadout || recovery) || (!loading && !analysisBusy && !analysis));
 
   return (
     <div className="backdrop" onClick={() => { if (!busy) props.onClose(); }}>
       <div className="drawer wb-drawer" role="dialog" aria-label="素材工作台" onClick={(e) => e.stopPropagation()}>
         <div className="drawer-head">
-          <h3>{loadout ? "导入搭配 · " + loadout.name
+          <h3>{recovery ? "恢复预检 · " + (focus?.title || recovery.source.relPath)
+            : loadout ? "导入搭配 · " + loadout.name
             : focusOnly && focus ? "导入到 Unity · " + (focus.title || "素材 #" + focus.itemId) : "素材工作台"}</h3>
           <button className="btn tiny" disabled={busy} onClick={() => page === "history" ? backToSelection() : setPage("history")}>
             {page === "history" ? "返回选包" : "导入记录"}
           </button>
-          <button className="btn" disabled={busy} onClick={props.onClose}>{loadout ? "返回搭配" : "关闭"}</button>
+          <button className="btn" data-dialog-close disabled={busy} onClick={props.onClose}>{recovery ? "返回复现报告" : loadout ? "返回搭配" : "关闭"}</button>
         </div>
 
         {page !== "history" && <div className="wb-project">
           <div className="row wrap">
             <b>目标工程</b>
             <Badge tone={matchesEditor ? "ok" : "warn"}>
-              {probing ? "正在检测 Unity" : matchesEditor ? "已连接" : editorPath ? "当前打开的是另一个工程" : "Unity 未连接"}
+              {probing ? "正在检测 Unity" : matchesEditor ? "已连接"
+                : editorPath ? (projectPath ? "当前打开的是另一个工程" : "请选择目标工程") : "Unity 未连接"}
             </Badge>
             <span className="spacer" />
-            <button className="btn tiny" disabled={probing || busy} onClick={() => void probeUnity()}>重新检测</button>
+            <button className="btn tiny" disabled={probing || busy} onClick={() => void refreshUnity()}>重新检测</button>
           </div>
-          {page === "pick" && !targetProject ? (
+          {page === "pick" && !pinnedProjectPath ? (
             <>
-              <select aria-label="选择 Unity 工程" value={editorPath && matchesEditor ? editorPath : savedProjects.some((p) => p.path === projectPath) ? projectPath : projectPath ? "_custom" : ""}
-                disabled={busy} onChange={(e) => setProjectPath(e.target.value === "_custom" ? "" : e.target.value)}>
-                <option value="">选择或打开 Unity 工程</option>
-                {editorPath && <option value={editorPath}>当前打开 · {editor?.editor?.projectName || editorPath}</option>}
+              <select aria-label="选择 Unity 工程" value={projectChoice?.kind === "custom" ? "_custom" : projectChoice?.path ?? "_current"}
+                disabled={busy} onChange={(e) => {
+                  const value = e.target.value;
+                  if (value === "_current") setProjectChoice(null);
+                  else if (value === "_custom") setProjectChoice({ kind: "custom", path: projectPath });
+                  else setProjectChoice({ kind: "saved", path: value });
+                }}>
+                <option value="_current">{editorPath ? "跟随当前工程 · " + (editor?.editor?.projectName || editorPath) : "跟随当前工程（未连接）"}</option>
                 {savedProjects.map((p) => <option key={p.id} value={p.path}>{p.name}</option>)}
-                {projectPath && !matchesEditor && !savedProjects.some((p) => p.path === projectPath) && <option value="_custom">手动输入的工程</option>}
+                <option value="_custom">手动输入工程路径</option>
               </select>
-              <details><summary>手动输入工程路径</summary>
-                <input type="text" aria-label="Unity 工程路径" value={projectPath} disabled={busy} onChange={(e) => setProjectPath(e.target.value)} />
-              </details>
+              {projectChoice?.kind === "custom" && <input type="text" aria-label="Unity 工程路径" placeholder="输入 Unity 工程路径"
+                value={projectChoice.path} disabled={busy} onChange={(e) => setProjectChoice({ kind: "custom", path: e.target.value })} />}
               {projectPath && <div className="hint wb-path">{projectPath}</div>}
             </>
           ) : <div className="wb-path">{projectLabel && <b>{projectLabel} · </b>}{projectPath}</div>}
           {page === "pick" && targetProject && <div className="hint">可在搭配清单切换目标工程。</div>}
+          {page === "pick" && recovery && <div className="hint">将检查整个原始安装包。导入前会列出该包可能覆盖的工程文件。</div>}
           {page !== "result" && !matchesEditor && !probing && (
-            <div className="hint">打开目标 Unity 工程并连接 MCP for Unity，连接后才能执行导入。</div>
+            <div className="hint">{editorPath && <>当前打开 · {editor?.editor?.projectName || editorPath}。 </>}
+              打开目标 Unity 工程并连接 MCP for Unity 后即可执行导入。</div>
           )}
           {!!editor?.dropped && <div className="notice">已忽略 {editor.dropped} 个非法或未授权的 Unity MCP 地址。</div>}
         </div>}
@@ -910,15 +1075,15 @@ export function AvatarWorkbench(props: {
               <div className="row wrap">
                 <b>{loadout ? `本次搭配 · ${loadout.items.length} 项素材` : focusOnly ? "选择本条的包" : "选择素材"}</b>
                 <span className="spacer" />
-                {focus && <button className="btn tiny" disabled={busy} onClick={() => {
+                {focus && !recovery && <button className="btn tiny" disabled={busy} onClick={() => {
                   setFocusOnly(!focusOnly); setQuery(""); setOffset(0);
                 }}>{focusOnly ? "浏览全部素材" : "返回本条素材"}</button>}
                 {loadout && <button className="btn tiny" disabled={busy || loading || analysisBusy || !!analysis}
                   onClick={() => setRevision((n) => n + 1)}>刷新候选包</button>}
               </div>
               <div className="row wrap wb-filter">
-                <input type="search" aria-label="搜索素材或包名" placeholder="搜索素材或包名" value={query} disabled={busy}
-                  onChange={(e) => { setQuery(e.target.value); setOffset(0); }} />
+                {!recovery && <input type="search" aria-label="搜索素材或包名" placeholder="搜索素材或包名" value={query} disabled={busy}
+                  onChange={(e) => { setQuery(e.target.value); setOffset(0); }} />}
                 {!focusOnly && !loadout && <select aria-label="按 Avatar 筛选" value={avatarId ?? ""} disabled={busy}
                   onChange={(e) => { setAvatarId(e.target.value ? Number(e.target.value) : null); setOffset(0); }}>
                   <option value="">全部 Avatar · 含通用素材</option>
@@ -964,13 +1129,18 @@ export function AvatarWorkbench(props: {
                       {loadout && candidates > 1 ? `${candidates} 个候选包` : `${group.length} 包`}
                     </span>}
                   </summary>
+                  {loadout?.expectedVersion != null && !row.packagePin && !row.notice && <div className="hint wb-unit">请在搭配清单中选择并锁定一个包。</div>}
+                  {row.compatibility === "incompatible" && <div className="notice warn">已标记为不适配这套搭配的 Avatar。</div>}
+                  {row.packagePin && row.compatibility === "needs_confirmation" && <div className="notice warn">
+                    {loadout?.avatarVersion ? `适配 Avatar ${loadout.avatarVersion} 待确认` : "Avatar 适配待确认"}
+                  </div>}
                   {row.canAnalyze && <div className="wb-unit">
                     <button className="btn" disabled={busy || analysisBusy || !!analysis} onClick={() => void launchAnalysis(row.id)}>分析本条</button>
                   </div>}
                   {group.map((unit) => (
                     <div className="wb-unit" key={unit.unitId}>
                       <label className="wb-unit-label">
-                        <input type="checkbox" checked={selectedIds.has(unit.unitId)} disabled={busy || !unit.importable} onChange={() => changePick(unit)} />
+                        <input type="checkbox" checked={selectedIds.has(unit.unitId)} disabled={busy || !unit.importable || (loadout?.expectedVersion != null && !matchesSavedPackage(row, unit))} onChange={() => changePick(unit)} />
                         <span>
                           <b>{packageTitle(unit)}</b>
                           {unit.relPath && unit.relPath !== packageTitle(unit) && <span className="hint wb-path">{unit.relPath}</span>}
@@ -1000,7 +1170,7 @@ export function AvatarWorkbench(props: {
               <div className="row">
                 <b>导入清单 · {picked.length} 个包</b><span className="spacer" />
                 {picked.length > 0 && <button className="btn tiny" disabled={busy || (!!loadout && loading)} onClick={() => {
-                  setPicked([]); setConflict(null); preferenceApplied.current = true;
+                  setPicked([]); setRenameDraft(null); setConflict(null); preferenceApplied.current = true;
                 }}>清空</button>}
               </div>
               {picked.length === 0 && <div className="hint">展开素材，勾选要导入的包。</div>}
@@ -1008,6 +1178,13 @@ export function AvatarWorkbench(props: {
                 <span><b>{packageTitle(unit)}</b><span className="hint">{unit.title}</span></span>
                 <button className="btn tiny" disabled={busy} onClick={() => changePick(unit)}>移除</button>
               </div>)}
+              {renameUnit && !recovery && <label className="field">
+                <span>最外层目录名称（可选）</span>
+                <input type="text" list={folderSuggestionsId} value={renameDraft?.unitId === renameUnit.unitId ? renameDraft.name : ""} disabled={busy} maxLength={80}
+                  onChange={(e) => setRenameDraft({ unitId: renameUnit.unitId, name: e.target.value })} placeholder="例如 Manuka_外套" />
+                <datalist id={folderSuggestionsId}>{recentFolderNames(projectPath).map((name) => <option key={name} value={name} />)}</datalist>
+                <span className="hint">改名后路径为 Assets/新名称/…。一级目录已有其他素材时会保留原路径。</span>
+              </label>}
               {conflict && <div className="notice">
                 <b>{packageTitle(conflict.next)} 与已选包冲突</b>
                 {conflict.previous.map((p) => <div key={p.unitId}>{packageTitle(p)}</div>)}
@@ -1040,6 +1217,14 @@ export function AvatarWorkbench(props: {
             {batch.plans.map((plan) => (
               <section className="section" key={plan.id}>
                 <b>{titleOf(plan.itemId)}</b>
+                {plan.folderRenamePreview && <div className={plan.folderRenamePreview.status === "skipped" ? "notice" : "hint"}>
+                  <div className="mono wb-path">{plan.folderRenamePreview.from
+                    ? plan.folderRenamePreview.from + " → " + plan.folderRenamePreview.to
+                    : "最外层目录名称 · " + plan.rootFolderName}</div>
+                  <div>{plan.folderRenamePreview.status === "skipped" ? "本次按原路径导入。 " : ""}{plan.folderRenamePreview.message}</div>
+                </div>}
+                {plan.rootFolderName && !plan.folderRenamePreview && <div className="hint">最外层目录名称 · {plan.rootFolderName}</div>}
+                <ImportDiffDetails plan={plan} busy={busy} onExclude={excludePreviewUnit} />
                 <RiskDetails plan={plan} />
               </section>
             ))}
@@ -1056,6 +1241,7 @@ export function AvatarWorkbench(props: {
             </label>}
             <div className="row wrap">
               <button className="btn" disabled={busy} onClick={backToSelection}>返回调整包或工程</button>
+              {needsDiffCheck && <button className="btn" disabled={busy || !matchesEditor} onClick={() => void inspect()}>重新检查工程冲突</button>}
               <button className="btn primary" disabled={!canSubmit} onClick={() => void importChecked()}>
                 {busy ? "正在提交…" : countToImport ? "确认导入 " + countToImport + " 个包" : "没有可导入的包"}
               </button>

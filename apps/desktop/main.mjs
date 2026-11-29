@@ -4,6 +4,7 @@ import { app, BrowserWindow, Menu, Notification, dialog, ipcMain, nativeImage, s
 import { join, dirname, isAbsolute } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { existsSync, mkdirSync, appendFileSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
 
 const PROTOCOL = "booth-library-manager";
 const SERVER_ONLY = process.argv.includes("--server-only");
@@ -12,6 +13,7 @@ const isPackaged = app.isPackaged;
 
 function pickDataDir() {
   if (process.env.ASSETVAULT_DATA) return process.env.ASSETVAULT_DATA;
+  if (process.platform !== "win32") return join(app.getPath("userData"), "data");
   const exeDir = dirname(app.getPath("exe"));
   for (const c of [join(exeDir, "data"), join(exeDir, "..", "..", "data")]) { try { if (existsSync(c)) return c; } catch { /* ignore */ } }
   const portable = join(exeDir, "data");
@@ -19,7 +21,7 @@ function pickDataDir() {
 }
 
 const dataDir = pickDataDir();
-const logsDir = join(dirname(app.getPath("exe")), "logs");
+const logsDir = join(process.platform === "win32" ? dirname(app.getPath("exe")) : app.getPath("userData"), "logs");
 try { mkdirSync(logsDir, { recursive: true }); } catch { /* ignore */ }
 function logLine(s) { const line = "[" + new Date().toISOString() + "] " + s; try { appendFileSync(join(logsDir, "desktop.log"), line + "\n"); } catch { /* ignore */ } if (process.env.ASSETVAULT_VERBOSE) console.log(line); }
 
@@ -77,6 +79,21 @@ if (!isFirstInstance) {
   }
 
   if (!SERVER_ONLY) {
+    ipcMain.handle("library-file:reveal", (event, assetId) => {
+      if (!isAppFrame(event) || !Number.isSafeInteger(assetId) || assetId <= 0) return false;
+      const asset = handle.repo.getAsset(assetId);
+      if (!asset || asset.status !== "present" || !isAbsolute(asset.path) || !existsSync(asset.path)) return false;
+      shell.showItemInFolder(asset.path);
+      return true;
+    });
+    ipcMain.handle("missing-asset:choose-file", async (event) => {
+      if (!isAppFrame(event)) return null;
+      const result = await dialog.showOpenDialog(win, {
+        title: "选择丢失文件的新位置",
+        properties: ["openFile"],
+      });
+      return result.canceled ? null : result.filePaths[0] ?? null;
+    });
     ipcMain.handle("import-folder:choose", async (event, defaultPath) => {
       if (!isAppFrame(event)) return null;
       const result = await dialog.showOpenDialog(win, {
@@ -85,6 +102,24 @@ if (!isFirstInstance) {
         properties: ["openDirectory"],
       });
       return result.canceled ? null : result.filePaths[0] ?? null;
+    });
+    ipcMain.handle("catalog:export", async (event, format, includeLocalPaths) => {
+      if (!isAppFrame(event) || (format !== "json" && format !== "csv") || typeof includeLocalPaths !== "boolean") {
+        throw new Error("无效的目录导出请求");
+      }
+      const date = new Date().toISOString().slice(0, 10);
+      const result = await dialog.showSaveDialog(win, {
+        title: "导出素材目录",
+        defaultPath: join(app.getPath("downloads"), `assetvault-catalog-${date}.${format}`),
+        filters: [{ name: format.toUpperCase(), extensions: [format] }],
+      });
+      if (result.canceled || !result.filePath) return false;
+      const url = new URL("/api/export/catalog", handle.url);
+      url.search = new URLSearchParams({ format, includeLocalPaths: includeLocalPaths ? "1" : "0" }).toString();
+      const response = await fetch(url);
+      if (!response.ok) throw new Error(`目录导出失败（HTTP ${response.status}）`);
+      await writeFile(result.filePath, Buffer.from(await response.arrayBuffer()));
+      return true;
     });
     ipcMain.handle("archive-drag:prepare", async (event, entry) => {
       if (!isAppFrame(event)) return { error: "此页面不能拖出包内文件" };

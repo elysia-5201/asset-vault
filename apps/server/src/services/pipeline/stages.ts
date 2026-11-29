@@ -254,6 +254,7 @@ export async function stageArchive(ctx: StageCtx, asset: AssetRow): Promise<Stag
     maxCompressionRatio: ctx.limits.maxCompressionRatio,
     ...(isZip ? { metadataOnly: true } : {}),
     signal: ctx.signal,
+    onProgress: (itemsDone: number) => ctx.progress({ itemsDone }),
   });
   checkAbort(ctx.signal);
   const entries = (listing.entries ?? []).map((e: any) => ({ path: e.path, size: Number(e.size) || 0, isDir: !!e.isDir }));
@@ -324,6 +325,7 @@ export async function stageUnityPackage(ctx: StageCtx, asset: AssetRow): Promise
     maxEntryBytes: ctx.limits.maxEntryBytes,
     maxTotalBytes: ctx.limits.maxTotalReadBytes,
     signal: ctx.signal,
+    onProgress: (bytesDone: number) => ctx.progress({ bytesDone: Math.min(bytesDone, st.size), bytesTotal: st.size }),
   });
   checkAbort(ctx.signal);
   const assets = (listing.assets ?? []).map((a: any) => ({ guid: String(a.guid), assetPath: String(a.assetPath), type: a.type ?? null, size: a.size ?? null, hasPreview: !!a.hasPreview }));
@@ -369,7 +371,7 @@ export async function stageThumbs(ctx: StageCtx, asset: AssetRow): Promise<Stage
     ctx.repo.addImage(itemId, { role: asset.container === "unitypackage" ? "package_preview" : "archive_frame", origin: "archive", file_path: r.filePath, thumb_path: r.thumbPath, width: r.width, height: r.height, bytes: r.bytes, sha256: r.sha256 });
     existing.add(r.sha256);
     saved++;
-    ctx.progress({ itemsDone: saved, itemsTotal: Math.max(saved, 1) });
+    ctx.progress({ itemsDone: saved });
   };
 
   try {
@@ -387,8 +389,9 @@ export async function stageThumbs(ctx: StageCtx, asset: AssetRow): Promise<Stage
           failed++;
         }
       }
-    } else if (asset.container === "zip") {
-      // 7z/rar 的条目直读成本高且现有产品口径就是"不抽内嵌图"；zip 才做外层图片帧抽取。
+    } else if (["zip", "7z", "rar"].includes(String(asset.container))) {
+      // Read image members from the bounded cached listing; ZIP, 7z, and RAR
+      // all use the same bounded entry reader here.
       const core = await coreArchive();
       const entries = (ctx.repo.getArchiveEntries(asset.id) as any[])
         .filter((e) => !e.isDir && IMAGE_EXT.test(String(e.path)) && Number(e.size) > 1024 && Number(e.size) <= ctx.limits.maxImageBytes)

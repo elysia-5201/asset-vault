@@ -70,7 +70,7 @@ export function MergePreview(props: { sourceId: number; targetId: number; onClos
         data-target-id={props.targetId}
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="drawer-head"><h3>合并预览</h3><button className="btn" onClick={props.onClose}>取消</button></div>
+        <div className="drawer-head"><h3>合并预览</h3><button className="btn" data-dialog-close onClick={props.onClose}>取消</button></div>
         <div className="drawer-body" style={{ display: "block", padding: "12px" }}>
           {state.loading && <div className="hint"><Spinner /> 载入两条目详情…</div>}
           {state.error && <div className="err">{state.error}</div>}

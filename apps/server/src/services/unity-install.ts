@@ -7,9 +7,10 @@
  */
 import { createHash, randomUUID } from "node:crypto";
 import * as nodeFs from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { AppError } from "../../../../packages/core/src/contracts";
+import { isSubPath } from "../../../../packages/core/src/pathnorm";
 import type { Repo } from "../db/repo";
 import type { UnityMcp } from "./unity";
 import {
@@ -44,8 +45,14 @@ export interface UnityInstallPreview {
   diff: string;
   backup: { dir: string; files: Array<{ path: string; sha256: string; bytes: number }> };
   prerequisites: UnityInstallPrerequisite[];
+  dependencyHints: UnityDependencyHint[];
   warnings: string[];
   previewHash: string;
+}
+
+export interface UnityDependencyHint {
+  packageId: string; spec: string; source: "registry" | "git" | "local" | "unknown";
+  status: "resolved" | "pending" | "missing" | "outside_project" | "invalid"; detail: string;
 }
 
 export interface UnityInstallApplyResult {
@@ -78,6 +85,31 @@ type FsLike = typeof import("node:fs");
 type StoredPreview = UnityInstallPreview & { used?: boolean };
 
 const locks = new Map<string, true>();
+
+/** Read-only package preflight; it never contacts UPM. */
+function inspectDependencies(f: FsLike, project: CanonicalProject, manifest: Record<string, unknown>): UnityDependencyHint[] {
+  const raw = manifest.dependencies;
+  if (raw === undefined) return [];
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [{ packageId: "(dependencies)", spec: "", source: "unknown", status: "invalid", detail: "Manifest dependencies must be an object." }];
+  const lock = readJson<{ dependencies?: Record<string, unknown> }>(f, join(project.path, "Packages", "packages-lock.json"));
+  const locked = lock?.dependencies && typeof lock.dependencies === "object" ? lock.dependencies : {};
+  return Object.entries(raw as Record<string, unknown>).map(([packageId, value]) => {
+    if (typeof value !== "string" || !value.trim()) return { packageId, spec: String(value ?? ""), source: "unknown", status: "invalid", detail: "Dependency value is not a non-empty string." };
+    const spec = value.trim();
+    if (/^(?:file:)?(?:\.{1,2}[\\/]|[a-z]:[\\/]|[\\/])/i.test(spec)) {
+      const target = resolve(project.path, "Packages", spec.replace(/^file:/i, ""));
+      if (!isSubPath(target, project.path)) return { packageId, spec, source: "local", status: "outside_project", detail: "Local dependency points outside this Unity project; it was not inspected." };
+      return f.existsSync(target)
+        ? { packageId, spec, source: "local", status: "resolved", detail: "Local package path exists." }
+        : { packageId, spec, source: "local", status: "missing", detail: "Local package path is missing." };
+    }
+    if (/\.git(?:[?#]|$)|^git\+/i.test(spec)) {
+      return { packageId, spec, source: "git", status: packageId in locked ? "resolved" : "pending", detail: packageId in locked ? "Git package is present in packages-lock.json." : "Git package is not present in packages-lock.json; UPM resolution may still be needed." };
+    }
+    const source = /^\d+\.\d+\.\d+(?:[-+].*)?$/.test(spec) ? "registry" : "unknown";
+    return { packageId, spec, source, status: packageId in locked ? "resolved" : "pending", detail: packageId in locked ? "Package is present in packages-lock.json." : "Package is not present in packages-lock.json; UPM resolution may still be needed." };
+  });
+}
 
 const err = (
   code: "INVALID_INPUT" | "NOT_FOUND" | "CONFLICT" | "UPSTREAM_ERROR",
@@ -282,7 +314,11 @@ export async function createPreview(deps: UnityInstallDeps, projectPath: string)
   const prerequisites = await checkPrerequisites({
     projectPath: project.path, unityVersion: project.unityVersion, editorProjectPath: null, execFile: deps.execFile,
   });
+  const dependencyHints = inspectDependencies(f, project, manifest.json);
   const warnings: string[] = [];
+  for (const hint of dependencyHints) {
+    if (hint.status === "missing" || hint.status === "outside_project" || hint.status === "invalid") warnings.push(hint.packageId + ": " + hint.detail);
+  }
   const editor = prerequisites.find((p) => p.id === "editor");
   if (editor?.status === "unknown") warnings.push("Editor 未提供/未连接；安装后需显式 probe，不能把 unknown 当成功");
   if (editor?.status === "mismatch") warnings.push("已打开 Editor 是另一个工程；安装后需显式 probe");
@@ -297,6 +333,7 @@ export async function createPreview(deps: UnityInstallDeps, projectPath: string)
     diff,
     backup: { dir: backupDir, files: backupFiles },
     prerequisites,
+    dependencyHints,
     warnings,
   };
   const preview: UnityInstallPreview = { ...base, previewHash: computePreviewHash(base) };

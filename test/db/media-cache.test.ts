@@ -4,14 +4,15 @@
  */
 import { test, describe, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, utimesSync, symlinkSync, linkSync, rmSync, existsSync, statSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, utimesSync, linkSync, rmSync, existsSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { createHash } from "node:crypto";
 import { openTempDb, addItem, type TempDb } from "../schema/_db";
 import { Repo } from "../../apps/server/src/db/repo";
 import { MediaStore } from "../../apps/server/src/services/media";
 import { scanMediaCache, previewMediaCache, cleanupMediaCache } from "../../apps/server/src/services/media-cache";
+import { symlinkOrSkip } from "../helpers/symlink";
 
 const OLD = Date.now() - 25 * 3600 * 1000;
 const touchOld = (p: string) => utimesSync(p, new Date(OLD), new Date(OLD));
@@ -54,20 +55,20 @@ describe("media-cache scan", () => {
     const r = scanMediaCache(mediaRoot, repo);
     assert.equal(r.candidates.some((c) => c.path === cross), false);
   });
-  test("symlink 与未知目录保留", () => {
+  test("symlink 与未知目录保留", (t) => {
     const s = setup();
     const link = join(s.d1, "1111111111111111.jpg");
-    symlinkSync(s.orphan, link);
+    if (!symlinkOrSkip(t, s.orphan, link)) return;
     const weird = join(mediaRoot, "not-numeric"); mkdirSync(weird, { recursive: true });
     mkFile(weird, "2222222222222222.jpg");
     const r = scanMediaCache(mediaRoot, repo);
     assert.equal(r.candidates.some((c) => c.path === link), false);
     assert.equal(r.candidates.some((c) => c.path.includes("not-numeric")), false);
   });
-  test("root symlink → 0 候选 + blockedReason；cleanup 闭锁", async () => {
+  test("root symlink → 0 候选 + blockedReason；cleanup 闭锁", async (t) => {
     const real = mkdtempSync(join(tmpdir(), "av-mc-real-"));
     const linkRoot = join(tmpdir(), "av-mc-link-" + Date.now());
-    symlinkSync(real, linkRoot);
+    if (!symlinkOrSkip(t, real, linkRoot, "junction")) { rmSync(real, { recursive: true, force: true }); return; }
     const p = previewMediaCache(linkRoot, repo);
     assert.equal(p.candidates.length, 0);
     assert.equal(p.blockedReason, "ROOT_LINK_UNSUPPORTED");
@@ -75,10 +76,10 @@ describe("media-cache scan", () => {
     assert.equal(r.deleted, 0);
     rmSync(linkRoot, { force: true }); rmSync(real, { recursive: true, force: true });
   });
-  test("祖先 symlink → blocked", () => {
+  test("祖先 symlink → blocked", (t) => {
     const realParent = mkdtempSync(join(tmpdir(), "av-mc-parent-"));
     const linkParent = join(tmpdir(), "av-mc-plink-" + Date.now());
-    symlinkSync(realParent, linkParent);
+    if (!symlinkOrSkip(t, realParent, linkParent, "junction")) { rmSync(realParent, { recursive: true, force: true }); return; }
     const root = join(linkParent, "media");
     mkdirSync(root, { recursive: true });
     const p = previewMediaCache(root, repo);
@@ -158,13 +159,13 @@ describe("写入互斥与复用 mtime", () => {
     assert.equal(statSync(external).mtimeMs, before, "外源 mtime 不得变");
     rmSync(ext, { recursive: true, force: true });
   });
-  test("symlink 复用拒绝且外源 mtime 不变", async () => {
+  test("symlink 复用拒绝且外源 mtime 不变", async (t) => {
     const bytes = Buffer.from("symlink-content");
     const ext = mkdtempSync(join(tmpdir(), "av-mc-ext2-"));
     const external = join(ext, "orig.jpg"); writeFileSync(external, bytes);
     const before = statSync(external).mtimeMs;
     const d1 = join(mediaRoot, "1"); mkdirSync(d1, { recursive: true });
-    symlinkSync(external, join(d1, sha16(bytes) + ".jpg"));
+    if (!symlinkOrSkip(t, external, join(d1, sha16(bytes) + ".jpg"))) { rmSync(ext, { recursive: true, force: true }); return; }
     await assert.rejects(() => media.saveImage(1, bytes, "jpg"), /symlink|refused|leaf link/);
     assert.equal(statSync(external).mtimeMs, before, "外源 mtime 不得变");
     rmSync(ext, { recursive: true, force: true });
@@ -179,16 +180,16 @@ describe("fix-r2 配置 dataDir 祖先链接", () => {
     const s2 = await media.saveImage(1, bytes, "jpg");
     assert.equal(s2.filePath, s1.filePath);
   });
-  test("b parent dataDir 合法 symlink + media 普通目录 → 新存/复用成功，preview 仍 blocked/0", async () => {
+  test("b parent dataDir 合法 symlink + media 普通目录 → 新存/复用成功，preview 仍 blocked/0", async (t) => {
     const realParent = mkdtempSync(join(tmpdir(), "av-r2-real-"));
     const linkParent = join(tmpdir(), "av-r2-link-" + Date.now());
-    symlinkSync(realParent, linkParent);
+    if (!symlinkOrSkip(t, realParent, linkParent, "junction")) { rmSync(realParent, { recursive: true, force: true }); return; }
     const root = join(linkParent, "media");
     mkdirSync(root, { recursive: true });
     const m = new MediaStore(root);
     const bytes = Buffer.from("symlink-parent-ok");
     const s1 = await m.saveImage(1, bytes, "jpg");
-    const name = s1.filePath.split("/").pop()!;
+    const name = basename(s1.filePath);
     assert.equal(existsSync(join(realParent, "media", "1", name)), true, "物理 root 下应有文件");
     const before = statSync(s1.filePath).mtimeMs;
     await new Promise((r) => setTimeout(r, 15));
@@ -200,10 +201,10 @@ describe("fix-r2 配置 dataDir 祖先链接", () => {
     assert.equal(p.blockedReason, "ROOT_LINK_UNSUPPORTED");
     rmSync(linkParent, { force: true }); rmSync(realParent, { recursive: true, force: true });
   });
-  test("c mediaRoot 自身 link 与数字 itemdir link 均拒，外源 hash/mtime 不变", async () => {
+  test("c mediaRoot 自身 link 与数字 itemdir link 均拒，外源 hash/mtime 不变", async (t) => {
     const real = mkdtempSync(join(tmpdir(), "av-r2-root-"));
     const linkRoot = join(tmpdir(), "av-r2-rootlink-" + Date.now());
-    symlinkSync(real, linkRoot);
+    if (!symlinkOrSkip(t, real, linkRoot, "junction")) { rmSync(real, { recursive: true, force: true }); return; }
     const m1 = new MediaStore(linkRoot);
     await assert.rejects(() => m1.saveImage(1, Buffer.from("x"), "jpg"), /root link/);
     const ext = mkdtempSync(join(tmpdir(), "av-r2-ext-"));
@@ -211,7 +212,7 @@ describe("fix-r2 配置 dataDir 祖先链接", () => {
     const beforeHash = createHash("sha256").update(readFileSync(extFile)).digest("hex");
     const beforeM = statSync(extFile).mtimeMs;
     const root2 = mkdtempSync(join(tmpdir(), "av-r2-root2-"));
-    symlinkSync(ext, join(root2, "1"));
+    if (!symlinkOrSkip(t, ext, join(root2, "1"), "junction")) { rmSync(root2, { recursive: true, force: true }); rmSync(ext, { recursive: true, force: true }); return; }
     const m2 = new MediaStore(root2);
     await assert.rejects(() => m2.saveImage(1, Buffer.from("y"), "jpg"), /item dir link/);
     assert.equal(createHash("sha256").update(readFileSync(extFile)).digest("hex"), beforeHash, "外源内容不变");
@@ -272,7 +273,8 @@ describe("fix-r3 Windows 引用 identity", () => {
     assert.equal(existsSync(file), true);
     assert.ok(r.skipped >= 1);
   });
-  test("POSIX 正对照：不同 case 是不同路径，普通 orphan 真能删", async () => {
+  test("POSIX 正对照：不同 case 是不同路径，普通 orphan 真能删", async (t) => {
+    if (process.platform === "win32") { t.skip("POSIX case-sensitive path semantics are unavailable on Windows"); return; }
     const s = setup();
     const file = mkFile(s.d1, "8888888888888888.jpg");
     addRef(aliasOf(file));

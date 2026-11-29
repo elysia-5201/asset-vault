@@ -4,7 +4,7 @@ import { promises as fsp } from "node:fs";
 import { join, resolve, dirname } from "node:path";
 import { probeImage, makeThumbnail } from "../../../../packages/core/src/images";
 
-export interface SaveImageOptions { maxPixels?: number; maxSize?: number; noThumb?: boolean; }
+export interface SaveImageOptions { maxPixels?: number; maxSize?: number; noThumb?: boolean; refresh?: boolean; }
 
 const rootLocks = new Map<string, Promise<unknown>>();
 /** 同 root 的媒体写入/清理共享互斥（所有 MediaStore 实例按 root 协调）。 */
@@ -55,6 +55,7 @@ export class MediaStore {
       let probe: { width: number; height: number; format: string } | null = null;
       try { probe = await (probeImage as unknown as (b: Buffer, o?: { maxPixels?: number }) => Promise<{ width: number; height: number; format: string }>)(bytes, { maxPixels: opts.maxPixels }); }
       catch { probe = null; }
+      if (opts.refresh && !probe) throw new Error("下载的图片无法解码");
       const ext = (probe?.format ?? extHint).replace("jpeg", "jpg");
       assertRootNotLink(this.root);
       const phys = physicalRoot(this.root);
@@ -64,9 +65,7 @@ export class MediaStore {
       const name = `${sha.slice(0, 16)}.${ext}`;
       const physFile = join(dir, name);
       const filePath = join(this.root, String(itemId), name);
-      assertLeafNotLink(physFile);
-      if (!existsSync(physFile)) await atomicWrite(physFile, bytes);
-      else { assertReusableFile(physFile); const now = new Date(); utimesSync(physFile, now, now); }
+      await saveManagedBytes(physFile, bytes, opts.refresh);
       let thumbPath: string | null = null;
       if (!opts.noThumb) {
         try {
@@ -76,9 +75,7 @@ export class MediaStore {
           const tname = `${sha.slice(0, 16)}.thumb.webp`;
           const physTp = join(dir, tname);
           const tp = join(this.root, String(itemId), tname);
-          assertLeafNotLink(physTp);
-          if (!existsSync(physTp)) await atomicWrite(physTp, t.data);
-          else { assertReusableFile(physTp); const now = new Date(); utimesSync(physTp, now, now); }
+          await saveManagedBytes(physTp, t.data, opts.refresh);
           thumbPath = tp;
         } catch { thumbPath = null; }
       }
@@ -98,6 +95,21 @@ export class MediaStore {
     if (image.file_path && existsSync(image.file_path)) return image.file_path;
     return null;
   }
+}
+
+async function saveManagedBytes(file: string, bytes: Buffer, refresh = false): Promise<void> {
+  assertLeafNotLink(file);
+  if (!existsSync(file)) {
+    await atomicWrite(file, bytes);
+    return;
+  }
+  assertReusableFile(file);
+  if (refresh && !(await fsp.readFile(file)).equals(bytes)) {
+    await atomicWrite(file, bytes);
+    return;
+  }
+  const now = new Date();
+  utimesSync(file, now, now);
 }
 
 async function atomicWrite(file: string, data: Buffer): Promise<void> {

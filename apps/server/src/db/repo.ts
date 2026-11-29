@@ -1,20 +1,28 @@
 import type Database from "better-sqlite3";
-import { now, uid, ftsPhrase, sha256Text } from "../util";
+import { now, uid, sha256Text } from "../util";
 import { normalizePath } from "../../../../packages/core/src/pathnorm";
 import { AppError, normKey, type AssetRow, type AvatarAliasRow, type AvatarKind, type AvatarMatch, type AvatarRow, type CategoryAssignment, type CategoryNode, type CategoryRefSource, type CategorySuggestion, type ImageOrigin, type ImageRole, type ImageRow, type ItemCard, type ItemDetail, type ItemRow, type ItemStatus, type JobEvent, type JobKind, type JobRow, type JobState, type RootMode, type SourceSite, type UpdateKind } from "../../../../packages/core/src/contracts";
 import { UNCATEGORIZED_ID, type CategoryDef } from "../../../../packages/core/src/categories/taxonomy";
+import { COMPOSITION, COMPOSITIONS, CONTENTS, findComponent, splitFacetKey } from "../../../../packages/core/src/categories/facets";
 import { resolveTransition } from "../../../../packages/core/src/contracts";
 import { mergeLoadoutItemsTx, type MergeLoadoutItemsResult } from "./loadouts";
 import { mergeCleanupIgnoresTx } from "./cleanup";
+import { compileSearch, scopeSearch, searchFacetWords, searchPathPreviews, type SearchOmit, type SearchPlan, type SearchWhere } from "../services/search";
+import type { SearchFacet } from "../../../../packages/core/src/search-query";
 
 const ACTIVE_UNIT_RELATIONS = `FROM unit_relations r
   JOIN asset_units fu ON fu.id=r.from_unit_id JOIN assets fa ON fa.id=fu.asset_id AND fa.status<>'trashed'
   JOIN asset_units tu ON tu.id=r.to_unit_id JOIN assets ta ON ta.id=tu.asset_id AND ta.status<>'trashed'`;
 
+const SCAN_OWNER_PENDING = "COALESCE(json_extract(detail_json,'$.ownership.review'),0)=1 AND json_extract(detail_json,'$.ownership.confirmed') IS NULL";
+
 export interface ItemQuery {
   q?: string; avatarIds?: number[]; avatarMatch?: "any" | "all"; ownedOnly?: boolean;
+  /** Include items with no avatar links alongside the selected avatar filter. */
+  includeUniversal?: boolean;
   site?: string; status?: string; tag?: string; container?: string;
-  sort?: "updated" | "title" | "size"; limit?: number; offset?: number; includeTrashed?: boolean; imported?: boolean; collectionId?: number;
+  sort?: "relevance" | "updated" | "title" | "size"; limit?: number; offset?: number; includeTrashed?: boolean; imported?: boolean; collectionId?: number;
+  searchDebug?: boolean;
   /** 分类筛选：选中主分类命中其自身，选中子分类命中子分类（any=命中任一；all=路径需同时满足选中的每个节点） */
   categoryIds?: string[]; categoryMatch?: "any" | "all";
   /** 只看未分类（cat_id IS NULL） */
@@ -23,6 +31,8 @@ export interface ItemQuery {
   pendingCategory?: boolean;
   /** 标签多选（与 avatar 的 ANY/ALL 同语义）；旧的单个 tag= 仍兼容 */
   tagNames?: string[]; tagMatch?: "any" | "all";
+  composition?: string;
+  component?: string;
   /** 收藏 */
   favoriteOnly?: boolean;
 }
@@ -146,34 +156,48 @@ export class Repo {
   private static readonly BATCH_CHUNK = 400;
 
   // ---------- roots ----------
-  listRoots() { return this.stmt("SELECT * FROM library_roots ORDER BY id").all(); }
+  listRoots(options: { includeDisabled?: boolean } = {}) {
+    return this.stmt(options.includeDisabled
+      ? "SELECT * FROM library_roots ORDER BY id"
+      : "SELECT * FROM library_roots WHERE enabled=1 ORDER BY id").all();
+  }
   getRootByPathNorm(p: string) { return this.stmt("SELECT * FROM library_roots WHERE path_norm = ?").get(p) as any; }
-  ensureRoot(path: string, mode: RootMode = "index_in_place") {
+  ensureRoot(path: string, mode: RootMode = "index_in_place", options: { enable?: boolean } = {}) {
     const pn = normalizePath(path);
     const existing = this.getRootByPathNorm(pn);
-    if (existing) return existing;
-    const info = this.stmt("INSERT INTO library_roots(path, path_norm, mode, enabled, created_at) VALUES (?,?,?,1,?)").run(path, pn, mode, now());
+    if (existing) {
+      if (!options.enable || existing.enabled === 1) return existing;
+      this.stmt("UPDATE library_roots SET enabled=1 WHERE id=?").run(existing.id);
+      return this.getRootByPathNorm(pn);
+    }
+    const info = this.stmt("INSERT INTO library_roots(path, path_norm, mode, enabled, created_at) VALUES (?,?,?,?,?)").run(path, pn, mode, options.enable === false ? 0 : 1, now());
     return this.stmt("SELECT * FROM library_roots WHERE id = ?").get(info.lastInsertRowid) as any;
   }
-  removeRoot(id: number) { this.stmt("DELETE FROM library_roots WHERE id = ?").run(id); }
+  removeRoot(id: number) {
+    // Keep the root ID for asset history and for scans already queued against this path.
+    this.stmt("UPDATE library_roots SET enabled=0 WHERE id=?").run(id);
+  }
 
   // ---------- items ----------
-  private buildWhere(q: ItemQuery): { sql: string; params: unknown[] } {
+  private buildWhere(q: ItemQuery, search?: SearchPlan): SearchWhere {
     const w: string[] = []; const params: unknown[] = [];
-    if (!q.includeTrashed && q.status !== "trashed") w.push("i.status <> 'trashed'");
+    if (!q.includeTrashed && q.status !== "trashed" && !search?.query.filters.some((f) => f.field === "status" && f.value === "trashed" && !f.exclude)) w.push("i.status <> 'trashed'");
+    const defaults = w.length;
     if (q.status) { w.push("i.status = ?"); params.push(q.status); }
     if (q.site) { w.push("i.source_site = ?"); params.push(q.site); }
-    const text = (q.q ?? "").trim();
-    if (text) {
-      if (text.length >= 3) { w.push("i.id IN (SELECT rowid FROM items_fts WHERE items_fts MATCH ?)"); params.push(ftsPhrase(text)); }
-      else {
-        // <3 字符（trigram 索引不了）回退 LIKE，且**标签也参与匹配**：
-        // 用户的心智是"搜什么就找什么"，不该为了找一个 2 字标签再去开单独筛选。
-        const l = `%${text}%`;
-        w.push("(i.title LIKE ? OR IFNULL(i.shop_name,'') LIKE ? OR IFNULL(i.author,'') LIKE ? OR IFNULL(i.notes,'') LIKE ?" +
-          " OR EXISTS (SELECT 1 FROM item_tags it JOIN tags t ON t.id=it.tag_id WHERE it.item_id=i.id AND t.name LIKE ?))");
-        params.push(l, l, l, l, l);
-      }
+    const tagged = "SELECT 1 FROM item_tags it JOIN tags t ON t.id=it.tag_id WHERE it.item_id=i.id";
+    const component = "(i.cat_sub_id=? OR EXISTS (" + tagged + " AND t.namespace=? AND t.name=?))";
+    for (const clause of search?.clauses ?? []) {
+      w.push("(" + clause.sql + ")");
+      params.push(...clause.values);
+    }
+    if (q.component) {
+      const part = findComponent(q.component);
+      if (part) { w.push(component); params.push(part.id, CONTENTS, part.label); }
+    }
+    if (q.composition && COMPOSITIONS.some((name) => name === q.composition)) {
+      w.push("EXISTS (" + tagged + " AND t.namespace=? AND t.name=?)");
+      params.push(COMPOSITION, q.composition);
     }
     if (q.tag) { w.push("EXISTS (SELECT 1 FROM item_tags it JOIN tags t ON t.id=it.tag_id WHERE it.item_id=i.id AND t.name = ?)"); params.push(q.tag); }
     if (q.container) { w.push("EXISTS (SELECT 1 FROM assets a WHERE a.item_id=i.id AND a.status<>'trashed' AND a.container = ?)"); params.push(q.container); }
@@ -184,11 +208,14 @@ export class Repo {
     const ids = (q.avatarIds ?? []).filter((n) => Number.isFinite(n));
     if (ids.length > 0) {
       const ph = ids.map(() => "?").join(",");
+      const universal = q.includeUniversal === true
+        ? " OR NOT EXISTS (SELECT 1 FROM item_avatars ux WHERE ux.item_id=i.id)"
+        : "";
       if ((q.avatarMatch ?? "any") === "all") {
-        w.push(`(SELECT COUNT(DISTINCT ia.avatar_id) FROM item_avatars ia WHERE ia.item_id=i.id AND ia.match<>'exclude' AND ia.avatar_id IN (${ph})) = ${ids.length}`);
+        w.push(`((SELECT COUNT(DISTINCT ia.avatar_id) FROM item_avatars ia WHERE ia.item_id=i.id AND ia.match<>'exclude' AND ia.avatar_id IN (${ph})) = ${ids.length}${universal})`);
         params.push(...ids);
       } else {
-        w.push(`EXISTS (SELECT 1 FROM item_avatars ia WHERE ia.item_id=i.id AND ia.match<>'exclude' AND ia.avatar_id IN (${ph}))`);
+        w.push(`(EXISTS (SELECT 1 FROM item_avatars ia WHERE ia.item_id=i.id AND ia.match<>'exclude' AND ia.avatar_id IN (${ph}))${universal})`);
         params.push(...ids);
       }
     }
@@ -218,7 +245,11 @@ export class Repo {
     }
     if (q.favoriteOnly) w.push("i.favorite = 1");
     if (q.pendingCategory) w.push("i.cat_suggest_id IS NOT NULL");
-    return { sql: w.length ? " WHERE " + w.join(" AND ") : "", params };
+    return { sql: w.length ? " WHERE " + w.join(" AND ") : "", params, narrowed: w.length > defaults };
+  }
+
+  private compileItemSearch(q: ItemQuery, omit?: SearchOmit, debug = false) {
+    return q.q?.trim() ? compileSearch(this.db, q.q, omit, debug, this.buildWhere(q)) : undefined;
   }
 
   private toCard(r: any, avatars: { id: number; name: string; match: AvatarMatch }[], tags: string[]): ItemCard {
@@ -236,28 +267,132 @@ export class Repo {
     };
   }
 
-  listItems(q: ItemQuery): { total: number; items: ItemCard[] } {
-    const { sql: where, params } = this.buildWhere(q);
+  listItems(q: ItemQuery) {
+    const search = this.compileItemSearch(q, undefined, q.searchDebug);
+    // A positive extension can drive an unranked page directly from its unique item IDs.
+    const file = search && !search.ranked ? search.clauses.find((clause) => clause.fileIds) : undefined;
+    const wherePlan = search && file ? { ...search, clauses: search.clauses.filter((clause) => clause !== file) } : search;
+    const { prefix, sql: where, params } = scopeSearch(search, this.buildWhere(q, wherePlan));
     const limit = Math.min(500, Math.max(1, q.limit ?? 60));
     const offset = Math.max(0, q.offset ?? 0);
     // 分页稳定性：排序键必须带唯一兜底列（id）。扫描产生的条目 updated_at 常落在同一毫秒，
     // 只按 updated_at 排序时 SQLite 的行序不保证稳定 → 翻页会重复或漏项。
-    const order = q.sort === "title" ? "i.title COLLATE NOCASE ASC, i.id ASC"
+    const order = search?.ranked && (q.sort === "relevance" || !q.sort) ? "sr.score DESC, i.favorite DESC, i.id DESC"
+      : q.sort === "title" ? "i.title COLLATE NOCASE ASC, i.id ASC"
       : q.sort === "size" ? "total_bytes DESC, i.id DESC"
       : "i.updated_at DESC, i.id DESC";
-    const total = (this.stmt(`SELECT COUNT(*) c FROM items i${where}`).get(...params as any[]) as any).c as number;
-    const rows = this.stmt(`
-      SELECT i.*,
+    // Candidate IDs cover large queries. Sort those using the narrow index before loading card metadata.
+    const useSearchIndex = search && q.sort !== "title" && !search.query.exactId && !search.query.exactPath && !search.exactTitleOnly
+      && !q.site && !search.query.filters.some((filter) => ["author", "id", "site", "added"].includes(filter.field));
+    const itemsTable = "items i" + (useSearchIndex ? " INDEXED BY ix_items_search_page" : "");
+    const scope = (file ? "FROM search_file_ids sf CROSS JOIN " + itemsTable + " ON i.id=sf.id"
+      : "FROM " + itemsTable + (search?.join ?? "")) + where;
+    const searchPrefix = file ? "WITH search_file_ids(id) AS (" + file.fileIds + ") " : prefix;
+    const bound = file ? [...file.values, ...params] : params;
+    const count = () => (this.stmt(searchPrefix + "SELECT COUNT(*) c " + scope).get(...bound) as { c: number }).c;
+    const bytes = "(SELECT COALESCE(SUM(a.size),0) FROM assets a WHERE a.item_id=i.id AND a.status<>'trashed')";
+    const searchColumns = search?.ranked ? ",sr.score,sr.reasons" + (search.debug ? ",sr.details" : "") : "";
+    const sortColumns = search?.ranked && (q.sort === "relevance" || !q.sort) ? ",i.favorite"
+      : q.sort === "title" ? ",i.title" : q.sort === "size" ? "," + bytes + " AS total_bytes" : ",i.updated_at";
+    const pagePrefix = search ? (searchPrefix ? searchPrefix + ", " : "WITH ")
+      + "search_scope AS MATERIALIZED (SELECT i.id" + searchColumns + sortColumns + " " + scope + "),"
+      + "search_page AS MATERIALIZED (SELECT sr.* FROM search_scope sr ORDER BY "
+      + order.replaceAll("i.", "sr.") + " LIMIT ? OFFSET ?) "
+      : "";
+    const rows = this.stmt(pagePrefix + `
+      SELECT i.*,${search?.ranked ? "sr.score AS search_score,sr.reasons AS search_reasons," : ""}
+        ${search?.ranked && search.debug ? "sr.details AS search_details," : ""}
+        ${search ? "(SELECT COUNT(*) FROM search_scope) AS search_total," : ""}
         (SELECT COUNT(*) FROM item_images im WHERE im.item_id=i.id) AS image_count,
         (SELECT id FROM item_images im2 WHERE im2.item_id=i.id ORDER BY im2.position, im2.id LIMIT 1) AS first_image_id,
         (SELECT COUNT(*) FROM assets a WHERE a.item_id=i.id AND a.status<>'trashed') AS asset_count,
-        (SELECT COALESCE(SUM(a.size),0) FROM assets a WHERE a.item_id=i.id AND a.status<>'trashed') AS total_bytes,
+        ${bytes} AS total_bytes,
         (SELECT GROUP_CONCAT(c.id || char(30) || c.name, char(31)) FROM collection_items ci JOIN collections c ON c.id=ci.collection_id WHERE ci.item_id=i.id) AS collection_names
-      FROM items i${where} ORDER BY ${order} LIMIT ? OFFSET ?`).all(...params as any[], limit, offset) as any[];
+      ${search ? "FROM search_page sr JOIN items i ON i.id=sr.id" : scope}
+      ORDER BY ${order}${search ? "" : " LIMIT ? OFFSET ?"}`).all(...bound, limit, offset) as any[];
+    const total = search ? Number(rows[0]?.search_total ?? (offset > 0 ? count() : 0)) : count();
     const idsList = rows.map((r) => r.id);
     const avMap = this.itemAvatarsFor(idsList);
     const tagMap = this.itemTagsFor(idsList);
-    return { total, items: rows.map((r) => this.toCard(r, avMap.get(r.id) ?? [], tagMap.get(r.id) ?? [])) };
+    const items = rows.map((r) => {
+      const card = this.toCard(r, avMap.get(r.id) ?? [], tagMap.get(r.id) ?? []);
+      if (search) card.search = {
+        reasons: [...new Set<string>(String(r.search_reasons ?? (search.query.exactId || search.query.filters.some((f) => f.field === "id" && !f.exclude)
+          ? "exact-id" : search.query.exactPath ? "exact-path" : search.exactTitleOnly ? "exact-title" : "filter")).split(","))],
+        score: q.searchDebug ? Number(r.search_score ?? 0) : undefined,
+        contributions: r.search_details ? (JSON.parse(r.search_details) as { term: number; score: number; reason: string; channels: string }[]).map((detail) => ({
+          term: search.query.terms[detail.term]?.text ?? search.query.exactTitle,
+          score: detail.score, reason: detail.reason, channels: detail.channels.split(","),
+        })) : undefined,
+      };
+      return card;
+    });
+    if (search) {
+      const hasFileFilter = search.query.exactPath || search.query.filters.some((f) => !f.exclude && ["file", "format", "shader"].includes(f.field));
+      const pathItems = items.filter((item) => hasFileFilter || item.search?.reasons.some((s) => /^(?:files|contents)/u.test(s))).map((item) => item.id);
+      const previews = searchPathPreviews(this.db, pathItems, search.query);
+      for (const item of items) {
+        const paths = previews.get(item.id);
+        if (item.search && paths?.length) item.search.paths = paths;
+      }
+    }
+    return search ? { total, items, search: {
+      filters: search.query.filters,
+      intents: search.query.terms.filter((t) => t.avatarIds || t.concept).map((t) => ({
+        text: t.text, label: t.concept?.label ?? t.text, start: t.start, end: t.end,
+        field: t.avatarIds ? "avatar" : t.concept?.field ?? (t.concept?.type ? "type" : "text"),
+      })),
+    } } : { total, items };
+  }
+
+  searchFacets(q: ItemQuery, dimension: SearchFacet) {
+    const scope = { ...q };
+    const flags = { favorite: "is.favorite", imported: "is.imported", available: "is.availability", update: "has.update" } as const;
+    const omit = (flags[dimension as keyof typeof flags] ?? dimension) as SearchOmit;
+    if (dimension === "avatar") scope.avatarIds = undefined;
+    if (dimension === "tag") { scope.tag = undefined; scope.tagNames = undefined; }
+    if (dimension === "site") scope.site = undefined;
+    if (dimension === "status") { scope.status = undefined; scope.includeTrashed = true; }
+    if (dimension === "format") scope.container = undefined;
+    if (dimension === "imported") scope.imported = undefined;
+    if (dimension === "favorite") scope.favoriteOnly = undefined;
+    const search = this.compileItemSearch(scope, omit);
+    const { prefix, sql, params } = scopeSearch(search, this.buildWhere(scope, search));
+    const from = "FROM items i" + (search?.join ?? "");
+    const tagJoin = "JOIN item_tags it ON it.item_id=i.id JOIN tags t ON t.id=it.tag_id";
+    const attribute = { value: "json_extract(v.value,'$[1]')", from: tagJoin + " JOIN json_each(?) v ON t.name COLLATE NOCASE=json_extract(v.value,'$[0]')" };
+    const relative = (column: "created_at" | "updated_at") => ({ value: "d.value",
+      from: "JOIN json_each('[\"7d\",\"30d\",\"90d\"]') d ON i." + column
+        + ">=strftime('%Y-%m-%dT%H:%M:%fZ','now','-'||rtrim(d.value,'d')||' days')" });
+    const options = {
+      avatar: { value: "v.name", from: "JOIN item_avatars a ON a.item_id=i.id AND a.match<>'exclude' JOIN avatars v ON v.id=a.avatar_id" },
+      author: { value: "COALESCE(NULLIF(i.author,''),i.shop_name)", from: "" },
+      tag: { value: "t.name", from: tagJoin },
+      color: attribute,
+      style: attribute,
+      site: { value: "i.source_site", from: "" },
+      status: { value: "i.status", from: "" },
+      format: { value: "v.value", from: "JOIN search_terms_fts f ON f.rowid=i.id JOIN json_each('[\"'||replace(f.formats,' ','\",\"')||'\"]') v" },
+      available: { value: "a.status", from: "JOIN assets a ON a.item_id=i.id AND a.status IN ('present','missing')" },
+      size: { value: "CASE WHEN sizes.bytes>=1000000000 THEN '>=1GB' WHEN sizes.bytes>=100000000 THEN '100MB..1GB' ELSE '<100MB' END",
+        from: "JOIN (SELECT item_id,sum(size) bytes FROM assets WHERE status<>'trashed' GROUP BY item_id) sizes ON sizes.item_id=i.id" },
+      favorite: { value: "CASE WHEN i.favorite=1 THEN 'favorite' ELSE '-favorite' END", from: "" },
+      imported: { value: "CASE WHEN EXISTS (SELECT 1 FROM project_imports r WHERE r.item_id=i.id) THEN 'imported' ELSE '-imported' END", from: "" },
+      update: { value: "CASE WHEN EXISTS (SELECT 1 FROM updates u WHERE u.item_id=i.id AND u.applied=0) THEN 'update' ELSE '-update' END", from: "" },
+      added: relative("created_at"),
+      updated: relative("updated_at"),
+    };
+    const column = options[dimension];
+    const query = prefix + (prefix ? "," : "WITH ")
+      + " search_scope AS MATERIALIZED (SELECT i.id " + from + sql + ")"
+      + " SELECT " + column.value + " AS value,COUNT(DISTINCT i.id) AS count FROM search_scope s JOIN items i ON i.id=s.id "
+      + column.from + " GROUP BY 1 HAVING value IS NOT NULL AND value<>'' ORDER BY count DESC,value COLLATE NOCASE LIMIT 30";
+    const extra = dimension === "color" || dimension === "style" ? [searchFacetWords(this.db, dimension)] : [];
+    const rows = this.stmt(query).all(...params, ...extra) as { value: string; count: number }[];
+    if (dimension !== "format") return rows;
+    return rows.filter((row) => /^x(?:[0-9a-f]{6}){1,20}$/u.test(row.value)).map((row) => ({
+      ...row, value: row.value.slice(1).match(/.{6}/gu)!.map((part) => String.fromCodePoint(parseInt(part, 16))).join(""),
+    }));
   }
 
   private itemAvatarsFor(ids: number[]): Map<number, { id: number; name: string; match: AvatarMatch }[]> {
@@ -298,8 +433,20 @@ export class Repo {
     return { ...card, item: r as ItemRow, images, assets, notes: r.notes ?? null, description: r.description ?? null, collections };
   }
 
+  getItemByUid(uid: string): ItemRow | null {
+    return this.stmt("SELECT * FROM items WHERE uid=?").get(uid) as ItemRow | undefined ?? null;
+  }
+
   getItemBySource(site: SourceSite, sourceItemId: string): ItemRow | null {
     return (this.stmt("SELECT * FROM items WHERE source_site = ? AND source_item_id = ?").get(site, sourceItemId) as ItemRow) ?? null;
+  }
+
+  boothExtensionStatuses(itemIds: string[]): { itemId: string; hasLocalFile: 0 | 1 }[] {
+    if (!itemIds.length) return [];
+    return this.stmt(`SELECT i.source_item_id AS itemId,
+      EXISTS(SELECT 1 FROM assets a WHERE a.item_id = i.id AND a.status = 'present') AS hasLocalFile
+      FROM items i WHERE i.source_site = 'booth' AND i.status <> 'trashed'
+      AND i.source_item_id IN (${itemIds.map(() => "?").join(",")})`).all(...itemIds) as { itemId: string; hasLocalFile: 0 | 1 }[];
   }
 
   createItem(input: Partial<ItemRow> & { title: string }): ItemRow {
@@ -354,14 +501,16 @@ export class Repo {
     return this.stmt("SELECT * FROM item_images WHERE item_id = ? ORDER BY position, id").all(itemId) as ImageRow[];
   }
   getImage(id: number): ImageRow | null { return (this.stmt("SELECT * FROM item_images WHERE id=?").get(id) as ImageRow) ?? null; }
-  addImage(itemId: number, input: Partial<ImageRow> & { role: ImageRole; origin: ImageOrigin }): ImageRow {
+  addImage(itemId: number, input: Partial<ImageRow> & { role: ImageRole; origin: ImageOrigin }, options: { setCover?: boolean } = {}): ImageRow {
     const pos = (this.stmt("SELECT COALESCE(MAX(position),-1)+1 p FROM item_images WHERE item_id=?").get(itemId) as any).p as number;
     const info = this.stmt(`INSERT INTO item_images(item_id, role, origin, source_url, file_path, thumb_path, width, height, bytes, sha256, position, created_at)
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(itemId, input.role, input.origin, input.source_url ?? null, input.file_path ?? null,
       input.thumb_path ?? null, input.width ?? null, input.height ?? null, input.bytes ?? null, input.sha256 ?? null, input.position ?? pos, now());
     const img = this.stmt("SELECT * FROM item_images WHERE id=?").get(info.lastInsertRowid) as ImageRow;
-    const hasCover = (this.stmt("SELECT cover_image_id FROM items WHERE id=?").get(itemId) as any)?.cover_image_id ?? null;
-    if (input.role === "cover" || hasCover === null) this.setCover(itemId, img.id);
+    if (options.setCover !== false) {
+      const hasCover = (this.stmt("SELECT cover_image_id FROM items WHERE id=?").get(itemId) as any)?.cover_image_id ?? null;
+      if (input.role === "cover" || hasCover === null) this.setCover(itemId, img.id);
+    }
     return img;
   }
   deleteImage(itemId: number, imageId: number): void {
@@ -411,6 +560,20 @@ export class Repo {
     return asset?.status === "trashed" ? null : asset;
   }
   getAssetByPathNorm(p: string): AssetRow | null { return (this.stmt("SELECT * FROM assets WHERE path_norm=?").get(p) as AssetRow) ?? null; }
+  isSafeCleanupRetired(assetId: number): boolean {
+    return !!this.stmt(`SELECT 1 FROM audit_log a JOIN undo_operations u
+      ON u.id=json_extract(a.after_json,'$.undoId') AND u.status='available'
+      WHERE a.action='asset.safe_cleanup' AND a.entity='asset' AND a.entity_id=? LIMIT 1`).get(String(assetId));
+  }
+  isAssetOwnershipCorrected(assetId: number, itemId: number): boolean {
+    return !!this.stmt(`SELECT 1 FROM audit_log a JOIN undo_operations u
+      ON u.id=json_extract(a.after_json,'$.undoId') AND u.status='available'
+      WHERE (a.action='item.asset_ownership_split' AND (
+        (json_extract(a.after_json,'$.itemId')=? AND EXISTS(SELECT 1 FROM json_each(a.before_json,'$.assetIds') WHERE value=?))
+        OR (a.entity_id=? AND EXISTS(SELECT 1 FROM json_each(a.after_json,'$.keptAssetIds') WHERE value=?))
+      )) OR (a.action='asset.scan_ownership_confirmed' AND a.entity_id=? AND json_extract(a.after_json,'$.itemId')=?)
+      LIMIT 1`).get(itemId, assetId, String(itemId), assetId, String(assetId), itemId);
+  }
   /**
    * 资产归属变更的共享检查（import-precheck spec §9.1）：同 owner 幂等；带 asset_version_links
    * 的资产只允许在合并事务（ctx.merge === true）里换 owner，否则 409 ASSET_HAS_VERSION_LINKS。
@@ -419,6 +582,9 @@ export class Repo {
   assertAssetOwnerChange(assetId: number, newItemId: number, ctx: { merge?: boolean } = {}): void {
     const existing = this.getAsset(assetId);
     if (!existing || existing.item_id === newItemId) return;
+    if (ctx.merge !== true && this.isAssetOwnershipCorrected(assetId, existing.item_id)) {
+      throw new AppError("CONFLICT", "文件归属已人工核对，请通过素材归属功能调整", 409, { code: "ASSET_OWNERSHIP_CORRECTED" });
+    }
     const linked = this.stmt("SELECT 1 FROM asset_version_links WHERE asset_a_id=? OR asset_b_id=? LIMIT 1").get(assetId, assetId);
     if (linked && ctx.merge !== true) {
       throw new AppError("CONFLICT", "资产有版本关系，不能直接改归属", 409, { code: "ASSET_HAS_VERSION_LINKS" });
@@ -797,7 +963,7 @@ export class Repo {
     });
     tx(entries);
   }
-  getArchiveEntries(assetId: number) { return this.stmt("SELECT entry_path AS path, entry_size AS size, is_dir AS isDir, ext FROM archive_entries WHERE asset_id=? ORDER BY entry_path").all(assetId) as any[]; }
+  getArchiveEntries(assetId: number, limit = -1) { return this.stmt("SELECT entry_path AS path, entry_size AS size, is_dir AS isDir, ext FROM archive_entries WHERE asset_id=? ORDER BY entry_path LIMIT ?").all(assetId, limit) as any[]; }
   countArchiveEntries(assetId: number): number { return (this.stmt("SELECT COUNT(*) c FROM archive_entries WHERE asset_id=?").get(assetId) as any).c; }
 
   replaceUnityPackageAssets(assetId: number, assets: { guid: string; assetPath: string; type: string | null; size: number | null; hasPreview: boolean }[]): void {
@@ -808,7 +974,7 @@ export class Repo {
     });
     tx(assets);
   }
-  getUnityPackageAssets(assetId: number) { return this.stmt("SELECT guid, asset_path AS assetPath, type, size, has_preview AS hasPreview FROM unitypackage_assets WHERE asset_id=? ORDER BY asset_path").all(assetId) as any[]; }
+  getUnityPackageAssets(assetId: number, limit = -1) { return this.stmt("SELECT guid, asset_path AS assetPath, type, size, has_preview AS hasPreview FROM unitypackage_assets WHERE asset_id=? ORDER BY asset_path LIMIT ?").all(assetId, limit) as any[]; }
 
   // ---------- avatars ----------
   listAvatars(q: { ownedOnly?: boolean; q?: string } = {}): AvatarCard[] {
@@ -894,12 +1060,22 @@ export class Repo {
   /** 全量替换条目标签（UI 的标签编辑用；自动标签也一并由传入列表决定）。 */
   setItemTags(itemId: number, names: string[], source: "auto" | "manual"): void {
     const tx = this.db.transaction(() => {
+      const existing = this.stmt("SELECT t.id,t.name,t.namespace,it.source FROM item_tags it JOIN tags t ON t.id=it.tag_id WHERE it.item_id=?")
+        .all(itemId) as { id: number; name: string; namespace: string | null; source: string }[];
+      const byKey = new Map(existing.map((tag) => [tag.namespace ? tag.namespace + ":" + tag.name : tag.name, tag]));
       this.stmt("DELETE FROM item_tags WHERE item_id = ?").run(itemId);
       const ins = this.stmt("INSERT OR IGNORE INTO item_tags(item_id, tag_id, source) VALUES (?,?,?)");
-      for (const n of names) { if (!n?.trim()) continue; ins.run(itemId, this.ensureTag(n.trim()), source); }
+      for (const name of names) {
+        const key = name.trim();
+        if (!key) continue;
+        const previous = byKey.get(key);
+        const facet = source === "manual" ? splitFacetKey(key) : null;
+        const id = previous?.id ?? (facet ? this.ensureTag(facet.name, facet.namespace) : this.ensureTag(key));
+        ins.run(itemId, id, previous?.source ?? source);
+      }
+      this.syncFts(itemId);
     });
     tx();
-    this.syncFts(itemId);
   }
   reorderImages(itemId: number, imageIds: number[]): void {
     const tx = this.db.transaction(() => {
@@ -911,10 +1087,22 @@ export class Repo {
   attachTags(itemId: number, names: string[], source: "auto" | "manual"): void {
     const tx = this.db.transaction(() => {
       const ins = this.stmt("INSERT OR IGNORE INTO item_tags(item_id, tag_id, source) VALUES (?,?,?)");
-      for (const n of names) { if (!n?.trim()) continue; ins.run(itemId, this.ensureTag(n.trim()), source); }
+      for (const n of names) {
+        if (!n?.trim()) continue;
+        const key = n.trim();
+        const facet = source === "manual" ? splitFacetKey(key) : null;
+        ins.run(itemId, facet ? this.ensureTag(facet.name, facet.namespace) : this.ensureTag(key), source);
+      }
+      this.syncFts(itemId);
     });
     tx();
-    this.syncFts(itemId);
+  }
+
+  removeItemTag(itemId: number, tagId: number): void {
+    this.transactionIfNeeded(() => {
+      this.stmt("DELETE FROM item_tags WHERE item_id=? AND tag_id=?").run(itemId, tagId);
+      this.syncFts(itemId);
+    });
   }
 
   // ---------- jobs ----------
@@ -1132,6 +1320,14 @@ export class Repo {
   latestSnapshot(itemId: number): any { return this.stmt("SELECT * FROM source_snapshots WHERE item_id=? ORDER BY id DESC LIMIT 1").get(itemId); }
   addUpdate(itemId: number, kind: UpdateKind, detail: unknown): void { this.stmt("INSERT INTO updates(item_id, detected_at, kind, detail_json, applied) VALUES (?,?,?,?,0)").run(itemId, now(), kind, JSON.stringify(detail ?? null)); }
   listUpdates(itemId: number) { return this.stmt("SELECT * FROM updates WHERE item_id=? ORDER BY id DESC").all(itemId); }
+  listRecentUpdates(limit = 100) {
+    const safeLimit = Math.max(1, Math.min(250, Math.floor(Number(limit) || 100)));
+    return this.stmt(`SELECT u.id, u.item_id AS itemId, i.title, i.source_item_id AS sourceItemId,
+      u.detected_at AS detectedAt, u.kind, u.detail_json AS detailJson, u.applied
+      FROM updates u JOIN items i ON i.id=u.item_id
+      WHERE i.source_site='booth' AND i.status<>'trashed'
+      ORDER BY u.id DESC LIMIT ?`).all(safeLimit);
+  }
   markUpdatesApplied(itemId: number): void { this.stmt("UPDATE updates SET applied=1 WHERE item_id=?").run(itemId); }
 
   // ---------- collections（套装/合集）----------
@@ -1461,17 +1657,22 @@ export class Repo {
    * 分类筛选本身不参与计数（否则只会剩被选中的那个分类）；其它筛选（关键词/标签/avatar/来源/状态/容器/已导入/收藏）都生效。
    */
   categoryCounts(q: ItemQuery = {}): { all: number; uncategorized: number; tops: Record<string, number>; subs: Record<string, number> } {
-    const { sql: where, params } = this.buildWhere({ ...q, categoryIds: undefined, categoryMatch: undefined, uncategorized: false, pendingCategory: false });
-    const w = where || "";
-    const one = (extra: string) => (this.stmt("SELECT COUNT(*) c FROM items i" + w + extra).get(...params as any[]) as any).c as number;
-    const all = one("");
-    const uncategorized = one((w ? " AND " : " WHERE ") + "(i.cat_id IS NULL OR i.cat_id = '" + UNCATEGORIZED_ID + "')");
-    const rows = this.stmt("SELECT i.cat_id AS top, i.cat_sub_id AS sub, COUNT(*) c FROM items i" + w + " GROUP BY i.cat_id, i.cat_sub_id").all(...params as any[]) as any[];
+    const scope = { ...q, categoryIds: undefined, categoryMatch: undefined, uncategorized: false, pendingCategory: false };
+    const search = this.compileItemSearch(scope, "type");
+    const { prefix, sql: where, params } = scopeSearch(search, this.buildWhere(scope, search));
+    const rows = this.stmt(prefix + `SELECT i.cat_id AS top, i.cat_sub_id AS sub, COUNT(*) count
+      FROM items i${search?.join ?? ""}${where} GROUP BY i.cat_id, i.cat_sub_id`).all(...params) as {
+      top: string | null; sub: string | null; count: number;
+    }[];
+    let all = 0;
+    let uncategorized = 0;
     const tops: Record<string, number> = {}; const subs: Record<string, number> = {};
-    for (const r of rows) {
-      if (!r.top) continue;
-      tops[r.top] = (tops[r.top] ?? 0) + r.c;
-      if (r.sub) subs[r.sub] = (subs[r.sub] ?? 0) + r.c;
+    for (const { top, sub, count } of rows) {
+      all += count;
+      if (top === null || top === UNCATEGORIZED_ID) uncategorized += count;
+      if (!top) continue;
+      tops[top] = (tops[top] ?? 0) + count;
+      if (sub) subs[sub] = (subs[sub] ?? 0) + count;
     }
     tops[UNCATEGORIZED_ID] = uncategorized; // 未分类也作为一个"一级分类"参与导航计数
     return { all, uncategorized, tops, subs };
@@ -1613,6 +1814,17 @@ export class Repo {
     ).all(eq, lower, upper) as any[];
   }
 
+  safeCleanupRetiredUnderPath(prefixNorm: string): { path_norm: string; size: number; mtime: string | null }[] {
+    if (!prefixNorm) return [];
+    const base = normalizePath(prefixNorm).replace(/\/+$/, "");
+    return this.stmt(`SELECT s.path_norm,s.size,s.mtime FROM assets s WHERE s.status='trashed'
+      AND (s.path_norm=? OR (s.path_norm>=? AND s.path_norm<?))
+      AND EXISTS (SELECT 1 FROM audit_log a JOIN undo_operations u
+        ON u.id=json_extract(a.after_json,'$.undoId') AND u.status='available'
+        WHERE a.action='asset.safe_cleanup' AND a.entity='asset' AND a.entity_id=CAST(s.id AS TEXT))`)
+      .all(base || "/", base + "/", base + "0") as { path_norm: string; size: number; mtime: string | null }[];
+  }
+
   /** 同一「根路径 + 深度」是否已有活跃预览（幂等键）。 */
   findActiveScanPreview(pathNorm: string, deep: boolean): any {
     return this.stmt(
@@ -1621,16 +1833,21 @@ export class Repo {
   }
 
   /** 建预览（幂等：同参数已有活跃预览时直接返回它，不新建）。 */
-  createScanPreview(input: { rootId: number | null; path: string; deep: boolean; ttlMs?: number }): any {
+  createScanPreview(input: { rootId: number | null; path: string; deep: boolean; ttlMs?: number; refresh?: boolean }): any {
     const pn = normalizePath(input.path);
-    const active = this.findActiveScanPreview(pn, input.deep);
-    if (active) return active;
-    const t = now();
-    const ttl = input.ttlMs ?? 24 * 3600 * 1000;
-    const info = this.stmt(
-      "INSERT INTO scan_previews(uid, root_id, path, path_norm, deep, state, generator_version, created_at, expires_at) VALUES (?,?,?,?,?,'scanning',1,?,?)"
-    ).run(uid(), input.rootId, input.path, pn, input.deep ? 1 : 0, t, new Date(Date.now() + ttl).toISOString());
-    return this.getScanPreview(Number(info.lastInsertRowid));
+    return this.transactionIfNeeded(() => {
+      const active = this.findActiveScanPreview(pn, input.deep);
+      if (active) {
+        if (!input.refresh || (active.state !== "ready" && active.state !== "partial")) return active;
+        this.stmt("UPDATE scan_previews SET state='expired', scan_json=json_set(COALESCE(scan_json,'{}'), '$.superseded', 1) WHERE id=?")
+          .run(active.id);
+      }
+      const ttl = input.ttlMs ?? 24 * 3600 * 1000;
+      const info = this.stmt(
+        "INSERT INTO scan_previews(uid, root_id, path, path_norm, deep, state, generator_version, created_at, expires_at) VALUES (?,?,?,?,?,'scanning',1,?,?)"
+      ).run(uid(), input.rootId, input.path, pn, input.deep ? 1 : 0, now(), new Date(Date.now() + ttl).toISOString());
+      return this.getScanPreview(Number(info.lastInsertRowid));
+    });
   }
 
   getScanPreview(id: number): any { return this.stmt("SELECT * FROM scan_previews WHERE id=?").get(id) ?? null; }
@@ -1675,16 +1892,18 @@ export class Repo {
   }
   scanPreviewItemCounts(previewId: number) {
     const one = (sql: string) => (this.stmt(sql).get(previewId) as any).c as number;
-    const acceptedRows = this.stmt(`SELECT id, change FROM scan_preview_items
+    const acceptedRows = this.stmt(`SELECT id, change, json_extract(detail_json,'$.ownership.confirmed') AS owner FROM scan_preview_items
       WHERE preview_id=? AND decision='accept' AND applied=0 AND change IN ('new','changed','duplicate_suspected','missing')
-      ORDER BY id`).all(previewId) as { id: number; change: string }[];
+      ORDER BY id`).all(previewId) as { id: number; change: string; owner: string | null }[];
     const byChange: Record<string, number> = {};
     for (const row of acceptedRows) byChange[row.change] = (byChange[row.change] ?? 0) + 1;
     return {
       total: one("SELECT COUNT(*) c FROM scan_preview_items WHERE preview_id=?"),
       accepted: acceptedRows.length,
       byChange,
-      selectionToken: sha256Text(acceptedRows.map((row) => row.id).join(",")),
+      selectionToken: sha256Text(JSON.stringify(acceptedRows.map((row) => [row.id, row.owner]))),
+      ownershipReview: one(`SELECT COUNT(*) c FROM scan_preview_items WHERE preview_id=? AND applied=0 AND decision<>'skip' AND ${SCAN_OWNER_PENDING}`),
+      ownershipTotal: one("SELECT COUNT(*) c FROM scan_preview_items WHERE preview_id=? AND change IN ('new','changed','duplicate_suspected') AND json_extract(detail_json,'$.ownership') IS NOT NULL"),
       applied: one("SELECT COUNT(*) c FROM scan_preview_items WHERE preview_id=? AND applied=1"),
       pending: one("SELECT COUNT(*) c FROM scan_preview_items WHERE preview_id=? AND applied=0 AND decision<>'skip'"),
       failed: one("SELECT COUNT(*) c FROM scan_preview_items WHERE preview_id=? AND applied=0 AND error IS NOT NULL AND error NOT LIKE 'stale:%' AND change IN ('new','changed','duplicate_suspected','missing')"),
@@ -1694,7 +1913,10 @@ export class Repo {
   listScanPreviewItems(previewId: number, opts: { cursor?: number; limit?: number; change?: string } = {}): { items: any[]; nextCursor: number | null } {
     const limit = Math.min(500, Math.max(1, opts.limit ?? 100));
     const w = ["preview_id = ?"]; const p: unknown[] = [previewId];
-    if (opts.change) {
+    if (opts.change === "ownership" || opts.change === "ownership_review") {
+      w.push("json_extract(detail_json,'$.ownership') IS NOT NULL");
+      if (opts.change === "ownership_review") w.push("applied=0 AND decision<>'skip' AND " + SCAN_OWNER_PENDING);
+    } else if (opts.change) {
       const changes = opts.change === "changes" ? ["new", "changed"] : opts.change.split(",").filter(Boolean);
       w.push("change IN (" + changes.map(() => "?").join(",") + ")"); p.push(...changes);
     }
@@ -1708,7 +1930,8 @@ export class Repo {
   /** 设置条目决策（accept/skip/pending）。返回受影响行数。 */
   setScanPreviewDecisions(previewId: number, keys: string[], decision: "accept" | "skip" | "pending"): number {
     if (keys.length === 0) return 0;
-    const upd = this.stmt("UPDATE scan_preview_items SET decision=? WHERE preview_id=? AND item_key=?");
+    const upd = this.stmt("UPDATE scan_preview_items SET decision=? WHERE preview_id=? AND item_key=? AND applied=0"
+      + (decision === "accept" ? " AND NOT (" + SCAN_OWNER_PENDING + ")" : ""));
     const tx = this.db.transaction(() => {
       let n = 0;
       for (const k of keys) n += upd.run(decision, previewId, k).changes;
@@ -1720,7 +1943,8 @@ export class Repo {
   setScanPreviewDecisionsByChange(previewId: number, changes: string[], decision: "accept" | "skip" | "pending"): number {
     const allowed = changes.filter((c) => ["new", "unchanged", "changed", "missing", "duplicate_suspected", "unreadable", "error"].includes(c));
     if (!allowed.length) return 0;
-    return this.stmt("UPDATE scan_preview_items SET decision=? WHERE preview_id=? AND applied=0 AND change IN (" + allowed.map(() => "?").join(",") + ")")
+    return this.stmt("UPDATE scan_preview_items SET decision=? WHERE preview_id=? AND applied=0 AND change IN (" + allowed.map(() => "?").join(",") + ")"
+      + (decision === "accept" ? " AND NOT (" + SCAN_OWNER_PENDING + ")" : ""))
       .run(decision, previewId, ...allowed).changes;
   }
 
@@ -2384,7 +2608,8 @@ export class Repo {
     if (!ids.length) return out;
     const ph = ids.map(() => "?").join(",");
     const rows = this.stmt(`SELECT r.from_unit_id, r.to_unit_id ${ACTIVE_UNIT_RELATIONS}
-      WHERE r.type='optional_variant' AND (r.from_unit_id IN (${ph}) OR r.to_unit_id IN (${ph}))`).all(...ids, ...ids) as any[];
+      WHERE r.type='optional_variant' AND fa.item_id=ta.item_id
+        AND (r.from_unit_id IN (${ph}) OR r.to_unit_id IN (${ph}))`).all(...ids, ...ids) as any[];
     for (const r of rows) {
       const from = Number(r.from_unit_id), to = Number(r.to_unit_id);
       if (out.has(from) && out.get(from)!.indexOf(to) < 0) out.get(from)!.push(to);
@@ -2569,10 +2794,15 @@ export class Repo {
     return this.getStagingFile(id);
   }
   deleteStagingFile(id: number): boolean { return this.stmt("DELETE FROM staging_files WHERE id=?").run(id).changes > 0; }
-  /** 启动/清理 sweep：stale（收养的历史文件）或上次清理未完成，且超过 cutoff；活跃 run 由调用方再排除。 */
+  /** Include files left in use by terminal runs before staging retention was enforced. */
   listStaleStagingFiles(cutoffIso: string, limit = 500): any[] {
-    return this.stmt("SELECT * FROM staging_files WHERE state IN ('stale','cleanup_pending','cleanup_failed') AND last_used_at < ? ORDER BY last_used_at ASC LIMIT ?")
-      .all(cutoffIso, Math.min(2000, Math.max(1, limit))) as any[];
+    return this.stmt(`SELECT s.* FROM staging_files s LEFT JOIN import_runs r ON r.id=s.run_id
+      WHERE s.last_used_at < ?
+        AND (s.state IN ('stale','cleanup_pending','cleanup_failed') OR (
+          s.state='in_use' AND r.finished_at < ? AND r.status NOT IN ('running','prechecking')
+        ))
+      ORDER BY s.last_used_at ASC LIMIT ?`)
+      .all(cutoffIso, cutoffIso, Math.min(2000, Math.max(1, limit))) as any[];
   }
 
   // ---------- stats / export ----------

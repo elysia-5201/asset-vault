@@ -73,10 +73,23 @@ function stageEntry(): typeof staged {
   };
 }
 
+function powershellEnv(): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    // Node-launched Windows PowerShell can inherit a PSModulePath that prevents auto-loading
+    // inbox modules. Keep the platform module directory available for Get-FileHash.
+    PSModulePath: [
+      `${process.env.SystemRoot ?? "C:\\Windows"}\\System32\\WindowsPowerShell\\v1.0\\Modules`,
+      process.env.PSModulePath,
+    ].filter(Boolean).join(";"),
+  };
+}
+
 function runEntry(args: string[], opts: { timeout?: number } = {}) {
   return spawnSync(ps, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", winPath(staged.entry), ...args], {
     encoding: "utf8",
     timeout: opts.timeout ?? 120000,
+    env: powershellEnv(),
   });
 }
 
@@ -341,7 +354,13 @@ describe("Execute 前置门（root 身份 / LogDir 隔离 / 精确确认）", ()
     assert.deepEqual(listFiles(f.logDir), []);
   });
 
-  test("合法 TEMP 根 + 全新 LogDir + fake 子进程 → 建日志、停在 stage、不写 app 根", () => {
+  test("合法 TEMP 根 + 全新 LogDir + fake 子进程 → 建日志、停在 stage、不写 app 根", (t) => {
+    const fixtureDrive = winPath(winTemp).slice(0, 1);
+    const volumeProbe = spawnSync(ps, ["-NoProfile", "-NonInteractive", "-Command", `Get-Volume -DriveLetter ${fixtureDrive} | Out-Null`], { encoding: "utf8", env: powershellEnv() });
+    if (volumeProbe.status !== 0 && /access|permission|拒绝访问/i.test(volumeProbe.stderr)) {
+      t.skip("host denies the Get-Volume capability required by the release preflight fixture");
+      return;
+    }
     const f = makeFixture("exec-freshlog", { tempRoots: true });
     const r = runEntry([
       "-ManifestPath", winPath(f.manifest),
@@ -355,7 +374,7 @@ describe("Execute 前置门（root 身份 / LogDir 隔离 / 精确确认）", ()
       "-PowerShellPath", "C:\\Windows\\System32\\where.exe",
     ]);
     assert.notEqual(r.status, 0);
-    assert.equal(existsSync(f.logDir), true, "fresh LogDir must be created");
+    assert.equal(existsSync(f.logDir), true, `fresh LogDir must be created; stdout=${r.stdout}\nstderr=${r.stderr}`);
     assert.equal(existsSync(join(f.logDir, "plan.json")), true);
     assert.equal(existsSync(join(f.logDir, "summary.json")), true);
     const summary = JSON.parse(readFileSync(join(f.logDir, "summary.json"), "utf8"));

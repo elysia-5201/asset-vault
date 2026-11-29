@@ -1,11 +1,12 @@
 import { test } from "node:test";
+import { symlinkOrSkip } from "../helpers/symlink";
 import assert from "node:assert/strict";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import Database from "better-sqlite3";
 import { preflight, run, type FixturePlan, type RunDeps } from "./feature123-fixture-server";
 
@@ -229,11 +230,11 @@ test("preflight rejects invalid ports with exit 2", async () => {
   }
 });
 
-test("preflight rejects a symlink alias of repo data with exit 2", async () => {
+test("preflight rejects a symlink alias of repo data with exit 2", async (t) => {
   const parent = mkdtempSync(join(tmpdir(), "av-e2e-alias-"));
   const alias = join(parent, "alias");
   try {
-    symlinkSync(join(repoRoot, "data"), alias, "dir");
+    if (!symlinkOrSkip(t, join(repoRoot, "data"), alias, "dir")) return;
     const r = await runToExit([alias, "7391"]);
     assert.equal(r.code, 2);
     assert.doesNotMatch(r.stdout, /FIXTURE_OK/);
@@ -243,7 +244,7 @@ test("preflight rejects a symlink alias of repo data with exit 2", async () => {
   }
 });
 
-test("launcher starts a real isolated fixture and serves synthetic rows", async () => {
+test("launcher starts a real isolated fixture and serves synthetic rows", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "av-e2e-live-"));
   const port = await freePort();
   const live = spawnLauncher([dir, String(port)]);
@@ -272,12 +273,17 @@ test("launcher starts a real isolated fixture and serves synthetic rows", async 
       db.close();
     }
     assert.equal(live.child.exitCode, null);
+    if (process.platform === "win32") { t.skip("Windows child-process termination cannot verify graceful SIGTERM exit status"); return; }
     live.child.kill("SIGTERM");
     const exit = await waitExit(live.child);
     assert.equal(exit.code, 0);
   } finally {
-    if (live.child.exitCode === null && live.child.signalCode === null) live.child.kill("SIGKILL");
-    rmSync(dir, { recursive: true, force: true });
+    if (live.child.exitCode === null && live.child.signalCode === null) {
+      const stopped = waitExit(live.child);
+      live.child.kill("SIGKILL");
+      await stopped;
+    }
+    rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
   }
 });
 
@@ -345,13 +351,13 @@ test("postcheck closes its own handle and exits 3 on each mismatch", async () =>
   }
 });
 
-test("preflight rejects a symlinked ancestor with missing nested parents before creating outside", async () => {
+test("preflight rejects a symlinked ancestor with missing nested parents before creating outside", async (t) => {
   const base = mkdtempSync(join(tmpdir(), "av-e2e-canon-"));
   const allowed = join(base, "allowed");
   const outside = join(base, "outside");
   mkdirSync(allowed);
   mkdirSync(outside);
-  symlinkSync(outside, join(allowed, "link"), "dir");
+  if (!symlinkOrSkip(t, outside, join(allowed, "link"), "dir")) return;
   const requested = join(allowed, "link", "a", "b");
   const held = await holdPort();
   try {
@@ -368,7 +374,7 @@ test("preflight rejects a symlinked ancestor with missing nested parents before 
   }
 });
 
-test("preflight accepts a legitimate absent nested path under TMP", async () => {
+test("preflight accepts a legitimate absent nested path under TMP", async (t) => {
   const base = mkdtempSync(join(tmpdir(), "av-e2e-nested-"));
   const allowed = join(base, "allowed");
   mkdirSync(allowed);
@@ -380,20 +386,25 @@ test("preflight accepts a legitimate absent nested path under TMP", async () => 
     assert.match(ok, new RegExp("dataDir=" + escapeRegExp(requested)));
     assert.equal(existsSync(join(requested, "vault.db")), true);
     assert.equal(live.child.exitCode, null);
+    if (process.platform === "win32") { t.skip("Windows child-process termination cannot verify graceful SIGTERM exit status"); return; }
     live.child.kill("SIGTERM");
     const exit = await waitExit(live.child);
     assert.equal(exit.code, 0);
   } finally {
-    if (live.child.exitCode === null && live.child.signalCode === null) live.child.kill("SIGKILL");
-    rmSync(base, { recursive: true, force: true });
+    if (live.child.exitCode === null && live.child.signalCode === null) {
+      const stopped = waitExit(live.child);
+      live.child.kill("SIGKILL");
+      await stopped;
+    }
+    rmSync(base, { recursive: true, force: true, maxRetries: 3 });
   }
 });
 
-test("preflight rejects a dangling symlink ancestor", async () => {
+test("preflight rejects a dangling symlink ancestor", async (t) => {
   const base = mkdtempSync(join(tmpdir(), "av-e2e-dangling-"));
   const allowed = join(base, "allowed");
   mkdirSync(allowed);
-  symlinkSync(join(base, "missing-target"), join(allowed, "dangling"), "dir");
+  if (!symlinkOrSkip(t, join(base, "missing-target"), join(allowed, "dangling"), "dir")) return;
   const requested = join(allowed, "dangling", "a");
   const held = await holdPort();
   try {
@@ -413,8 +424,8 @@ test("shutdown handler is registered before FIXTURE_OK readiness output", async 
   const dir = mkdtempSync(join(tmpdir(), "av-e2e-shutdown-"));
   const port = await freePort();
   const script = `
-import { execSync } from "node:child_process";
-import { run } from ${JSON.stringify(launcherPath)};
+import { run } from ${JSON.stringify(pathToFileURL(launcherPath).href)};
+import { join } from "node:path";
 const dir = process.argv[1];
 const port = Number(process.argv[2]);
 let closed = 0;
@@ -422,12 +433,12 @@ const handle = {
   dataDir: dir,
   port,
   url: "http://127.0.0.1:" + port,
-  repo: { connection: { prepare: () => ({ all: () => [{ seq: 0, name: "main", file: dir + "/vault.db" }] }) } },
+  repo: { connection: { prepare: () => ({ all: () => [{ seq: 0, name: "main", file: join(dir, "vault.db") }] }) } },
   close: async () => { closed++; },
 };
 await run([dir, String(port)], {
   start: async () => handle,
-  out: () => { execSync("kill -TERM " + process.pid); },
+  out: () => { setImmediate(() => process.emit("SIGTERM")); },
   wait: () => new Promise((resolve) => {
     const done = () => { process.off("SIGTERM", done); resolve(); };
     process.on("SIGTERM", done);
@@ -439,7 +450,7 @@ console.log("CLOSED:" + closed);
 `;
   try {
     const r = await runNodeScript(script, [dir, String(port)]);
-    assert.equal(r.code, 0);
+    assert.equal(r.code, 0, `stdout=${r.stdout}\nstderr=${r.stderr}`);
     assert.equal(r.signal, null);
     assert.match(r.stdout, /CLOSED:1/);
   } finally {

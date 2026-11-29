@@ -18,14 +18,19 @@ export function MissingAssetActions(props: {
   const [reason, setReason] = useState("");
   const [error, setError] = useState("");
   const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [newPath, setNewPath] = useState("");
+  const [picking, setPicking] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
   const lookupVersion = useRef(0);
+  const chooseFile = typeof window === "undefined" ? undefined : window.assetVaultDesktop?.chooseMissingAssetFile;
+  const hasHash = asset.container !== "dir" && asset.sha256_state === "ok" && !!asset.sha256;
 
   const closeAction = () => {
     lookupVersion.current++;
     setLoading(false);
     setOpen(false);
     setConfirmRemove(false);
+    setNewPath("");
   };
 
   const askToRemove = () => {
@@ -53,6 +58,8 @@ export function MissingAssetActions(props: {
       if (lookupVersion.current !== version) return;
       setCandidates(result.candidates);
       setReason(result.reason ?? "");
+      if (result.candidates.length === 1 && result.candidates[0].itemId === asset.item_id)
+        setSelectedId(result.candidates[0].assetId);
     } catch (e) {
       if (lookupVersion.current === version) setError(describeError(e));
     } finally {
@@ -60,23 +67,42 @@ export function MissingAssetActions(props: {
     }
   };
 
+  const chooseNewLocation = async () => {
+    if (!chooseFile) return;
+    setPicking(true);
+    setError("");
+    const version = lookupVersion.current;
+    try {
+      const path = await chooseFile();
+      if (path && lookupVersion.current === version) {
+        setNewPath(path);
+        setSelectedId(null);
+      }
+    } catch (e) { if (lookupVersion.current === version) setError(describeError(e)); }
+    finally { setPicking(false); }
+  };
+
   const doRelocate = async () => {
-    if (!selected || !selectedId) return;
+    const target = selected ? {
+      candidateId: selected.assetId,
+      expectedCandidatePath: selected.path,
+      expectedCandidateItemId: selected.itemId,
+    } : { newPath: newPath.trim() };
+    if ("newPath" in target && !target.newPath) return;
     setBusy(true);
     setError("");
     try {
       await relocateMissingAsset(asset.id, {
         expectedItemId: asset.item_id,
         expectedPath: asset.path,
-        candidateId: selected.assetId,
-        expectedCandidatePath: selected.path,
-        expectedCandidateItemId: selected.itemId,
+        ...target,
       });
       setOpen(false);
       setCandidates(null);
       setSelectedId(null);
+      setNewPath("");
       setConfirmRemove(false);
-      props.onToast("ok", "缺失文件记录已重新定位");
+      props.onToast("ok", "已重新关联文件");
       props.onChanged();
     } catch (e) {
       setError(describeError(e));
@@ -105,17 +131,18 @@ export function MissingAssetActions(props: {
   };
 
   const selected = candidates?.find((candidate) => candidate.assetId === selectedId) ?? null;
+  const targetPath = selected?.path ?? newPath.trim();
 
   return (
     <div className="missing-asset-actions">
       <div className="row wrap" style={{ gap: "5px" }}>
-        <button className="btn tiny" disabled={busy || loading} onClick={() => void findCandidates()}>
-          {loading ? "正在查找…" : "重新定位"}
+        <button className="btn tiny" disabled={busy || loading || picking || !hasHash} onClick={() => void findCandidates()}>
+          {loading ? "正在查找…" : "重新关联"}
         </button>
-        <button className="btn tiny danger" disabled={busy} onClick={askToRemove}>
+        <button className="btn tiny danger" disabled={busy || picking} onClick={askToRemove}>
           移除缺失记录
         </button>
-        {asset.sha256_state !== "ok" || !asset.sha256 ? <span className="hint">此记录没有可用 SHA-256，可能无法找到匹配文件。</span> : null}
+        {!hasHash && <span className="hint">此记录没有可用的文件校验值，无法核对新位置。</span>}
       </div>
 
       {open && (
@@ -131,21 +158,31 @@ export function MissingAssetActions(props: {
               {candidates.map((candidate) => (
                 <label className="missing-asset-candidate" key={candidate.assetId}>
                   <input type="radio" name={"missing-asset-" + asset.id} checked={selectedId === candidate.assetId}
-                    disabled={busy} onChange={() => setSelectedId(candidate.assetId)} />
+                    disabled={busy || picking} onChange={() => { setSelectedId(candidate.assetId); setNewPath(""); }} />
                   <span><b>{candidate.title}</b> <span className="hint">素材 #{candidate.itemId}</span><br />
                     <span className="mono missing-asset-path">{candidate.path}</span></span>
                 </label>
               ))}
-              {selected && <div className="missing-asset-confirm">
-                {selected.itemId === asset.item_id
-                  ? <div>这两条登记将合并为一条，保留新位置。</div>
-                  : <div>该文件将从《{selected.title}》转到当前素材。两张卡片和其他文件都会保留。</div>}
-                <div className="hint">旧位置：<span className="mono missing-asset-path">{asset.path}</span></div>
-                <div className="hint">新位置：<span className="mono missing-asset-path">{selected.path}</span></div>
-                <button className="btn tiny primary" disabled={busy} onClick={() => void doRelocate()}>{busy ? "核对文件内容中…" : "确认重新定位"}</button>
-              </div>}
             </>
           )}
+          {!confirmRemove && !loading && hasHash && <>
+            <label htmlFor={"missing-new-path-" + asset.id}>新位置</label>
+            <div className="row wrap">
+              <input id={"missing-new-path-" + asset.id} value={newPath} placeholder="输入文件的完整路径"
+                style={{ flex: 1, minWidth: "160px" }} disabled={busy || picking}
+                onChange={(e) => { setNewPath(e.target.value); setSelectedId(null); setError(""); }} />
+              {chooseFile && <button className="btn tiny" disabled={busy || picking} onClick={() => void chooseNewLocation()}>选择文件…</button>}
+            </div>
+            {targetPath && <div className="missing-asset-confirm">
+              {selected && (selected.itemId === asset.item_id
+                ? <div>两条登记将合并为一条，保留新位置。</div>
+                : <div>该文件将从《{selected.title}》转到当前素材。两张卡片和其他文件都会保留。</div>)}
+              <div className="hint">新位置：<span className="mono missing-asset-path">{targetPath}</span></div>
+              <button className="btn tiny primary" disabled={busy || picking} onClick={() => void doRelocate()}>
+                {busy ? "正在核对文件内容…" : "确认重新关联"}
+              </button>
+            </div>}
+          </>}
           {confirmRemove && <div className="missing-asset-confirm">
             <div>确认仅清除这条文件登记？磁盘文件、当前素材卡片和历史记录都会保留。</div>
             <div className="hint">待移除的登记路径：<span className="mono missing-asset-path">{asset.path}</span></div>
@@ -155,8 +192,8 @@ export function MissingAssetActions(props: {
             </div>
           </div>}
           {!confirmRemove && <div className="row wrap" style={{ marginTop: "5px" }}>
-            {(error || candidates?.length === 0) && <button className="btn tiny" disabled={busy || loading} onClick={() => void findCandidates()}>重试查找</button>}
-            <button className="btn tiny" disabled={busy} onClick={closeAction}>关闭</button>
+            {(error || candidates?.length === 0) && <button className="btn tiny" disabled={busy || loading || picking} onClick={() => void findCandidates()}>重试查找</button>}
+            <button className="btn tiny" disabled={busy || picking} onClick={closeAction}>关闭</button>
           </div>}
         </div>
       )}

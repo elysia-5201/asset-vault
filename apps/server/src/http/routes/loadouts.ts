@@ -11,6 +11,7 @@ import { AppError, type ItemCard } from "../../../../../packages/core/src/contra
 import type { Repo } from "../../db/repo";
 import {
   addLoadoutItems,
+  cloneLoadout,
   createLoadout,
   deleteLoadout,
   getLoadout,
@@ -41,12 +42,14 @@ export interface LoadoutItemResponse {
   itemId: number;
   state: LoadoutState;
   note: string | null;
+  packagePin: LoadoutItemRow["packagePin"];
   position: number;
   version: number;
   createdAt: string;
   updatedAt: string;
   evidence: LoadoutEvidence;
   item: ItemCard;
+  assetMetadata: { total: number; truncated: boolean; assets: { assetId: number; path: string; size: number; kind: string; container: string; status: string; sha256: string | null; versionKey: string | null }[] };
 }
 
 const invalid = (message: string): AppError => new AppError("INVALID_INPUT", message, 400);
@@ -108,16 +111,29 @@ function cardOf(repo: Repo, itemId: number): ItemCard {
 }
 
 function itemResponse(repo: Repo, row: LoadoutItemRow): LoadoutItemResponse {
+  const allAssets = repo.listAssets(row.itemId);
+  const signatures = new Map<number, { version_key: string | null }>();
+  const metadataAssets = allAssets.slice(0, 40);
+  if (metadataAssets.length) {
+    const ids = metadataAssets.map((asset) => asset.id);
+    const rows = repo.connection.prepare("SELECT asset_id, version_key FROM asset_signatures WHERE asset_id IN (" + ids.map(() => "?").join(",") + ")").all(...ids) as { asset_id: number; version_key: string | null }[];
+    for (const sig of rows) signatures.set(sig.asset_id, { version_key: sig.version_key });
+  }
   return {
     itemId: row.itemId,
     state: row.state,
     note: row.note,
+    packagePin: row.packagePin,
     position: row.position,
     version: row.version,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
     evidence: row.evidence,
     item: cardOf(repo, row.itemId),
+    assetMetadata: {
+      total: allAssets.length, truncated: allAssets.length > 40,
+      assets: metadataAssets.map((asset) => ({ assetId: asset.id, path: asset.path, size: Number(asset.size), kind: asset.kind, container: asset.container, status: asset.status, sha256: asset.sha256, versionKey: signatures.get(asset.id)?.version_key ?? null })),
+    },
   };
 }
 
@@ -151,6 +167,18 @@ export function registerLoadoutRoutes(app: FastifyInstance, deps: LoadoutRouteDe
       const body = asObject(req.body);
       const row = createLoadout(deps.repo, avatarId, body as unknown as CreateLoadoutInput);
       return reply.status(201).send({ loadout: summaryOf(deps.repo, row.avatarId, row.id) });
+    } catch (e) {
+      return handle(deps, reply, e);
+    }
+  });
+
+  app.post("/api/loadouts/:id/clone", async (req, reply) => {
+    try {
+      const id = parseId((req.params as { id?: string }).id, "id");
+      const body = asObject(req.body);
+      const result = cloneLoadout(deps.repo, id, body as { name: string; note?: string | null });
+      const loadout = summaryOf(deps.repo, result.loadout.avatarId, result.loadout.id);
+      return reply.status(201).send({ loadout, copied: result.copied });
     } catch (e) {
       return handle(deps, reply, e);
     }

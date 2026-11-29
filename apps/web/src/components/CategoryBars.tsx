@@ -93,7 +93,7 @@ export function CategoryBars(props: {
   const hasUncat = tops.some((t) => t.id === UNCATEGORIZED_ID);
   const curTop = tops.find((t) => t.id === props.top) ?? null;
   const kids = (curTop?.children ?? []).filter((c) => c.enabled || c.id === props.sub);
-  const scope = props.countsScope === "filtered" ? "当前筛选下" : "全局（/api/categories/counts 不可用）";
+  const scope = props.countsScope === "filtered" ? "当前筛选下" : "全局";
 
   const countOfTop = (id: string, fallback: number): number =>
     props.counts ? (id === UNCATEGORIZED_ID ? props.counts.uncategorized : (props.counts.tops[id] ?? 0)) : fallback;

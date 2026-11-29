@@ -1,17 +1,18 @@
 import Database from "better-sqlite3";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { DEFAULT_TAXONOMY, UNCATEGORIZED_ID } from "../../../../packages/core/src/categories/taxonomy";
+import { TAXONOMY_V3, TAXONOMY_V4_ADDITIONS, UNCATEGORIZED_ID } from "../../../../packages/core/src/categories/taxonomy";
 
 /** 数据库结构版本：v1=15 张核心表；v2=物品分类；v3=分类体系 v3；v4=扫描变更中心；v5=深度索引流水线/派生缓存；
  *  v6=jobs 租约/心跳列（辅助元数据，不改状态机）+ cache_entries.weak（缓存弱身份标记）；
  *  v7=index_tasks 租约围栏列（owner/lease_token/job_id）+ (job_id,state) 索引；
  *  v8=工作台：asset_units/unit_relations + import_plans/plan_items/runs/run_items（新表，无老表改列）；
  *  v9=导入可靠性：import_plans.risk_json/risk_state、import_runs.verification_scope/checked/expected + staging_files；
- *  v10=feature123：asset_version_links（+2 触发器）/import_stage_commits/loadouts/loadout_items/cleanup_ignores/cleanup_saved_filters（新表，无老表改列） */
-export const SCHEMA_VERSION = 10;
+ *  v10=asset_version_links/import_stage_commits/loadouts/loadout_items/cleanup_ignores/cleanup_saved_filters；
+ *  v11=undo_operations；v13=Outfit covers, avatar versions, package pins and import-plan grouping. */
+export const SCHEMA_VERSION = 14;
 /** 分类体系模板版本（与 SCHEMA_VERSION 独立：以后只调分类模板时不必动表结构版本） */
-export const TAXONOMY_VERSION = "3";
+export const TAXONOMY_VERSION = "4";
 
 const defaultSchemaPath = fileURLToPath(new URL("./schema.sql", import.meta.url));
 
@@ -20,6 +21,9 @@ const defaultSchemaPath = fileURLToPath(new URL("./schema.sql", import.meta.url)
  * 而 schema.sql 里针对新列建的索引又必须能执行 → 必须先补列再执行 schema.sql。
  */
 const COLUMN_MIGRATIONS: ReadonlyArray<{ table: string; column: string; ddl: string }> = [
+  { table: "loadouts", column: "cover_image_id", ddl: "INTEGER" },
+  { table: "loadouts", column: "avatar_version", ddl: "TEXT" },
+  { table: "loadout_items", column: "package_pin_json", ddl: "TEXT" },
   { table: "items", column: "cat_id", ddl: "TEXT" },
   { table: "items", column: "cat_sub_id", ddl: "TEXT" },
   { table: "items", column: "cat_source", ddl: "TEXT" },
@@ -193,18 +197,19 @@ export function readTaxonomyVersion(db: Database.Database): string | null {
  *  - 用户自建分类（builtin=0）不动；
  *  - 只约束用户操作的"内置不可删"不适用于迁移本身。
  */
-export function migrateTaxonomy(db: Database.Database, log: (m: string) => void = () => {}): TaxonomyMigrationResult {
+function migrateTaxonomyV3(db: Database.Database, log: (m: string) => void): TaxonomyMigrationResult {
+  const version = "3";
   const current = readTaxonomyVersion(db);
   const noTable = tableColumns(db, "categories").size === 0;
   const result: TaxonomyMigrationResult = {
     ran: false, inserted: 0, renamed: 0, removed: 0, remappedItems: 0, uncategorizedItems: 0,
-    userCategoriesKept: 0, taxonomyVersion: TAXONOMY_VERSION,
+    userCategoriesKept: 0, taxonomyVersion: version,
   };
   if (noTable) return result; // schema.sql 还没建表（新库）：交给下面 exec(schema.sql) 后再跑一次
-  if (current === TAXONOMY_VERSION) return result;
+  if (Number(current) >= Number(version)) return result;
 
   const t = new Date().toISOString();
-  const v3Ids = new Set(DEFAULT_TAXONOMY.map((d) => d.id));
+  const v3Ids = new Set(TAXONOMY_V3.map((d) => d.id));
   const tx = db.transaction(() => {
     const before = {
       items: (db.prepare("SELECT COUNT(*) c FROM items").get() as any).c,
@@ -227,7 +232,7 @@ export function migrateTaxonomy(db: Database.Database, log: (m: string) => void 
       "ON CONFLICT(id) DO UPDATE SET name=excluded.name, parent_id=excluded.parent_id, sort=excluded.sort, builtin=1, updated_at=excluded.updated_at"
     );
     const existsStmt = db.prepare("SELECT name, parent_id, sort FROM categories WHERE id=?");
-    for (const d of DEFAULT_TAXONOMY) {
+    for (const d of TAXONOMY_V3) {
       const prev = existsStmt.get(d.id) as any;
       if (!prev) {
         ins.run(d.id, d.name, d.parentId, d.sort, t, t);
@@ -269,16 +274,32 @@ export function migrateTaxonomy(db: Database.Database, log: (m: string) => void 
       items: (db.prepare("SELECT COUNT(*) c FROM items").get() as any).c,
       categories: (db.prepare("SELECT COUNT(*) c FROM categories").get() as any).c,
     };
-    const record = { from: current, to: TAXONOMY_VERSION, at: t, before, after, ...result, ran: true };
+    const record = { from: current, to: version, at: t, before, after, ...result, ran: true };
     db.prepare("INSERT INTO schema_meta(key,value) VALUES ('taxonomy_v3_migration', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(record));
-    db.prepare("INSERT INTO schema_meta(key,value) VALUES ('taxonomy_version', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(TAXONOMY_VERSION);
+    db.prepare("INSERT INTO schema_meta(key,value) VALUES ('taxonomy_version', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(version);
     if (before.items !== after.items) throw new Error("taxonomy migration 会改动素材条数，已回滚：" + before.items + " → " + after.items);
     result.ran = true;
-    log("taxonomy v" + TAXONOMY_VERSION + ": +" + result.inserted + " 更新 " + result.renamed + " 删除旧子分类 " + result.removed +
+    log("taxonomy v" + version + ": +" + result.inserted + " 更新 " + result.renamed + " 删除旧子分类 " + result.removed +
       " 迁移素材 " + result.remappedItems + " 降级未分类 " + result.uncategorizedItems + " 保留用户分类 " + result.userCategoriesKept);
   });
   tx();
   return result;
+}
+
+/** v4 is additive so existing assignments, names and sort overrides survive the upgrade. */
+export function migrateTaxonomy(db: Database.Database, log: (m: string) => void = () => {}): TaxonomyMigrationResult {
+  return db.transaction(() => {
+    const result = migrateTaxonomyV3(db, log);
+    const current = readTaxonomyVersion(db);
+    if (!current || Number(current) >= Number(TAXONOMY_VERSION)) return { ...result, taxonomyVersion: TAXONOMY_VERSION };
+    const insert = db.prepare("INSERT INTO categories(id,name,parent_id,sort,enabled,builtin,created_at,updated_at) VALUES (?,?,?,?,1,1,?,?) ON CONFLICT(id) DO NOTHING");
+    const at = new Date().toISOString();
+    let added = 0;
+    for (const d of TAXONOMY_V4_ADDITIONS) added += insert.run(d.id, d.name, d.parentId, d.sort, at, at).changes;
+    db.prepare("UPDATE schema_meta SET value=? WHERE key='taxonomy_version'").run(TAXONOMY_VERSION);
+    log("taxonomy v" + TAXONOMY_VERSION + ": +" + added);
+    return { ...result, ran: true, inserted: result.inserted + added, taxonomyVersion: TAXONOMY_VERSION };
+  })();
 }
 
 /** 兼容旧调用名：播种/升级分类模板（幂等，已是最新模板时返回 0）。 */
@@ -292,6 +313,11 @@ export function migrate(db: Database.Database, schemaFile?: string): void {
   const addedColumns = applyColumnMigrations(db);
   const sql = readFileSync(schemaFile ?? defaultSchemaPath, "utf8");
   db.exec(sql);
+  const applyIndex = db.pragma("index_list(scan_apply_runs)") as { name: string; partial: number }[];
+  if (applyIndex.some((index) => index.name === "ux_apply_idem" && index.partial === 0)) {
+    db.transaction(() => db.exec(`DROP INDEX ux_apply_idem;
+      CREATE UNIQUE INDEX ux_apply_idem ON scan_apply_runs(preview_id, idempotency_key) WHERE idempotency_key IS NOT NULL;`)).immediate();
+  }
   const taxonomy = migrateTaxonomy(db);
   db.prepare("INSERT INTO schema_meta(key, value) VALUES ('version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
     .run(String(SCHEMA_VERSION));
@@ -306,9 +332,14 @@ export function migrate(db: Database.Database, schemaFile?: string): void {
 
 export function openDatabase(file: string, schemaFile?: string): Database.Database {
   const db = new Database(file);
-  db.pragma("journal_mode = WAL");
-  db.pragma("foreign_keys = ON");
-  db.pragma("busy_timeout = 5000");
-  migrate(db, schemaFile);
-  return db;
+  try {
+    db.pragma("journal_mode = WAL");
+    db.pragma("foreign_keys = ON");
+    db.pragma("busy_timeout = 5000");
+    migrate(db, schemaFile);
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
 }

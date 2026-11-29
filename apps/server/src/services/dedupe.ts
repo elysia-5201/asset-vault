@@ -32,7 +32,7 @@ export interface ItemDuplicateMatch extends DuplicateMatch {
 }
 
 export interface DuplicateGroupItem { itemId: number; title: string; assetId: number; path: string; size: number; versionKey: string | null }
-export interface DuplicateGroup { key: string; similarity: number; items: DuplicateGroupItem[] }
+export interface DuplicateGroup { key: string; similarity: number; items: DuplicateGroupItem[]; kind?: "exact-file" | "similar-content" | "booth-version" | "similar-image" }
 
 const ARCHIVE_CONTAINERS = new Set(["zip", "7z", "rar"]);
 /** 抽内层包读 GUID 的超时（这个路径要真解包，超时就放弃 guidHash，不拖住索引）。 */
@@ -91,6 +91,14 @@ function versionKeyOf(repo: Repo, assetPath: string, itemId: number): string | n
   if (fromName) return fromName;
   const row = (dbOf(repo).prepare("SELECT title FROM items WHERE id=?").get(itemId) as { title?: string } | undefined);
   return parseVersionKey(String(row?.title ?? ""));
+}
+
+/** Normalize a filename around its parsed version so unrelated files on one product don't pair. */
+function versionFamily(path: string, versionKey: string): string {
+  const name = baseName(path).normalize("NFKC").toLowerCase().replace(/\.[^.]+$/, "");
+  const version = versionKey.split(".").map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[._]");
+  const re = new RegExp(`(?:^|[^0-9])(?:version|ver|v)?[\\s._-]*${version}(?=$|[^0-9])`, "i");
+  return name.replace(re, " <version> ").replace(/[^a-z0-9]+/g, " ").trim();
 }
 
 /**
@@ -243,25 +251,34 @@ export async function findDuplicatesForItem(repo: Repo, itemId: number, opts: { 
  * 跨条目的重复组：哈希桶（哈希相等 ⟹ 必然相似）+ 同容器近似桶（桶内两两比），再并查集合并。
  * 只输出 >= minSimilarity 且**跨条目**的组（同一 item 的两个资产不算"素材重复"）。
  */
-export async function listDuplicateGroups(repo: Repo, opts: { minSimilarity?: number; limit?: number; recompute?: boolean } = {}): Promise<DuplicateGroup[]> {
+export async function listDuplicateGroups(repo: Repo, opts: { minSimilarity?: number; limit?: number; recompute?: boolean; includeSameItem?: boolean } = {}): Promise<DuplicateGroup[]> {
   const min = clamp01(opts.minSimilarity ?? 0.9);
   const limit = Math.max(1, opts.limit ?? 100);
   if (opts.recompute) await recomputeSignatures(repo, {});
 
-  const rows = dbOf(repo).prepare(`SELECT s.asset_id, s.file_sha, s.struct_hash, s.guid_hash, s.entry_count, s.version_key,
-      a.item_id, a.container, a.path, a.size, i.title
-    FROM asset_signatures s JOIN assets a ON a.id = s.asset_id JOIN items i ON i.id = a.item_id
-    WHERE a.status <> 'trashed' ORDER BY s.asset_id`).all() as any[];
+  const sameItem = opts.includeSameItem === true;
+  const fileHash = sameItem
+    ? "CASE WHEN a.sha256_state='ok' AND length(a.sha256)=64 AND a.sha256 NOT GLOB '*[^0-9a-fA-F]*' THEN lower(a.sha256) END"
+    : "s.file_sha";
+  const scope = sameItem ? "a.status='present' AND i.status<>'trashed'" : "a.status<>'trashed' AND s.asset_id IS NOT NULL";
+  const rows = repo.connection.prepare(`SELECT a.id AS asset_id, ${fileHash} AS file_sha, s.struct_hash, s.guid_hash, s.entry_count, s.version_key,
+      a.item_id, a.kind, a.container, a.path, a.size, i.title, i.source_site, i.source_item_id
+    FROM assets a LEFT JOIN asset_signatures s ON s.asset_id=a.id JOIN items i ON i.id=a.item_id
+    WHERE ${scope} ORDER BY a.id`).all() as any[];
   if (rows.length < 2) return [];
 
   const push = (m: Map<string, any[]>, k: string, v: any): void => { const l = m.get(k) ?? []; l.push(v); m.set(k, l); };
   const hashBuckets = new Map<string, any[]>();
+  const exactBuckets = new Map<string, any[]>();
   const nearBuckets = new Map<string, any[]>();
   for (const r of rows) {
-    if (r.file_sha) push(hashBuckets, "sha:" + r.file_sha, r);
+    if (r.file_sha) {
+      if (sameItem) push(exactBuckets, `${r.file_sha}:${r.size}`, r);
+      else push(hashBuckets, "sha:" + r.file_sha, r);
+    }
     if (r.struct_hash) push(hashBuckets, "struct:" + r.struct_hash, r);
     if (r.guid_hash) push(hashBuckets, "guid:" + r.guid_hash, r);
-    push(nearBuckets, r.container + ":" + Math.round(Math.log2(Math.max(1, Number(r.entry_count) || 1))), r);
+    if (r.entry_count != null) push(nearBuckets, r.container + ":" + Math.round(Math.log2(Math.max(1, Number(r.entry_count) || 1))), r);
   }
 
   // pair -> similarity（同一对可能被多个桶命中；哈希桶给出的是精确值，取最大即可）
@@ -292,8 +309,6 @@ export async function listDuplicateGroups(repo: Repo, opts: { minSimilarity?: nu
       }
     }
   }
-  if (pairs.size === 0) return [];
-
   // 并查集
   const parent = new Map<number, number>();
   const find = (x: number): number => {
@@ -325,16 +340,48 @@ export async function listDuplicateGroups(repo: Repo, opts: { minSimilarity?: nu
     rootSim.set(root, cur === undefined ? p.similarity : Math.min(cur, p.similarity));
   }
 
-  const groups: DuplicateGroup[] = [];
-  for (const [rootKey, list] of members) {
-    const items: DuplicateGroupItem[] = list.map((r) => ({
+  const toItems = (list: any[]): DuplicateGroupItem[] => list.map((r) => ({
       itemId: Number(r.item_id), title: String(r.title ?? ""), assetId: Number(r.asset_id),
-      path: String(r.path ?? ""), size: Number(r.size) || 0, versionKey: r.version_key ?? null,
+      path: String(r.path ?? ""), size: Number(r.size) || 0, versionKey: r.version_key ?? parseVersionKey(baseName(r.path)),
     })).sort((x, y) => x.itemId - y.itemId || x.assetId - y.assetId);
-    if (new Set(items.map((i) => i.itemId)).size < 2) continue;   // 只报跨条目的重复
-    groups.push({ key: "dup:" + Math.min(...items.map((i) => i.assetId)), similarity: rootSim.get(Number(rootKey)) ?? 1, items });
+  const groups: DuplicateGroup[] = [];
+  for (const [key, list] of exactBuckets) {
+    if (list.length > 1) groups.push({ key: "sha256:" + key, similarity: 1, items: toItems(list), kind: "exact-file" });
   }
-  groups.sort((x, y) => y.similarity - x.similarity || (x.key < y.key ? -1 : x.key > y.key ? 1 : 0));
+  for (const [rootKey, list] of members) {
+    const items = toItems(list);
+    const distinct = new Set(items.map((i) => i.itemId)).size;
+    if (distinct < 2 && !sameItem) continue;
+    const isExact = list.length > 1 && list.every((r) => !!r.file_sha && r.file_sha === list[0]!.file_sha);
+    if (sameItem && isExact) continue;
+    groups.push({ key: "dup:" + Math.min(...items.map((i) => i.assetId)), similarity: rootSim.get(Number(rootKey)) ?? 1, items,
+      kind: isExact ? "exact-file" : "similar-content" });
+  }
+  // BOOTH product identity plus matching filename family is a version candidate even when
+  // its contents changed substantially. This remains opt-in to preserve legacy API output.
+  if (sameItem) {
+    const families = new Map<string, any[]>();
+    for (const r of rows) {
+      if (r.source_site !== "booth" || !String(r.source_item_id ?? "").trim()) continue;
+      const version = parseVersionKey(baseName(r.path));
+      if (!version) continue;
+      const family = versionFamily(String(r.path ?? ""), version);
+      if (!family) continue;
+      const key = [r.source_item_id, r.item_id, r.kind, r.container, family].join("|");
+      push(families, key, { ...r, version_key: version });
+    }
+    for (const list of families.values()) {
+      const keys = new Set(list.map((r) => String(r.version_key)));
+      if (keys.size < 2) continue;
+      const items = toItems(list)
+        .sort((a, b) => a.versionKey!.localeCompare(b.versionKey!) || a.assetId - b.assetId);
+      const key = "booth-version:" + Math.min(...items.map((item) => item.assetId));
+      groups.push({ key, similarity: 0, items, kind: "booth-version" });
+    }
+  }
+  const order = (group: DuplicateGroup) => group.kind === "exact-file" ? 0 : group.kind === "booth-version" ? 1 : 2;
+  groups.sort((x, y) => order(x) - order(y)
+    || y.similarity - x.similarity || (x.key < y.key ? -1 : x.key > y.key ? 1 : 0));
   return groups.slice(0, limit);
 }
 

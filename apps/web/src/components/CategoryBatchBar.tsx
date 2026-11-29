@@ -2,9 +2,11 @@
  * 批量分类操作条（docs/categories.md §7）：复选框选择模式下的批量主分类 / 子分类 / 移除子分类 /
  * 重新生成建议 / 仅对未分类批量；执行前显示将影响的条数，失败逐条反馈。
  */
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { CategoryNode } from "@core/contracts";
-import { batchSetItemCategory, categoryApiMessage } from "../api";
+import { batchSetItemCategory, batchSetItemTags, categoryApiMessage, listTags } from "../api";
+import type { TagListRow } from "../types";
+import { UndoBar } from "./UndoBar";
 
 export function CategoryBatchBar(props: {
   /** 当前选中的条目 id（选择模式） */
@@ -26,6 +28,12 @@ export function CategoryBatchBar(props: {
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState<{ itemId: number; reason: string }[] | null>(null);
   const [note, setNote] = useState("");
+  const [tags, setTags] = useState<TagListRow[]>([]);
+  const [tagId, setTagId] = useState("");
+  const [tagBusy, setTagBusy] = useState(false);
+  const [historyVersion, setHistoryVersion] = useState(0);
+
+  useEffect(() => { let active = true; listTags().then((r) => { if (active) setTags(r.tags); }).catch(() => { if (active) setTags([]); }); return () => { active = false; }; }, []);
 
   const tops = useMemo(() => props.categories.filter((t) => t.enabled).sort((a, b) => a.sort - b.sort), [props.categories]);
   const subs = useMemo(() => {
@@ -56,6 +64,7 @@ export function CategoryBatchBar(props: {
       mode: action === "clear_category" ? "set" : action,
     })
       .then((r) => {
+        setHistoryVersion((v) => v + 1);
         setFailed(r.failed);
         setNote("请求 " + r.requested + " 条 · 成功 " + r.updated + " 条 · 失败 " + r.failed.length + " 条");
         props.onToast(r.failed.length ? "bad" : "ok",
@@ -66,8 +75,23 @@ export function CategoryBatchBar(props: {
       .finally(() => setBusy(false));
   };
 
+  const runTag = async (mode: "add" | "remove") => {
+    if (tagBusy || !targets.length || !tagId) return;
+    const tag = tags.find((t) => t.id === Number(tagId));
+    if (!tag || !window.confirm(`${mode === "add" ? "为" : "从"} ${targets.length} 个素材${mode === "add" ? "添加" : "移除"}标签“${tag.namespace ? tag.namespace + ":" : ""}${tag.name}”？`)) return;
+    setTagBusy(true);
+    try {
+      const r = await batchSetItemTags({ itemIds: targets, tagId: tag.id, mode });
+      setHistoryVersion((v) => v + 1);
+      props.onToast(r.failed.length ? "bad" : "ok", `${mode === "add" ? "添加" : "移除"}标签：成功 ${r.updated}/${r.requested}${r.failed.length ? `，失败 ${r.failed.length} 项` : ""}`);
+      props.onDone(r.failed.map((f) => f.itemId));
+    } catch (e) { props.onToast("bad", categoryApiMessage(e, "批量标签操作")); }
+    finally { setTagBusy(false); }
+  };
+
   return (
     <div className="batch-bar">
+      <UndoBar onToast={props.onToast} refreshKey={historyVersion} />
       <div className="row wrap" style={{ gap: "6px", alignItems: "center" }}>
         <b>批量分类</b>
         <span className="hint">已选 {props.selectedIds.length} 条{props.uncategorizedIds.length ? "（其中未分类 " + props.uncategorizedIds.length + " 条）" : ""}</span>
@@ -109,6 +133,17 @@ export function CategoryBatchBar(props: {
           </div>
         </details>
         {busy && <span className="spin" />}
+      </div>
+
+      <div className="row wrap" style={{ gap: "6px", alignItems: "center", marginTop: "8px" }}>
+        <b>批量标签</b>
+        <select aria-label="选择标签" value={tagId} disabled={tagBusy || !tags.length} onChange={(e) => setTagId(e.target.value)}>
+          <option value="">选择已有标签</option>
+          {tags.map((t) => <option key={t.id} value={t.id}>{t.namespace ? t.namespace + ":" : ""}{t.name}</option>)}
+        </select>
+        <button className="btn tiny primary" disabled={tagBusy || !targets.length || !tagId} onClick={() => void runTag("add")}>添加</button>
+        <button className="btn tiny" disabled={tagBusy || !targets.length || !tagId} onClick={() => void runTag("remove")}>移除</button>
+        {tagBusy && <span className="spin" />}
       </div>
 
       {note && <div className="hint" style={{ marginTop: "5px" }}>{note}</div>}

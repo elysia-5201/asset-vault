@@ -127,6 +127,7 @@ CREATE TABLE IF NOT EXISTS unitypackage_assets (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ux_upkg_asset_guid ON unitypackage_assets(asset_id, guid);
 CREATE INDEX IF NOT EXISTS ix_upkg_path ON unitypackage_assets(asset_path);
+CREATE INDEX IF NOT EXISTS ix_upkg_guid ON unitypackage_assets(guid COLLATE NOCASE);
 
 -- 去重签名（智能查重）：每个资产一行，结构/GUID/文件哈希三路指纹 + 版本号
 CREATE TABLE IF NOT EXISTS asset_signatures (
@@ -287,6 +288,8 @@ CREATE TABLE IF NOT EXISTS audit_log (
   at TEXT NOT NULL, actor TEXT NOT NULL DEFAULT 'user', action TEXT NOT NULL,
   entity TEXT NOT NULL, entity_id TEXT, before_json TEXT, after_json TEXT
 );
+CREATE INDEX IF NOT EXISTS ix_audit_ownership ON audit_log(entity_id) WHERE action='item.asset_ownership_split';
+CREATE INDEX IF NOT EXISTS ix_audit_scan_ownership ON audit_log(entity_id) WHERE action='asset.scan_ownership_confirmed';
 
 -- ===== 扫描变更中心（M1）：持久化预览 + 应用批次 =====
 -- 一轮扫描 = 一个 preview：先把「这次会变成什么」落库供确认，用户勾选后再 apply。
@@ -362,7 +365,7 @@ CREATE TABLE IF NOT EXISTS scan_apply_runs (
   detail_json TEXT,
   created_at TEXT NOT NULL, finished_at TEXT
 );
-CREATE UNIQUE INDEX IF NOT EXISTS ux_apply_idem ON scan_apply_runs(preview_id, IFNULL(idempotency_key,''));
+CREATE UNIQUE INDEX IF NOT EXISTS ux_apply_idem ON scan_apply_runs(preview_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS ix_apply_preview ON scan_apply_runs(preview_id, id DESC);
 
 -- ===== 深度索引流水线（v5）=====
@@ -566,6 +569,99 @@ CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(
   tokenize='trigram'
 );
 
+-- Search 2.0 derived data. The old index remains available during backfill.
+CREATE TABLE IF NOT EXISTS search_documents (
+  item_id INTEGER PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+  title_key TEXT NOT NULL,
+  path_limited INTEGER NOT NULL DEFAULT 0,
+  version INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_search_title ON search_documents(title_key);
+CREATE INDEX IF NOT EXISTS ix_search_limited_path ON search_documents(item_id) WHERE path_limited=1;
+CREATE INDEX IF NOT EXISTS ix_items_title_search ON items(title COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS ix_items_search_page ON items(id, status, favorite, updated_at, cat_id, cat_sub_id);
+CREATE VIRTUAL TABLE IF NOT EXISTS search_text_fts USING fts5(
+  title, tags, author, description, files, contents, tokenize='trigram'
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS search_terms_fts USING fts5(
+  title, tags, author, description, files, contents, typos, formats, tokenize='unicode61'
+);
+CREATE TABLE IF NOT EXISTS search_dirty (
+  item_id INTEGER PRIMARY KEY,
+  failures INTEGER NOT NULL DEFAULT 0,
+  error TEXT,
+  refresh_only INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS ix_search_dirty_changed ON search_dirty(item_id) WHERE refresh_only=0;
+CREATE TABLE IF NOT EXISTS search_lexicon (
+  id TEXT PRIMARY KEY,
+  concept_json TEXT NOT NULL
+);
+
+CREATE TRIGGER IF NOT EXISTS search_items_insert AFTER INSERT ON items BEGIN
+  INSERT OR REPLACE INTO search_dirty(item_id) VALUES(new.id);
+END;
+CREATE TRIGGER IF NOT EXISTS search_items_update AFTER UPDATE OF title,title_ja,author,shop_name,description,notes ON items BEGIN
+  INSERT OR REPLACE INTO search_dirty(item_id) VALUES(new.id);
+END;
+CREATE TRIGGER IF NOT EXISTS search_items_delete AFTER DELETE ON items BEGIN
+  DELETE FROM search_documents WHERE item_id=old.id;
+  DELETE FROM search_text_fts WHERE rowid=old.id;
+  DELETE FROM search_terms_fts WHERE rowid=old.id;
+  DELETE FROM search_dirty WHERE item_id=old.id;
+END;
+CREATE TRIGGER IF NOT EXISTS search_item_tags_insert AFTER INSERT ON item_tags BEGIN
+  INSERT OR REPLACE INTO search_dirty(item_id) VALUES(new.item_id);
+END;
+CREATE TRIGGER IF NOT EXISTS search_item_tags_delete AFTER DELETE ON item_tags BEGIN
+  INSERT OR REPLACE INTO search_dirty(item_id) SELECT old.item_id WHERE EXISTS (SELECT 1 FROM items WHERE id=old.item_id);
+END;
+CREATE TRIGGER IF NOT EXISTS search_item_tags_update AFTER UPDATE OF item_id,tag_id ON item_tags BEGIN
+  INSERT OR REPLACE INTO search_dirty(item_id) VALUES(old.item_id),(new.item_id);
+END;
+CREATE TRIGGER IF NOT EXISTS search_tags_rename AFTER UPDATE OF name,namespace ON tags BEGIN
+  INSERT OR REPLACE INTO search_dirty(item_id) SELECT item_id FROM item_tags WHERE tag_id=new.id;
+END;
+CREATE TRIGGER IF NOT EXISTS search_assets_insert AFTER INSERT ON assets BEGIN
+  INSERT OR REPLACE INTO search_dirty(item_id) VALUES(new.item_id);
+END;
+CREATE TRIGGER IF NOT EXISTS search_assets_update AFTER UPDATE OF item_id,path,path_norm,status,content_version,index_state ON assets BEGIN
+  INSERT OR REPLACE INTO search_dirty(item_id) VALUES(old.item_id),(new.item_id);
+END;
+CREATE TRIGGER IF NOT EXISTS search_assets_delete AFTER DELETE ON assets BEGIN
+  INSERT OR REPLACE INTO search_dirty(item_id) SELECT old.item_id WHERE EXISTS (SELECT 1 FROM items WHERE id=old.item_id);
+END;
+CREATE TRIGGER IF NOT EXISTS search_archive_insert AFTER INSERT ON archive_entries BEGIN
+  INSERT OR REPLACE INTO search_dirty(item_id) SELECT item_id FROM assets WHERE id=new.asset_id;
+END;
+CREATE TRIGGER IF NOT EXISTS search_archive_update AFTER UPDATE OF entry_path,ext ON archive_entries BEGIN
+  INSERT OR REPLACE INTO search_dirty(item_id) SELECT item_id FROM assets WHERE id=new.asset_id;
+END;
+CREATE TRIGGER IF NOT EXISTS search_archive_delete AFTER DELETE ON archive_entries BEGIN
+  INSERT OR REPLACE INTO search_dirty(item_id) SELECT item_id FROM assets WHERE id=old.asset_id;
+END;
+CREATE TRIGGER IF NOT EXISTS search_unity_insert AFTER INSERT ON unitypackage_assets BEGIN
+  INSERT OR REPLACE INTO search_dirty(item_id) SELECT item_id FROM assets WHERE id=new.asset_id;
+END;
+CREATE TRIGGER IF NOT EXISTS search_unity_update AFTER UPDATE OF asset_path,type ON unitypackage_assets BEGIN
+  INSERT OR REPLACE INTO search_dirty(item_id) SELECT item_id FROM assets WHERE id=new.asset_id;
+END;
+CREATE TRIGGER IF NOT EXISTS search_unity_delete AFTER DELETE ON unitypackage_assets BEGIN
+  INSERT OR REPLACE INTO search_dirty(item_id) SELECT item_id FROM assets WHERE id=old.asset_id;
+END;
+CREATE TRIGGER IF NOT EXISTS search_unit_insert AFTER INSERT ON asset_units BEGIN
+  INSERT OR REPLACE INTO search_dirty(item_id) SELECT item_id FROM assets WHERE id=new.asset_id;
+END;
+CREATE TRIGGER IF NOT EXISTS search_unit_update AFTER UPDATE OF asset_id,rel_path ON asset_units BEGIN
+  INSERT OR REPLACE INTO search_dirty(item_id) SELECT item_id FROM assets WHERE id IN (old.asset_id,new.asset_id);
+END;
+CREATE TRIGGER IF NOT EXISTS search_unit_delete AFTER DELETE ON asset_units BEGIN
+  INSERT OR REPLACE INTO search_dirty(item_id) SELECT item_id FROM assets WHERE id=old.asset_id;
+END;
+CREATE INDEX IF NOT EXISTS ix_project_imports_item ON project_imports(item_id);
+CREATE INDEX IF NOT EXISTS ix_item_avatars_search ON item_avatars(avatar_id,match,item_id);
+CREATE INDEX IF NOT EXISTS ix_item_tags_search ON item_tags(tag_id,item_id);
+
 -- ===== v10：导入预检/版本关系（import-precheck §5.1/§5.2/§5.4）=====
 -- 同一 item 内两个 asset 的版本/配套关系；规范顺序 asset_a_id < asset_b_id 避免 (A,B)/(B,A) 重复行
 CREATE TABLE IF NOT EXISTS asset_version_links (
@@ -587,6 +683,47 @@ CREATE TABLE IF NOT EXISTS asset_version_links (
 CREATE INDEX IF NOT EXISTS ix_avlink_item ON asset_version_links(item_id, state);
 CREATE INDEX IF NOT EXISTS ix_avlink_a ON asset_version_links(asset_a_id);
 CREATE INDEX IF NOT EXISTS ix_avlink_b ON asset_version_links(asset_b_id);
+
+-- Append-only record of changes made to version relationships. This deliberately
+-- records metadata only; it never snapshots, replaces, or rewrites source files.
+CREATE TABLE IF NOT EXISTS asset_version_link_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+  link_id INTEGER NOT NULL,
+  event_type TEXT NOT NULL CHECK (event_type IN ('created','updated','rollback')),
+  changed_at TEXT NOT NULL,
+  before_json TEXT,
+  after_json TEXT,
+  rollback_of INTEGER
+);
+CREATE INDEX IF NOT EXISTS ix_avlink_history_item ON asset_version_link_history(item_id, id DESC);
+CREATE INDEX IF NOT EXISTS ix_avlink_history_link ON asset_version_link_history(link_id, id DESC);
+CREATE TRIGGER IF NOT EXISTS trg_avlink_history_ins
+AFTER INSERT ON asset_version_links
+FOR EACH ROW
+BEGIN
+  INSERT INTO asset_version_link_history(item_id,link_id,event_type,changed_at,before_json,after_json)
+  VALUES(NEW.item_id,NEW.id,'created',NEW.created_at,NULL,
+    json_object('relation',NEW.relation,'basis',NEW.basis,'state',NEW.state,'version',NEW.version,
+      'updatedAt',NEW.updated_at,'decidedAt',NEW.decided_at,'evidence',NEW.evidence_json,
+      'assetAId',NEW.asset_a_id,'assetBId',NEW.asset_b_id));
+END;
+CREATE TRIGGER IF NOT EXISTS trg_avlink_history_upd
+AFTER UPDATE OF relation,basis,evidence_json,state,version,updated_at,decided_at ON asset_version_links
+FOR EACH ROW
+WHEN OLD.relation IS NOT NEW.relation OR OLD.basis IS NOT NEW.basis OR OLD.evidence_json IS NOT NEW.evidence_json
+  OR OLD.state IS NOT NEW.state OR OLD.version IS NOT NEW.version OR OLD.updated_at IS NOT NEW.updated_at
+  OR OLD.decided_at IS NOT NEW.decided_at
+BEGIN
+  INSERT INTO asset_version_link_history(item_id,link_id,event_type,changed_at,before_json,after_json)
+  VALUES(NEW.item_id,NEW.id,'updated',NEW.updated_at,
+    json_object('relation',OLD.relation,'basis',OLD.basis,'state',OLD.state,'version',OLD.version,
+      'updatedAt',OLD.updated_at,'decidedAt',OLD.decided_at,'evidence',OLD.evidence_json,
+      'assetAId',OLD.asset_a_id,'assetBId',OLD.asset_b_id),
+    json_object('relation',NEW.relation,'basis',NEW.basis,'state',NEW.state,'version',NEW.version,
+      'updatedAt',NEW.updated_at,'decidedAt',NEW.decided_at,'evidence',NEW.evidence_json,
+      'assetAId',NEW.asset_a_id,'assetBId',NEW.asset_b_id));
+END;
 
 -- 同一 item 的数据库级约束（CHECK 不能子查询；assets 无 (item_id,id) 唯一索引）
 CREATE TRIGGER IF NOT EXISTS trg_avlink_same_item_ins
@@ -624,6 +761,8 @@ CREATE TABLE IF NOT EXISTS loadouts (
   avatar_id INTEGER NOT NULL REFERENCES avatars(id) ON DELETE CASCADE,
   name TEXT NOT NULL COLLATE NOCASE,
   note TEXT,
+  cover_image_id INTEGER,
+  avatar_version TEXT CHECK (avatar_version IS NULL OR length(avatar_version) <= 80),
   sort INTEGER NOT NULL DEFAULT 0,
   version INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL,
@@ -637,6 +776,7 @@ CREATE TABLE IF NOT EXISTS loadout_items (
   item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
   state TEXT NOT NULL DEFAULT 'planned' CHECK (state IN ('planned','imported','verified')),
   note TEXT,
+  package_pin_json TEXT,
   position INTEGER NOT NULL DEFAULT 0,
   version INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL,
@@ -647,6 +787,16 @@ CREATE TABLE IF NOT EXISTS loadout_items (
 CREATE INDEX IF NOT EXISTS ix_loadout_items_item ON loadout_items(item_id);
 CREATE INDEX IF NOT EXISTS ix_loadout_items_state ON loadout_items(loadout_id, state, position, item_id);
 CREATE INDEX IF NOT EXISTS ix_loadout_items_live ON loadout_items(loadout_id, deleted_at, position, item_id);
+
+CREATE TABLE IF NOT EXISTS loadout_import_plans (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  loadout_id INTEGER NOT NULL REFERENCES loadouts(id) ON DELETE CASCADE,
+  plan_id INTEGER NOT NULL UNIQUE REFERENCES import_plans(id) ON DELETE CASCADE,
+  loadout_version INTEGER NOT NULL,
+  avatar_version TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_loadout_import_plans_loadout ON loadout_import_plans(loadout_id, id DESC);
 
 -- ===== v10：整理待办（cleanup-todos §5.1/§5.2）=====
 CREATE TABLE IF NOT EXISTS cleanup_ignores (
@@ -666,3 +816,22 @@ CREATE TABLE IF NOT EXISTS cleanup_saved_filters (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+
+-- ===== v11：可撤销操作 =====
+CREATE TABLE IF NOT EXISTS undo_operations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL,
+  label TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'available',
+  payload_json TEXT NOT NULL,
+  applied_by TEXT,
+  undone_at TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_undo_operations_status ON undo_operations(status, id DESC);
+CREATE TABLE IF NOT EXISTS undo_operation_chunks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  operation_id INTEGER NOT NULL REFERENCES undo_operations(id) ON DELETE CASCADE,
+  payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_undo_operation_chunks ON undo_operation_chunks(operation_id, id);

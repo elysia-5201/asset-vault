@@ -8,10 +8,13 @@ import { buildZip } from "../../packages/core/test/content/fixtures";
 
 let root: string;
 let archive: string;
+let looseFile: string;
 let current: { path: string; status: "present" | "missing"; container: "zip" | "file" };
 before(() => {
   root = mkdtempSync(join(tmpdir(), "av-drag-test-"));
   archive = join(root, "source.zip");
+  looseFile = join(root, "registered.psd");
+  writeFileSync(looseFile, "original-psd");
   writeFileSync(archive, buildZip([
     { name: "Models/figure.fbx", data: Buffer.from("fbx-data") },
     { name: "Textures/顔.psd", data: Buffer.from("psd-data") },
@@ -58,6 +61,22 @@ test("deduplicates preparation and removes staged copies without touching the ar
   await staging.dispose();
   assert.equal(existsSync(file), false);
   assert.equal(existsSync(archive), true);
+});
+
+test("stages a registered loose PSD to a temporary copy without moving the library source", async () => {
+  const staging = createArchiveDragStaging((id) => id === 2
+    ? { path: looseFile, status: "present", container: "file" }
+    : current, { tempDir: root });
+  try {
+    const token = await staging.prepare({ assetId: 2, entryPath: basename(looseFile) });
+    const staged = staging.fileForToken(token);
+    assert.ok(staged);
+    assert.notEqual(staged, looseFile);
+    assert.equal(basename(staged), basename(looseFile));
+    assert.equal(readFileSync(staged!).toString(), "original-psd");
+    assert.equal(readFileSync(looseFile).toString(), "original-psd");
+    assert.equal(existsSync(archive), true);
+  } finally { await staging.dispose(); }
 });
 
 test("rejects traversal and non-present or unsupported source assets", async () => {

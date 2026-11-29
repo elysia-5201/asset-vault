@@ -1,0 +1,39 @@
+name: Verify desktop
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            package: desktop:dist
+          - os: macos-latest
+            package: desktop:dist:mac
+          - os: ubuntu-latest
+            package: desktop:dist:linux
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build:web
+      - run: npm run desktop:bundle
+      - run: node scripts/verify-build.mjs
+      - name: Package desktop on its native platform
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          node node_modules/electron/install.js
+          npm run ${{ matrix.package }}

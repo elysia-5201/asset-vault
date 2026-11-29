@@ -1,9 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { openTempDb, addRoot, addItem, addAsset, addAvatar, count } from "../schema/_db";
 import { Repo } from "../../apps/server/src/db/repo";
 import {
-  createLoadout, listLoadouts, getLoadout, patchLoadout, deleteLoadout,
+  createLoadout, cloneLoadout, listLoadouts, getLoadout, patchLoadout, deleteLoadout,
   addLoadoutItems, patchLoadoutItem, removeLoadoutItem, reorderLoadoutItems,
 } from "../../apps/server/src/db/loadouts";
 
@@ -226,4 +229,36 @@ test("removeLoadoutItem 实体存在性：缺清单/缺 item → 404；未加入
   t.db.prepare("UPDATE items SET status='trashed' WHERE id=?").run(i2);
   assert.equal(removeLoadoutItem(repo, L.id, i2).removed, 1);
   t.close();
+});
+
+test("outfit metadata validates member covers and pins verified package sources", () => {
+  const t = openTempDb(); const repo = new Repo(t.db); const sourceDir = mkdtempSync(join(tmpdir(), "assetvault-outfit-")); const rootId = addRoot(t.db, sourceDir);
+  const avatarId = addAvatar(t.db, "Outfit Avatar"); const itemId = addItem(t.db, { title: "Package item" });
+  const loadout = createLoadout(repo, avatarId, { name: "Outfit" });
+  addLoadoutItems(repo, loadout.id, { itemIds: [itemId] });
+  t.db.prepare("INSERT INTO item_avatars(item_id,avatar_id,match,confidence,evidence,source) VALUES (?,?,'exact',1,'test','user')").run(itemId, avatarId);
+  const image = Number(t.db.prepare("INSERT INTO item_images(item_id,role,origin,created_at) VALUES (?,'cover','local',?)").run(itemId, new Date().toISOString()).lastInsertRowid);
+  const withMetadata = patchLoadout(repo, loadout.id, { expectedVersion: 1, coverImageId: image, avatarVersion: "1.2.3" });
+  assert.equal(withMetadata.coverImageId, image);
+  assert.equal(withMetadata.avatarVersion, "1.2.3");
+  assert.throws(() => patchLoadout(repo, loadout.id, { expectedVersion: 2, avatarVersion: "x".repeat(81) }), isCode("INVALID_INPUT"));
+  const sourcePath = join(sourceDir, "item-v1.2.3.unitypackage"); writeFileSync(sourcePath, "verified-source");
+  const sourceStat = statSync(sourcePath);
+  const assetId = addAsset(t.db, itemId, rootId, sourcePath, { kind: "unitypackage", container: "file", size: sourceStat.size, mtime: sourceStat.mtime.toISOString() });
+  t.db.prepare("UPDATE assets SET sha256=?,sha256_state='ok' WHERE id=?").run("a".repeat(64), assetId);
+  const unitId = Number(t.db.prepare(
+    "INSERT INTO asset_units(asset_id,item_id,rel_path,format,kind,name,size,policy,importable,created_at,updated_at) VALUES (?,?,'Avatar.unitypackage','unitypackage','avatar','Avatar package',123,'single_package',1,?,?)",
+  ).run(assetId, itemId, new Date().toISOString(), new Date().toISOString()).lastInsertRowid);
+  const pinned = patchLoadoutItem(repo, loadout.id, itemId, { expectedVersion: 1, packageUnitId: unitId });
+  assert.deepEqual(pinned.packagePin, { assetId, relPath: "Avatar.unitypackage", sha256: "a".repeat(64), size: sourceStat.size, label: "item-v1.2.3.unitypackage › Avatar.unitypackage", versionKey: "1.2.3", avatarVersion: "1.2.3" });
+  assert.equal(listLoadouts(repo, avatarId)[0].version, 3);
+  const clone = cloneLoadout(repo, loadout.id, { name: "Outfit Copy" });
+  const cloned = getLoadout(repo, clone.loadout.id);
+  assert.equal(cloned.loadout.coverImageId, image);
+  assert.equal(cloned.loadout.avatarVersion, "1.2.3");
+  assert.equal(cloned.items[0].packagePin?.assetId, assetId);
+  removeLoadoutItem(repo, loadout.id, itemId);
+  assert.equal(addLoadoutItems(repo, loadout.id, { itemIds: [itemId] }).items[0].packagePin?.assetId, assetId);
+  assert.equal(patchLoadoutItem(repo, loadout.id, itemId, { expectedVersion: 4, packageUnitId: null }).packagePin, null);
+  t.close(); rmSync(sourceDir, { recursive: true, force: true });
 });

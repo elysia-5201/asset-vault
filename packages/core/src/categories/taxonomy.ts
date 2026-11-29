@@ -37,7 +37,7 @@ const M = (id: string, name: string, sort: number): CategoryDef => ({ id, name, 
 const C = (parent: string, id: string, name: string, sort: number): CategoryDef => ({ id: parent + "." + id, name, parentId: parent, sort, enabled: true, builtin: true });
 
 /** v3 一级分类（顺序即 spec 顺序）+ 二级子分类。全部为系统分类（builtin=1）。 */
-export const DEFAULT_TAXONOMY: readonly CategoryDef[] = [
+export const TAXONOMY_V3: readonly CategoryDef[] = [
   // 1 服饰
   M("clothing", "服饰", 100),
   C("clothing", "tops", "上衣", 10),
@@ -150,8 +150,24 @@ export const DEFAULT_TAXONOMY: readonly CategoryDef[] = [
   M(UNCATEGORIZED_ID, UNCATEGORIZED_LABEL, 1500),
 ];
 
-/** 15 个一级分类 ID（含未分类） */
-export const TOP_CATEGORY_IDS: readonly string[] = DEFAULT_TAXONOMY.filter((d) => d.parentId === null).map((d) => d.id);
+export const TAXONOMY_V4_ADDITIONS: readonly CategoryDef[] = [
+  C("models", "avatar_extension", "Avatar 部件扩展", 70),
+  C("textures", "multi_part", "多部位贴图套装", 70),
+  C("textures", "decals", "纹身与贴花", 80),
+  C("shaders", "lighting", "光照与阴影", 60),
+  M("avatar_features", "Avatar 交互与功能", 750),
+  C("avatar_features", "touch_audio", "触碰音效", 10),
+  C("avatar_features", "touch_feedback", "触碰反馈", 20),
+  C("avatar_features", "visibility", "换装与显隐", 30),
+  C("avatar_features", "menu", "菜单控制", 40),
+  C("avatar_features", "integration", "外部联动", 50),
+  C("tools", "shape_keys", "形态键编辑", 60),
+  C("tools", "package_management", "包管理与解包", 70),
+];
+
+export const DEFAULT_TAXONOMY: readonly CategoryDef[] = [...TAXONOMY_V3, ...TAXONOMY_V4_ADDITIONS];
+
+export const TOP_CATEGORY_IDS: readonly string[] = topCategories().map((d) => d.id);
 
 export function topCategories(defs: readonly CategoryDef[] = DEFAULT_TAXONOMY): CategoryDef[] {
   return defs.filter((d) => d.parentId === null).sort((a, b) => a.sort - b.sort || a.id.localeCompare(b.id));

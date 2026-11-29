@@ -736,8 +736,8 @@ describe("分类树两层限制（v3 §2 约束：子分类可换父，一级骨
       assert.ok(p, d.id + " 的父必须存在: " + d.parentId);
       assert.equal(p!.parentId, null, d.id + " 不得出现三层");
     }
-    assert.equal(defs.length, 95, "v3：15 一级 + 80 子分类");
-    assert.equal(defs.filter((d) => d.parentId === null).length, 15);
+    assert.equal(defs.length, 107, "v4：16 一级 + 91 子分类");
+    assert.equal(defs.filter((d) => d.parentId === null).length, 16);
   });
 
   test("改名/排序/停用只影响该分类（enabled=false 不改变已有归属）", () => {

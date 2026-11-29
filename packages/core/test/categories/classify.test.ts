@@ -104,9 +104,9 @@ describe("v3 规则表：每条规则都必须指向 taxonomy 里存在的分类
     }
   });
 
-  test("子分类规则 ID == 目标子分类 ID（ID 稳定可追溯），且每个 v3 子分类都有规则", () => {
+  test("子分类规则 ID 可追溯至目标子分类，且每个子分类都有规则", () => {
     for (const r of CATEGORY_RULES) {
-      if (r.subCategoryId) assert.equal(r.id, r.subCategoryId, r.id + " 的规则 ID 应等于其子分类 ID");
+      if (r.subCategoryId) assert.ok(r.id === r.subCategoryId || (r.purpose && r.id.startsWith(r.subCategoryId + ".")), r.id);
       else assert.equal(categoryById(r.categoryId)?.parentId, null, r.id + " 只能是把子分类记为 null 的一级规则");
     }
     const covered = new Set(CATEGORY_RULES.map((r) => r.subCategoryId).filter(Boolean) as string[]);

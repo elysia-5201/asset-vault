@@ -1,14 +1,17 @@
 import { describeError, getItem, workbenchItems, type ProjectRow } from "./api";
 import type { WorkbenchItem } from "./types";
+import type { LoadoutCompatibility, LoadoutPackagePin } from "@core/loadout-outfit";
 import { sameSlot } from "./workbench-focus";
 
-type Material = { id: number; title: string };
+type Material = { id: number; title: string; packagePin?: LoadoutPackagePin | null; compatibility?: LoadoutCompatibility };
 
 export interface LoadoutWorkbenchScope {
   id: number;
   name: string;
   avatarId: number;
   items: Material[];
+  expectedVersion?: number;
+  avatarVersion?: string | null;
   project?: Pick<ProjectRow, "name" | "path">;
 }
 
@@ -54,6 +57,14 @@ export async function loadLoadoutPackages(scope: LoadoutWorkbenchScope, isActive
 
 /** 只有唯一且明确适配的普通包才预选，其余交给用户选择。 */
 export function defaultLoadoutPackage(row: LoadoutPackages, avatarId: number, allUnits: WorkbenchItem[]): WorkbenchItem | undefined {
+  if (row.packagePin) {
+    const matches = row.units.filter((unit) => unit.importable && unit.assetId === row.packagePin!.assetId && unit.relPath === row.packagePin!.relPath);
+    if (matches.length !== 1) return;
+    const unit = matches[0];
+    const avatarMatch = unit.avatarMatches?.find((avatar) => avatar.id === avatarId);
+    if (avatarMatch?.level === "incompatible") return;
+    return unit;
+  }
   const packageUnits = row.units.filter((unit) => unit.importable
     || unit.policy === "single_unitypackage" || unit.policy === "mixed_unitypackage");
   if (packageUnits.length !== 1) return;

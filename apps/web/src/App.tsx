@@ -1,38 +1,68 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { AvatarMatch, CategoryNode, JobRow, LibraryRootRow, TagRow } from "@core/contracts";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import type { AvatarMatch, CategoryNode, JobRow, LibraryRootRow, TagRow, UnitySelectionSource } from "@core/contracts";
 import {
   apiMode, categoryApiMessage, checkAppUpdate, describeError, getCategories, getCategoryCounts, getHealth,
-  listAvatars, listItems, listJobs, listProjects, listRoots, listTags,
+  listAvatars, listItems, listJobs, listProjects, listRoots, listTags, locateItemInUnity,
   onModeChange, patchItem, recordImport, registerProject, retryConnect, unityStatus, jobAction as apiJobAction,
   type ProjectRow,
 } from "./api";
-import type { AvatarCard, CategoryCounts, CategoryStats, HealthResponse, ItemCardWeb, UpdateCheckResponse, ViewMode } from "./types";
+import type { AvatarCard, CategoryCounts, CategoryStats, HealthResponse, ItemCardWeb, ItemsResponse, UpdateCheckResponse, ViewMode } from "./types";
 import { formatBytes, formatDate, parseAtQuery, resolveAvatarNames } from "./util";
 import { AvatarRail } from "./components/AvatarRail";
 import { CategoryManager } from "./components/CategoryManager";
 import { SearchBar } from "./components/SearchBar";
+import { SearchTools } from "./components/SearchTools";
+import { VirtualSearchResults } from "./components/VirtualSearchResults";
 import { EMPTY_FILTERS, clearFilters, pushEscLayer, dropEscLayer, isTopEscLayer, type FilterState } from "./ui-state";
 import { ItemCardView } from "./components/ItemCardView";
-import { ItemDetail } from "./components/ItemDetail";
-import { JobsPanel } from "./components/JobsPanel";
+import { UnitySelectionLookup } from "./components/UnitySelectionLookup";
+import { ProjectInventoryPanel } from "./components/ProjectInventoryPanel";
+import { ProjectTimeline } from "./components/ProjectTimeline";
+import { AvatarHealthPanel } from "./components/AvatarHealthPanel";
+import { LibraryHealthPanel } from "./components/LibraryHealthPanel";
+import { LibraryMigrationPanel } from "./components/LibraryMigrationPanel";
+import { BoothUpdateCenter } from "./components/BoothUpdateCenter";
+import { UndoHistoryPanel } from "./components/UndoHistoryPanel";
+import { isOwnershipGalleryJob, JobsPanel } from "./components/JobsPanel";
 import { ImportPanel } from "./components/ImportPanel";
 import { GlobalDrop } from "./global-drop";
 import type { ExternalBatch } from "./file-intake";
 import { DuplicatesPanel } from "./components/DuplicatesPanel";
-import { AvatarWorkbench } from "./components/AvatarWorkbench";
 import type { WorkbenchFocus } from "./workbench-focus";
 import type { LoadoutWorkbenchScope } from "./loadout-workbench";
 import { ScanPreviewPanel } from "./components/ScanPreviewPanel";
-import { SettingsPanel } from "./components/SettingsPanel";
 import { LoadoutPanel } from "./components/LoadoutPanel";
 import { CleanupPanel } from "./components/CleanupPanel";
 import { CategoryBatchBar } from "./components/CategoryBatchBar";
 import { Spinner, ToastHost, useDebounced, type Toast } from "./components/ui";
+import { useDialogKeyboard } from "./use-dialog-keyboard";
+import { useUnityLiveStatus } from "./use-unity-live-status";
 
 const IMPORTED_KEY = "av.importedItems";
+const ItemDetail = lazy(() => import("./components/ItemDetail").then((module) => ({ default: module.ItemDetail })));
+const AvatarWorkbench = lazy(() => import("./components/AvatarWorkbench").then((module) => ({ default: module.AvatarWorkbench })));
+const SettingsPanel = lazy(() => import("./components/SettingsPanel").then((module) => ({ default: module.SettingsPanel })));
+const SafeCleanupPanel = lazy(() => import("./components/SafeCleanupPanel").then((module) => ({ default: module.SafeCleanupPanel })));
+const HOME_SEARCH_KEY = "av.homeSearch";
+type HomeSearch = { text: string; filters: FilterState; selectedAvatarIds: number[]; avatarMatch: AvatarMatch; ownedOnly: boolean };
+
+function readHomeSearch(): HomeSearch | null {
+  try {
+    const value = JSON.parse(localStorage.getItem(HOME_SEARCH_KEY) ?? "null") as Partial<HomeSearch> | null;
+    if (!value || typeof value.text !== "string" || !value.filters || !Array.isArray(value.selectedAvatarIds)) return null;
+    return { text: value.text, filters: { ...EMPTY_FILTERS, ...value.filters },
+      selectedAvatarIds: value.selectedAvatarIds.filter((id): id is number => Number.isInteger(id) && id > 0),
+      avatarMatch: value.avatarMatch === "all" ? "all" : "any", ownedOnly: value.ownedOnly === true };
+  } catch { return null; }
+}
 
 export default function App() {
+  useDialogKeyboard();
+  const [savedHome, setSavedHome] = useState<HomeSearch | null>(readHomeSearch);
   const [mode, setMode] = useState<ViewMode>(apiMode());
+  const unity = useUnityLiveStatus(mode === "live");
+  const currentEditor = unity.status?.ok ? unity.status.editor : undefined;
+  const unityPhase = currentEditor?.isCompiling ? "编译中" : currentEditor?.isPlaying ? "运行中" : "";
   const [toasts, setToasts] = useState<Toast[]>([]);
   const toastSeq = useRef(1);
   const toast = useCallback((kind: "ok" | "bad" | "info", text: string) => {
@@ -59,24 +89,53 @@ export default function App() {
   const [jobsAuto, setJobsAuto] = useState(true);
   const [health, setHealth] = useState<HealthResponse | null>(null);
 
-  const [text, setText] = useState("");
-  const debounced = useDebounced(text, 250);
-  const [selectedAvatarIds, setSelectedAvatarIds] = useState<number[]>([]);
-  const [avatarMatch, setAvatarMatch] = useState<AvatarMatch>("any");
-  const [ownedOnly, setOwnedOnly] = useState(false);
-  const [filters, setFilters] = useState<FilterState>({ ...EMPTY_FILTERS });
+  const [text, setText] = useState(() => savedHome?.text ?? "");
+  const debounced = useDebounced(text, 180);
+  const [searchListView, setSearchListView] = useState(false);
+  const [searchInfo, setSearchInfo] = useState<ItemsResponse["search"]>();
+  const [selectedAvatarIds, setSelectedAvatarIds] = useState<number[]>(() => savedHome?.selectedAvatarIds ?? []);
+  const [avatarMatch, setAvatarMatch] = useState<AvatarMatch>(() => savedHome?.avatarMatch ?? "any");
+  const [ownedOnly, setOwnedOnly] = useState(() => savedHome?.ownedOnly ?? false);
+  const [filters, setFilters] = useState<FilterState>(() => savedHome?.filters ?? { ...EMPTY_FILTERS });
   /** 分类树 + 统计（供筛选区与管理页用）；catErr 非空时显式提示后端未提供分类接口 */
   const [categories, setCategories] = useState<CategoryNode[]>([]);
   const [catStats, setCatStats] = useState<CategoryStats | null>(null);
   const [catErr, setCatErr] = useState("");
   /** **当前筛选下**的分类计数（GET /api/categories/counts）；null = 端点不可用 → 退回树上的全局 itemCount */
-  const [catCounts, setCatCounts] = useState<CategoryCounts | null>(null);
   /** 分类管理浮层 */
   const [managerOpen, setManagerOpen] = useState(false);
   /** 批量分类：选择模式（独立复选框，不复用整卡点击） */
   const [selectMode, setSelectMode] = useState(false);
   const [batchSelection, setBatchSelection] = useState<{ scope: string; ids: number[] }>({ scope: "", ids: [] });
   const [selectedItemId, setSelectedItemId] = useState<number | null>(null);
+  const [unityLookupOpen, setUnityLookupOpen] = useState(false);
+  const [inventoryOpen, setInventoryOpen] = useState(false);
+  const [projectTimelineOpen, setProjectTimelineOpen] = useState(false);
+  const [avatarHealthOpen, setAvatarHealthOpen] = useState(false);
+  const closeInventory = useCallback(() => setInventoryOpen(false), []);
+  const [libraryHealthOpen, setLibraryHealthOpen] = useState(false);
+  const closeLibraryHealth = useCallback(() => setLibraryHealthOpen(false), []);
+  const [safeCleanupOpen, setSafeCleanupOpen] = useState(false);
+  const closeSafeCleanup = useCallback(() => setSafeCleanupOpen(false), []);
+  const [libraryMigrationOpen, setLibraryMigrationOpen] = useState(false);
+  const [boothUpdatesOpen, setBoothUpdatesOpen] = useState(false);
+  const [undoHistoryOpen, setUndoHistoryOpen] = useState(false);
+  const closeUndoHistory = useCallback(() => setUndoHistoryOpen(false), []);
+  const [unitySource, setUnitySource] = useState<UnitySelectionSource | null>(null);
+  const openUnitySource = useCallback((source: UnitySelectionSource) => {
+    setUnityLookupOpen(false); setUnitySource(source); setSelectedItemId(source.itemId);
+  }, []);
+
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    const raw = url.searchParams.get("openItem");
+    if (!raw || !/^\d+$/.test(raw)) return;
+    const id = Number(raw);
+    if (!Number.isSafeInteger(id) || id <= 0) return;
+    setSelectedItemId(id);
+    url.searchParams.delete("openItem");
+    window.history.replaceState(window.history.state, "", url.pathname + url.search + url.hash);
+  }, []);
   const [importedIds, setImportedIds] = useState<number[]>([]);
   const [sideTab, setSideTab] = useState<"import" | "jobs">("import");
   /** 库级「查重」面板开关。 */
@@ -98,6 +157,7 @@ export default function App() {
   const [cleanupRefreshKey, setCleanupRefreshKey] = useState(0);
   const closeItemDetail = () => {
     setSelectedItemId(null);
+    setUnitySource(null);
     if (cleanupItemOpen) {
       setCleanupItemOpen(false);
       setCleanupRefreshKey((key) => key + 1);
@@ -109,10 +169,35 @@ export default function App() {
   /** 右侧导入/作业侧栏：默认收起，按需打开；打开/关闭不丢筛选与头像选择。 */
   const [sideOpen, setSideOpen] = useState(false);
   const sideToggleRef = useRef<HTMLButtonElement | null>(null);
-  /** 左栏「更多工具」菜单（原生 details，点菜单项后自动收起）。 */
+  /** 顶条工具菜单使用 details，点菜单项后自动收起。 */
   const moreToolsRef = useRef<HTMLDetailsElement | null>(null);
   const [moreToolsOpen, setMoreToolsOpen] = useState(false);
-  const closeMoreTools = useCallback(() => { setMoreToolsOpen(false); moreToolsRef.current?.removeAttribute("open"); }, []);
+  const closeMoreTools = useCallback(() => {
+    setMoreToolsOpen(false);
+    const menu = moreToolsRef.current;
+    if (!menu) return;
+    menu.open = false;
+    menu.querySelector("summary")?.focus();
+  }, []);
+  const navigateTools = (event: ReactKeyboardEvent<HTMLDetailsElement>) => {
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+    const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>(".more-menu button:not(:disabled)"));
+    if (!buttons.length) return;
+    event.preventDefault();
+    const current = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    const last = buttons.length - 1;
+    const next = event.key === "Home" ? 0 : event.key === "End" ? last : event.key === "ArrowDown"
+      ? (current + 1) % buttons.length : current <= 0 ? last : current - 1;
+    if (!event.currentTarget.open) {
+      event.currentTarget.open = true;
+      setMoreToolsOpen(true);
+    }
+    buttons[next]?.focus();
+  };
+  const closeUnityLookup = useCallback(() => {
+    setUnityLookupOpen(false);
+    moreToolsRef.current?.querySelector("summary")?.focus();
+  }, []);
   /** 中栏顶条实测高度：侧栏从这里向下展开，不写死像素。 */
   const mainHeadRef = useRef<HTMLDivElement | null>(null);
   const [sideTop, setSideTop] = useState(47);
@@ -221,17 +306,32 @@ export default function App() {
   }, [filters.catTop, filters.catSub]);
 
   /** 除分类以外的全部筛选（/api/items 与 /api/categories/counts 共用这一份口径）。 */
+  const scopedAvatars = mode === "live" ? selectedAvatarIds : effAvatarIds;
+  const searchText = mode === "live" ? debounced.trim() : parsed.q;
   const commonQuery = useMemo(() => ({
-    q: parsed.q || undefined,
-    avatar: effAvatarIds.length ? effAvatarIds : undefined,
+    q: searchText || undefined,
+    avatar: scopedAvatars.length ? scopedAvatars : undefined,
     avatarMatch, ownedOnly,
     site: filters.site, status: filters.status,
     container: filters.container,
+    composition: filters.composition, component: filters.component,
     favoriteOnly: filters.favoriteOnly || undefined,
     imported: (filters.imported === "any" ? undefined : filters.imported === "yes" ? 1 : 0) as 1 | 0 | undefined,
-  }), [parsed.q, effAvatarIds.join(","), avatarMatch, ownedOnly, filters.site, filters.status, filters.container, filters.favoriteOnly, filters.imported]);
+  }), [searchText, scopedAvatars.join(","), avatarMatch, ownedOnly, filters.site, filters.status, filters.container, filters.favoriteOnly, filters.imported, filters.composition, filters.component]);
+  const searchScope = useMemo(() => ({
+    ...commonQuery, categoryIds: catQuery.categoryIds, uncategorized: catQuery.uncategorized || undefined,
+    pendingCategory: filters.pendingCategory || undefined,
+  }), [commonQuery, catQuery, filters.pendingCategory]);
+  const searchGlobally = useCallback(() => {
+    setSelectedAvatarIds([]);
+    setFilters((current) => ({ ...current, catTop: "", catSub: "" }));
+  }, []);
 
-  const queryScope = JSON.stringify([commonQuery, catQuery, filters.pendingCategory]);
+  const [loadedCounts, setLoadedCounts] = useState<{ query: typeof commonQuery; mode: typeof mode; counts: CategoryCounts } | null>(null);
+  const catCounts = loadedCounts?.query === commonQuery && loadedCounts.mode === mode ? loadedCounts.counts : null;
+  const queryScope = JSON.stringify([commonQuery, catQuery, filters.pendingCategory, filters.sort]);
+  const searchScroller = useRef<HTMLDivElement>(null);
+  useEffect(() => { if (searchScroller.current) searchScroller.current.scrollTop = 0; }, [queryScope]);
   const batchScope = JSON.stringify([text, queryScope]);
   const [itemsScope, setItemsScope] = useState("");
   useEffect(() => {
@@ -249,12 +349,66 @@ export default function App() {
   const PAGE_SIZE = 120;
   const itemsRef = useRef<ItemCardWeb[]>([]);
   const loadToken = useRef(0);
+  const itemsRequest = useRef<AbortController | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
+  const refreshingToken = useRef(0);
   useEffect(() => { itemsRef.current = items; }, [items]);
+
+  // Refresh the loaded window in place so focus and job completion do not
+  // collapse a multi-page browse back to page one or flash the loading state.
+  const refreshLoadedItems = useCallback(async () => {
+    if (itemsLoading || (refreshingToken.current && refreshingToken.current === loadToken.current)) return;
+    const token = ++loadToken.current;
+    itemsRequest.current?.abort();
+    const controller = new AbortController();
+    itemsRequest.current = controller;
+    refreshingToken.current = token;
+    const loadedCount = Math.max(PAGE_SIZE, itemsRef.current.length);
+    setLoadingMore(false);
+    const query = {
+      ...commonQuery,
+      categoryIds: catQuery.categoryIds,
+      uncategorized: catQuery.uncategorized || undefined,
+      pendingCategory: filters.pendingCategory || undefined,
+      sort: filters.sort,
+    };
+    try {
+      const refreshed: ItemCardWeb[] = [];
+      const seen = new Set<number>();
+      let count = loadedCount;
+      let total = 0;
+      let offset = 0;
+      while (offset < count) {
+        const page = await listItems({ ...query, limit: Math.min(500, count - offset), offset }, controller.signal);
+        if (token !== loadToken.current) return;
+        total = page.total;
+        if (offset === 0) setSearchInfo(page.search);
+        count = Math.min(loadedCount, total);
+        if (!page.items.length) break;
+        offset += page.items.length;
+        for (const item of page.items) if (!seen.has(item.id)) {
+          seen.add(item.id);
+          refreshed.push(item);
+        }
+      }
+      setTotal(total);
+      itemsRef.current = refreshed;
+      setItems(refreshed);
+      setItemsScope(queryScope);
+      setItemsErr("");
+    } catch {
+      // Preserve the visible list during a transient background refresh failure.
+    } finally {
+      if (refreshingToken.current === token) refreshingToken.current = 0;
+    }
+  }, [commonQuery, catQuery, filters.pendingCategory, filters.sort, queryScope, itemsLoading]);
 
   const loadItems = useCallback((opts: { append?: boolean } = {}) => {
     const append = !!opts.append;
     const token = ++loadToken.current;
+    itemsRequest.current?.abort();
+    const controller = new AbortController();
+    itemsRequest.current = controller;
     if (append) setLoadingMore(true); else setItemsLoading(true);
     setItemsErr("");
     listItems({
@@ -264,11 +418,12 @@ export default function App() {
       uncategorized: catQuery.uncategorized || undefined,
       pendingCategory: filters.pendingCategory || undefined,
       sort: filters.sort, limit: PAGE_SIZE, offset: append ? itemsRef.current.length : 0,
-    })
+    }, controller.signal)
       .then((r) => {
         if (token !== loadToken.current) return;      // 过期响应：筛选已变
         setItemsScope(queryScope);
         setTotal(r.total);
+        setSearchInfo(r.search);
         setItems((prev) => {
           if (!append) { itemsRef.current = r.items; return r.items; }
           const seen = new Set(prev.map((x) => x.id));
@@ -281,7 +436,7 @@ export default function App() {
       .finally(() => { if (token !== loadToken.current) return; setItemsLoading(false); setLoadingMore(false); });
   }, [commonQuery, catQuery, filters.pendingCategory, filters.sort, queryScope]);
   const loadMore = useCallback(() => loadItems({ append: true }), [loadItems]);
-  useEffect(() => { loadItems(); }, [loadItems]);
+  useEffect(() => { loadItems(); return () => itemsRequest.current?.abort(); }, [loadItems]);
 
   /** 滚到底部自动续页（哨兵进入视口附近触发；不支持 IntersectionObserver 时只靠按钮）。 */
   const sentinelRef = useRef<HTMLDivElement | null>(null);
@@ -297,41 +452,77 @@ export default function App() {
   }, [items.length, total, loadMore]);
 
   // 分类计数：随**其它**筛选变化（分类选择本身不参与，否则只会剩被选中的那个分类）。
-  // 端点不可用（旧后端 / 404）时静默退回树上的全局 itemCount，并在分类栏标注来源。
+  // 筛选切换时取消上一轮请求。当前计数未就绪时显示分类树上的全局计数。
+  const countsRequest = useRef<AbortController | null>(null);
   const loadCounts = useCallback(() => {
-    getCategoryCounts(commonQuery)
-      .then(setCatCounts)
-      .catch(() => setCatCounts(null));
-  }, [commonQuery]);
-  useEffect(() => { loadCounts(); }, [loadCounts, mode]);
+    countsRequest.current?.abort();
+    const controller = new AbortController();
+    countsRequest.current = controller;
+    getCategoryCounts(commonQuery, controller.signal)
+      .then((counts) => { if (!controller.signal.aborted) setLoadedCounts({ query: commonQuery, mode, counts }); })
+      .catch(() => { if (!controller.signal.aborted) setLoadedCounts(null); });
+  }, [commonQuery, mode]);
+  useEffect(() => {
+    loadCounts();
+    return () => countsRequest.current?.abort();
+  }, [loadCounts]);
   const refreshLibrary = () => { loadItems(); loadJobs(); loadMeta(); loadAvatars(); loadCategories(); loadCounts(); };
-  const refreshAfterScan = useCallback(() => { loadItems(); loadMeta(); loadCounts(); }, [loadItems, loadMeta, loadCounts]);
+  const refreshAfterScan = useCallback(() => { void refreshLoadedItems(); loadMeta(); loadCounts(); }, [refreshLoadedItems, loadMeta, loadCounts]);
   const refreshCategoryResults = useRef({ loadItems, loadCounts });
   useEffect(() => { refreshCategoryResults.current = { loadItems, loadCounts }; }, [loadItems, loadCounts]);
 
+  const jobsPollPending = useRef(false);
+  const pollJobs = useCallback(() => {
+    if (jobsPollPending.current) return;
+    jobsPollPending.current = true;
+    listJobs(undefined, 50).then(({ jobs: next }) => {
+      setJobs((current) => JSON.stringify(current) === JSON.stringify(next) ? current : next);
+    }).catch(() => { /* Preserve the current list during a transient polling failure. */ })
+      .finally(() => { jobsPollPending.current = false; });
+  }, []);
   useEffect(() => {
-    if (!jobsAuto) return;
-    const t = setInterval(() => { listJobs(undefined, 50).then((r) => setJobs(r.jobs)).catch(() => { /* 保留旧列表 */ }); }, 3000);
+    if (!jobsAuto || avatarHealthOpen) return;
+    const t = setInterval(() => {
+      if (document.visibilityState === "visible") pollJobs();
+    }, 3000);
     return () => clearInterval(t);
-  }, [jobsAuto, mode]);
+  }, [jobsAuto, avatarHealthOpen, mode, pollJobs]);
 
-  // 首页卡片自动跟上：作业从"忙碌"变空闲时刷新；窗口重新聚焦/可见时刷新；可见状态下每 15s 兜底刷新一次。
-  // （否则在详情页里加图、或后台作业建好条目后，网格会一直停在旧快照。）
+  // 作业结束与窗口重新可见时同步已加载的卡片。
   const busyJobs = useMemo(() => jobs.filter((j) => !["done", "failed", "cancelled", "abandoned"].includes(j.state)).length, [jobs]);
+  const refreshAfterOwnership = useCallback(() => {
+    refreshAfterScan();
+    pollJobs();
+  }, [refreshAfterScan, pollJobs]);
+  const completedGalleryJobs = useMemo(() => jobs.filter((job) => job.state === "done" && isOwnershipGalleryJob(job)), [jobs]);
+  const detailGalleryJobId = completedGalleryJobs.find((job) => job.item_id === selectedItemId)?.id;
+  const seenGalleryJobs = useRef(new Set<number>());
   const prevBusy = useRef(0);
   useEffect(() => {
-    if (prevBusy.current > 0 && busyJobs === 0) loadItems();
+    const galleryCompleted = completedGalleryJobs.some((job) => !seenGalleryJobs.current.has(job.id));
+    if (galleryCompleted || (prevBusy.current > 0 && busyJobs === 0)) void refreshLoadedItems();
+    seenGalleryJobs.current = new Set(completedGalleryJobs.map((job) => job.id));
     prevBusy.current = busyJobs;
-  }, [busyJobs, loadItems]);
+  }, [busyJobs, completedGalleryJobs, refreshLoadedItems]);
 
+  const refreshOnLibraryFocus = useRef(false);
   useEffect(() => {
-    const refresh = () => { if (document.visibilityState === "visible") { loadItems(); listJobs(undefined, 50).then((r) => setJobs(r.jobs)).catch(() => { /* ignore */ }); } };
+    const refresh = () => {
+      if (document.visibilityState !== "visible") return;
+      if (avatarHealthOpen) {
+        refreshOnLibraryFocus.current = true;
+        return;
+      }
+      refreshOnLibraryFocus.current = false;
+      void refreshLoadedItems();
+      pollJobs();
+    };
+    if (!avatarHealthOpen && refreshOnLibraryFocus.current) refresh();
     const onVisible = () => { if (document.visibilityState === "visible") refresh(); };
     window.addEventListener("focus", refresh);
     document.addEventListener("visibilitychange", onVisible);
-    const t = setInterval(refresh, 15000);
-    return () => { window.removeEventListener("focus", refresh); document.removeEventListener("visibilitychange", onVisible); clearInterval(t); };
-  }, [loadItems, mode]);
+    return () => { window.removeEventListener("focus", refresh); document.removeEventListener("visibilitychange", onVisible); };
+  }, [refreshLoadedItems, mode, pollJobs, avatarHealthOpen]);
 
   // 「已导入」由服务端按 project_imports 过滤（GET /items?imported=1|0）；
   // 本地登记只用于卡片徽标（ItemCard 无 imported 字段）。
@@ -343,13 +534,13 @@ export default function App() {
     ? batchSelection.ids.filter((id) => visibleIds.has(id))
     : [];
   const clearBatchSelection = () => setBatchSelection({ scope: batchScope, ids: [] });
-  const toggleSelect = (id: number) => {
+  const toggleSelect = useCallback((id: number) => {
     if (!batchReady || !visibleIds.has(id)) return;
     setBatchSelection((before) => {
       const ids = before.scope === batchScope ? before.ids.filter((key) => visibleIds.has(key)) : [];
       return { scope: batchScope, ids: ids.includes(id) ? ids.filter((key) => key !== id) : [...ids, id] };
     });
-  };
+  }, [batchReady, batchScope, visibleIds]);
   /** 选中项里「未分类」的（cat_id IS NULL）——「仅对未分类批量」用 */
   const uncategorizedSelected = useMemo(
     () => items.filter((i) => selectedIds.includes(i.id) && !(i.category?.categoryId)).map((i) => i.id),
@@ -365,11 +556,11 @@ export default function App() {
     if (hit) setSelectedAvatarIds((s) => s.filter((x) => x !== hit));
   };
 
-  const toggleFavorite = (item: ItemCardWeb) => {
+  const toggleFavorite = useCallback((item: ItemCardWeb) => {
     patchItem(item.id, { favorite: item.favorite ? 0 : 1 })
       .then(() => { loadItems(); toast("ok", item.favorite ? "已取消收藏" : "已收藏"); })
       .catch((e) => toast("bad", describeError(e)));
-  };
+  }, [loadItems, toast]);
 
   const doJobAction = async (id: number, action: "pause" | "resume" | "cancel" | "retry" | "abandon"): Promise<string> => {
     const r = await apiJobAction(id, action);
@@ -409,8 +600,7 @@ export default function App() {
       if (e.key !== "Escape") return;
       // 只关最上层：侧栏/分类弹层后打开时先让它们关，Esc 不连锁关掉下面的层。
       if (!isTopEscLayer("more-tools")) return;
-      setMoreToolsOpen(false);
-      (moreToolsRef.current?.querySelector("summary") as HTMLElement | null)?.focus();
+      closeMoreTools();
       e.stopImmediatePropagation();
     };
     document.addEventListener("mousedown", onDown);
@@ -420,7 +610,7 @@ export default function App() {
       document.removeEventListener("mousedown", onDown);
       document.removeEventListener("keydown", onKey);
     };
-  }, [moreToolsOpen]);
+  }, [closeMoreTools, moreToolsOpen]);
   const closeSide = useCallback(() => { setSideOpen(false); sideToggleRef.current?.focus(); }, []);
   // Esc 收起侧栏并把焦点还给入口按钮（打开时不抢焦点，避免打断浏览）。
   useEffect(() => {
@@ -444,18 +634,42 @@ export default function App() {
    * （关掉详情后按 Esc 仍会关侧栏/分类弹层并把焦点还给对应入口）。
    */
   const modalOpen = selectedItemId !== null || workbenchOpen || managerOpen || dupPanel
-    || previewPanel || settingsPanel || cleanupOpen || loadoutOpen || !!updateInfo;
+    || previewPanel || settingsPanel || cleanupOpen || loadoutOpen || libraryHealthOpen || undoHistoryOpen
+    || unityLookupOpen || inventoryOpen || projectTimelineOpen || avatarHealthOpen || libraryMigrationOpen || boothUpdatesOpen || safeCleanupOpen || !!updateInfo;
   useEffect(() => {
     if (!modalOpen) return;
     pushEscLayer("foreground-modal");
     return () => { dropEscLayer("foreground-modal"); };
   }, [modalOpen]);
+  useEffect(() => {
+    if (!modalOpen) return;
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || !isTopEscLayer("foreground-modal")) return;
+      if (boothUpdatesOpen) setBoothUpdatesOpen(false);
+      else if (libraryMigrationOpen) setLibraryMigrationOpen(false);
+      else return;
+      event.stopImmediatePropagation();
+    };
+    document.addEventListener("keydown", onEscape);
+    return () => document.removeEventListener("keydown", onEscape);
+  }, [modalOpen, boothUpdatesOpen, libraryMigrationOpen]);
   // 「清空全部」：搜索词 + 头像选择 + 全部筛选条件一起清；与只清筛选的按钮语义分开。
   const clearAll = useCallback(() => {
     setFilters(clearFilters(filters));
     setText("");
     setSelectedAvatarIds([]);
   }, [filters]);
+
+  const saveHomeSearch = () => {
+    const value: HomeSearch = { text, filters: { ...filters }, selectedAvatarIds: [...selectedAvatarIds], avatarMatch, ownedOnly };
+    try { localStorage.setItem(HOME_SEARCH_KEY, JSON.stringify(value)); setSavedHome(value); toast("ok", "已保存为首页搜索。"); }
+    catch { toast("bad", "无法在此浏览器中保存首页搜索。"); }
+  };
+  const applyHomeSearch = () => {
+    if (!savedHome) return;
+    setText(savedHome.text); setFilters(savedHome.filters); setSelectedAvatarIds(savedHome.selectedAvatarIds);
+    setAvatarMatch(savedHome.avatarMatch); setOwnedOnly(savedHome.ownedOnly);
+  };
 
   const openLoadouts = useCallback(() => {
     setLoadoutAvatarId(effAvatarIds.length === 1 ? effAvatarIds[0] : null);
@@ -467,7 +681,7 @@ export default function App() {
 
   return (
     <div className="app">
-      <div className="col rail">
+      <div className="col rail" inert={avatarHealthOpen}>
         <div className="brand">
           <span className="logo">AV</span>
           <span style={{ minWidth: 0 }}>
@@ -479,23 +693,59 @@ export default function App() {
           </span>
           <span className="spacer" />
           <span className={"mode-pill " + mode}>{mode === "live" ? "LIVE" : "MOCK"}</span>
-          <div className="brand-tools">
+
+        </div>
+        <AvatarRail
+          avatars={avatars} loading={avatarsLoading} selected={effAvatarIds} onToggle={toggleAvatar}
+          onClear={() => { setSelectedAvatarIds([]); setText((t) => t.replace(/@(?:"[^"]+"|'[^']+'|[^\s@]+)/g, "").replace(/\s+/g, " ").trim()); }}
+          ownedOnly={ownedOnly} onOwnedOnly={setOwnedOnly} match={avatarMatch} onMatch={setAvatarMatch} hits={total}
+          onOpenLoadouts={openLoadouts}
+            onAliasesChanged={loadAvatars}
+        />
+      </div>
+
+      <div className="col" inert={avatarHealthOpen}>
+        <div className="main-head" ref={mainHeadRef}>
+          <h1>素材库</h1>
+          <span className={"badge unity-live-status " + (currentEditor ? "ok" : "muted")} role="status"
+            title={currentEditor
+              ? [currentEditor.projectPath, currentEditor.unityVersion, currentEditor.scenePath].filter(Boolean).join("\n")
+              : unity.status?.error || "打开 Unity 工程并连接 MCP for Unity"}>
+            {currentEditor
+              ? ["Unity", currentEditor.projectName || currentEditor.projectPath, unityPhase].filter(Boolean).join(" · ")
+              : unity.checking ? "正在检测 Unity…" : "Unity 未连接"}
+          </span>
+          <span className="spacer" />
+          <div className="main-actions">
             <button
               className="btn tiny"
               title="Avatar 素材工作台：按 Avatar 看素材证据与打包策略，勾选进导入清单，生成导入计划并跟踪每单元状态"
               onClick={() => { setWorkbenchFocus(null); setWorkbenchOpen(true); }}
             >素材工作台</button>
-            <details className="more-tools" ref={moreToolsRef} open={moreToolsOpen} onToggle={(e) => setMoreToolsOpen(e.currentTarget.open)}>
-              <summary className="btn tiny" aria-haspopup="menu" title="低频工具与设置">更多工具 ▾</summary>
+            <details className="more-tools" ref={moreToolsRef} open={moreToolsOpen} onKeyDown={navigateTools}
+              onToggle={(e) => setMoreToolsOpen(e.currentTarget.open)}>
+              <summary className="btn tiny" aria-haspopup="menu" aria-expanded={moreToolsOpen} title="工具与设置">更多工具 ▾</summary>
               <div className="more-menu" role="menu">
                 <div role="group" aria-label="库维护">
                   <div className="more-menu-label" aria-hidden="true">库维护</div>
+                  <button role="menuitem" onClick={() => { closeMoreTools(); setLibraryHealthOpen(true); }}>素材库体检</button>
+                  <button role="menuitem" onClick={() => { closeMoreTools(); setLibraryMigrationOpen(true); }}>迁移素材库</button>
+                  <button role="menuitem" onClick={() => { closeMoreTools(); setBoothUpdatesOpen(true); }}>BOOTH 更新中心</button>
+                  <button role="menuitem" onClick={() => { closeMoreTools(); setUndoHistoryOpen(true); }}>撤销记录</button>
                   <button role="menuitem" onClick={() => { closeMoreTools(); openScanPanel(); }}>扫描库</button>
                   <button role="menuitem" onClick={() => { closeMoreTools(); setDupPanel(true); }}>库级查重</button>
+                </div>
+                <div role="group" aria-label="Unity">
+                  <div className="more-menu-label" aria-hidden="true">Unity</div>
+                  <button role="menuitem" onClick={() => { closeMoreTools(); setUnityLookupOpen(true); }}>查选中项</button>
+                  <button role="menuitem" onClick={() => { closeMoreTools(); setInventoryOpen(true); }}>工程素材清单</button>
+                  <button role="menuitem" onClick={() => { closeMoreTools(); setProjectTimelineOpen(true); }}>Unity 工程时间机器</button>
+                  <button role="menuitem" onClick={() => { closeMoreTools(); setAvatarHealthOpen(true); }}>Avatar 健康与性能诊断</button>
                 </div>
                 <div role="group" aria-label="素材整理">
                   <div className="more-menu-label" aria-hidden="true">素材整理</div>
                   <button role="menuitem" onClick={() => { closeMoreTools(); setCleanupOpen(true); }}>整理待办</button>
+                  <button role="menuitem" disabled={mode === "mock"} onClick={() => { closeMoreTools(); setSafeCleanupOpen(true); }}>安全清理</button>
                   <button role="menuitem" onClick={() => { closeMoreTools(); setManagerOpen(true); }}>分类与标签</button>
                 </div>
                 <div role="group" aria-label="应用">
@@ -509,20 +759,6 @@ export default function App() {
               </div>
             </details>
           </div>
-        </div>
-        <AvatarRail
-          avatars={avatars} loading={avatarsLoading} selected={effAvatarIds} onToggle={toggleAvatar}
-          onClear={() => { setSelectedAvatarIds([]); setText((t) => t.replace(/@(?:"[^"]+"|'[^']+'|[^\s@]+)/g, "").replace(/\s+/g, " ").trim()); }}
-          ownedOnly={ownedOnly} onOwnedOnly={setOwnedOnly} match={avatarMatch} onMatch={setAvatarMatch} hits={total}
-          onOpenLoadouts={openLoadouts}
-        />
-      </div>
-
-      <div className="col">
-        <div className="main-head" ref={mainHeadRef}>
-          <h1>素材库</h1>
-          <span className="hint main-head-sub">浏览为主 · 素材总览</span>
-          <span className="spacer" />
           {!selectMode && <button className="btn tiny" onClick={() => { clearBatchSelection(); setSelectMode(true); }}>批量分类</button>}
           <button
             ref={sideToggleRef}
@@ -539,12 +775,20 @@ export default function App() {
         </div>
         <SearchBar
           text={text} onText={setText} filters={filters} onFilters={setFilters}
-          atAvatars={parsed.avatars} unresolved={resolved.unresolved} onRemoveAt={removeAtName}
+          atAvatars={mode === "mock" ? parsed.avatars : []} unresolved={mode === "mock" ? resolved.unresolved : []} onRemoveAt={removeAtName}
+          searchSuggestions={mode === "live"}
           loading={itemsLoading} total={total}
           categories={categories} catCounts={catCounts}
           countsScope={catCounts ? "filtered" : "global"} catErr={catErr}
           avatarCount={effAvatarIds.length} onClearAll={clearAll}
+          homeSearchActions={<>
+            {savedHome && <button type="button" className="btn tiny" onClick={applyHomeSearch}>恢复首页搜索</button>}
+            <button type="button" className="btn tiny" onClick={saveHomeSearch}>{savedHome ? "更新首页搜索" : "保存为首页搜索"}</button>
+          </>}
         />
+        {mode === "live" && <SearchTools text={text} query={searchScope} result={itemsScope === queryScope ? searchInfo : undefined}
+          loading={itemsLoading || !!itemsErr || text !== debounced} total={total} onText={setText}
+          listView={searchListView} onListView={setSearchListView} onGlobal={searchGlobally} onRefresh={refreshAfterScan} />}
         {selectMode && (
           <CategoryBatchBar
             selectedIds={selectedIds}
@@ -564,25 +808,23 @@ export default function App() {
             }}
           />
         )}
-        <div className="col-scroll">
+        <div className="col-scroll" ref={searchScroller}>
           {itemsErr && <div className="pane-body"><div className="err">{itemsErr}</div></div>}
           {!itemsErr && !itemsLoading && !shownItems.length && (
             <div className="empty">
-              没有匹配的条目
-              <div className="hint" style={{ marginTop: "6px" }}>{mode === "mock" ? "当前是内置 mock 数据（后端不可达）：左栏「更多工具 → 重连」，或等它每 4 秒自动重连。" : "试着放宽过滤器或清空 @头像。"}</div>
+              当前条件没有匹配的素材
+              <div className="hint" style={{ marginTop: "6px" }}>{mode === "mock" ? "当前是内置 mock 数据（后端不可达）：左栏「更多工具 → 重连」，或等它每 4 秒自动重连。" : "可检查条件标签，或查看搜索建议和索引状态。"}</div>
             </div>
           )}
           {itemsLoading && !shownItems.length && <div className="empty"><Spinner /> 载入条目…</div>}
-          <div className="grid">
-            {(!selectMode || batchReady) && shownItems.map((it) => (
+          {(!selectMode || batchReady) && <VirtualSearchResults items={shownItems} list={searchListView} render={(it) => (
               <ItemCardView
                 key={it.id} item={it} onOpen={setSelectedItemId} onToggleFavorite={toggleFavorite}
                 imported={importedIds.includes(it.id) || filters.imported === "yes"}
                 selectMode={selectMode} selected={selectedIds.includes(it.id)} onToggleSelect={toggleSelect}
-                tagColors={tagColors}
+                tagColors={tagColors} searchText={searchText}
               />
-            ))}
-          </div>
+            )} />}
           {selectMode && !batchReady && !itemsErr && <div className="empty"><Spinner /> 加载当前筛选的素材…</div>}
           {shownItems.length < total && (
             <div ref={sentinelRef} style={{ display: "flex", justifyContent: "center", padding: "2px 12px 14px" }}>
@@ -602,6 +844,7 @@ export default function App() {
 
       <aside
         id="side-panel"
+        inert={avatarHealthOpen}
         className={"side-panel" + (sideOpen ? " open" : "")}
         aria-hidden={!sideOpen}
         aria-label="导入与作业侧栏"
@@ -646,7 +889,7 @@ export default function App() {
               <h3>发现新版本</h3>
               {updateInfo.fromCache && <span className="badge muted" title="6 小时内已检查过，本次直接读缓存">缓存</span>}
               <span className="spacer" />
-              <button className="btn" onClick={() => setUpdateInfo(null)}>关闭</button>
+              <button className="btn" data-dialog-close onClick={() => setUpdateInfo(null)}>关闭</button>
             </div>
             <div className="update-body">
               <div className="update-vers">
@@ -686,8 +929,10 @@ export default function App() {
 
       {/* 查重面板先渲染：点条目打开详情时，详情（后渲染、同 z-index）盖在它上面，关掉详情即回到面板 */}
       {settingsPanel && (
-        <SettingsPanel hidden={previewPanel || !!updateInfo} onClose={() => setSettingsPanel(false)} onToast={toast} onChanged={() => { loadMeta(); loadItems(); }}
-          onOpenScan={openScanPanel} onCheckUpdate={doCheckUpdate} checkingUpdate={updateBusy} />
+        <Suspense fallback={<div className="pane-body"><Spinner /></div>}>
+          <SettingsPanel hidden={previewPanel || !!updateInfo} onClose={() => setSettingsPanel(false)} onToast={toast} onChanged={() => { loadMeta(); loadItems(); void unity.refresh(); }}
+            onOpenScan={openScanPanel} onCheckUpdate={doCheckUpdate} checkingUpdate={updateBusy} />
+        </Suspense>
       )}
       {previewPanel && (
         <ScanPreviewPanel roots={roots} initialRootId={scanRootId} onJobsChanged={loadJobs} onClose={() => setPreviewPanel(false)} onToast={toast} onChanged={refreshAfterScan} />
@@ -701,7 +946,7 @@ export default function App() {
             <div className="drawer-head">
               <h3>整理待办</h3>
               <span className="spacer" />
-              <button className="btn" onClick={() => setCleanupOpen(false)}>关闭</button>
+              <button className="btn" data-dialog-close onClick={() => setCleanupOpen(false)}>关闭</button>
             </div>
             <div className="drawer-body" style={{ gridTemplateColumns: "1fr" }}>
               <div className="left" style={{ borderRight: "none" }}>
@@ -725,7 +970,7 @@ export default function App() {
                 {avatars.map((avatar) => <option key={avatar.id} value={avatar.id}>{avatar.name}</option>)}
               </select>
               <span className="spacer" />
-              <button className="btn" onClick={() => setLoadoutOpen(false)}>关闭</button>
+              <button className="btn" data-dialog-close onClick={() => setLoadoutOpen(false)}>关闭</button>
             </div>
             <div className="drawer-body" style={{ gridTemplateColumns: "1fr" }}>
               <div className="left" style={{ borderRight: "none" }}>
@@ -735,10 +980,12 @@ export default function App() {
                   <LoadoutPanel
                     key={loadoutAvatarId}
                     avatarId={loadoutAvatarId}
+                    active={!workbenchOpen}
                     projects={projects}
                     onRegisterCurrentProject={registerCurrentProject}
                     onToast={toast}
                     onChanged={() => { loadAvatars(); loadItems(); }}
+                    onOpenItem={(id) => { setLoadoutOpen(false); setUnitySource(null); setSelectedItemId(id); }}
                     onOpenWorkbench={(scope) => { setWorkbenchLoadout(scope); setWorkbenchOpen(true); }}
                   />
                 )}
@@ -748,29 +995,63 @@ export default function App() {
         </div>
       )}
       {selectedItemId !== null && (
-        <ItemDetail
-          key={"item-detail:" + selectedItemId}
-          hidden={workbenchOpen}
-          itemId={selectedItemId} avatars={avatars} projects={projects} onClose={closeItemDetail}
-          onChanged={loadItems} onToast={toast} importedIds={importedIds} onMarkImported={markImported}
-          onOpenItem={setSelectedItemId}
-          onOpenWorkbench={(focus) => { setWorkbenchFocus(focus); setWorkbenchOpen(true); }}
-          selectedAvatarId={effAvatarIds.length === 1 ? effAvatarIds[0] : null}
-          onAvatarRegistered={() => { loadAvatars(); }}
-        />
+        <Suspense fallback={<div className="pane-body"><Spinner /></div>}>
+          <ItemDetail
+            key={"item-detail:" + selectedItemId}
+            hidden={workbenchOpen}
+            currentUnityProjectPath={currentEditor?.projectPath}
+            onLocateInUnity={locateItemInUnity}
+            itemId={selectedItemId} avatars={avatars} projects={projects} onClose={closeItemDetail}
+            galleryRevision={detailGalleryJobId}
+            onChanged={loadItems} onToast={toast} importedIds={importedIds} onMarkImported={markImported}
+            onOpenItem={setSelectedItemId}
+            onOpenWorkbench={(focus) => { setWorkbenchFocus(focus); setWorkbenchOpen(true); }}
+            selectedAvatarId={effAvatarIds.length === 1 ? effAvatarIds[0] : null}
+            onAvatarRegistered={() => { loadAvatars(); }}
+            unitySource={unitySource?.itemId === selectedItemId ? unitySource : null}
+          />
+        </Suspense>
       )}
 
       {/* 保留来源窗口的状态，工作台打开时只显示工作台的遮罩。 */}
+      {unityLookupOpen && <UnitySelectionLookup onClose={closeUnityLookup} onChoose={openUnitySource} />}
+      {inventoryOpen && <ProjectInventoryPanel unity={unity} onClose={closeInventory} hidden={workbenchOpen}
+        onRecover={(focus) => { setWorkbenchFocus(focus); setWorkbenchOpen(true); }} onOpenItem={(id) => {
+        closeInventory(); setUnitySource(null); setSelectedItemId(id);
+      }} />}
+
+      {projectTimelineOpen && <ProjectTimeline projects={projects} onClose={() => setProjectTimelineOpen(false)}
+        onRegisterCurrentProject={registerCurrentProject} onProjectsChanged={loadProjects} />}
+      {avatarHealthOpen && <AvatarHealthPanel onClose={() => setAvatarHealthOpen(false)} />}
+      {libraryHealthOpen && <LibraryHealthPanel onClose={closeLibraryHealth} onChanged={refreshAfterOwnership} onOpenScan={() => { closeLibraryHealth(); openScanPanel(); }} onOpenItem={(id) => {
+        closeLibraryHealth(); setUnitySource(null); setSelectedItemId(id);
+      }} />}
+      {safeCleanupOpen && (
+        <Suspense fallback={<div className="pane-body"><Spinner /></div>}>
+          <SafeCleanupPanel roots={roots} onClose={closeSafeCleanup} onChanged={refreshAfterScan}
+            onOpenItem={(id) => { closeSafeCleanup(); setUnitySource(null); setSelectedItemId(id); }} />
+        </Suspense>
+      )}
+
+      {libraryMigrationOpen && <LibraryMigrationPanel onClose={() => setLibraryMigrationOpen(false)} onChanged={refreshAfterScan} />}
+      {boothUpdatesOpen && <BoothUpdateCenter onClose={() => setBoothUpdatesOpen(false)} onOpenItem={(id) => {
+        setBoothUpdatesOpen(false); setUnitySource(null); setSelectedItemId(id);
+      }} />}
+      {undoHistoryOpen && <UndoHistoryPanel onClose={closeUndoHistory} onChanged={refreshAfterScan} onToast={toast} />}
+
       {workbenchOpen && (
-        <AvatarWorkbench
-          key={workbenchLoadout ? "workbench:loadout:" + workbenchLoadout.id : "workbench:" + (workbenchFocus?.itemId ?? "library")}
-          focus={workbenchFocus}
-          loadout={workbenchLoadout}
-          projects={projects}
-          initialAvatarId={effAvatarIds.length === 1 ? effAvatarIds[0] : null}
-          onClose={() => { setWorkbenchOpen(false); setWorkbenchFocus(null); setWorkbenchLoadout(null); }}
-          onToast={toast}
-        />
+        <Suspense fallback={<div className="pane-body"><Spinner /></div>}>
+          <AvatarWorkbench
+            key={"workbench:" + (workbenchLoadout ? "loadout:" + workbenchLoadout.id : (workbenchFocus?.itemId ?? "library"))}
+            focus={workbenchFocus}
+            loadout={workbenchLoadout}
+            projects={projects}
+            unity={unity}
+            initialAvatarId={effAvatarIds.length === 1 ? effAvatarIds[0] : null}
+            onClose={() => { setWorkbenchOpen(false); setWorkbenchFocus(null); setWorkbenchLoadout(null); }}
+            onToast={toast}
+          />
+        </Suspense>
       )}
 
       <ToastHost toasts={toasts} onClose={(id) => setToasts((t) => t.filter((x) => x.id !== id))} />

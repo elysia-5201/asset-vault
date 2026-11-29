@@ -32,7 +32,7 @@ const json = (obj: unknown, headers: Record<string, string> = {}) =>
   new Response(JSON.stringify(obj), { status: 200, headers: { "content-type": "application/json", ...headers } });
 
 /** 离线假 MCP：initialize → notifications/initialized → tools/call 全成功，并记录真实请求 URL。 */
-function installFakeMcp(seen: string[]): () => void {
+function installFakeMcp(seen: string[], readEditor = () => "C:/Proj/Assets|C:/Proj|2022.3.22f1|0|0|Assets/Main.unity"): () => void {
   const original = globalThis.fetch;
   globalThis.fetch = (async (input: any, init?: any) => {
     const url = String(input);
@@ -46,7 +46,7 @@ function installFakeMcp(seen: string[]): () => void {
     if (body.method === "tools/call") {
       return json({ jsonrpc: "2.0", id: body.id, result: {
         content: [{ type: "text", text: "ok" }],
-        structuredContent: { success: true, data: { result: "C:/Proj/Assets|C:/Proj|2022.3.22f1|0|0|Assets/Main.unity" } },
+        structuredContent: { success: true, data: { result: readEditor() } },
       } });
     }
     return new Response("bad request", { status: 400 });
@@ -84,4 +84,36 @@ describe("成功路径：editor endpoint 脱敏，真实连接仍用原始带 to
     assert.ok(!msg.includes("unity_mcp_allow_remote"), "不得指导用户改数据库内部键：" + msg);
     assert.equal(repo.getSetting("unity_mcp_url") ?? "", "", "400 时不得落库");
   });
+});
+
+test("实时状态复用会话并读取新工程，空响应断开后重新连接", async () => {
+  const seen: string[] = [];
+  let payload = "C:/Proj/Assets|C:/Proj|2022.3.22f1|0|0|Assets/Main.unity";
+  let probes = 0;
+  const restore = installFakeMcp(seen, () => { probes++; return payload; });
+  const server = app();
+  const monitor = async () => (await server.inject("/api/unity/status?monitor=1")).json();
+  try {
+    const first = await monitor();
+    assert.equal(first.editor.projectPath, "C:/Proj");
+    payload = "D:/Other/Assets|D:/Other|2022.3.22f1|1|0|Assets/Avatar.unity";
+    const second = await monitor();
+    assert.equal(second.editor.projectPath, "D:/Other");
+    assert.equal(second.editor.isPlaying, true);
+    assert.equal(seen.length, 4, "一次握手、两次编辑器探测");
+    assert.equal(probes, 2);
+
+    payload = "";
+    assert.equal((await monitor()).ok, false);
+    payload = "D:/Other/Assets|D:/Other|2022.3.22f1|0|0|Assets/Avatar.unity";
+    assert.equal((await monitor()).editor.projectPath, "D:/Other");
+    assert.equal(seen.length, 8, "失联后重新握手");
+    assert.equal(probes, 4);
+    assert.deepEqual(repo.listProjects(), [], "自动探测不登记工程");
+    await server.inject("/api/unity/status");
+    assert.equal(seen.length, 11, "临执行探测使用独立连接");
+  } finally {
+    restore();
+    await server.close();
+  }
 });

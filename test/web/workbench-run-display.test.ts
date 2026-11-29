@@ -6,7 +6,7 @@ import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import { createElement } from "react";
 import { renderToString } from "react-dom/server";
-import { PlanPanel, RunCard } from "../../apps/web/src/components/AvatarWorkbench";
+import { ImportDiffDetails, PlanPanel, RunCard } from "../../apps/web/src/components/AvatarWorkbench";
 import type { ImportPlan, ImportRun, PlanLatestRun } from "../../apps/web/src/types";
 
 const strip = (s: string): string => s.replace(/<!-- -->/g, "");
@@ -31,6 +31,19 @@ const plan = (over: Partial<ImportPlan> = {}): ImportPlan => ({
 function renderPlan(p: ImportPlan): string {
   return renderToString(createElement(PlanPanel, { plan: p, checks: { "70": true }, onToggle: () => {}, onConfirm: () => {}, busy: false } as never));
 }
+
+test("导入确认页显示发生冲突的路径并可排除整包", () => {
+  const p = plan({ projectDiffs: [{
+    state: "checked", unitId: "70", added: 1, existing: 1, conflicts: 1, examples: [
+      { kind: "new", path: "Assets/New.mat" },
+      { kind: "moved", path: "Assets/Tex.png", currentPath: "Assets/Current/Tex.png" },
+    ],
+  }] });
+  const html = strip(renderToString(createElement(ImportDiffDetails, { plan: p, busy: false, onExclude: () => {} })));
+  for (const text of ["将新增 1", "同路径同 GUID 1", "冲突 1", "排除这个包", "Assets/Current/Tex.png"]) {
+    assert.ok(html.includes(text), text);
+  }
+});
 
 describe("计划卡：executed 只表示已执行", () => {
   test("executed 文案是「已执行」，不再出现「已完成」", () => {

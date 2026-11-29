@@ -153,27 +153,27 @@ export function matchAvatarsInText(text: string, defs: AvatarDef[]): TextHit[] {
 export function extractPlannedRegion(description: string): { region: string; rest: string } {
   if (typeof description !== "string" || description === "") return { region: "", rest: "" };
   const lines = description.split(/\r?\n/);
-  let start = -1;
-  let inlineTail = "";
-  for (let i = 0; i < lines.length && start === -1; i++) {
-    for (const re of PLANNED_MARKERS) {
-      const m = re.exec(lines[i]);
-      if (m) {
-        start = i;
-        inlineTail = lines[i].slice((m.index ?? 0) + m[0].length).trim();
-        break;
-      }
-    }
-  }
-  if (start === -1) return { region: "", rest: description };
   const regionLines: string[] = [];
-  if (inlineTail !== "") regionLines.push(inlineTail);
-  for (let i = start + 1; i < lines.length; i++) {
-    const t = lines[i].trim();
-    if (t === "" || /^[※▼■●◆◇#*\-=【]/.test(t)) break;
-    regionLines.push(t);
+  const rest: string[] = [];
+  let inPlanned = false;
+  for (const line of lines) {
+    let marker: RegExpExecArray | null = null;
+    for (const re of PLANNED_MARKERS) {
+      marker = re.exec(line);
+      if (marker) break;
+    }
+    if (marker) {
+      inPlanned = true;
+      const inline = line.slice(marker.index + marker[0].length).trim();
+      if (inline) regionLines.push(inline);
+      continue;
+    }
+    const text = line.trim();
+    if (inPlanned && (!text || /^[※▼■●◆◇#*\-=【]/.test(text))) inPlanned = false;
+    if (inPlanned) regionLines.push(text);
+    else rest.push(line);
   }
-  return { region: regionLines.join("\n"), rest: lines.slice(0, start).join("\n") };
+  return { region: regionLines.join("\n"), rest: rest.length === lines.length ? description : rest.join("\n") };
 }
 
 function baseStem(name: string): string {

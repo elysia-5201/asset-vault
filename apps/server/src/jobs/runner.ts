@@ -1,21 +1,27 @@
 import { readdirSync, statSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { basename, dirname, extname, join } from "node:path";
-import { AppError, type JobEvent, type JobRow } from "../../../../packages/core/src/contracts";
+import { AppError, type JobEvent, type JobRow, type ScanJobProgress } from "../../../../packages/core/src/contracts";
 import { normalizePath } from "../../../../packages/core/src/pathnorm";
 import { BoothClient } from "../../../../packages/core/src/source/booth";
 import { DEFAULT_JOB_HEARTBEAT_MS, DEFAULT_JOB_LEASE_MS, LeaseLostError, type JobFence, type JobLease, type Repo } from "../db/repo";
-import { attachBoothMetadata, importBoothUrl } from "../services/booth";
+import { attachBoothMetadata, attachOwnershipGallery, importBoothUrl } from "../services/booth";
+import { enqueueSearchBackfill } from "../services/search-index";
 import { assertNoForeignOwner, copyAcceptedFile, shouldSkipForOwnerConflict, verifyAcceptedFile } from "../services/import-files";
 import { indexAsset } from "../services/indexing";
 import { matchItem } from "../services/match";
 import { checkItemUpdate } from "../services/updates";
 import { walkCandidates, planFromFiles, registerAssets, missingWriteGate, scannedFileOf, createBackpressureGate, type ScanManifest, type WalkBatchStats, type ScannedFile, type ScanStats } from "../services/scan";
 import { generateScanPreview, finalizeApplyRun } from "../services/scanpreview";
+import { createScanOwnershipItem, findScanOwnershipItem } from "../services/scan-ownership";
+import type { ScanApplyEntry } from "../../../../packages/core/src/scan-ownership";
+import type { ScanChanges } from "../services/scan-changes";
+import { stat } from "node:fs/promises";
 import { createAssetPathInspector } from "../services/item-asset-scan";
 import { analyzeItemStructure, executeImportPlan, markImportInterrupted } from "../services/structure";
 import { unityClientFor } from "../services/unity";
 import { applyCategoryEvidence } from "../services/categories";
+import { appendUndo, type UndoChange } from "../services/undo";
 import type { MediaStore } from "../services/media";
 import type { IndexPipeline } from "../services/pipeline/pipeline";
 import { DEFAULT_LIMITS, type PipelineLimits } from "../services/pipeline/limits";
@@ -29,12 +35,13 @@ export interface JobDeps {
   dataDir?: string;
   /** v0.6.1-G2：发现批大小/扫描上限/背压水位；缺省 DEFAULT_LIMITS（runJob 直调/嵌入式兼容）。 */
   limits?: PipelineLimits;
+  scanChanges?: ScanChanges;
 }
 
 interface Scratch {
   note?: string;
   errors: string[];
-  visibleFailures: { kind: "index" | "match" | "category" | "scan_missing"; target: string; message: string }[];
+  visibleFailures: { kind: "index" | "match" | "category" | "scan_missing" | "ownership"; target: string; message: string }[];
   /** 非扫描类作业（reindex）需要直接索引的资产；扫描类改为分批入队，不再全量累积。 */
   directIndexIds: number[];
   /** 非扫描类作业需要匹配/分类的条目 id（恒为 O(1) 条；扫描类走 TEMP scan_items 分批）。 */
@@ -64,12 +71,16 @@ function repoScanManifest(repo: Repo): ScanManifest {
 }
 
 /** 扫描类作业的有界 drain：TEMP 表里的资产是否都已离开流水线（不持有 assetIds 数组）。 */
-async function waitScanIndexed(repo: Repo, waitMs: number, ensureLease: () => void): Promise<boolean> {
+async function waitScanIndexed(repo: Repo, waitMs: number, ensureLease: () => void, report?: (remaining: number) => void): Promise<boolean> {
   if (waitMs <= 0) return false;
   const deadline = Date.now() + waitMs;
   while (Date.now() < deadline) {
     ensureLease();
-    try { if (repo.countActiveScanAssets() === 0) return true; } catch { return false; }
+    try {
+      const remaining = repo.countActiveScanAssets();
+      report?.(remaining);
+      if (remaining === 0) return true;
+    } catch { return false; }
     await new Promise<void>((r) => setTimeout(r, 50));
   }
   return false;
@@ -92,6 +103,7 @@ export interface RunJobOptions {
   lease?: JobLease;
   /** 租约丢失时由 runner abort；runJob 在每个让渡点与转移前检查。 */
   signal?: AbortSignal;
+  onScanProgress?: (progress: ScanJobProgress, previewId?: number) => void;
 }
 
 /** 把一条 queued 作业按冻结状态机跑完；失败走 stop→fail（锁必释放）。 */
@@ -102,6 +114,7 @@ export async function runJob(deps: JobDeps, jobId: number, opts: RunJobOptions =
   const fence: JobFence | undefined = lease ? { jobId, holder: lease.holder, token: lease.token } : undefined;
   const signal = opts.signal;
   const scratch: Scratch = { errors: [], visibleFailures: [], directIndexIds: [], directItemIds: [], scanQueued: 0 };
+  let scanUndoOperationId: number | null = null;
   // task-20 R3：TEMP 条目清单对**所有**作业类型可用（匹配阶段统一从这里读；非扫描类只写 directItemIds）。
   // 扫描分支会在开始批次前再 reset 一次（清掉可能残留的旧行）。
   try { repo.resetScanItems(); } catch { /* 老连接/异常环境下退化为直接条目 */ }
@@ -163,6 +176,13 @@ export async function runJob(deps: JobDeps, jobId: number, opts: RunJobOptions =
     if (job().state === "queued") repo.transitionJob(jobId, "start", undefined, lease);
     ensureLease();
     const payload: any = job().payload ? JSON.parse(job().payload!) : {};
+    const jobKind = job().kind;
+    const scanActivity: { latest?: ScanJobProgress } = {};
+    const reportScan = (p: ScanJobProgress) => {
+      if (jobKind !== "scan") return;
+      scanActivity.latest = p;
+      try { opts.onScanProgress?.(p, payload.previewId); } catch { /* progress is observational */ }
+    };
 
     // ---- resolving ----
     if (job().kind === "scan" || job().kind === "import_file") {
@@ -170,8 +190,10 @@ export async function runJob(deps: JobDeps, jobId: number, opts: RunJobOptions =
       const rootRow = payload.rootId ? roots.find((r) => r.id === payload.rootId) : null;
       const scanPath: string = payload.path ?? rootRow?.path;
       if (!scanPath) throw new Error("scan/import 缺少 path 或 rootId");
+      reportScan({ phase: "walk", path: scanPath, files: 0, dirs: 0, errors: 0 });
       // import_file 可能直接指向单个文件（收件箱监听就是这种）；单文件不走目录遍历
-      const isFile = statSync(scanPath).isFile();
+      const isFile = payload.mode !== "preview" && (await stat(scanPath)).isFile();
+      ensureLease();
       const boothSource: { itemId: string; canonicalUrl: string } | undefined = job().kind === "import_file" && payload.expected ? payload.booth : undefined;
       const destination: string | undefined = job().kind === "import_file" && payload.expected ? payload.destination : undefined;
       let registeredItemId: number | undefined;
@@ -197,6 +219,9 @@ export async function runJob(deps: JobDeps, jobId: number, opts: RunJobOptions =
             batchSize: Math.max(1, Math.floor(Number(limits.registerBatchSize) || 200)),
             limit: Math.max(1, Math.floor(Number(limits.maxScanFiles) || 20000)),
             signal,
+            strategy: payload.strategy === "quick" || payload.strategy === "full" ? payload.strategy : undefined,
+            changes: deps.scanChanges,
+            onProgress: ({ phase, path, files, dirs, errors }) => reportScan({ phase, path, files, dirs, errors }),
           });
           ensureLease();
           scratch.note = "preview " + payload.previewId + ": " + r.state + " files=" + r.counts.total + " new=" + r.counts.new + " changed=" + r.counts.changed + " missing=" + r.counts.missing;
@@ -215,6 +240,12 @@ export async function runJob(deps: JobDeps, jobId: number, opts: RunJobOptions =
         const batchSize = Math.max(1, Math.floor(Number(limits.registerBatchSize) || 200));
         const maxScanFiles = Math.max(1, Math.floor(Number(limits.maxScanFiles) || 20000));
         const planRoot = isFile ? dirname(scanPath) : scanPath;
+        const ownershipEntries = new Map<string, ScanApplyEntry>(
+          ((payload.applyItems ?? []) as ScanApplyEntry[]).filter((entry) => entry.ownership).map((entry) => [entry.pathNorm, entry]),
+        );
+        const failOwnership = (entry: ScanApplyEntry, message: string) => {
+          scratch.visibleFailures.push({ kind: "ownership", target: "scan_preview_item:" + entry.id, message: "stale: " + message });
+        };
         const pathNorm = normalizePath(scanPath);
         const depthOf = (p: string) => {
           const rel = normalizePath(p).slice(pathNorm.length).replace(/^\/+/, "");
@@ -280,11 +311,55 @@ export async function runJob(deps: JobDeps, jobId: number, opts: RunJobOptions =
               JSON.stringify({ batch: stats?.batch ?? batches + 1, waitedMs: g.waitedMs, depth: g.depth }), lease);
             deps.log(`job ${jobId} discovery throttled at batch ${stats?.batch ?? batches + 1} (waited=${g.waitedMs}ms depth=${g.depth})`);
           }
-          const plans = planFromFiles(destination ? dirname(files[0].path) : planRoot, files);
+          const usesSnapshot = (file: ScannedFile) => ownershipEntries.has(normalizePath(file.path));
+          const plans = planFromFiles(destination ? dirname(files[0].path) : planRoot, ownershipEntries.size ? files.filter((file) => !usesSnapshot(file)) : files);
           const changedIds: number[] = [];
           const batchItemIds: number[] = [];
+          const undoChanges: UndoChange[] = [];
+          const confirmedOwners: { assetId: number; itemId: number }[] = [];
           let enqueuedNow = 0;
           repo.transaction(() => {
+            const registerFile = (file: (typeof plans)[number]["assets"][number]["file"], itemId: number) => {
+              const undoBeforeRow = payload.applyRunId ? repo.getAssetByPathNorm(normalizePath(file.path)) : null;
+              const reg = registerAssets(repo, rootId!, scanPath, itemId, file, "scan");
+              if (payload.applyRunId) {
+                const afterRow = repo.getAsset(reg.id)!;
+                const columns = ["status", "size", "mtime", "path", "path_norm", "root_id", "discovered_by"];
+                const before = undoBeforeRow ? Object.fromEntries(columns.map((key) => [key, (undoBeforeRow as any)[key]])) : { status: "trashed" };
+                const after = Object.fromEntries(columns.map((key) => [key, (afterRow as any)[key]]));
+                undoChanges.push({ table: "assets", key: { id: reg.id }, before, after, columns: undoBeforeRow ? columns : ["status"] });
+              }
+              if (reg.created) assetNew++;
+              else if (reg.changed) assetChanged++;
+              if (reg.created || reg.changed) { changedIds.push(reg.id); batchItemIds.push(itemId); }
+              return reg.id;
+            };
+            for (const file of ownershipEntries.size ? files.filter(usesSnapshot) : []) {
+              const pathKey = normalizePath(file.path);
+              const entry = ownershipEntries.get(pathKey)!;
+              const ownership = entry.ownership!;
+              const current = scannedFileOf(file.path);
+              if (!current || current.size !== ownership.size || current.mtime !== ownership.mtime) {
+                failOwnership(entry, "文件已变化，请重新扫描");
+                continue;
+              }
+              let ownerId: number | null;
+              try {
+                ownerId = findScanOwnershipItem(repo, ownership.target);
+              } catch (error) {
+                if (!(error instanceof AppError)) throw error;
+                failOwnership(entry, error.message);
+                continue;
+              }
+              const previous = repo.getAssetByPathNorm(pathKey);
+              if ((entry.assetId && previous?.id !== entry.assetId) || (previous && previous.item_id !== ownerId)) {
+                failOwnership(entry, "文件原有归属已变化，请重新扫描");
+                continue;
+              }
+              if (ownership.target.kind !== "existing") ownerId ??= createScanOwnershipItem(repo, ownership.target, ownership.confirmed);
+              const assetId = registerFile(current, ownerId!);
+              if (ownership.confirmed) confirmedOwners.push({ assetId, itemId: ownerId! });
+            }
             for (const plan of plans) {
               const sourceItemId = boothSource?.itemId ?? plan.sourceItemId;
               // N3/§9.1：createItem 之前逐文件做归属门。
@@ -312,6 +387,10 @@ export async function runJob(deps: JobDeps, jobId: number, opts: RunJobOptions =
                 }
                 const conflict = shouldSkipForOwnerConflict(repo, targetItemId, norm);
                 if (conflict.skip) {
+                  if (repo.isAssetOwnershipCorrected(conflict.assetId, conflict.itemId) && repo.itemRow(conflict.itemId)?.status !== "trashed") {
+                    registerFile(a.file, conflict.itemId);
+                    continue;
+                  }
                   ownerSkipped++;
                   repo.logJobEvent(jobId, null, job().state, "asset_owner_conflict_skipped",
                     JSON.stringify({ path: a.file.path, itemId: conflict.itemId, assetId: conflict.assetId }), lease);
@@ -332,16 +411,7 @@ export async function runJob(deps: JobDeps, jobId: number, opts: RunJobOptions =
                 repo.updateItem(itemId, { source_url: url, canonical_url: url }, fence);
               }
               if (boothSource) registeredItemId = itemId;
-              let itemNeedsMatch = false;
-              for (const a of passing) {
-                const reg = registerAssets(repo, rootId!, scanPath, itemId, a.file, "scan");
-                if (reg.created) assetNew++;
-                else if (reg.changed) assetChanged++;
-                if (reg.created || reg.changed) { changedIds.push(reg.id); itemNeedsMatch = true; }
-              }
-              // Existing unchanged libraries still get walked for reliable deep-file and
-              // missing detection, but need no matching/category writes or card timestamp touch.
-              if (itemNeedsMatch) batchItemIds.push(itemId);
+              for (const a of passing) registerFile(a.file, itemId);
             }
             // v0.6.1 R2（热修）：入队与 TEMP 登记必须和建档同事务。否则 enqueue 抛错会留下
             // "资产已提交但没入队"，而重放时 created=0 永远不再入队（静默漏索引）。
@@ -355,6 +425,14 @@ export async function runJob(deps: JobDeps, jobId: number, opts: RunJobOptions =
             // task-20 R3：条目 id 写入 TEMP 清单（同事务；回滚不留脏行），替代无界 Set；
             // 匹配/分类阶段按批遍历并在每批后删除，内存只与批大小有关。
             repo.insertScanItemsBatch(batchItemIds);
+            if (payload.applyRunId) {
+              scanUndoOperationId = appendUndo(repo, scanUndoOperationId, {
+                kind: "scan", label: `撤销扫描预览 #${payload.previewId ?? payload.applyRunId}`, changes: undoChanges, appliedBy: jobId,
+              });
+              if (scanUndoOperationId) for (const { assetId, itemId } of confirmedOwners) {
+                repo.logAudit("asset.scan_ownership_confirmed", "asset", String(assetId), null, { itemId, undoId: scanUndoOperationId });
+              }
+            }
           });
           if (changedIds.length > 0) {
             if (deps.pipeline) {
@@ -382,11 +460,22 @@ export async function runJob(deps: JobDeps, jobId: number, opts: RunJobOptions =
         const explicitFiles = Array.isArray(payload.files) ? (payload.files as string[]) : [];
         if (isApply || explicitFiles.length > 0) {
           // M1 apply：只处理用户勾选的显式文件，不遍历目录 ⇒ 后续 missing 门控自然跳过（scan=null）
-          const files = explicitFiles.map((p) => scannedFileOf(String(p))).filter((x): x is ScannedFile => !!x);
+          const files = explicitFiles.flatMap((path) => {
+            const file = scannedFileOf(path);
+            if (file) return [file];
+            const entry = ownershipEntries.get(normalizePath(path));
+            if (entry) failOwnership(entry, "文件已不存在，请重新扫描");
+            return [];
+          });
+          const applyProgress = { phase: "apply" as const, path: scanPath, files: 0, totalFiles: files.length,
+            dirs: 0, errors: 0, skipped: explicitFiles.length - files.length };
+          reportScan(applyProgress);
           deps.log(`apply job ${jobId}: explicit files=${files.length}/${explicitFiles.length} (missingOnly=${isApply && explicitFiles.length === 0})`);
           for (let i = 0; i < files.length; i += batchSize) {
             const part = files.slice(i, i + batchSize);
             await registerBatch(part, { files: Math.min(i + part.length, files.length), dirs: 0, bytes: 0, truncated: false, batch: Math.floor(i / batchSize) + 1, batchFiles: part.length });
+            reportScan({ ...applyProgress, path: part.at(-1)?.path ?? scanPath, files: i + part.length, errors: scratch.errors.length });
+            await yieldIfDue();
           }
         } else if (isFile) {
           // N3：接受列表（files 新形状）在 registerBatch 之前按 expected 重验；失败只记事件并让作业失败，
@@ -435,7 +524,10 @@ export async function runJob(deps: JobDeps, jobId: number, opts: RunJobOptions =
           }
         } else {
           // 流式发现：walk 内部每批回调；filesOut 恒为空，不再把全量候选堆在内存里
-          scan = await walkCandidates(scanPath, { maxDepth, limit: maxScanFiles, batchSize, manifest, signal, onBatch: (files, stats) => registerBatch(files, stats) });
+          scan = await walkCandidates(scanPath, { maxDepth, limit: maxScanFiles, batchSize, manifest, signal,
+            onProgress: ({ path, files, dirs, errors }) => reportScan({ phase: "walk", path, files, dirs, errors, skipped: unchanged + ownerSkipped }),
+            onBatch: (files, stats) => registerBatch(files, stats),
+          });
           ensureLease();
         }
         // D6 修复 + M0/P1 护栏（语义不变）：只有"完整可信"的一轮才允许批量写 missing。
@@ -525,7 +617,22 @@ export async function runJob(deps: JobDeps, jobId: number, opts: RunJobOptions =
             }
           }
           if (decisions.length) {
-            const marked = repo.markAssetsMissingAtPaths(decisions, fence);
+            let marked = new Set<number>();
+            if (payload.applyRunId) {
+              repo.transaction(() => {
+                const before = new Map(decisions.map((d) => [d.id, repo.getAsset(d.id)]));
+                marked = repo.markAssetsMissingAtPaths(decisions, fence);
+                const changes: UndoChange[] = [];
+                for (const id of marked) {
+                  const old = before.get(id);
+                  const current = repo.getAsset(id);
+                  if (old && current) changes.push({ table: "assets", key: { id }, before: { status: old.status }, after: { status: current.status }, columns: ["status"] });
+                }
+                scanUndoOperationId = appendUndo(repo, scanUndoOperationId, {
+                  kind: "scan", label: `撤销扫描预览 #${payload.previewId ?? payload.applyRunId}`, changes, appliedBy: jobId,
+                });
+              });
+            } else marked = repo.markAssetsMissingAtPaths(decisions, fence);
             for (const decision of decisions) {
               if (marked.has(decision.id)) continue;
               const previewItemId = previewItemForAsset.get(decision.id);
@@ -605,16 +712,35 @@ export async function runJob(deps: JobDeps, jobId: number, opts: RunJobOptions =
         throw e;
       }
     } else if (job().kind === "reindex") {
-      const id = payload.assetId ? Number(payload.assetId) : 0;
-      if (id > 0) { scratch.directIndexIds.push(id); const a = repo.getAsset(id); if (a) scratch.directItemIds.push(a.item_id); }
+      if (payload.searchMaintenance === "rebuild" || payload.searchMaintenance === "repair") {
+        repo.connection.transaction(() => {
+          ensureLease();
+          if (lease && !repo.connection.prepare("SELECT 1 FROM jobs WHERE id=? AND holder=? AND lease_token=? AND state='resolving'").get(jobId, lease.holder, lease.token)) {
+            throw new LeaseLostError("搜索维护作业租约已失效");
+          }
+          enqueueSearchBackfill(repo.connection, payload.searchMaintenance === "rebuild", payload.searchMaintenance === "repair");
+          if (payload.searchMaintenance === "repair") repo.connection.prepare("UPDATE search_dirty SET failures=0,error=NULL WHERE failures>0").run();
+        }).immediate();
+        scratch.note = "search index maintenance queued for background worker";
+      } else {
+        const id = payload.assetId ? Number(payload.assetId) : 0;
+        if (id > 0) { scratch.directIndexIds.push(id); const a = repo.getAsset(id); if (a) scratch.directItemIds.push(a.item_id); }
+      }
     } else if (job().kind === "match_avatars") {
       if (!job().item_id) throw new Error("match_avatars 需要 item_id");
       scratch.directItemIds.push(job().item_id!);
     } else if (job().kind === "import_url") {
-      const outcome = await importBoothUrl(repo, deps.media, deps.booth, String(payload.url));
-      ensureLease();
-      scratch.directItemIds.push(outcome.itemId);
-      scratch.note = `import_url: item=${outcome.itemId} images=${outcome.images} files=${outcome.files} created=${outcome.created}`;
+      const itemId = job().item_id;
+      const gallery = payload.ownershipGallery;
+      if (gallery && itemId) {
+        const images = await attachOwnershipGallery(repo, deps.media, deps.booth, itemId, gallery.boothId, gallery.undoId, ensureLease);
+        scratch.note = `ownership_gallery: item=${itemId} images=${images}`;
+      } else {
+        const outcome = await importBoothUrl(repo, deps.media, deps.booth, String(payload.url));
+        ensureLease();
+        scratch.directItemIds.push(outcome.itemId);
+        scratch.note = `import_url: item=${outcome.itemId} images=${outcome.images} files=${outcome.files} created=${outcome.created}`;
+      }
     } else if (job().kind === "check_update") {
       if (!job().item_id) throw new Error("check_update 需要 item_id");
       const o = await checkItemUpdate(repo, deps.booth, job().item_id!);
@@ -639,7 +765,10 @@ export async function runJob(deps: JobDeps, jobId: number, opts: RunJobOptions =
     // 没有 pipeline（嵌入式/单测/未取得单写入者锁）时，扫描批次已在 registerBatch 内同步索引。
     if (deps.pipeline && scratch.scanQueued > 0) {
       const waitMs = Number(payload.indexWaitMs ?? 8000);
-      const waited = await waitScanIndexed(repo, waitMs, ensureLease);
+      const beforeIndexing = scanActivity.latest;
+      const waited = await waitScanIndexed(repo, waitMs, ensureLease, (remainingTasks) => {
+        if (beforeIndexing) reportScan({ ...beforeIndexing, phase: "index", remainingTasks });
+      });
       ensureLease();
       deps.log(`job ${jobId}: ${scratch.scanQueued} asset(s) queued to pipeline` + (waited ? " (settled)" : " (still running in background)"));
     }
@@ -685,7 +814,21 @@ export async function runJob(deps: JobDeps, jobId: number, opts: RunJobOptions =
       // 自动分类（§5-1/§5-3：扫库建档 / Inbox 入库在 indexing+matching 完成后；manual/confirmed 由
       // repo.applyAutoCategory 保护）。单条失败只记日志，绝不影响作业状态机。
       await yieldIfDue();
-      try { applyCategoryEvidence(repo, itemId, { log: deps.log }); }
+      try {
+        if (!payload.applyRunId) applyCategoryEvidence(repo, itemId, { log: deps.log });
+        else repo.transaction(() => {
+          const columns = ["cat_id", "cat_sub_id", "cat_source", "cat_confidence", "cat_reason", "cat_evidence", "cat_assigned_at", "cat_suggest_id", "cat_suggest_sub_id", "cat_suggest_confidence", "cat_suggest_reason", "cat_suggest_evidence", "cat_suggest_at"];
+          const beforeRow = repo.itemRow(itemId) as any;
+          const before = beforeRow ? Object.fromEntries(columns.map((key) => [key, beforeRow[key]])) : null;
+          applyCategoryEvidence(repo, itemId, { log: deps.log });
+          const afterRow = repo.itemRow(itemId) as any;
+          const after = afterRow ? Object.fromEntries(columns.map((key) => [key, afterRow[key]])) : null;
+          if (before && after) scanUndoOperationId = appendUndo(repo, scanUndoOperationId, {
+            kind: "scan", label: `撤销扫描预览 #${payload.previewId ?? payload.applyRunId}`,
+            changes: [{ table: "items", key: { id: itemId }, before, after, columns }], appliedBy: jobId,
+          });
+        });
+      }
       catch (e) {
         scratch.visibleFailures.push({ kind: "category", target: `item:${itemId}`, message: asError(e).message });
         deps.log(`category item ${itemId} skipped: ${asError(e).message}`);
@@ -765,6 +908,9 @@ export class JobRunner {
   private timer: NodeJS.Timeout | null = null;
   private maintenance: NodeJS.Timeout | null = null;
   private busy = false;
+  private scanProgress: { jobId: number; previewId?: number; data: ScanJobProgress } | null = null;
+  progressForJob(id: number) { return this.scanProgress?.jobId === id ? this.scanProgress.data : undefined; }
+  progressForPreview(id: number) { return this.scanProgress?.previewId === id ? this.scanProgress.data : undefined; }
   private readonly holder = hostname() + "#" + process.pid + "#" + Math.random().toString(36).slice(2, 10);
   private readonly leaseMs = positiveEnv("ASSETVAULT_JOB_LEASE_MS", DEFAULT_JOB_LEASE_MS);
   private readonly heartbeatMs = positiveEnv("ASSETVAULT_JOB_HEARTBEAT_MS", DEFAULT_JOB_HEARTBEAT_MS);
@@ -811,9 +957,11 @@ export class JobRunner {
       } catch { /* DB 瞬时错误不当作丢租约：下个心跳重试；真过期后由回收器接管 */ }
     }, this.heartbeatMs);
     beat.unref?.();
-    try { await runJob(this.deps, job.id, { lease, signal: ac.signal }); }
+    try { await runJob(this.deps, job.id, { lease, signal: ac.signal,
+      onScanProgress: (data, previewId) => { this.scanProgress = { jobId: job.id, previewId, data }; },
+    }); }
     catch (e) { this.deps.log(`runner error: ${asError(e).message}`); }
-    finally { beating = false; clearInterval(beat); this.busy = false; }
+    finally { beating = false; clearInterval(beat); this.scanProgress = null; this.busy = false; }
     return true;
   }
   async drain(maxJobs = 200): Promise<number> {

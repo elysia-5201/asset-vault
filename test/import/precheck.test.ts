@@ -83,3 +83,25 @@ test("同商品版本候选、不可解析、路径冲突", async () => {
   assert.equal(o.results[0].match.pathCollision?.sameItem, false);
   rmSync(dir, { recursive: true, force: true }); t.close();
 });
+
+test("日期父目录不会抢占文件名商品号，也不会独立形成商品关联", async () => {
+  const t = openTempDb();
+  const dir = mkdtempSync(join(tmpdir(), "av-pre-date-"));
+  try {
+    const repo = new Repo(t.db);
+    const itemId = addItem(t.db, { title: "真实候选", source_site: "booth", source_item_id: "6115428" });
+    addItem(t.db, { title: "碰巧与日期相同的商品号", source_site: "booth", source_item_id: "20261124" });
+    const date = join(dir, "Downloads-20261124", "20261124");
+    mkdirSync(date, { recursive: true });
+    const named = join(date, "6115428_v1.3.zip");
+    const plain = join(date, "sample.zip");
+    writeFileSync(named, "NEW");
+    writeFileSync(plain, "PLAIN");
+    const { results } = await precheckPaths({ repo }, { paths: [named, plain] });
+    assert.equal(results[0]!.match.sameProduct?.itemId, itemId);
+    assert.equal(results[1]!.match.sameProduct, null);
+  } finally {
+    t.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

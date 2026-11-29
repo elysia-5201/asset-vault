@@ -8,16 +8,18 @@
  *  - Unity 调用返回只算 import_command_completed；verified/partial_success 是**另外**的验证结论。
  */
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { listArchive, readArchiveEntry } from "../../../../packages/core/src/archive/list";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { listArchive, readArchiveEntry, type ReadEntryOptions } from "../../../../packages/core/src/archive/list";
 import {
   detectUnitAvatars, decidePolicy, relationCandidates,
   type AvatarLite, type AvatarEvidence, type StructurePolicy, type StructureUnit,
 } from "../../../../packages/core/src/structure";
 import { normalizePath } from "../../../../packages/core/src/pathnorm";
+import { isReproductionPackagePath, type ReproductionRecoverySource } from "../../../../packages/core/src/project-reproduction";
 import { listUnityPackage } from "../../../../packages/core/src/unitypackage";
+import { parseMetaGuid } from "../../../../packages/core/src/unitymeta";
 import { scanPaths, RISK_SCANNER_VERSION, type RiskHit, type RiskState, type RiskScanResult } from "../../../../packages/core/src/risk";
 import { sha256FileWithSize } from "../../../../packages/core/src/hash";
 import type { AssetRow } from "../../../../packages/core/src/contracts";
@@ -26,6 +28,7 @@ import {
   UnityMcp, unityEditorInfo, importPackagesIntoUnity,
   readUnityConsole, clearUnityConsole, sleep, baseName, unitySessionHealthy,
 } from "./unity";
+import { checkProjectImportDiff, finishImportFolderRename, MAX_PROJECT_DIFF_ENTRIES, packageFolderMove, prepareImportFolderRename, validateImportRootName, type FolderRenamePreview, type PackageEntry, type ProjectImportDiff } from "./unity-import-location";
 
 const IMPORTABLE_POLICIES = new Set<StructurePolicy>(["single_unitypackage", "mixed_unitypackage"]);
 
@@ -398,25 +401,71 @@ interface AnalyzeCtx { cache: Map<string, PackagePathsResult>; budget: PackageBu
  * 把压缩包条目按 'outer::inner::...' 递归解出最终 .unitypackage 文件（返回磁盘路径）。
  * 调用方负责删除 dir（解析场景）；执行场景保留到 Unity 读完后由 staging 目录清理。
  */
-async function extractNestedToFile(sourcePath: string, parts: string[], dir: string): Promise<string> {
+type PackageExtractionOptions = ReadEntryOptions & { maxEntryBytes?: number };
+
+async function extractNestedToFile(sourcePath: string, parts: string[], dir: string, options: PackageExtractionOptions = {}): Promise<string> {
   let current = sourcePath;
   for (let i = 0; i < parts.length; i++) {
-    const buf = await readArchiveEntry(current, parts[i], MAX_PACKAGE_BYTES);
+    const buf = await readArchiveEntry(current, parts[i], options.maxEntryBytes ?? MAX_PACKAGE_BYTES, options);
     const last = i === parts.length - 1;
     const out = join(dir, last ? "pkg.unitypackage" : "lvl" + i + (ARCHIVE_EXT_RE.exec(parts[i])?.[0] ?? ".zip"));
     writeFileSync(out, buf);
+    if (i > 0) unlinkSync(current);
     current = out;
   }
   return current;
 }
 
 /** 执行端 staging：direct 直接用原文件；压缩包条目（含 depth3 outer::inner::pkg）递归解到 staging 目录。 */
-export async function stageUnitPackage(asset: any, relPath: string, stagingDir: string, key: string): Promise<string> {
+export async function stageUnitPackage(
+  asset: Pick<AssetRow, "kind" | "container" | "path">,
+  relPath: string,
+  stagingDir: string,
+  key: string,
+  options?: PackageExtractionOptions,
+): Promise<string> {
   const direct = String(asset.kind) === "unitypackage" || String(asset.container) === "unitypackage";
   if (direct) return String(asset.path);
+  const parts = String(relPath).split("::").filter(Boolean);
+  if (parts.length === 0) throw appErr("PACKAGE_PATH_REQUIRED", "缺少包内素材路径", 400);
   mkdirSync(stagingDir, { recursive: true });
   const dir = mkdtempSync(join(stagingDir, "unit-" + String(key).replace(/[^\w.-]+/g, "_") + "-"));
-  return extractNestedToFile(String(asset.path), String(relPath).split("::").filter(Boolean), dir);
+  try {
+    return await extractNestedToFile(String(asset.path), parts, dir, options);
+  } catch (error) {
+    try { rmSync(dir, { recursive: true, force: true }); } catch { /* startup can adopt leftover files */ }
+    throw error;
+  }
+}
+
+async function readRenameEntries(path: string, maxAssets = 501): Promise<PackageEntry[]> {
+  const listing = await listUnityPackage(path, { maxAssets, maxTotalBytes: MAX_PACKAGE_BYTES });
+  if (listing.truncated || listing.limited) throw appErr("RENAME_PACKAGE_INCOMPLETE", "无法完整核对包内路径", 409);
+  return listing.assets.map((entry) => ({ guid: entry.guid, path: entry.assetPath, isFolder: entry.size === null }));
+}
+
+async function readRenameSource(asset: AssetRow, relPath: string, maxAssets = 501): Promise<PackageEntry[]> {
+  if (asset.kind === "unitypackage" || asset.container === "unitypackage") return readRenameEntries(asset.path, maxAssets);
+  const parts = relPath.split("::").filter(Boolean);
+  if (!parts.length) throw appErr("RENAME_PACKAGE_INCOMPLETE", "缺少素材包路径", 409);
+  const dir = mkdtempSync(join(tmpdir(), "av-rename-"));
+  try {
+    const path = await extractNestedToFile(asset.path, parts, dir, { signal: AbortSignal.timeout(25_000) });
+    return await readRenameEntries(path, maxAssets);
+  } finally {
+    try { rmSync(dir, { recursive: true, force: true }); } catch { /* temporary preview files */ }
+  }
+}
+
+async function previewFolderRename(unity: UnityMcp, projectPath: string, name: string, entries: PackageEntry[]): Promise<FolderRenamePreview> {
+  try {
+    const result = await prepareImportFolderRename(unity, projectPath, name, entries);
+    return "reason" in result
+      ? { status: "skipped", from: result.from, to: result.to, message: result.reason }
+      : { status: "ready", ...result, message: "导入后核对目录并改名" };
+  } catch {
+    return { status: "skipped", message: "无法完整读取素材包，保留原目录" };
+  }
 }
 
 /**
@@ -583,6 +632,7 @@ export async function analyzeItemStructure(repo: Repo, itemId: number, log: (m: 
   for (const asset of assets) {
     try {
       const rows = await unitsOfAsset(repo, asset, avatars, itemAvatarIds, ctx);
+      if (repo.getAsset(asset.id)?.item_id !== itemId) continue;
       const ids = repo.replaceAssetUnits(asset.id, itemId, rows);
       unitCount += rows.length;
       for (const r of rows) {
@@ -592,6 +642,7 @@ export async function analyzeItemStructure(repo: Repo, itemId: number, log: (m: 
         relationUnits.push({ id: String(id), name: r.name, avatarIds: (r.avatars ?? []).map((a) => a.avatarId), kind: r.kind });
       }
     } catch (e) {
+      if (repo.getAsset(asset.id)?.item_id !== itemId) continue;
       const message = (e as Error)?.message ?? String(e);
       errors.push({ assetId: asset.id, path: String(asset.path), message });
       const failRel = "__error__";
@@ -605,14 +656,16 @@ export async function analyzeItemStructure(repo: Repo, itemId: number, log: (m: 
     }
   }
 
-  const rels = relationCandidates(relationUnits, { limitPerUnit: 8 });
-  const byId = new Map(relationUnits.map((u) => [u.id, Number(u.id)]));
+  const ownedUnits = new Set(repo.getUnitsByIds(allUnitIds).filter((unit) => Number(unit.item_id) === itemId).map((unit) => Number(unit.id)));
+  const currentUnits = relationUnits.filter((unit) => ownedUnits.has(Number(unit.id)));
+  const rels = relationCandidates(currentUnits, { limitPerUnit: 8 });
+  const byId = new Map(currentUnits.map((u) => [u.id, Number(u.id)]));
   const mapped = rels.flatMap((r) => {
     const from = byId.get(r.from); const to = byId.get(r.to);
     if (!from || !to) return [];
     return [{ fromUnitId: from, toUnitId: to, type: r.type, evidence: r.evidence, confidence: r.confidence }];
   });
-  repo.replaceUnitRelations(allUnitIds, mapped);
+  repo.replaceUnitRelations([...ownedUnits], mapped);
   return { itemId, assets: assets.length, units: unitCount, relations: mapped.length, errors };
 }
 
@@ -668,13 +721,38 @@ function suggestedUnitRows(repo: Repo, selected: any[]): any[] {
  * 建计划：只保存"原始资产路径 + 指纹 + 单元引用"。
  * mixed 单元 path 仍是 asset.path（原始整包），不会出现任何筛选/拆分产物。
  */
-export async function createImportPlan(repo: Repo, input: { unitIds: number[]; projectPath: string; includeSuggested?: boolean }): Promise<PlanView> {
+interface ImportPlanInput {
+  unitIds: number[];
+  projectPath: string;
+  includeSuggested?: boolean;
+  rootFolderName?: unknown;
+  previewProjectDiff?: boolean;
+  recoverySource?: unknown;
+}
+
+function checkedRecoverySource(raw: unknown): ReproductionRecoverySource | undefined {
+  if (raw === undefined) return undefined;
+  const source = raw as Partial<ReproductionRecoverySource> | null;
+  if (!source || !Number.isSafeInteger(source.assetId) || Number(source.assetId) <= 0
+    || typeof source.relPath !== "string" || !isReproductionPackagePath(source.relPath) || !/\.unitypackage$/i.test(source.relPath)
+    || typeof source.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(source.sha256)) {
+    throw appErr("INVALID_INPUT", "恢复预检需要有效的原包 SHA-256 和包路径。", 400);
+  }
+  return { assetId: Number(source.assetId), relPath: source.relPath, sha256: source.sha256 };
+}
+
+export async function createImportPlan(repo: Repo, input: ImportPlanInput, unity?: UnityMcp): Promise<PlanView> {
   const unitIds = [...new Set((input.unitIds ?? []).map(Number).filter((n) => Number.isFinite(n) && n > 0))];
   if (unitIds.length === 0) throw appErr("INVALID_INPUT", "unitIds 不能为空", 400);
   const projectPath = String(input.projectPath ?? "").trim();
   if (!projectPath) throw appErr("INVALID_INPUT", "projectPath 不能为空", 400);
   const units = repo.getUnitsByIds(unitIds);
   if (units.length !== unitIds.length) throw appErr("INVALID_INPUT", "存在不存在的 unitId", 400);
+  const recoverySource = checkedRecoverySource(input.recoverySource);
+  if (recoverySource && (units.length !== 1 || input.includeSuggested || input.rootFolderName
+    || Number(units[0].asset_id) !== recoverySource.assetId || units[0].rel_path !== recoverySource.relPath)) {
+    throw appErr("RECOVERY_SOURCE_MISMATCH", "恢复预检只能检查复现报告匹配的原始安装包。", 409);
+  }
   const bad = units.find((u) => !u.importable);
   if (bad) throw appErr("INVALID_INPUT", "单元不可导入（policy=" + bad.policy + "）: " + bad.name, 400);
   const itemIds = [...new Set(units.map((u) => Number(u.item_id)))];
@@ -683,12 +761,16 @@ export async function createImportPlan(repo: Repo, input: { unitIds: number[]; p
 
   const extras = input.includeSuggested ? suggestedUnitRows(repo, units) : [];
   const all = [...units, ...extras];
+  const rootFolderName = validateImportRootName(input.rootFolderName);
+  if (rootFolderName && all.length !== 1) {
+    throw appErr("INVALID_INPUT", "一次只导入一个素材包时可以设置新目录名", 400);
+  }
   const selectedIds = new Set(units.map((u) => Number(u.id)));
   const checkedAt = nowIso();
   const projectExists = existsSync(projectPath);
   const relPaths = new Map<number, string>();
   // 必修 2：建计划期与"可信索引"比对需要资产行（sha256/sha256_state/size）。
-  const assetById = new Map<number, { sha256?: unknown; sha256_state?: unknown; size?: unknown }>();
+  const assetById = new Map<number, AssetRow>();
   const precheckUnits: PrecheckUnit[] = all.map((u) => {
     const asset = repo.getAsset(Number(u.asset_id));
     if (asset) assetById.set(Number(u.asset_id), asset);
@@ -716,6 +798,9 @@ export async function createImportPlan(repo: Repo, input: { unitIds: number[]; p
     unitId: u.unitId, assetId: u.assetId, relPath: relPaths.get(u.unitId) ?? "", path: u.path,
   })));
   const containerByKey = new Map(sourceSnapshot.containers.map((c) => [normalizePath(c.path), c]));
+  if (recoverySource && containerByKey.get(normalizePath(precheckUnits[0].path))?.sha256 !== recoverySource.sha256) {
+    throw appErr("RECOVERY_SOURCE_CHANGED", "当前安装包字节与复现清单不同。请重新核对目标工程。", 409);
+  }
   let snapshotFailed = false;
   for (const u of precheckUnits) {
     const c = containerByKey.get(normalizePath(u.path));
@@ -755,10 +840,37 @@ export async function createImportPlan(repo: Repo, input: { unitIds: number[]; p
   if (stalePaths.length) warnings.push("建计划前磁盘已变化（SOURCE_INDEX_STALE）：" + shortPaths(stalePaths) + "；计划已阻断，不会把当前磁盘字节绑定到旧索引元数据");
   // brief 要求：无可信索引时必须显式 warnings 登记残余，不得伪称"已证明与索引一致"。
   if (untrustedPaths.length) warnings.push("以下源文件没有完整可信索引摘要（sha256_state=ok 且 64 位 sha256），建计划只记录当前磁盘哈希，无法证明与索引一致，属已知残余：" + shortPaths(untrustedPaths));
-  const blocked = snapshotFailed || staleUnitIds.size > 0 || precheckUnits.some((u) => u.changed || !u.fileExists);
-  const needsConfirm = blocked || extras.length > 0 || precheckUnits.some((u) => u.mixed) || precheckUnits.some((u) => u.status === "suggested");
+  const projectDiffs: Array<ProjectImportDiff & { unitId: number }> = [];
+  const previewProjectDiff = input.previewProjectDiff || !!recoverySource;
+  let folderRenamePreview: FolderRenamePreview | undefined;
+  if (unity && (previewProjectDiff || rootFolderName)) {
+    for (const unit of precheckUnits) {
+      const asset = assetById.get(unit.assetId);
+      if (!asset || unit.status === "blocked") continue;
+      const entries = await readRenameSource(asset, relPaths.get(unit.unitId) ?? "",
+        previewProjectDiff ? MAX_PROJECT_DIFF_ENTRIES + 1 : undefined).catch(() => null);
+      if (previewProjectDiff) {
+        const diff: ProjectImportDiff = entries
+          ? await checkProjectImportDiff(unity, projectPath, entries)
+          : { state: "unavailable", reason: "未能完整读取包内清单" };
+        projectDiffs.push({ ...diff, unitId: unit.unitId });
+        if (diff.state === "checked" && diff.conflicts > 0) {
+          unit.status = "blocked";
+          unit.error = "Unity 工程中有 " + diff.conflicts + " 处路径或 GUID 冲突";
+        }
+      }
+      if (rootFolderName) folderRenamePreview = entries
+        ? await previewFolderRename(unity, projectPath, rootFolderName, entries)
+        : { status: "skipped", message: "无法完整读取素材包，保留原目录" };
+    }
+  }
+  if (recoverySource && !unity) projectDiffs.push({ unitId: precheckUnits[0].unitId, state: "unavailable", reason: "Unity 未连接" });
+  const blocked = precheckUnits.some((u) => u.status === "blocked");
+  const needsConfirm = extras.length > 0 || precheckUnits.some((u) => u.mixed || u.status === "suggested");
   const status = blocked ? "blocked" : needsConfirm ? "needs_confirmation" : "ready";
-  const precheck = { checkedAt, projectPath, projectExists, units: precheckUnits, warnings };
+  const precheck = { checkedAt, projectPath, projectExists, units: precheckUnits, warnings, rootFolderName, folderRenamePreview,
+    ...(previewProjectDiff ? { projectDiffs } : {}), ...(recoverySource ? { recoverySource } : {}),
+  };
   const plan = repo.createImportPlan({ itemId, projectPath, policy: precheckUnits.some((u) => u.mixed) ? "mixed_unitypackage" : "single_unitypackage", status, precheck, sourceSnapshot });
   for (const u of precheckUnits) {
     repo.addImportPlanItem({ planId: plan.id, unitId: u.unitId, assetId: u.assetId, path: u.path, policy: u.policy, fingerprint: u.fingerprint, status: u.status, error: u.error ?? null });
@@ -772,10 +884,15 @@ export async function createImportPlan(repo: Repo, input: { unitIds: number[]; p
  */
 export async function createImportPlanBatch(
   repo: Repo,
-  input: { unitIds: number[]; projectPath: string; includeSuggested?: boolean },
+  input: ImportPlanInput,
+  unity?: UnityMcp,
 ): Promise<{ single: true; view: PlanView } | { single: false; plans: any[] }> {
   const ids = [...new Set((input.unitIds ?? []).map(Number).filter((n) => Number.isFinite(n) && n > 0))];
   if (ids.length === 0) throw appErr("INVALID_INPUT", "unitIds 不能为空", 400);
+  if (input.recoverySource !== undefined && ids.length !== 1) throw appErr("INVALID_INPUT", "每次恢复预检仅检查一个安装包。", 400);
+  if (validateImportRootName(input.rootFolderName) && ids.length !== 1) {
+    throw appErr("INVALID_INPUT", "一次只导入一个素材包时可以设置新目录名", 400);
+  }
   const units = repo.getUnitsByIds(ids);
   if (units.length === 0) throw appErr("INVALID_INPUT", "unitIds 全部不存在", 400);
   const byItem = new Map<number, number[]>();
@@ -789,12 +906,12 @@ export async function createImportPlanBatch(
   const known = new Set(units.map((u) => Number(u.id)));
   const unknown = ids.filter((id) => !known.has(id));
   if (byItem.size <= 1 && unknown.length === 0) {
-    return { single: true, view: await createImportPlan(repo, { ...input, unitIds: ids }) };
+    return { single: true, view: await createImportPlan(repo, { ...input, unitIds: ids }, unity) };
   }
   const plans: any[] = [];
   for (const [itemId, groupIds] of byItem) {
     try {
-      const view = await createImportPlan(repo, { ...input, unitIds: groupIds });
+      const view = await createImportPlan(repo, { ...input, unitIds: groupIds }, unity);
       plans.push({ itemId, ...view });
     } catch (e) {
       plans.push({ itemId, error: { code: String((e as any)?.code ?? "ERROR"), message: String((e as any)?.message ?? e) } });
@@ -845,7 +962,13 @@ export function confirmImportPlan(repo: Repo, planId: number, opts: { riskAck?: 
     throw appErr("PLAN_NOT_CONFIRMABLE", "计划已确认、已开始或已结束，不能再次确认", 409);
   }
   const riskState = String(plan.risk_state ?? "");
-  if ((riskState === "warning" || riskState === "unknown") && opts.riskAck !== true) {
+  const preview = safeJson(plan.precheck_json);
+  const diffs = Array.isArray(preview?.projectDiffs) ? preview.projectDiffs as ProjectImportDiff[] : [];
+  if (preview?.recoverySource && (diffs.length !== 1 || diffs[0].state !== "checked")) {
+    throw appErr("PROJECT_DIFF_UNAVAILABLE", "请连接目标 Unity 工程并重新核对差异后再确认恢复。", 409);
+  }
+  const overwrites = diffs.some((diff) => diff.state === "checked" && diff.existing > 0);
+  if ((riskState === "warning" || riskState === "unknown" || overwrites) && opts.riskAck !== true) {
     throw appErr("RISK_REQUIRES_ACK", "计划包含风险内容，需要显式 riskAck 确认后才能执行", 409);
   }
   let riskJson = plan.risk_json ?? null;
@@ -874,7 +997,7 @@ export interface ExecuteDeps {
 }
 
 /** task-51：扫描工程 Assets 下全部 .meta 的 guid（读不了工程 → ok=false，调用方落 unknown）。 */
-export function scanProjectGuids(projectPath: string, fileLimit = 200_000): { ok: boolean; guids: Set<string>; files: number } {
+export function scanProjectGuids(projectPath: string, fileLimit = 200_000, onGuid?: (guid: string, assetPath: string) => void): { ok: boolean; guids: Set<string>; files: number } {
   const root = join(projectPath, "Assets");
   if (!existsSync(root)) return { ok: false, guids: new Set(), files: 0 };
   const guids = new Set<string>();
@@ -884,14 +1007,21 @@ export function scanProjectGuids(projectPath: string, fileLimit = 200_000): { ok
     const dir = stack.pop()!;
     let entries: import("node:fs").Dirent[];
     try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return { ok: false, guids, files }; }
+    const fileNames = new Set(entries.filter((entry) => entry.isFile() || entry.isDirectory())
+      .map((entry) => process.platform === "win32" ? entry.name.toLowerCase() : entry.name));
     for (const e of entries) {
       const full = join(dir, e.name);
       if (e.isDirectory()) { stack.push(full); continue; }
-      if (!e.name.toLowerCase().endsWith(".meta")) continue;
+      if (!e.isFile() || !e.name.toLowerCase().endsWith(".meta")) continue;
       if (++files > fileLimit) return { ok: false, guids, files };
+      const companion = e.name.slice(0, -5);
+      if (!fileNames.has(process.platform === "win32" ? companion.toLowerCase() : companion)) continue;
       try {
-        const m = /\bguid:\s*([0-9a-f]{32})\b/i.exec(readFileSync(full, "utf8"));
-        if (m) guids.add(m[1]!.toLowerCase());
+        const guid = parseMetaGuid(readFileSync(full, "utf8"));
+        if (guid) {
+          guids.add(guid);
+          onGuid?.(guid, full.slice(0, -5));
+        }
       } catch { return { ok: false, guids, files }; }
     }
   }
@@ -901,6 +1031,8 @@ export function scanProjectGuids(projectPath: string, fileLimit = 200_000): { ok
 export interface VerificationCoverage {
   ok: boolean; scope: "all" | "sampled"; expected: number; checked: number;
   found: number; missing: number; missingGuids: string[]; detail?: string;
+  ambiguousGuids?: string[];
+  locations?: { guid: string; path: string }[];
 }
 
 /** task-51：验证覆盖。≤500 全量比对；>500 抽样 500 并标 sampled；missing=0 才算 verified。 */
@@ -909,10 +1041,33 @@ export function verifyCoverage(projectPath: string, expectedGuids: string[]): Ve
   if (all.length === 0) return { ok: false, scope: "all", expected: 0, checked: 0, found: 0, missing: 0, missingGuids: [], detail: "没有可验证的期望 GUID" };
   const scope: "all" | "sampled" = all.length <= 500 ? "all" : "sampled";
   const list = scope === "all" ? all : all.slice(0, 500);
-  const scan = scanProjectGuids(projectPath);
+  const wanted = new Set(list);
+  const paths = new Map<string, string | null>();
+  const scan = scanProjectGuids(projectPath, undefined, (guid, assetPath) => {
+    if (!wanted.has(guid)) return;
+    if (paths.has(guid)) { paths.set(guid, null); return; }
+    try {
+      const st = lstatSync(assetPath);
+      if (st.isFile() || st.isDirectory()) paths.set(guid, relative(projectPath, assetPath).replace(/\\/g, "/"));
+    } catch { /* a .meta without its asset is not a location */ }
+  });
   if (!scan.ok) return { ok: false, scope, expected: all.length, checked: 0, found: 0, missing: list.length, missingGuids: list.slice(0, 50), detail: "无法读取工程 Assets" };
-  const missing = list.filter((g) => !scan.guids.has(g));
-  return { ok: true, scope, expected: all.length, checked: list.length, found: list.length - missing.length, missing: missing.length, missingGuids: missing.slice(0, 50) };
+  // A GUID appearing in multiple .meta files is not proof that the imported
+  // asset is present at a unique location. Keep the run unknown so a duplicate
+  // GUID cannot silently turn into a verified import.
+  const ambiguousGuids = [...paths].filter(([, path]) => path === null).map(([guid]) => guid);
+  if (ambiguousGuids.length) {
+    return {
+      ok: false, scope, expected: all.length, checked: 0, found: 0, missing: 0, missingGuids: [],
+      ambiguousGuids: ambiguousGuids.slice(0, 50),
+      detail: "工程中有重复的目标 GUID，无法确认素材的实际位置",
+    };
+  }
+  const missing = list.filter((g) => !paths.has(g));
+  const rank = (path: string) => /\.prefab$/i.test(path) ? 0 : /\.[^/]+$/.test(path) ? 1 : 2;
+  const locations = [...paths].flatMap(([guid, path]) => path ? [{ guid, path }] : [])
+    .sort((a, b) => rank(a.path) - rank(b.path) || a.path.localeCompare(b.path)).slice(0, 12);
+  return { ok: true, scope, expected: all.length, checked: list.length, found: list.length - missing.length, missing: missing.length, missingGuids: missing.slice(0, 50), locations };
 }
 
 /** 执行前置校验（路由与 runner 共用）：blocked/confirm/指纹；不产生任何副作用。 */
@@ -1083,13 +1238,25 @@ function recordPreflightFailure(repo: Repo, planId: number, err: unknown): void 
 }
 
 /** task-51：staging 台账清理。verified/partial_success 结束即清理；unknown/failed 保留（供 7 天 sweep）。 */
-export function cleanupStagingForRun(repo: Repo, runId: number, status: string): { removed: number; failed: number; kept: number } {
+export function cleanupStagingForRun(repo: Repo, runId: number, status: string, stagingDir: string): { removed: number; failed: number; kept: number } {
   const rows = repo.listStagingFiles({ runId, limit: 2000 });
-  if (!["verified", "partial_success"].includes(String(status))) return { removed: 0, failed: 0, kept: rows.length };
+  if (!["verified", "partial_success"].includes(status)) {
+    for (const row of rows) {
+      if (row.state === "in_use") repo.updateStagingFile(row.id, { state: "stale", last_used_at: nowIso() });
+    }
+    return { removed: 0, failed: 0, kept: rows.length };
+  }
   let removed = 0; let failed = 0;
   for (const row of rows) {
+    const path = String(row.path);
     repo.updateStagingFile(row.id, { state: "cleanup_pending" });
-    try { unlinkSync(String(row.path)); repo.deleteStagingFile(row.id); removed++; }
+    try {
+      const unsafe = unsafeStagingPath(stagingDir, path);
+      if (unsafe) throw new Error(unsafe);
+      removeStagedFile(stagingDir, path);
+      repo.deleteStagingFile(row.id);
+      removed++;
+    }
     catch (e) {
       if ((e as any)?.code === "ENOENT") { repo.deleteStagingFile(row.id); removed++; continue; }
       failed++;
@@ -1099,10 +1266,32 @@ export function cleanupStagingForRun(repo: Repo, runId: number, status: string):
   return { removed, failed, kept: rows.length - removed - failed };
 }
 
-function underDir(parent: string, child: string): boolean {
-  const p = normalizePath(parent).replace(/\/+$/, "");
-  const c = normalizePath(child);
-  return c === p || c.startsWith(p + "/");
+function stagingPathParts(root: string, path: string): string[] {
+  const rel = relative(resolve(root), resolve(path));
+  if (!rel || isAbsolute(rel) || rel === ".." || rel.startsWith(".." + sep)) return [];
+  return rel.split(sep);
+}
+
+function unsafeStagingPath(root: string, path: string): string | null {
+  const parts = stagingPathParts(root, path);
+  if (parts.length === 0) return "越界路径，拒绝清理";
+  let current = resolve(root);
+  for (let depth = 0; depth <= parts.length; depth++) {
+    const stat = lstatSync(current);
+    if (stat.isSymbolicLink()) return "符号链接，拒绝清理";
+    if (depth === parts.length ? !stat.isFile() : !stat.isDirectory()) return "路径类型不符，拒绝清理";
+    if (depth < parts.length) current = join(current, parts[depth]);
+  }
+  return null;
+}
+
+function removeStagedFile(root: string, path: string): void {
+  unlinkSync(path);
+  let parent = dirname(resolve(path));
+  while (stagingPathParts(root, parent).length > 0) {
+    try { rmdirSync(parent); } catch { break; }
+    parent = dirname(parent);
+  }
 }
 
 export interface StagingSweepResult { candidates: number; removed: number; failed: number; skipped: number; errors: string[] }
@@ -1120,20 +1309,24 @@ export function sweepStaging(repo: Repo, stagingDir: string, opts: { olderThanDa
   const res: StagingSweepResult = { candidates: 0, removed: 0, failed: 0, skipped: 0, errors: [] };
   for (const row of rows) {
     const path = String(row.path);
-    if (!underDir(stagingDir, path)) { res.skipped++; res.errors.push("越界路径，拒绝清理: " + path); if (!dryRun) repo.updateStagingFile(row.id, { cleanup_error: "路径不在 unity-staging 内" }); continue; }
+    // Recheck the run before touching either its file or its registration.
+    const run = row.run_id ? repo.getImportRun(Number(row.run_id)) : null;
+    if (run && (run.status === "running" || run.status === "prechecking")) { res.skipped++; continue; }
     try {
-      const st = lstatSync(path);
-      if (st.isSymbolicLink()) { res.skipped++; res.errors.push("符号链接，拒绝清理: " + path); if (!dryRun) repo.updateStagingFile(row.id, { cleanup_error: "符号链接，拒绝清理" }); continue; }
+      const unsafe = unsafeStagingPath(stagingDir, path);
+      if (unsafe) {
+        res.skipped++;
+        res.errors.push(unsafe + ": " + path);
+        if (!dryRun) repo.updateStagingFile(row.id, { cleanup_error: unsafe });
+        continue;
+      }
     } catch (e) {
       if ((e as any)?.code === "ENOENT") { res.candidates++; if (!dryRun) { repo.deleteStagingFile(row.id); res.removed++; } continue; }
       res.failed++; res.errors.push("无法 stat: " + path); continue;
     }
-    // 活跃执行中的 staging 不清理
-    const run = row.run_id ? repo.getImportRun(Number(row.run_id)) : null;
-    if (run && (run.status === "running" || run.status === "prechecking")) { res.skipped++; continue; }
     res.candidates++;
     if (dryRun) continue;
-    try { unlinkSync(path); repo.deleteStagingFile(row.id); res.removed++; }
+    try { removeStagedFile(stagingDir, path); repo.deleteStagingFile(row.id); res.removed++; }
     catch (e) {
       res.failed++;
       repo.updateStagingFile(row.id, { state: "cleanup_failed", cleanup_error: String((e as Error)?.message ?? e).slice(0, 300), cleanup_attempts: Number(row.cleanup_attempts ?? 0) + 1 });
@@ -1152,6 +1345,10 @@ export function adoptLegacyStaging(repo: Repo, stagingDir: string, opts: { maxFi
   const maxDepth = Math.max(1, Number(opts.maxDepth ?? 8));
   const res = { adopted: 0, skipped: 0, errors: [] as string[] };
   if (!existsSync(stagingDir)) return res;
+  const root = lstatSync(stagingDir);
+  if (root.isSymbolicLink() || !root.isDirectory()) {
+    return { adopted: 0, skipped: 1, errors: ["暂存目录类型不符，拒绝收养: " + stagingDir] };
+  }
   const walk = (dir: string, depth: number): void => {
     if (depth > maxDepth || res.adopted >= maxFiles) return;
     let entries: import("node:fs").Dirent[];
@@ -1165,7 +1362,7 @@ export function adoptLegacyStaging(repo: Repo, stagingDir: string, opts: { maxFi
       let st: import("node:fs").Stats;
       try { st = lstatSync(full); } catch { res.skipped++; continue; }
       if (!st.isFile()) { res.skipped++; continue; }
-      if (!underDir(stagingDir, full)) { res.skipped++; res.errors.push("越界路径，拒绝收养: " + full); continue; }
+      if (stagingPathParts(stagingDir, full).length === 0) { res.skipped++; res.errors.push("越界路径，拒绝收养: " + full); continue; }
       const existing = repo.getStagingFileByPath(full);
       if (existing) { res.skipped++; continue; }
       try {
@@ -1185,6 +1382,23 @@ export function sweepStagingOnStartup(repo: Repo, stagingDir: string): StagingSw
 
 /** 执行计划：逐单元独立状态；命令返回 ≠ 验证成功。 */
 export async function executeImportPlan(deps: ExecuteDeps, planId: number): Promise<{ run: any; items: any[] }> {
+  const plan = deps.repo.getImportPlan(planId);
+  if (!plan) throw appErr("NOT_FOUND", "计划不存在", 404);
+  return withUnityProjectWrite(String(plan.project_path), () => runImportPlan(deps, planId));
+}
+
+const unityProjectWrites = new Map<string, Promise<unknown>>();
+
+async function withUnityProjectWrite<T>(projectPath: string, run: () => Promise<T>): Promise<T> {
+  const key = normalizePath(projectPath);
+  const previous = unityProjectWrites.get(key) ?? Promise.resolve();
+  const pending = previous.catch(() => undefined).then(run);
+  unityProjectWrites.set(key, pending);
+  try { return await pending; }
+  finally { if (unityProjectWrites.get(key) === pending) unityProjectWrites.delete(key); }
+}
+
+async function runImportPlan(deps: ExecuteDeps, planId: number): Promise<{ run: any; items: any[] }> {
   const { repo, unity } = deps;
   const log = deps.log ?? (() => {});
   const current = repo.getImportPlan(planId);
@@ -1206,6 +1420,9 @@ export async function executeImportPlan(deps: ExecuteDeps, planId: number): Prom
     throw e;
   }
   const { plan, items } = checked;
+  const renamePrecheck = safeJson(plan.precheck_json);
+  const configuredName: unknown = renamePrecheck?.rootFolderName;
+  const rootFolderName = items.length === 1 && typeof configuredName === "string" ? configuredName : undefined;
 
   let editor: any;
   try {
@@ -1231,14 +1448,50 @@ export async function executeImportPlan(deps: ExecuteDeps, planId: number): Prom
     if (String(repo.getImportRun(run.id)?.status) === "cancelled") { cancelled++; continue; }
     let phase = "staging";
     let commandSent = false;
+    let folderRename: Awaited<ReturnType<typeof finishImportFolderRename>> | undefined;
     try {
       const asset = repo.getAsset(Number(it.asset_id));
       if (!asset) throw appErr("NOT_FOUND", "资产不存在: " + it.asset_id, 404);
       // task-45：depth3 的 outer::inner::pkg 也递归解到 staging（原包内容，不生成筛选包）
       const stagedPath = await stageUnitPackage(asset, String(it.rel_path ?? ""), deps.stagingDir, String(it.unit_id));
-      let stagedSize = 0;
-      try { stagedSize = statSync(stagedPath).size; } catch { /* 记录 0 也保留台账 */ }
-      repo.registerStagingFile({ path: stagedPath, size: stagedSize, planId, runId: run.id, jobId: deps.jobId ?? null, state: "in_use" });
+      if (stagedPath !== asset.path) {
+        let stagedSize = 0;
+        try { stagedSize = statSync(stagedPath).size; } catch { /* 记录 0 也保留台账 */ }
+        repo.registerStagingFile({ path: stagedPath, size: stagedSize, planId, runId: run.id, jobId: deps.jobId ?? null, state: "in_use" });
+      }
+      const preview = (renamePrecheck?.projectDiffs as Array<ProjectImportDiff & { unitId: number }> | undefined)
+        ?.find((diff) => diff.unitId === Number(it.unit_id));
+      let parsedEntries: PackageEntry[] | undefined;
+      if (preview) {
+        phase = "project_diff";
+        parsedEntries = await readRenameEntries(stagedPath, MAX_PROJECT_DIFF_ENTRIES + 1);
+        const diff = await checkProjectImportDiff(unity, String(plan.project_path), parsedEntries);
+        if (diff.state === "unavailable") throw appErr("PROJECT_DIFF_UNAVAILABLE", "无法再次核对工程差异：" + diff.reason, 409);
+        if (diff.conflicts > 0) {
+          const first = diff.examples[0]?.path;
+          throw appErr("PROJECT_DIFF_CONFLICT", "Unity 导入前发现 " + diff.conflicts + " 处路径或 GUID 冲突" + (first ? "，例如 " + first : ""), 409);
+        }
+        if (diff.existing > 0 && (preview.state !== "checked" || diff.existingDigest !== preview.existingDigest
+          || !preview.existingDigest)) {
+          throw appErr("PROJECT_DIFF_CHANGED", "待覆盖的工程文件已变化，请重新检查导入", 409);
+        }
+      }
+      let rename: { move: { from: string; to: string }; entries: PackageEntry[] } | undefined;
+      if (rootFolderName) {
+        try {
+          const preview = renamePrecheck?.folderRenamePreview as FolderRenamePreview | undefined;
+          if (preview?.status === "skipped") {
+            folderRename = { status: "skipped", message: preview.message, from: preview.from, to: preview.to };
+          } else {
+            const entries = parsedEntries ?? await readRenameEntries(stagedPath);
+            const prepared = await prepareImportFolderRename(unity, String(plan.project_path), rootFolderName, entries);
+            if ("reason" in prepared) folderRename = { status: "skipped", message: prepared.reason, from: prepared.from, to: prepared.to };
+            else rename = { move: prepared, entries };
+          }
+        } catch {
+          folderRename = { status: "skipped", message: "未能核对包内目录或当前 Unity 工程，保留原目录" };
+        }
+      }
       if (String(repo.getImportRun(run.id)?.status) === "cancelled") {
         cancelled++;
         transitionRunItem(repo, ri.id, "cancelled", { finished_at: nowIso(), error: "CANCELLED: user cancelled", detail_json: JSON.stringify({ phase: "staging", possible_side_effect: false }) });
@@ -1247,11 +1500,16 @@ export async function executeImportPlan(deps: ExecuteDeps, planId: number): Prom
       phase = "importing";
       transitionRunItem(repo, ri.id, "importing", { started_at: nowIso() });
       await clearUnityConsole(unity);
-      const r = await importPackagesIntoUnity(unity, [stagedPath]);
+      const guardedProject = rootFolderName || preview ? String(plan.project_path) : undefined;
+      const r = await importPackagesIntoUnity(unity, [stagedPath], guardedProject);
       if (r.failed.length > 0) {
         failed++;
         transitionRunItem(repo, ri.id, "failed", { finished_at: nowIso(), error: r.failed.join("; "), detail_json: JSON.stringify({ stagedPath, raw: r.raw, phase: "importing", possible_side_effect: false }) });
         continue;
+      }
+      if (guardedProject && r.queued.length === 0) {
+        commandSent = true;
+        throw appErr("IMPORT_RESULT_UNKNOWN", "Unity 没有返回可识别的导入结果", 502);
       }
       commandSent = true; phase = "verifying";
       transitionRunItem(repo, ri.id, "import_command_completed", { detail_json: JSON.stringify({ stagedPath, queued: r.queued, raw: r.raw }) });
@@ -1267,25 +1525,34 @@ export async function executeImportPlan(deps: ExecuteDeps, planId: number): Prom
       const errs = await readUnityConsole(unity, ["error"], 20);
       consoleAll.push(...errs);
       // task-51：expected GUID ≤500 全量、>500 抽样；工程 .meta 全量扫描后比对
-      let expectedGuids = repo.listUnitypackageGuids(Number(it.asset_id));
+      let expectedGuids = rename?.entries.map((entry) => entry.guid) ?? repo.listUnitypackageGuids(Number(it.asset_id));
       if (expectedGuids.length === 0) {
         const parsed = await readPackageAssetPaths(asset, String(it.rel_path ?? ""), verifyCtx);
         if (parsed.ok) expectedGuids = parsed.guids;
       }
-      const cov = verifyCoverage(String(plan.project_path), expectedGuids);
+      const projectPath = String(plan.project_path);
+      const cov = verifyCoverage(projectPath, expectedGuids);
+      let locations = cov.locations;
+      if (rename && cov.ok && cov.scope === "all" && cov.missing === 0 && errs.length === 0
+        && repo.getImportRun(run.id)?.status !== "cancelled") {
+        folderRename = await finishImportFolderRename(unity, projectPath, rename.move, rename.entries);
+        if (folderRename.status !== "skipped") locations = verifyCoverage(projectPath, expectedGuids).locations;
+      } else if (rename) {
+        folderRename = { status: "skipped", message: "导入未通过完整验证或已取消，保留原目录", ...rename.move };
+      }
       if (!cov.ok) {
         unknown++;
         const cur = String(repo.getImportRunItem(ri.id)?.status ?? "verifying");
         if (canTransitionRunItem(cur, "unknown")) {
           repo.updateImportRunItem(ri.id, {
             status: "unknown", finished_at: nowIso(), error: "UNKNOWN: " + (cov.detail ?? "无法验证"),
-            detail_json: JSON.stringify({ phase: "verifying", possible_side_effect: true, verification: cov, policy: it.policy, relPath: it.rel_path }),
+            detail_json: JSON.stringify({ phase: "verifying", possible_side_effect: true, verification: cov, policy: it.policy, relPath: it.rel_path, folderRename }),
           });
         }
         continue;
       }
       checkedTotal += cov.checked; expectedTotal += cov.expected; scopes.push(cov.scope);
-      const detail = { stagedPath, consoleErrors: errs, verificationScope: cov.scope, checked: cov.checked, expected: cov.expected, found: cov.found, missing: cov.missing, missingGuids: cov.missingGuids, policy: it.policy, relPath: it.rel_path };
+      const detail = { stagedPath, consoleErrors: errs, verificationScope: cov.scope, checked: cov.checked, expected: cov.expected, found: cov.found, missing: cov.missing, missingGuids: cov.missingGuids, policy: it.policy, relPath: it.rel_path, locations, folderRename };
       if (cov.missing === 0 && errs.length === 0) {
         verified++;
         transitionRunItem(repo, ri.id, "verified", { finished_at: nowIso(), detail_json: JSON.stringify(detail) });
@@ -1303,7 +1570,7 @@ export async function executeImportPlan(deps: ExecuteDeps, planId: number): Prom
         const curStatus = String(repo.getImportRunItem(ri.id)?.status ?? "importing");
         try {
           if (canTransitionRunItem(curStatus, "unknown")) {
-            repo.updateImportRunItem(ri.id, { status: "unknown", finished_at: nowIso(), error: "UNKNOWN: " + msg, detail_json: JSON.stringify({ phase, possible_side_effect: commandSent, relPath: it.rel_path, policy: it.policy }) });
+            repo.updateImportRunItem(ri.id, { status: "unknown", finished_at: nowIso(), error: "UNKNOWN: " + msg, detail_json: JSON.stringify({ phase, possible_side_effect: commandSent, relPath: it.rel_path, policy: it.policy, folderRename }) });
           }
         } catch { /* 状态已终态 */ }
         log("import plan " + planId + " unit " + it.unit_id + " unknown: " + msg);
@@ -1311,7 +1578,8 @@ export async function executeImportPlan(deps: ExecuteDeps, planId: number): Prom
         failed++;
         const curStatus = String(repo.getImportRunItem(ri.id)?.status ?? "importing");
         if (canTransitionRunItem(curStatus, "failed")) {
-          repo.updateImportRunItem(ri.id, { status: "failed", finished_at: nowIso(), error: msg, detail_json: JSON.stringify({ relPath: it.rel_path, policy: it.policy, phase }) });
+          repo.updateImportRunItem(ri.id, { status: "failed", finished_at: nowIso(), error: msg,
+            detail_json: JSON.stringify({ relPath: it.rel_path, policy: it.policy, phase, possible_side_effect: false }) });
         }
         log("import plan " + planId + " unit " + it.unit_id + " failed: " + msg);
       }
@@ -1332,7 +1600,7 @@ export async function executeImportPlan(deps: ExecuteDeps, planId: number): Prom
     summary_json: JSON.stringify({ total: runItems.length, verified, partial_success: partial, failed, unknown, cancelled, verificationScope, checked: checkedTotal, expected: expectedTotal, phase: wasCancelled ? "cancelled" : "done" }),
   });
   // verified/partial_success 结束后清 staging；unknown/failed 保留（7 天后 sweep）
-  cleanupStagingForRun(repo, run.id, status);
+  cleanupStagingForRun(repo, run.id, status, deps.stagingDir);
   const planStatus = status === "verified" || status === "partial_success" ? "executed" : status;
   repo.updateImportPlan(planId, { status: planStatus });
   return { run: updatedRun, items: repo.listImportRunItems(run.id) };
@@ -1368,8 +1636,58 @@ export function cancelImportRun(repo: Repo, runId: number): { run: any; items: a
   return getRunView(repo, runId)!;
 }
 
-export function getRunView(repo: Repo, runId: number): { run: any; items: any[] } | null {
+interface ImportRunView { run: any; items: any[]; retryFolderName?: string }
+
+export function getRunView(repo: Repo, runId: number): ImportRunView | null {
   const run = repo.getImportRun(runId);
   if (!run) return null;
-  return { run, items: repo.listImportRunItems(runId) };
+  const items = repo.listImportRunItems(runId);
+  const item = items.length === 1 ? items[0] : undefined;
+  const renameStatus = safeJson(item?.detail_json)?.folderRename?.status;
+  if (run.status !== "verified" || item?.status !== "verified" || !["skipped", "unknown"].includes(renameStatus)) return { run, items };
+  const name: unknown = safeJson(repo.getImportPlan(Number(run.plan_id))?.precheck_json)?.rootFolderName;
+  return { run, items, retryFolderName: typeof name === "string" && name ? name : undefined };
+}
+
+/** 补做已验证导入的改名，按记录里的物理包快照与当前工程重新核对。 */
+export async function retryImportFolderRename(repo: Repo, unity: UnityMcp, runId: number): Promise<ImportRunView> {
+  const run = repo.getImportRun(runId);
+  if (!run) throw appErr("NOT_FOUND", "执行记录不存在", 404);
+  return withUnityProjectWrite(String(run.project_path), async () => {
+    const view = getRunView(repo, runId)!;
+    const item = view.items[0];
+    const detail = safeJson(item?.detail_json);
+    if (view.run.status === "verified" && detail?.folderRename?.status === "renamed") return view;
+    if (!view.retryFolderName) throw appErr("CONFLICT", "这次导入没有待补做的目录改名", 409);
+    const plan = repo.getImportPlan(Number(view.run.plan_id));
+    const stored = safeJson(plan?.source_snapshot_json) as SourceSnapshot | null;
+    const planItems = plan ? repo.listImportPlanItems(plan.id) : [];
+    const source = planItems[0];
+    if (!plan || normalizePath(String(plan.project_path)) !== normalizePath(String(view.run.project_path))
+      || !stored || stored.version !== SOURCE_SNAPSHOT_VERSION || !Array.isArray(stored.units) || !Array.isArray(stored.containers)
+      || stored.units.length !== 1 || planItems.length !== 1 || source.id !== item.plan_item_id
+      || source.unit_id !== item.unit_id || stored.units[0]?.assetId !== Number(source.asset_id)) {
+      throw appErr("CONFLICT", "找不到与这次导入一致的素材包记录", 409);
+    }
+    const asset = repo.getAsset(Number(source.asset_id));
+    if (!asset || asset.status !== "present" || normalizePath(asset.path) !== normalizePath(String(source.path))) {
+      throw appErr("SOURCE_UNAVAILABLE", "原素材包不在导入时记录的位置", 409);
+    }
+    const verdict = compareSourceSnapshots(stored, await buildSourceSnapshot(repo, plan.id));
+    if (!verdict.ok) throw appErr(verdict.code ?? "SOURCE_CHANGED", "原素材包已变化或不可读，无法核对改名范围", 409);
+    let entries: PackageEntry[];
+    try { entries = await readRenameSource(asset, String(source.rel_path ?? "")); }
+    catch { throw appErr("RENAME_PACKAGE_INCOMPLETE", "无法完整读取导入时的素材包", 409); }
+    const move = packageFolderMove(entries, view.retryFolderName);
+    const folderRename = "reason" in move
+      ? { status: "skipped" as const, message: move.reason, from: move.from, to: move.to }
+      : await finishImportFolderRename(unity, String(view.run.project_path), move, entries);
+    let locations = detail.locations;
+    if (folderRename.status === "renamed") {
+      const coverage = verifyCoverage(String(view.run.project_path), entries.map((entry) => entry.guid));
+      locations = coverage.locations ?? locations;
+    }
+    repo.updateImportRunItem(item.id, { detail_json: JSON.stringify({ ...detail, locations, folderRename }) });
+    return getRunView(repo, runId)!;
+  });
 }

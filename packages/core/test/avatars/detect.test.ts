@@ -138,9 +138,9 @@ test("BOOTH 标签：〜対応 / 〜用 / 〜専用 后缀去掉后匹配；大�
 });
 
 test("描述：▼今後対応予定▼ 区不算支持，区外的支持句算", () => {
-  const d = "うちの子対応です。\n\n▼今後対応予定▼\nKomano\nMilltina\n\n※予定は変わります";
+  const d = "うちの子対応です。\r\n\r\n▼今後対応予定▼\r\nKomano\r\n\r\nShinano対応\r\n▼今後対応予定▼ Milltina\r\n■ Sio対応";
   const r = detectAvatars({ description: d }, KNOWN);
-  assert.deepEqual(r.hits, []); // 区外没有别名 → 没有命中
+  assert.deepEqual(r.hits.map((hit) => hit.name), ["Shinano", "Sio"]);
   assert.deepEqual(r.planned, ["Komano", "Milltina"]);
   const split = extractPlannedRegion(d);
   assert.equal(split.region, "Komano\nMilltina");

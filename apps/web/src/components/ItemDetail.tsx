@@ -1,16 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import type { AvatarMatch, ItemAssetScanResult } from "@core/contracts";
+import type { AvatarMatch, ItemAssetScanResult, UnitySelectionSource } from "@core/contracts";
+import { COMPONENTS, COMPOSITION, COMPOSITIONS, CONTENTS, FEATURE } from "@core/categories/facets";
 import {
-  addAsset, addImages, addItemAvatars, addItemTags, addToCollection, boothPeek, checkUpdate, createCollection, deleteImage, deleteItem, describeError,
-  deleteCollection, getCollection, getItem, getItemDuplicates, getRelatedItems, linkBooth, listItems, matchAvatars, mediaUrl, mergeItems, patchItem, pruneItemAvatars, removeFromCollection, removeItemAvatar, reorderImages, restoreItem, setCover,
+  addAsset, addImages, addItemAvatars, addItemTags, addToCollection, apiMode, boothPeek, checkUpdate, createCollection, deleteImage, deleteItem, describeError,
+  deleteCollection, getCollection, getItem, getItemDuplicates, getRelatedItems, linkBooth, listItems, matchAvatars, mediaUrl, mergeItems, patchItem, pruneItemAvatars, refreshItemImages, removeFromCollection, removeItemAvatar, reorderImages, restoreItem, setCover,
   type CollectionMember,
-  itemUsage, scanItemFiles, scanProjectUsage,
+  itemUsage, listImportPlans, request, scanItemFiles, scanProjectUsage,
   type EntryPreview,
 } from "../api";
-import type { AssetRow, AvatarCard, DuplicateFileDiff, DuplicateLevel, DuplicateMatch, ItemDetailWeb, ProjectRefUsage, RelatedMatch } from "../types";
+import type { AssetRow, AvatarCard, DuplicateFileDiff, DuplicateLevel, DuplicateMatch, ImportPlan, ItemDetailWeb, ProjectRefUsage, RelatedMatch } from "../types";
 import type { WorkbenchFocus } from "../workbench-focus";
+import type { ItemDependencyReport } from "../../../server/src/services/unity-dependencies";
 import { formatBytes, formatDate, formatYen, shortenPath } from "../util";
 import { ArchiveView } from "./ArchiveView";
+import { ImportResult } from "./AvatarWorkbench";
 import { MissingAssetActions } from "./MissingAssetActions";
 import { MergePreview } from "./MergePreview";
 import { VersionLinksSection } from "./VersionLinksSection";
@@ -18,6 +21,7 @@ import { AddToLoadoutButton } from "./AddToLoadoutButton";
 import { RegisterAvatarSection } from "./RegisterAvatarSection";
 import { BoothCorrectionSection } from "./BoothCorrectionSection";
 import { CategoryEditor } from "./CategoryEditor";
+import { UnityDependencyPanel } from "./UnityDependencyPanel";
 import { Badge, Collapsible, EvidenceLine, MATCH_LABEL, Section, SITE_LABEL, STATUS_LABEL, Spinner } from "./ui";
 
 export interface ProjectLite { id: number; name: string; path: string }
@@ -66,6 +70,66 @@ function DetailDisclosure({ label, meta, children, onOpen }: {
   );
 }
 
+function ItemRecycleCheck({ itemId, disabled, onConfirm }: {
+  itemId: number;
+  disabled: boolean;
+  onConfirm: () => void;
+}) {
+  const [usage, setUsage] = useState<ItemDependencyReport>();
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+
+  async function checkDependencies() {
+    setPending(true);
+    setError("");
+    try {
+      setUsage(await request<ItemDependencyReport>("GET", `/items/${itemId}/dependencies`));
+    } catch (err) {
+      setError(describeError(err));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  const projectCount = usage ? new Set([...usage.projectRefs, ...usage.projectImports].map((entry) => entry.projectId)).size : 0;
+  const loadoutCount = usage?.loadouts.length ?? 0;
+  const blocked = projectCount > 0 || loadoutCount > 0;
+
+  return <div>
+    {!usage && <button type="button" className="btn tiny danger" disabled={disabled || pending} onClick={() => void checkDependencies()}>
+      {pending ? "检查依赖中…" : "检查后删除"}
+    </button>}
+    {error && <p className="err" role="alert">{error}</p>}
+    {usage && <div className="row wrap">
+      <span className="hint" role="status">{blocked
+        ? `发现 ${projectCount} 个工程和 ${loadoutCount} 个搭配的使用记录。请在「素材依赖」中核对。`
+        : "已登记记录中暂无使用。确认后将素材条目移入回收站，原文件保留在原路径。"}</span>
+      {!blocked && <button type="button" className="btn tiny danger" disabled={disabled} onClick={() => { setUsage(undefined); onConfirm(); }}>移入回收站</button>}
+      <button type="button" className="btn tiny" disabled={disabled} onClick={() => setUsage(undefined)}>{blocked ? "关闭" : "取消"}</button>
+    </div>}
+  </div>;
+}
+
+function ItemUnityImportHistory({ itemId }: { itemId: number }) {
+  const [records, setRecords] = useState<ImportPlan[] | null>(null);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let active = true;
+    listImportPlans(itemId).then((plans) => {
+      if (active) setRecords(plans.filter((plan) => plan.runId !== null));
+    }).catch((failure) => {
+      if (active) setError(describeError(failure));
+    });
+    return () => { active = false; };
+  }, [itemId]);
+  return <Section title="Unity 导入记录">
+    {error ? <div className="err" role="alert">{error}</div>
+      : records === null ? <Spinner />
+      : records.length === 0 ? <div className="hint">暂无 Unity 导入记录</div>
+      : records.map((plan) => <ImportResult key={plan.id} plan={plan} />)}
+  </Section>;
+}
+
 function DetailFile({ asset, onToast }: {
   asset: AssetRow; onToast: (kind: "ok" | "bad" | "info", text: string) => void;
 }) {
@@ -82,6 +146,8 @@ function DetailFile({ asset, onToast }: {
 
 export function ItemDetail(props: {
   itemId: number;
+  galleryRevision?: number;
+  unitySource?: UnitySelectionSource | null;
   hidden?: boolean;
   avatars: AvatarCard[];
   projects: ProjectLite[];
@@ -101,6 +167,9 @@ export function ItemDetail(props: {
   selectedAvatarId?: number | null;
   /** 条目被登记为模型本体后，通知父刷新 avatars 列表（详情与 items 由本组件/onChanged 负责）。 */
   onAvatarRegistered?: () => void;
+  /** Active project path from the connected Unity editor and its direct locate request. */
+  currentUnityProjectPath?: string;
+  onLocateInUnity?: (itemId: number, projectPath: string) => Promise<{ path: string }>;
 }) {
   const { itemId } = props;
   const [detail, setDetail] = useState<ItemDetailWeb | null>(null);
@@ -120,6 +189,8 @@ export function ItemDetail(props: {
   const [mergeQ, setMergeQ] = useState("");
   const [mergeHits, setMergeHits] = useState<{ id: number; title: string }[]>([]);
   const [boothBusy, setBoothBusy] = useState(false);
+  const [refreshingImages, setRefreshingImages] = useState(false);
+  const [imageRevision, setImageRevision] = useState(0);
   const [boothHint, setBoothHint] = useState("");
   const [mergePreview, setMergePreview] = useState<{ sourceId: number; targetId: number } | null>(null);
   const [localTags, setLocalTags] = useState<string[] | null>(null);
@@ -162,6 +233,7 @@ export function ItemDetail(props: {
   const [related, setRelated] = useState<RelatedMatch[] | null>(null);
   const [relatedLoose, setRelatedLoose] = useState(false);
   const [relatedBusy, setRelatedBusy] = useState(false);
+  const [locateBusy, setLocateBusy] = useState(false);
 
   const findRelated = useCallback((loose: boolean) => {
     setRelatedBusy(true);
@@ -209,7 +281,7 @@ export function ItemDetail(props: {
   useEffect(() => {
     load();
     return () => { detailRequest.current++; };
-  }, [load]);
+  }, [load, props.galleryRevision]);
 
   const scanFiles = async () => {
     setFileScanBusy(true);
@@ -351,6 +423,23 @@ export function ItemDetail(props: {
       });
   };
 
+  const doRefreshImages = async () => {
+    if (refreshingImages || boothBusy) return;
+    setRefreshingImages(true);
+    try {
+      const result = await refreshItemImages(itemId);
+      setImageRevision(Date.now());
+      load();
+      props.onChanged();
+      const message = "已获取 " + result.downloaded + " 张图片，新增 " + result.added + " 张";
+      props.onToast(result.failed ? "info" : "ok", result.failed ? message + "，" + result.failed + " 张获取失败" : message);
+    } catch (error) {
+      props.onToast("bad", describeError(error));
+    } finally {
+      setRefreshingImages(false);
+    }
+  };
+
   /** 「关联 BOOTH 商品」：把商品页的标题/店铺/价格/分类/标签 + 图集灌进当前条目；已关联的条目重跑即"补全"。 */
   const runBoothLink = (url: string, okText: (r: any) => string) => {
     const u = url.trim();
@@ -407,7 +496,7 @@ export function ItemDetail(props: {
   if (!detail) return (
     <div {...backdropProps} onClick={props.onClose}>
       <div className="drawer" onClick={(e) => e.stopPropagation()}>
-        <div className="drawer-head"><h3>条目 #{itemId}</h3><button className="btn" onClick={props.onClose}>关闭</button></div>
+        <div className="drawer-head"><h3>条目 #{itemId}</h3><button className="btn" data-dialog-close onClick={props.onClose}>关闭</button></div>
         <div className="pane-body"><div className="err">{err || "无数据"}</div></div>
       </div>
     </div>
@@ -416,10 +505,15 @@ export function ItemDetail(props: {
   const it = detail.item;
   /** 已有 BOOTH 商品链接 → 该按钮直接重跑抓取（补全元数据/图集）；否则只引导到粘贴框。 */
   const boothUrlFromItem = it.source_site === "booth" && it.source_url ? it.source_url : "";
+  const canRefreshImages = apiMode() === "live" && detail.status !== "trashed" && it.source_site === "booth"
+    && Boolean(it.source_item_id || boothUrlFromItem);
   const tags = localTags ?? detail.tags ?? [];
   const imported = props.importedIds.includes(itemId);
   const cover = images.find((image) => image.id === detail.coverImageId) ?? images[0];
   const coverUrl = detail.coverUrl ?? (cover ? cover.thumbUrl ?? mediaUrl(cover.id, 240) : null);
+  const refreshedImageUrl = (url: string) => imageRevision && url.startsWith("/api/media/")
+    ? url + (url.includes("?") ? "&" : "?") + "v=" + imageRevision
+    : url;
   const category = [detail.category?.categoryName, detail.category?.subCategoryName].filter(Boolean).join(" › ");
   const sourceName = [SITE_LABEL[it.source_site], it.source_item_id].filter(Boolean).join(" ");
   const notes = notesDraft ?? detail.notes ?? "";
@@ -430,26 +524,30 @@ export function ItemDetail(props: {
 
   return (
     <div {...backdropProps} onClick={props.onClose}>
-      <div className="drawer" onClick={(e) => e.stopPropagation()}>
+      <div className="drawer" role="dialog" aria-labelledby="item-detail-title" onClick={(e) => e.stopPropagation()}>
         <div className="drawer-head item-detail-head">
-          <h3 title={detail.title}>{detail.title}</h3>
+          <h3 id="item-detail-title" title={detail.title}>{detail.title}</h3>
           <Badge tone={detail.status === "inbox" ? "warn" : "muted"}>{STATUS_LABEL[detail.status]}</Badge>
           {imported && <Badge tone="ok">已导入</Badge>}
           {busy && <Spinner />}
-          <button className="btn" onClick={props.onClose}>关闭</button>
+          <button className="btn" data-dialog-close onClick={props.onClose}>关闭</button>
         </div>
         <div className="item-detail-body">
           {err && <div className="err" role="status">刷新失败：{err}</div>}
           <div className="item-detail-overview">
             <div className="item-detail-cover">
-              {coverUrl ? <img src={coverUrl} alt="素材封面" /> : <span>暂无封面</span>}
+              {coverUrl ? <img src={refreshedImageUrl(coverUrl)} alt="素材封面" /> : <span>暂无封面</span>}
             </div>
             <dl className="item-detail-facts">
               <div>
                 <dt>来源</dt>
-                <dd>
-                  {it.source_url ? <a href={it.source_url} target="_blank" rel="noreferrer">{sourceName}</a> : sourceName}
-                  {it.shop_name && <> · {it.shop_name}</>}
+                <dd className="row wrap">
+                  <span>
+                    {it.source_url ? <a href={it.source_url} target="_blank" rel="noreferrer">{sourceName}</a> : sourceName}
+                    {it.shop_name && <> · {it.shop_name}</>}
+                  </span>
+                  {canRefreshImages && <button type="button" className="btn tiny" disabled={refreshingImages || boothBusy}
+                    onClick={() => void doRefreshImages()}>{refreshingImages ? "正在获取图片…" : "重新获取图片"}</button>}
                 </dd>
               </div>
               <div><dt>分类</dt><dd>{category || "未分类"}</dd></div>
@@ -463,6 +561,17 @@ export function ItemDetail(props: {
             </dl>
           </div>
 
+          {props.unitySource && (
+            <div className="unity-source-summary">
+              <div className="row wrap">
+                <strong>Unity 选中来源</strong>
+                {props.unitySource.status === "missing" && <span className="hint">本地文件缺失</span>}
+                {props.unitySource.boothUrl && <a href={props.unitySource.boothUrl} target="_blank" rel="noreferrer">打开 BOOTH 页面</a>}
+              </div>
+              <div className="mono unity-source-path">{props.unitySource.packagePath}</div>
+              {props.unitySource.packageEntry && <div className="hint mono unity-source-path">{props.unitySource.packageEntry}</div>}
+            </div>
+          )}
           <Section title={"本地文件 " + availableFiles.length} right={detail.assets.length > 0 && detail.status !== "trashed" ? (
             <>
               <span className="hint">{formatBytes(availableFiles.reduce((total, file) => total + file.size, 0))}</span>
@@ -508,12 +617,35 @@ export function ItemDetail(props: {
           </Section>
 
           <div className="item-detail-panels">
+            {props.onLocateInUnity && (
+              <button
+                className="btn"
+                disabled={locateBusy || !props.currentUnityProjectPath || detail.status === "trashed"}
+                title={props.currentUnityProjectPath ? "在当前工程选中并高亮匹配的素材" : "打开 Unity 工程并连接 MCP 后可定位"}
+                onClick={async () => {
+                  if (!props.currentUnityProjectPath || locateBusy) return;
+                  setLocateBusy(true);
+                  try {
+                    const result = await props.onLocateInUnity!(itemId, props.currentUnityProjectPath);
+                    props.onToast("ok", "已在 Unity 定位 " + result.path);
+                  } catch (error) {
+                    props.onToast("bad", describeError(error));
+                  } finally {
+                    setLocateBusy(false);
+                  }
+                }}
+              >{locateBusy ? "正在定位…" : "在 Unity 定位"}</button>
+            )}
             {props.onOpenWorkbench && detail.status !== "trashed" && (
               <button className="btn primary item-detail-import" onClick={() => props.onOpenWorkbench?.({
                 itemId, title: detail.title, assetIds: [], units: [],
               })}>导入到 Unity</button>
             )}
+            <DetailDisclosure label="素材依赖">
+              <UnityDependencyPanel key={itemId} itemId={itemId} />
+            </DetailDisclosure>
             <DetailDisclosure label="工程使用记录" onOpen={loadUsage}>
+              <ItemUnityImportHistory key={itemId} itemId={itemId} />
               <Section title="已登记的工程">
                 <div className="row wrap">
                   {props.projects.map((p) => {
@@ -565,7 +697,7 @@ export function ItemDetail(props: {
                     <div className="img-grid">
                       {images.map((im, i) => (
                         <div className={"img-cell" + (detail.coverImageId === im.id ? " cover" : "")} key={im.id}>
-                          <img src={im.thumbUrl ?? mediaUrl(im.id, 240)} alt={im.role} loading="lazy" />
+                          <img src={refreshedImageUrl(im.thumbUrl ?? mediaUrl(im.id, 240))} alt={im.role} loading="lazy" />
                           <div className="tags">
                             {detail.coverImageId === im.id && <Badge tone="ok">封面</Badge>}
                             <Badge tone="muted">{im.role}</Badge>
@@ -675,9 +807,21 @@ export function ItemDetail(props: {
                       ))}
                       {!tags.length && <span className="hint">无标签</span>}
                     </div>
-                    <div className="row" style={{ marginTop: "6px" }}>
+                    <div className="row wrap" style={{ marginTop: "6px" }}>
                       <input type="text" placeholder="新增标签名" value={newTag} onChange={(e) => setNewTag(e.target.value)} />
                       <button className="btn" disabled={!newTag.trim()} onClick={() => { applyTags([...tags, newTag.trim()], "add"); setNewTag(""); }}>加标签</button>
+                      <select aria-label="添加分类标签" value="" onChange={(e) => { if (e.target.value) applyTags([...tags, e.target.value], "add"); }}>
+                        <option value="">添加分类标签…</option>
+                        <optgroup label={COMPOSITION}>{COMPOSITIONS.map((name) => {
+                          const key = COMPOSITION + ":" + name;
+                          return <option key={key} value={key} disabled={tags.includes(key)}>{name}</option>;
+                        })}</optgroup>
+                        <optgroup label={CONTENTS}>{COMPONENTS.map(({ id, label }) => {
+                          const key = CONTENTS + ":" + label;
+                          return <option key={id} value={key} disabled={tags.includes(key)}>{label}</option>;
+                        })}</optgroup>
+                        <optgroup label={FEATURE}><option value={FEATURE + ":抚摸"} disabled={tags.includes(FEATURE + ":抚摸")}>抚摸</option></optgroup>
+                      </select>
                     </div>
                     {localTagNote && <div className="notice" style={{ marginTop: "6px" }}>该后端未接受标签改动（POST /items/:id/tags 与 PATCH tags 均失败），改动仅本机生效。</div>}
                   </Section>
@@ -779,7 +923,7 @@ export function ItemDetail(props: {
                     )}
                   </Section>
                 </DetailDisclosure>
-                <DetailDisclosure label="版本关系">
+                <DetailDisclosure label="版本关系与历史">
                   {/* 版本关系（spec §8.2）：只对已登记资产建候选，人工确认；不自动 proven。 */}
                   <VersionLinksSection itemId={itemId} onToast={props.onToast} onChanged={() => { load(); props.onChanged(); }} />
                 </DetailDisclosure>
@@ -795,7 +939,7 @@ export function ItemDetail(props: {
                     <button className="btn tiny" onClick={() => guard(matchAvatars(itemId), "已开始匹配头像")}>重跑头像匹配</button>
                     {detail.status === "trashed"
                       ? <button className="btn tiny" title="只恢复条目状态；合并时已迁到别处的压缩包/图片/标签/模型不会自动迁回" onClick={() => guard(restoreItem(itemId), "已从回收站恢复（资源不自动迁回）")}>恢复</button>
-                      : <button className="btn tiny danger" onClick={() => guard(deleteItem(itemId), "已移到回收站")}>删除</button>}
+                      : <ItemRecycleCheck key={itemId} itemId={itemId} disabled={busy} onConfirm={() => guard(deleteItem(itemId), "已移到回收站")} />}
                   </div>
                   <Section title="元数据">
                     <table className="kv">

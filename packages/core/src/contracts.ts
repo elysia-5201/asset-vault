@@ -113,7 +113,7 @@ export interface KnownAvatar { name: string; aliases: string[]; kind: AvatarKind
 // ---------- 压缩包 / unitypackage ----------
 export interface ArchiveEntry { path: string; size: number; isDir: boolean; crc?: number | null }
 export interface ArchiveListing { container: ContainerKind; entries: ArchiveEntry[]; truncated: boolean; passwordProtected: boolean; note?: string }
-export interface UnityPackageAsset { guid: string; assetPath: string; type: string | null; size: number | null; hasPreview: boolean }
+export interface UnityPackageAsset { guid: string; assetPath: string; type: string | null; size: number | null; hasPreview: boolean; contentSha256?: string | null }
 export interface UnityPackageListing { assets: UnityPackageAsset[]; truncated: boolean }
 
 // ---------- 数据库行 ----------
@@ -146,20 +146,125 @@ export interface ItemAssetScanResult {
     assetId: number; path: string; state: "present" | "missing" | "unavailable"; changed: boolean; reason?: string;
   }[];
 }
+export interface UnitySelectionSource {
+  itemId: number;
+  assetId: number;
+  title: string;
+  boothUrl: string | null;
+  packagePath: string;
+  packageEntry: string | null;
+  packageAssetPath: string | null;
+  status: "present" | "missing";
+  evidence: "package_index" | "project_reference" | "imported_package";
+}
+
+export type UnitySelectionSourcesResult =
+  | { state: "empty" | "unsupported"; selection: null; matches: []; limited: false }
+  | {
+      state: "selected";
+      selection: { guid: string; assetPath: string; projectName: string };
+      matches: UnitySelectionSource[];
+      limited: boolean;
+    };
+
+export interface ProjectInventoryProject { path: string; name: string }
+export interface ProjectAssetSyncPage {
+  active: boolean;
+  state: "idle" | "indexing" | "watching" | "limited";
+  problem: string | null;
+  lastSyncAt: string | null;
+  revision: number;
+  fileCount: number;
+  files: { path: string; guid: string; ambiguous: boolean }[];
+  offset: number;
+  total: number;
+  pageSize: number;
+}
+export interface ProjectInventoryItem {
+  itemId: number;
+  title: string;
+  verifiedAt: string | null;
+  partialAt: string | null;
+  scannedAt: string | null;
+  recordedAt: string | null;
+}
+export interface ProjectInventoryFile {
+  guid: string;
+  path: string;
+}
+export type CurrentImportLocation = { guid: string; state: "unchanged" | "moved"; path: string } | { guid: string; state: "missing" };
+export interface ProjectInventoryFiles {
+  files: ProjectInventoryFile[];
+  total: number;
+  offset: number;
+  previousOffset: number | null;
+  nextOffset: number | null;
+}
+
+export type LibraryHealthView = "missing" | "duplicates" | "unlinked";
+export interface LibraryHealthItem { itemId: number; title: string }
+export interface LibraryHealthFile extends LibraryHealthItem { assetId: number; path: string }
+export interface LibraryHealthReport {
+  counts: Record<LibraryHealthView, number>;
+  items: LibraryHealthItem[];
+  files: (LibraryHealthFile & { hasHash: boolean })[];
+  groups: { sha256: string; size: number; count: number; files: LibraryHealthFile[] }[];
+  nextOffset: number | null;
+}
+export interface LibraryRecoveryTarget {
+  path: string;
+  registered?: LibraryHealthFile;
+}
+export interface LibraryRecoveryGroup {
+  sha256: string;
+  sources: (LibraryHealthFile & { unavailable: boolean })[];
+  targets: LibraryRecoveryTarget[];
+}
+export interface LibraryRecoveryPreview {
+  directory: string;
+  groups: LibraryRecoveryGroup[];
+  visited: number;
+  hashed: number;
+  skipped: number;
+  truncated: boolean;
+}
+export interface LibraryRecoverySelection {
+  assetId: number;
+  expectedPath: string;
+  expectedItemId: number;
+  sha256: string;
+  target: LibraryRecoveryTarget;
+  acceptUnavailableSource?: boolean;
+}
+export type LibraryRecoveryResult = { assetId: number; ok: true }
+  | { assetId: number; ok: false; message: string };
 export interface AvatarRow { id: number; name: string; name_norm: string; kind: AvatarKind; booth_item_id: string | null; cover_path: string | null; owned: number; sort: number; created_at: string; updated_at: string }
 export interface AvatarAliasRow { id: number; avatar_id: number; alias: string; alias_norm: string; lang: string | null; source: "booth_tag" | "filename" | "user" | "seed" }
 export interface ItemAvatarRow { item_id: number; avatar_id: number; match: AvatarMatch; confidence: number; evidence: string | null; source: "auto" | "manual" | "confirmed" }
 export interface AssetAvatarRow { id: number; asset_id: number; avatar_id: number; entry_prefix: string | null; confidence: number; evidence: string | null }
 export interface TagRow { id: number; name: string; namespace: string | null; color: string | null; sort: number }
+export interface ScanJobProgress {
+  phase: "walk" | "verify" | "classify" | "commit" | "apply" | "index";
+  path: string;
+  files: number;
+  dirs: number;
+  errors: number;
+  skipped?: number;
+  totalFiles?: number;
+  remainingTasks?: number;
+}
 export interface JobRow {
   id: number; kind: JobKind; item_id: number | null; payload: string | null; state: JobState; attempts: number;
   priority: number; error: string | null; created_at: string; started_at: string | null; finished_at: string | null;
+  progress?: ScanJobProgress;
 }
 export interface JobEventRow { id: number; job_id: number; at: string; from_state: JobState | null; to_state: JobState; event: string; detail: string | null }
 export interface LibraryRootRow { id: number; path: string; path_norm: string; mode: RootMode; enabled: number; created_at: string }
 
 // ---------- API 形状 ----------
 export interface ItemCard {
+  search?: { reasons: string[]; score?: number; paths?: { path: string; kind: string }[];
+    contributions?: { term: string; score: number; reason: string; channels: string[] }[] };
   id: number; title: string; sourceSite: SourceSite; sourceItemId: string | null; sourceUrl: string | null;
   shopName: string | null; status: ItemStatus; favorite: number; adult: number;
   coverImageId: number | null; coverUrl: string | null; imageCount: number; assetCount: number; totalBytes: number;

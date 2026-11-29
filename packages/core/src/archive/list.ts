@@ -89,9 +89,10 @@ interface ListingState {
   maxMetadataBytes: number | null;
   notes: string[];
   passwordProtected: boolean;
+  onProgress?: (listedEntries: number) => void;
 }
 
-function makeState(opts: { maxEntries?: number; maxEntryBytes?: number | null; maxTotalBytes?: number | null; maxCompressionRatio?: number | null; metadataOnly?: boolean; maxMetadataBytes?: number | null }): ListingState {
+function makeState(opts: { maxEntries?: number; maxEntryBytes?: number | null; maxTotalBytes?: number | null; maxCompressionRatio?: number | null; metadataOnly?: boolean; maxMetadataBytes?: number | null; onProgress?: (listedEntries: number) => void }): ListingState {
   const maxEntries = Math.max(1, Math.floor(opts.maxEntries ?? DEFAULT_MAX_ENTRIES));
   const mode: ListingMode = opts.metadataOnly === true ? "metadata" : "strict";
   return {
@@ -105,7 +106,7 @@ function makeState(opts: { maxEntries?: number; maxEntryBytes?: number | null; m
     // 旧 strict 契约不变：maxMetadataBytes 只对 metadataOnly 生效，不把 64 MiB 新默认塞进旧模式
     // （旧 strict 自身的安全界限原样保留，不提高也不删除）。
     maxMetadataBytes: mode === "metadata" ? normalizeLimit("maxMetadataBytes", opts.maxMetadataBytes ?? DEFAULT_MAX_METADATA_BYTES, 1) : null,
-    notes: [], passwordProtected: false,
+    notes: [], passwordProtected: false, onProgress: opts.onProgress,
   };
 }
 
@@ -143,6 +144,9 @@ function addEntry(st: ListingState, e: { path: string; size: number; isDir: bool
   }
   st.entries.push({ path: e.path, size: e.size, isDir: e.isDir, ...(e.crc === undefined ? {} : { crc: e.crc }) });
   st.bytesListed += e.size;
+  if (st.onProgress && st.entries.length % 128 === 0) {
+    try { st.onProgress(st.entries.length); } catch { /* progress is observational */ }
+  }
   return true;
 }
 
@@ -758,6 +762,7 @@ async function readSevenZipEntry(file: string, container: "7z" | "rar", entryPat
 // ---------------------------------------------------------------- 公共 API
 
 export interface ListArchiveOptions extends AbortOptions {
+  onProgress?: (listedEntries: number) => void;
   /**
    * 目录用途 opt-in（仅 zip）：只枚举中央目录元数据，不按「声明解压字节」预扣内容读取预算。
    * 旧默认 strict 契约不变；maxEntries/路径安全/中央目录字节上限/内容读取上限全部保留。

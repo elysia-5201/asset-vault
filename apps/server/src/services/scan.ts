@@ -1,12 +1,12 @@
-import { readdirSync, statSync, existsSync } from "node:fs";
-import { join, basename, extname } from "node:path";
+import { readdirSync, statSync, type Stats } from "node:fs";
+import { join, basename, dirname, extname } from "node:path";
 import { normalizePath, extOf } from "../../../../packages/core/src/pathnorm";
 import { identifyFromNames, extractItemIds } from "../../../../packages/core/src/identify";
-import type { ContainerKind } from "../../../../packages/core/src/contracts";
+import type { ContainerKind, ScanJobProgress } from "../../../../packages/core/src/contracts";
 import type { Repo } from "../db/repo";
 
 const ARCHIVE_EXT = new Set([".zip", ".7z", ".rar", ".unitypackage"]);
-const SKIP_DIR = new Set(["node_modules", ".git", "$RECYCLE.BIN", "System Volume Information", ".npm-cache", "dist"]);
+export const SKIP_DIR = new Set(["node_modules", ".git", "$RECYCLE.BIN", "System Volume Information", ".npm-cache", "dist"]);
 
 export interface ScannedFile { path: string; size: number; mtime: string; container: ContainerKind; kind: "archive" | "unitypackage" | "loose_file" }
 
@@ -87,11 +87,13 @@ export interface WalkBatchStats {
   batchFiles: number;
 }
 
+export type ScanWalkProgress = Pick<ScanJobProgress, "path" | "files" | "dirs" | "errors"> & { bytes: number };
+
 /**
  * v0.6.0 阶段 A：有界批次/流式遍历参数（向后兼容：不传 onBatch 时行为与旧版完全一致）。
  *  - batchSize   每批最多多少条 ScannedFile（默认 500）
  *  - onBatch     逐批回调（可以是 async）；**传入时 filesOut 恒为空数组**以省内存
- *  - signal      每批开始 + 每 256 个目录项检查一次；已中止 → 抛 code="CANCELLED"
+ *  - signal      每个目录项检查一次；已中止 → 抛 code="CANCELLED"
  *
  * v0.6.1-A 新增：
  *  - manifest    扫描清单（可选）。传入时逐批写入 path_norm，消费方不必再保留全量 filesOut 去算 seen；
@@ -103,6 +105,8 @@ export interface WalkOptions {
   signal?: AbortSignal;
   batchSize?: number;
   onBatch?: (files: ScannedFile[], stats: WalkBatchStats) => Promise<void> | void;
+  onProgress?: (progress: ScanWalkProgress) => void;
+  onLink?: () => void;
   manifest?: ScanManifest;
 }
 
@@ -167,10 +171,8 @@ export function createBackpressureGate(opts: BackpressureGateOptions): Backpress
 const MAX_SCAN_ISSUES = 100;
 /** 流式模式默认批大小。 */
 const DEFAULT_BATCH_SIZE = 500;
-/** 非候选目录项的中途让出频率（防"整棵树几乎没有压缩包"时长时间不给事件循环）。 */
-const ENTRY_YIELD_EVERY = 2000;
-/** AbortSignal 检查频率（目录项）。 */
-const ABORT_CHECK_EVERY = 256;
+/** Windows 上快速连续 stat；每个时间片留机会让 API 和取消请求执行。 */
+const WALK_SLICE_MS = 24;
 
 const errCode = (e: unknown): string | null => {
   const c = (e as { code?: unknown } | null)?.code;
@@ -212,7 +214,7 @@ export function missingWriteGate(s: Pick<ScanStats, "truncated" | "errorCount" |
  *    DFS 前序 + readdirSync 的原始顺序（与旧递归实现逐条一致，见 test/scan/walk.test.ts 的顺序对照）。
  *  - **有界批次**：传 onBatch 时每 batchSize 条回调一次并 filesOut=[]，调用方不必把全量路径堆在内存里；
  *    每批之间 setImmediate 让出事件循环。
- *  - **可取消**：传 signal；每批开始 + 每 256 个目录项检查，已中止抛 code="CANCELLED"。
+ *  - **可取消**：遍历按时间片让出事件循环，并在每个目录项检查 signal。
  *  - SKIP_DIR / maxDepth / limit / errors / readability / complete 语义**未变**（冻结契约）。
  *
  * 语义细节（与旧版一一对应，测试钉死）：
@@ -221,7 +223,7 @@ export function missingWriteGate(s: Pick<ScanStats, "truncated" | "errorCount" |
  *  - 顺序 = 每个目录项按 readdir 顺序处理，遇到子目录立刻整棵子树（DFS 前序）。
  */
 export async function walkCandidates(rootPath: string, opts: WalkOptions = {}): Promise<ScanStats> {
-  if (!existsSync(rootPath)) throw Object.assign(new Error("路径不存在: " + rootPath), { code: "NOT_FOUND", status: 404 });
+  if (opts.signal?.aborted) throw walkCancelledError();
   const maxDepth = opts.maxDepth ?? 6;
   const limit = opts.limit ?? 20000;
   const batchSize = Math.max(1, Math.floor(opts.batchSize ?? DEFAULT_BATCH_SIZE));
@@ -230,7 +232,12 @@ export async function walkCandidates(rootPath: string, opts: WalkOptions = {}): 
   const out: ScannedFile[] = [];
   const errors: ScanIssue[] = [];
   const readability: ScanReadability = { rootReadable: false, dirsRead: 0, dirsFailed: 0, entriesStatFailed: 0 };
-  let files = 0, dirs = 0, bytes = 0, truncated = false, sinceYield = 0, errorCount = 0;
+  let files = 0, dirs = 0, bytes = 0, truncated = false, errorCount = 0;
+  let currentDirectory = rootPath;
+  const report = () => {
+    try { opts.onProgress?.({ path: currentDirectory, files, dirs, bytes, errors: errorCount }); }
+    catch { /* progress is observational */ }
+  };
   /** 已提交批次数（1 起递增，供 WalkBatchStats.batch 使用）。 */
   let batchNo = 0;
   const noteError = (path: string, op: ScanIssue["op"], e: unknown): void => {
@@ -263,10 +270,15 @@ export async function walkCandidates(rootPath: string, opts: WalkOptions = {}): 
     manifest: opts.manifest,
   });
 
-  // 根不是目录：等价于旧版 readdirSync 抛 ENOTDIR（记 readdir 错误后返回，绝不静默当成空树）。
-  let rootIsDir = true;
-  try { rootIsDir = statSync(rootPath).isDirectory(); } catch { /* 让下面的逻辑按目录处理，readdir 会报错 */ }
-  if (!rootIsDir) {
+  let rootStat;
+  try { rootStat = statSync(rootPath); }
+  catch (err) {
+    if (errCode(err) === "ENOENT") throw Object.assign(new Error("路径不存在: " + rootPath), { code: "NOT_FOUND", status: 404 });
+    readability.dirsFailed++;
+    noteError(rootPath, "readdir", err);
+    return makeStats();
+  }
+  if (!rootStat.isDirectory()) {
     readability.dirsFailed++;
     noteError(rootPath, "readdir", Object.assign(new Error("ENOTDIR: not a directory: " + rootPath), { code: "ENOTDIR" }));
     return makeStats();
@@ -274,54 +286,53 @@ export async function walkCandidates(rootPath: string, opts: WalkOptions = {}): 
 
   // 显式栈：存"待检查的条目"（文件或目录），弹出顺序即 DFS 前序。
   const stack: { path: string; depth: number }[] = [{ path: rootPath, depth: 0 }];
-  let entriesSinceCheck = 0;
+  let yieldAt = performance.now() + WALK_SLICE_MS;
   while (stack.length > 0 && !truncated) {
+    if (performance.now() >= yieldAt) {
+      report();
+      await new Promise<void>((done) => setImmediate(done));
+      yieldAt = performance.now() + WALK_SLICE_MS;
+    }
     if (signal?.aborted) throw walkCancelledError();
     const item = stack.pop()!;
     let st;
-    try { st = statSync(item.path); }
-    catch (e) { readability.entriesStatFailed++; noteError(item.path, "stat", e); continue; }
+    try { st = item.depth === 0 ? rootStat : statSync(item.path); }
+    catch (err) { readability.entriesStatFailed++; noteError(item.path, "stat", err); continue; }
     if (st.isDirectory()) {
+      currentDirectory = item.path;
       if (item.depth > 0) dirs++;              // 根本身不计入 dirs（与旧版一致）
       if (item.depth > maxDepth) continue;     // 越界目录：计数但不下沉
-      let entries: string[];
-      try { entries = readdirSync(item.path); }
+      let entries;
+      try { entries = readdirSync(item.path, { withFileTypes: true }); }
       catch (e) { readability.dirsFailed++; noteError(item.path, "readdir", e); continue; }
       readability.dirsRead++;
       if (item.depth === 0) readability.rootReadable = true;
       // 逆序入栈 → 弹出顺序与 readdir 顺序一致
       for (let i = entries.length - 1; i >= 0; i--) {
-        const name = entries[i];
+        const entry = entries[i];
+        const name = entry.name;
         if (SKIP_DIR.has(name)) continue;
+        if (entry.isSymbolicLink()) opts.onLink?.();
         stack.push({ path: join(item.path, name), depth: item.depth + 1 });
       }
       continue;
     }
-    const ext = extname(item.path).toLowerCase();
-    if (!ARCHIVE_EXT.has(ext)) {
-      if (++entriesSinceCheck >= ENTRY_YIELD_EVERY) { entriesSinceCheck = 0; await new Promise<void>((r) => setImmediate(r)); }
-      continue;
-    }
+    const sf = archiveCandidate(item.path, st);
+    if (!sf) continue;
+    currentDirectory = dirname(item.path);
     if (files >= limit) { truncated = true; break; }
-    const sf: ScannedFile = {
-      path: item.path, size: st.size, mtime: st.mtime.toISOString(),
-      container: ext.slice(1) as ContainerKind,
-      kind: ext === ".unitypackage" ? "unitypackage" : "archive",
-    };
     files++; bytes += st.size;
     if (opts.manifest) manifestPending.push(normalizePath(item.path));
     if (streaming) {
       batch.push(sf);
-      if (batch.length >= batchSize) await flushBatch();
+      if (batch.length >= batchSize) {
+        report();
+        await flushBatch();
+      }
     } else {
       out.push(sf);
       // 非流式模式没有"批提交"概念：每凑够一批就落账，避免清单缓冲本身变成无界数组
       if (manifestPending.length >= batchSize) flushManifest();
-      if (++sinceYield >= 200) { sinceYield = 0; await new Promise<void>((r) => setImmediate(r)); }
-    }
-    if (++entriesSinceCheck >= ABORT_CHECK_EVERY) {
-      entriesSinceCheck = 0;
-      if (signal?.aborted) throw walkCancelledError();
     }
   }
   // 收尾：把不足一批的尾巴交出去（中止优先，不把"取消前的一瞬"当成功）
@@ -329,6 +340,7 @@ export async function walkCandidates(rootPath: string, opts: WalkOptions = {}): 
   await flushBatch();
   flushManifest();
   const stats = makeStats();
+  report();
   // 只有"完整可信"的一轮才通知清单收尾（落盘清单可据此刷盘/提交；不完整的一轮不得当作判缺依据）
   if (opts.manifest && stats.complete && typeof opts.manifest.finish === "function") {
     opts.manifest.finish({ files: stats.files, truncated: stats.truncated, complete: stats.complete });
@@ -353,6 +365,13 @@ export function scannedFileOf(p: string): ScannedFile | null {
       : (ext === ".zip" || ext === ".7z" || ext === ".rar") ? "archive" : "loose_file";
     return { path: p, size: st.size, mtime: st.mtime.toISOString(), container, kind };
   } catch { return null; }
+}
+
+export function archiveCandidate(path: string, st: Stats): ScannedFile | null {
+  const ext = extname(path).toLowerCase();
+  if (!st.isFile() || !ARCHIVE_EXT.has(ext)) return null;
+  return { path, size: st.size, mtime: st.mtime.toISOString(), container: ext.slice(1) as ContainerKind,
+    kind: ext === ".unitypackage" ? "unitypackage" : "archive" };
 }
 
 /** 把扫到的文件按"同目录/同 itemId"归组，产出建条目计划（不落库，便于测试）。 */
@@ -397,6 +416,10 @@ export function registerAssets(repo: Repo, rootId: number, path: string, itemId:
   const pn = normalizePath(f.path);
   const before = repo.getAssetByPathNorm(pn);
   const sameContent = !!before && Number(before.size) === Number(f.size) && String(before.mtime ?? "") === String(f.mtime ?? "");
+  if (before?.status === "trashed" && sameContent && (discoveredBy === "scan" || discoveredBy === "watch")
+      && repo.isSafeCleanupRetired(before.id)) {
+    return { id: before.id, created: false, changed: false };
+  }
   // Repeated discovery of an unchanged, present asset needs no upsert. Still verify it
   // was seen this run so a complete walk can safely distinguish it from a missing file.
   if (before && before.item_id === itemId && before.status === "present" && sameContent) {

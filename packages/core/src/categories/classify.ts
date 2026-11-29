@@ -36,6 +36,8 @@ export interface CategoryRule {
   fields?: EvidenceField[];
   /** 命中词窗口内出现这些串 → 该条证据作废（否定/更专指的词） */
   negations?: string[];
+  /** Specific wording that identifies the product itself in its title. */
+  purpose?: boolean;
   /** 说明，用于报告 */
   note?: string;
 }
@@ -46,6 +48,55 @@ const r = (id: string, categoryId: string, subCategoryId: string | null, weight:
   ({ id, categoryId, subCategoryId, weight, keywords, ...extra });
 
 export const CATEGORY_RULES: readonly CategoryRule[] = [
+  r("avatar_features.touch_audio", "avatar_features", "avatar_features.touch_audio", 2.8, [
+    "撫で音ギミック", "なで音ギミック", "なでなでサウンドシステム", "nadenade sound system",
+    "headpat sound system", "headpat audio prefab", "抚摸音效插件", "摸头音效触发", "触碰音效系统",
+  ], { fields: ["title", "description", "filename"], purpose: true }),
+  r("avatar_features.touch_feedback", "avatar_features", "avatar_features.touch_feedback", 2.8, [
+    "自動表情変化ギミック", "撫でられ発光", "接触反応ギミック", "contact reaction prefab", "headpat particle trigger",
+    "触碰反馈", "触碰变表情", "抚摸发光", "摸头粒子",
+  ], { fields: ["title", "description", "filename"], purpose: true }),
+  r("avatar_features.visibility", "avatar_features", "avatar_features.visibility", 2.8, [
+    "fadeout system", "フェイドアウトシステム", "着せ替えギミック", "衣装切り替えシステム",
+    "outfit toggle system", "avatar visibility toggle", "换装系统", "换装插件", "显隐系统",
+  ], { fields: ["title", "description", "filename"], purpose: true }),
+  r("avatar_features.menu", "avatar_features", "avatar_features.menu", 2.8, [
+    "メニュー操作ギミック", "expression menu controller", "avatar menu controller", "表情菜单控制器", "快捷菜单控制",
+  ], { fields: ["title", "description", "filename"], purpose: true }),
+  r("avatar_features.integration", "avatar_features", "avatar_features.integration", 2.8, [
+    "heart rate system", "heartrate system", "心拍数システム", "osc連携", "osc bridge", "osc联动", "心率联动", "心率系统",
+  ], { fields: ["title", "description", "filename"], purpose: true }),
+  r("avatar_features.primary", "avatar_features", null, 1.0, [
+    "アバターギミック", "avatar gimmick", "avatar interaction", "avatar 交互",
+  ], { fields: ["title", "booth_category"] }),
+  r("models.avatar_extension", "models", "models.avatar_extension", 2.6, [
+    "cheek bone", "bone add-on prefab", "ボーン追加プレハブ", "追加されるbone", "骨骼扩展", "部件扩展",
+  ], { fields: ["title", "description", "filename"], purpose: true }),
+  r("textures.multi_part", "textures", "textures.multi_part", 2.8, [
+    "肌・眼テクスチャ", "肌と瞳のテクスチャ", "skin/eye texture", "skin & eye texture", "skin and eye texture", "皮肤和眼睛贴图", "多部位贴图套装",
+  ], { fields: ["title", "description"], purpose: true }),
+  r("textures.decals", "textures", "textures.decals", 2.4, [
+    "tattoo", "タトゥー", "入れ墨", "纹身", "デカール素材", "decal pack", "贴花贴图",
+  ], { fields: ["title", "tag"], purpose: true }),
+  r("shaders.lighting", "shaders", "shaders.lighting", 2.7, [
+    "リアル影システム", "pcss for vrc", "lilssrt", "ssrtao", "xegtao", "shadow shader", "光照与阴影", "实时阴影着色器",
+  ], { fields: ["title", "description", "filename"], purpose: true }),
+  r("tools.shape_keys", "tools", "tools.shape_keys", 2.8, [
+    "シェイプメーカー", "kuikomi shape maker", "avatar blink fix", "blendshape editor", "shape key editor",
+    "シェイプキーを作成するツール", "形态键编辑", "形态键生成器",
+  ], { fields: ["title", "description", "filename"], purpose: true }),
+  r("tools.package_management", "tools", "tools.package_management", 2.8, [
+    "unitypackage簡単解凍", "unitypackage解凍", "unitypackage unpacker", "unitypackage extractor", "unitypackage 解包", "包管理与解包",
+  ], { fields: ["title", "description", "filename"], purpose: true }),
+  r("clothing.suit.complete_outfit", "clothing", "clothing.suit", 2.2, [
+    "衣装セット", "衣装詰め合わせ", "outfit set", "outfit bundle", "outfit collection", "服饰套装", "衣装合集", "衣装合辑", "完整穿搭",
+  ], { fields: ["title", "tag", "description"], purpose: true }),
+  r("makeup.product", "makeup", null, 2.2, [
+    "メイクテクスチャ", "makeup texture", "makeuptexture", "妆容贴图",
+  ], { fields: ["title", "description"], purpose: true }),
+  r("models.avatar.original", "models", "models.avatar", 2.5, [
+    "オリジナル3dモデル", "original 3d avatar", "オリジナルアバター", "原创3d角色",
+  ], { fields: ["title"], purpose: true, negations: ["対応", "用", "compatible", "向け"] }),
   // ================= v3 规则表 ================= 
   // 约定：规则 ID = 目标子分类 ID（一级规则用 <top>.primary）；规则表里不得出现 taxonomy v3 之外的 ID，
   // 否则 recommendCategory 会静默忽略（用户看到的就是「规则写了但永远不生效」）。
@@ -200,7 +251,7 @@ export const CATEGORY_RULES: readonly CategoryRule[] = [
   r("audio.bgm", "audio", "audio.bgm", 1.2, ["音楽", "music", "bgm", "楽曲", "ソング", "song", "インスト曲", "背景音楽", "作業用bgm"]),
   // v3 新增：环境音
   r("audio.ambient", "audio", "audio.ambient", 1.2, ["環境音", "ambient", "ambience", "アンビエント", "環境音楽", "自然音", "波の音", "雨音", "鳥の声", "焚き火"]),
-  r("audio.sfx", "audio", "audio.sfx", 1.2, ["効果音", "se素材", "sfx", "effect sound", "サウンドエフェクト", "システム音"]),
+  r("audio.sfx", "audio", "audio.sfx", 1.2, ["効果音", "se素材", "sfx", "effect sound", "サウンドエフェクト", "システム音", "撫で音素材", "なで音素材", "抚摸音效素材", "摸头音频素材", "headpat sfx"]),
   r("audio.voice", "audio", "audio.voice", 1.2, ["ボイス", "voice", "音声素材", "セリフ", "台詞", "ボイス素材", "しゃべり", "喋り"]),
 
   // ---------- 12 场景 ----------
@@ -270,6 +321,7 @@ export interface CategoryRecommendation {
   evidence: CategoryEvidenceHit[];
   /** 人类可读的依据说明 */
   reason: string;
+  alternative?: { categoryId: string; subCategoryId: string | null };
 }
 
 export interface CategoryThresholds { autoThreshold: number; suggestThreshold: number }
@@ -358,6 +410,7 @@ export function recommendCategory(
 ): CategoryRecommendation {
   const docs = evidenceDocuments(input);
   const hits: CategoryEvidenceHit[] = [];
+  const purposes = new Map<string, number>();
   for (const rule of rules) {
     if (!categoryById(rule.categoryId, defs)) continue;
     if (rule.subCategoryId && !categoryById(rule.subCategoryId, defs)) continue;
@@ -370,6 +423,8 @@ export function recommendCategory(
         const folded = fold(kw);
         const found = containsKeyword(doc.text, folded);
         if (!found) continue;
+        if (rule.id === "models.avatar.original" && folded === "オリジナル3dモデル"
+          && !docs.some((entry) => ["title", "tag", "booth_category"].includes(entry.field) && /(?:\bvrm\b|アバター|\bavatar\b)/u.test(entry.text))) continue;
         if (negated(doc.text, found, rule.negations ?? [])) continue;
         matched.push({ kw, folded, gain: rule.weight * FIELD_WEIGHT[doc.field] * specificity(folded) });
       }
@@ -380,6 +435,11 @@ export function recommendCategory(
         kept.push(m);
       }
       for (const m of kept) {
+        if (rule.purpose && (doc.field === "title" || (rule.id === "clothing.suit.complete_outfit" && doc.field === "tag"))) {
+          const key = rule.subCategoryId ?? rule.categoryId;
+          const gain = m.gain * (doc.field === "title" ? 1 : 0.65);
+          purposes.set(key, Math.max(purposes.get(key) ?? 0, gain));
+        }
         hits.push({
           field: doc.field, fieldLabel: FIELD_LABEL[doc.field], ruleId: rule.id, matched: m.folded,
           keyword: m.kw, gain: Math.round(m.gain * 1000) / 1000, categoryId: rule.categoryId, subCategoryId: rule.subCategoryId ?? null,
@@ -409,17 +469,23 @@ export function recommendCategory(
   const bucketScore = (key: string) => strongOf(key) + Math.min(PATH_GAIN_CAP, pathOf(key));
 
   const tops = defs.filter((d) => d.parentId === null);
-  const ranked: { categoryId: string; subCategoryId: string | null; score: number; strongScore: number }[] = [];
+  const ranked: { categoryId: string; subCategoryId: string | null; score: number; strongScore: number; purpose: number }[] = [];
   for (const top of tops) {
-    const subScores = defs.filter((d) => d.parentId === top.id).map((sub) => ({ id: sub.id, score: bucketScore(sub.id) }));
-    const bestSub = subScores.reduce<{ id: string; score: number } | null>((acc, cur) => (cur.score > 0 && (!acc || cur.score > acc.score) ? cur : acc), null);
+    const subScores = defs.filter((d) => d.parentId === top.id)
+      .map((sub) => ({ id: sub.id, score: bucketScore(sub.id), purpose: purposes.get(sub.id) ?? 0 }))
+      .filter((sub) => sub.score >= (purposes.has(top.id) ? 0.8 : Number.MIN_VALUE))
+      .sort((a, b) => b.purpose - a.purpose || b.score - a.score);
+    const bestSub = subScores[0];
     // 路径型证据的上限按"主分类 + 最佳子分类合计"施加（否则父桶、子桶各吃一份上限，等于没限制）
     const strongTotal = strongOf(top.id) + (bestSub ? strongOf(bestSub.id) : 0);
     const pathTotal = pathOf(top.id) + (bestSub ? pathOf(bestSub.id) : 0);
     const score = strongTotal + Math.min(PATH_GAIN_CAP, pathTotal);
-    if (score > 0) ranked.push({ categoryId: top.id, subCategoryId: bestSub?.id ?? null, score: Math.round(score * 1000) / 1000, strongScore: Math.round(strongTotal * 1000) / 1000 });
+    if (score > 0) ranked.push({
+      categoryId: top.id, subCategoryId: bestSub?.id ?? null, score: Math.round(score * 1000) / 1000,
+      strongScore: Math.round(strongTotal * 1000) / 1000, purpose: Math.max(purposes.get(top.id) ?? 0, bestSub?.purpose ?? 0),
+    });
   }
-  ranked.sort((a, b) => b.score - a.score);
+  ranked.sort((a, b) => b.purpose - a.purpose || b.score - a.score);
 
   if (ranked.length === 0) {
     return {
@@ -434,8 +500,8 @@ export function recommendCategory(
   // 双方都没有强证据时才退回总分比较。
   const runnerUpStrong = ranked[1]?.strongScore ?? 0;
   const useStrong = best.strongScore > 0 || runnerUpStrong > 0;
-  const cmpTop = useStrong ? best.strongScore : best.score;
-  const cmpSecond = useStrong ? runnerUpStrong : runnerUpScore;
+  const cmpTop = best.purpose || (useStrong ? best.strongScore : best.score);
+  const cmpSecond = best.purpose ? ranked[1]?.purpose ?? 0 : (useStrong ? runnerUpStrong : runnerUpScore);
   const ambiguous = cmpSecond > 0 && cmpTop - cmpSecond < AMBIGUITY_MARGIN * cmpTop;
   let confidence = Math.min(1, best.score / CONFIDENCE_SATURATION);
   if (ambiguous) confidence *= AMBIGUITY_PENALTY;
@@ -444,7 +510,7 @@ export function recommendCategory(
   const level: CategoryLevel = confidence >= thresholds.autoThreshold ? "auto"
     : confidence >= thresholds.suggestThreshold ? "suggest" : "none";
 
-  const shown = deduped.filter((h) => h.subCategoryId === best.subCategoryId || h.categoryId === best.categoryId).slice(0, MAX_EVIDENCE);
+  const shown = deduped.filter((h) => h.categoryId === best.categoryId && (!h.subCategoryId || h.subCategoryId === best.subCategoryId)).slice(0, MAX_EVIDENCE);
   const parts = shown.slice(0, 4).map((h) => `${FIELD_LABEL[h.field]}含「${h.keyword}」+${h.gain.toFixed(2)}`);
   const bestPath = [defs.find((d) => d.id === best.categoryId)?.name, best.subCategoryId ? defs.find((d) => d.id === best.subCategoryId)?.name : null].filter(Boolean).join(" › ");
   const reason = `${parts.join("；")} → ${bestPath}（得分 ${best.score.toFixed(2)}，置信度 ${confidence.toFixed(2)}${ambiguous ? "，与第二分类接近已降权" : ""}）`;
@@ -457,6 +523,7 @@ export function recommendCategory(
     runnerUpScore,
     level,
     ambiguous,
+    alternative: ambiguous && ranked[1] ? { categoryId: ranked[1].categoryId, subCategoryId: ranked[1].subCategoryId } : undefined,
     evidence: shown,
     reason,
   };

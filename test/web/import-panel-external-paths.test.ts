@@ -44,8 +44,9 @@ test("F6：ImportPanel 真实 SSR 渲染（带 externalBatches props）不崩且
     roots: [], onToast: () => {}, onJobsChanged: () => {}, onDataChanged: () => {},
     mode: "live", externalBatches: [{ id: 1, paths: ["C:\\a.zip"] }], onExternalPathsConsumed: () => {},
   } as never));
-  assert.ok(html.includes("本地路径导入"), "应渲染本地路径导入区");
-  assert.ok(html.includes("拖到页面任意位置"), "拖入区应指向全局唯一入口");
+  assert.ok(html.includes("导入本地素材"), "应渲染本地素材导入区");
+  assert.ok(html.includes('aria-label="本地素材路径"'), "粘贴路径输入框应有可访问名称");
+  assert.ok(html.includes("拖到窗口中"), "拖入说明应指向窗口的统一入口");
 });
 
 test("F6：GlobalDrop 初始不渲染覆盖层（SSR）", () => {

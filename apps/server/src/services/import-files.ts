@@ -181,32 +181,26 @@ export async function verifyExpectedOrThrow(deps: { repo: Repo }, itemId: number
   }
 }
 
-function isVersionLinksError(e: unknown): boolean {
-  return e instanceof AppError && e.details?.code === "ASSET_HAS_VERSION_LINKS";
-}
-
-/** 该 asset 是否带版本关系（§9.1：只有带关系的跨 owner 冲突才跳过）。 */
-function hasVersionLinks(repo: Repo, assetId: number): boolean {
+function hasProtectedOwner(repo: Repo, assetId: number): boolean {
   try {
-    // 复用共享检查：同 owner 早退；跨 owner 且带关系才抛 ASSET_HAS_VERSION_LINKS。
+    // Use the same guard as asset upsert for both version links and reviewed owners.
     repo.assertAssetOwnerChange(assetId, -1, { merge: false });
     return false;
   } catch (e) {
-    if (isVersionLinksError(e)) return true;
+    if (e instanceof AppError && (e.details?.code === "ASSET_HAS_VERSION_LINKS" || e.details?.code === "ASSET_OWNERSHIP_CORRECTED")) return true;
     throw e;
   }
 }
 
 /**
- * 批次登记前的归属门（§9.1）：只有“跨 owner 且该 asset 有 version links”才跳过该文件。
- * 无 link 不跳过（保持旧 upsert 改 owner 语义）；同 owner 不跳过。
+ * 批次登记前的归属门（§9.1）：跨 owner 时保护版本关系及人工核对的归属。
  * `itemId === null` 表示“新建 item 意图”：任何既有 owner 都算跨 owner。
  */
 export function shouldSkipForOwnerConflict(repo: Repo, itemId: number | null, pathNorm: string): OwnerConflictResult {
   const ex = repo.getAssetByPathNorm(normalizePath(pathNorm));
   if (!ex) return { skip: false };
   if (itemId !== null && ex.item_id === itemId) return { skip: false };
-  if (!hasVersionLinks(repo, ex.id)) return { skip: false };
+  if (!hasProtectedOwner(repo, ex.id)) return { skip: false };
   return { skip: true, itemId: ex.item_id, assetId: ex.id };
 }
 

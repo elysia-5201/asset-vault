@@ -381,7 +381,7 @@ test("删除当前选中清单：不重载已删 id 的详情、清空选择/详
   assert.ok(calls.some((c) => c.startsWith("toast:ok:") && c.includes("只删清单，不删素材")), "保留删除成功文案");
 });
 
-test("截断时拖拽不 POST；100/101/500 完整行可排、501/500 截断不可排", () => {
+test("加载完整后可拖拽排序，加载不完整时不提交排序", () => {
   const sf = astOf(PANEL_PATH);
   const rows = (n: number) => Array.from({ length: n }, (_, i) => ({ itemId: i + 1 }));
 
@@ -404,8 +404,7 @@ test("截断时拖拽不 POST；100/101/500 完整行可排、501/500 截断不�
     return calls;
   };
 
-  // 完整返回：可排（101 行全返回也合法）
-  for (const n of [100, 101, 500]) {
+  for (const n of [100, 101, 500, 501]) {
     const calls = runCase(n, n);
     assert.ok(calls.includes("reorder:9:" + n), n + " 行完整返回时必须提交 " + n + " 个可见 id");
   }
@@ -415,23 +414,29 @@ test("截断时拖拽不 POST；100/101/500 完整行可排、501/500 截断不�
   assert.ok(truncated.some((c) => c.startsWith("toast:bad:")), "截断时必须提示，不能静默失败");
 });
 
-test("详情请求带 limit=500；draggable 属性受截断门控制（静态补充，非运行时）", () => {
+test("搭配详情合并后续页面，翻页期间成员变化时提示刷新", async () => {
   const sf = astOf(PANEL_PATH);
-  const calls = callArgs(sf, "getLoadout");
-  assert.ok(calls.length >= 1, "必须调用 getLoadout");
-  const opts = calls[0][1];
-  assert.ok(opts && ts.isObjectLiteralExpression(opts), "getLoadout 必须带选项对象");
-  const limit = opts.properties.find((pr) => ts.isPropertyAssignment(pr) && ts.isIdentifier(pr.name) && pr.name.text === "limit");
-  assert.ok(limit && ts.isPropertyAssignment(limit), "getLoadout 必须显式传 limit");
-  assert.equal(limit.initializer.getText(sf), "500", "limit 必须是已准上限 500");
-
-  let draggableExpr = "";
-  walk(sf, (n) => {
-    if (ts.isJsxAttribute(n) && ts.isIdentifier(n.name) && n.name.text === "draggable" && n.initializer && ts.isJsxExpression(n.initializer)) {
-      draggableExpr = n.initializer.expression?.getText(sf) ?? "";
-    }
-  });
-  assert.ok(draggableExpr, "条目行必须有 draggable 属性");
-  assert.ok(/truncated|canReorder/.test(draggableExpr), "draggable 必须受截断门控制，实得：" + draggableExpr);
+  const load = buildHandler(sf, "loadAll", ["getLoadout", "selectedId", "includeTrashed", "request", "detailRequest"]);
+  const total = 711;
+  const calls: number[] = [];
+  const read = (overlap: boolean) => async (id: number, options: { limit: number; offset?: number; includeTrashedItems: boolean }) => {
+    assert.equal(id, 9);
+    assert.equal(options.includeTrashedItems, true);
+    assert.equal(options.limit, 500);
+    const offset = options.offset ?? 0;
+    calls.push(offset);
+    return {
+      loadout: loadout(), total,
+      items: Array.from({ length: Math.min(options.limit, total - offset) }, (_, index) => ({
+        itemId: offset + index + (overlap && offset ? 0 : 1),
+      })),
+    };
+  };
+  const fetchAll = async (overlap: boolean) =>
+    await load(read(overlap), 9, true, 1, { current: 1 })() as { items: { itemId: number }[] };
+  const detail = await fetchAll(false);
+  assert.deepEqual(calls, [0, 500]);
+  assert.deepEqual(detail.items.map((row) => row.itemId), Array.from({ length: total }, (_, index) => index + 1));
+  await assert.rejects(fetchAll(true), /搭配已更新/);
 });
 

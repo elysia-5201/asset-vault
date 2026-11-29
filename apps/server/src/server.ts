@@ -10,18 +10,29 @@ import { seedAvatars } from "./db/seed";
 import { MediaStore } from "./services/media";
 import { JobRunner } from "./jobs/runner";
 import { InboxWatcher } from "./services/watcher";
+import { ScanChanges } from "./services/scan-changes";
 import { registerRoutes } from "./http/routes";
 import { registerMediaCacheRoutes } from "./http/media-cache-routes";
+import { registerBackupRoutes } from "./http/backup-routes";
+import { registerLibraryMigrationRoutes } from "./http/library-migration-routes";
+import { registerCatalogExportRoutes } from "./http/catalog-export-routes";
+import { registerProjectTimelineRoutes } from "./http/routes/project-timeline";
+import { applyPendingRestore, restoreStatus } from "./services/backup";
+import { openDataSession } from "./services/data-sessions";
 import { BoothClient } from "../../../packages/core/src/source/booth";
 import { DEFAULT_TAGS, TAGS_SEED_VERSION } from "../../../packages/core/src/categories/default-tags";
 import { DerivedCache } from "./services/pipeline/cache";
 import { IndexPipeline } from "./services/pipeline/pipeline";
 import { resolveLimits, limitsHash } from "./services/pipeline/limits";
 import { acquirePipelineLock, type PipelineLock } from "./services/pipeline/lock";
-import { adoptLegacyStaging, sweepStagingOnStartup } from "./services/structure";
+import { adoptLegacyStaging, sweepStaging } from "./services/structure";
 import { recoverInterruptedOperations } from "./services/unity-install";
 import { assertLocalListenHost } from "./listen-host";
+import { startSearchIndexWorker } from "./services/search-index";
+import { SearchReader } from "./services/search-reader";
 export { createArchiveDragStaging } from "./services/archive-drag";
+export { runSearchIndexWorker } from "./services/search-index";
+export { runSearchReadWorker } from "./services/search-reader";
 
 export const repoRoot = fileURLToPath(new URL("../../../", import.meta.url));
 
@@ -79,10 +90,30 @@ export async function startAssetVault(opts: StartOptions = {}): Promise<AssetVau
     if (process.env.ASSETVAULT_VERBOSE) console.log(line);
   };
 
+  let session;
+  try { session = openDataSession(dataDir); }
+  catch (error) { logStream.end(); throw error; }
+  // Secondary HTTP-only instances also hold database sessions. Keep the marker
+  // in place until publication finishes, so a new instance cannot open SQLite mid-restore.
+  const pendingRestore = restoreStatus(dataDir).queued;
+  const lock: PipelineLock = opts.listen !== false || pendingRestore
+    ? acquirePipelineLock(dataDir) : { acquired: false, reason: "embedded mode", release: () => {} };
+  try {
+    if (pendingRestore) {
+      if (!lock.acquired || session.hasOtherSession()) throw new Error("有其他 AssetVault 实例仍在使用此素材库。请完全退出后再恢复。");
+      await applyPendingRestore(dataDir, log);
+    }
+  } catch (error) {
+    session.release(); lock.release(); logStream.end();
+    throw error;
+  }
+
   try { await recoverInterruptedOperations({ dataDir, log }); }
   catch (e) { log("unity-install recovery failed: " + String((e as Error)?.message ?? e)); }
 
-  const db = openDatabase(dbPath, opts.schemaFile);
+  let db;
+  try { db = openDatabase(dbPath, opts.schemaFile); }
+  catch (error) { session.release(); lock.release(); logStream.end(); throw error; }
   const repo = new Repo(db);
   const seeded = seedAvatars(repo, opts.seedFile);
   // v3 §4-2：默认标签**只播种一次**（settings.tags_seed_version）——用户删掉的不会被复活。
@@ -95,8 +126,7 @@ export async function startAssetVault(opts: StartOptions = {}): Promise<AssetVau
   try { limitsRaw = JSON.parse(repo.getSetting("pipeline_limits") ?? "null"); } catch { limitsRaw = null; }
   const limits = resolveLimits(limitsRaw);
   const cache = new DerivedCache(join(dataDir, "cache"), repo, log);
-  const lock: PipelineLock = opts.listen === false ? { acquired: false, reason: "embedded mode", release: () => {} } : acquirePipelineLock(dataDir);
-  const pipeline = lock.acquired ? new IndexPipeline({ repo, media, cache, limits, log }) : null;
+  const pipeline = opts.listen !== false && lock.acquired ? new IndexPipeline({ repo, media, cache, limits, log }) : null;
   if (!lock.acquired) log("pipeline disabled: " + (lock.reason ?? "lock not acquired") + "（本实例不启动后台索引）");
   log("pipeline limits v" + limitsHash(limits) + " hash=" + limits.hashConcurrency + " archive=" + limits.archiveConcurrency + " thumbs=" + limits.thumbConcurrency + " cache=" + limits.cacheMaxBytes + "B");
 
@@ -106,23 +136,37 @@ export async function startAssetVault(opts: StartOptions = {}): Promise<AssetVau
   if (sweptPreviews) log("scan previews swept: " + sweptPreviews + " row(s) -> expired/failed");
   // task-51：启动清理 >7 天且非活跃的 Unity staging（路径必须在本实例 unity-staging 内、拒符号链接）
   const stagingDir = join(dataDir, "unity-staging");
-  const sweptStaging = sweepStagingOnStartup(repo, stagingDir);
-  if (sweptStaging.candidates || sweptStaging.failed) log("unity staging swept: removed=" + sweptStaging.removed + " failed=" + sweptStaging.failed + " skipped=" + sweptStaging.skipped);
+  const cleanStaging = () => {
+    const swept = sweepStaging(repo, stagingDir);
+    if (swept.candidates || swept.failed) log("unity staging swept: removed=" + swept.removed + " failed=" + swept.failed + " skipped=" + swept.skipped);
+  };
+  if (lock.acquired) cleanStaging();
   // task-57：收养历史未登记 staging（stale）；放在 sweep 之后，避免刚收养就被启动 sweep 删掉
-  const adoptedStaging = adoptLegacyStaging(repo, stagingDir);
-  if (adoptedStaging.adopted || adoptedStaging.skipped) log("unity staging adopted legacy: adopted=" + adoptedStaging.adopted + " skipped=" + adoptedStaging.skipped + (adoptedStaging.errors.length ? " errors=" + adoptedStaging.errors.slice(0, 3).join("; ") : ""));
-  const recovered = lock.acquired ? repo.recoverInFlight() : 0;
+  if (lock.acquired) {
+    const adopted = adoptLegacyStaging(repo, stagingDir);
+    if (adopted.adopted || adopted.skipped) log("unity staging adopted legacy: adopted=" + adopted.adopted + " skipped=" + adopted.skipped + (adopted.errors.length ? " errors=" + adopted.errors.slice(0, 3).join("; ") : ""));
+  }
+  const recovered = lock.acquired && opts.listen !== false ? repo.recoverInFlight() : 0;
 
   let app: FastifyInstance | null = null;
+  let stagingTimer: NodeJS.Timeout | undefined;
+  let searchIndexer: ReturnType<typeof startSearchIndexWorker> | undefined;
+  const searchReader = new SearchReader(import.meta.url, dbPath, log);
   const watcher = new InboxWatcher(repo, log);
-  const runner = new JobRunner({ repo, media, booth, log, pipeline: pipeline ?? undefined, limits, dataDir });
+  const scanChanges = new ScanChanges();
+  const runner = new JobRunner({ repo, media, booth, log, pipeline: pipeline ?? undefined, limits, dataDir, scanChanges });
   const close = async () => {
+    clearInterval(stagingTimer);
     runner.stop();
+    await searchIndexer?.terminate().catch(() => {});
+    await searchReader.close().catch(() => {});
+    scanChanges.close();
     try { await pipeline?.stop(); } catch { /* noop */ }
     try { await watcher.close(); } catch { /* noop */ }
     try { await app?.close(); } catch { /* noop */ }
     try { db.pragma("wal_checkpoint(TRUNCATE)"); } catch { /* noop */ }
     try { db.close(); } catch { /* noop */ }
+    session.release();
     lock.release();
     logStream.end();
     await finished(logStream, { cleanup: true }).catch(() => {});
@@ -130,7 +174,12 @@ export async function startAssetVault(opts: StartOptions = {}): Promise<AssetVau
 
   if (opts.listen !== false) {
     const fastify = Fastify({ logger: false, bodyLimit: 64 * 1024 * 1024 });
-    registerRoutes(fastify, { repo, media, booth, runner, watcher, log, version: opts.version ?? "0.1.0", dbPath, dataDir, pipeline, cache, limits, build: readBuildInfo() });
+    registerRoutes(fastify, { repo, media, booth, runner, watcher, log, version: opts.version ?? "0.1.0", dbPath, dataDir, pipeline, cache,
+      limits, build: readBuildInfo(), searchReader });
+    registerBackupRoutes(fastify, { db, dataDir, log, ownsDataDir: lock.acquired });
+    registerLibraryMigrationRoutes(fastify, repo, { ownsDataDir: lock.acquired });
+    registerCatalogExportRoutes(fastify, repo);
+    registerProjectTimelineRoutes(fastify, { repo, dataDir, log, ownsDataDir: lock.acquired });
     registerMediaCacheRoutes(fastify, { repo, dataDir, log });
     const distDir = opts.webDistDir ?? join(repoRoot, "apps", "web", "dist");
     if (existsSync(join(distDir, "index.html"))) {
@@ -157,7 +206,14 @@ export async function startAssetVault(opts: StartOptions = {}): Promise<AssetVau
     catch (e) { await close(); throw e; }
     // v6 租约：只有取得单写入者锁的实例才跑 jobs。未取得锁的实例只提供 HTTP 接口，
     // 否则两个进程会同时领取/接管作业（recoverInFlight 本来就在 lock 分支内）。
-    if (lock.acquired) runner.start(400);
+    if (lock.acquired) {
+      runner.start(400);
+      searchIndexer = startSearchIndexWorker(import.meta.url, dbPath, log);
+      stagingTimer = setInterval(() => {
+        try { cleanStaging(); }
+        catch (error) { log("unity staging sweep failed: " + String(error)); }
+      }, 60 * 60 * 1000).unref();
+    }
     pipeline?.start();
     watcher.sync();
     log("AssetVault up on http://" + host + ":" + port + " (db=" + dbPath + ", seeded=" + seeded + ", recovered=" + recovered + ")");

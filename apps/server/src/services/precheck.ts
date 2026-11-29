@@ -377,7 +377,7 @@ function findAssetByPathNorm(repo: Repo, rawPath: string, pathNorm: string): Ass
 }
 
 function resolveRootId(repo: Repo, pathNorm: string): number | null {
-  const roots = repo.connection.prepare("SELECT id, path_norm FROM library_roots").all() as { id: number; path_norm: string }[];
+  const roots = repo.connection.prepare("SELECT id, path_norm FROM library_roots WHERE enabled=1").all() as { id: number; path_norm: string }[];
   let best: { id: number; len: number } | null = null;
   for (const r of roots) {
     if (!r.path_norm) continue;
@@ -401,14 +401,25 @@ function ancestorNames(p: string): string[] {
 }
 
 function findSameProduct(repo: Repo, path: string): { item: ItemRow; sourceItemId: string } | null {
-  const names = [coreBasename(path), ...ancestorNames(path)];
-  const best = identifyFromNames(names).best;
+  const filename = coreBasename(path);
+  const named = identifyFromNames([filename]).candidates.filter((candidate) => candidate.confidence >= 0.9);
+  const best = named.length === 1 ? named[0] : identifyFromNames([
+    filename, ...ancestorNames(path).map(withoutDateTokens),
+  ]).best;
   if (!best) return null;
   const row = repo.connection
     .prepare("SELECT * FROM items WHERE source_site='booth' AND source_item_id=? LIMIT 1")
     .get(best.itemId) as ItemRow | undefined;
   if (!row) return null;
   return { item: row, sourceItemId: best.itemId };
+}
+
+function withoutDateTokens(name: string): string {
+  return name.replace(/(?<!\d)((?:19|20)\d{2})[-_.]?(\d{2})[-_.]?(\d{2})(?!\d)/g, (token, year, month, day) => {
+    const iso = year + "-" + month + "-" + day;
+    const date = new Date(iso + "T00:00:00.000Z");
+    return Number.isFinite(date.getTime()) && date.toISOString().startsWith(iso + "T") ? " " : token;
+  });
 }
 
 function versionKeyOfAsset(repo: Repo, asset: AssetRow, itemTitle: string): string | null {

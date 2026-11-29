@@ -3,6 +3,7 @@
  * 与 React 无关，便于用 node:test 直接做 RED→GREEN；不依赖后端与真实数据。
  */
 import type { ContainerKind, ItemStatus, SourceSite } from "@core/contracts";
+import { findComponent } from "@core/categories/facets";
 
 export interface FilterState {
   site: SourceSite | "";
@@ -10,15 +11,17 @@ export interface FilterState {
   container: ContainerKind | "";
 
   imported: "any" | "yes" | "no";
-  sort: "updated" | "title" | "size";
+  sort: "relevance" | "updated" | "title" | "size";
   catTop: string;
   catSub: string;
   pendingCategory: boolean;
   favoriteOnly: boolean;
+  composition?: string;
+  component?: string;
 }
 
 export const EMPTY_FILTERS: FilterState = {
-  site: "", status: "", container: "", imported: "any", sort: "updated",
+  site: "", status: "", container: "", imported: "any", sort: "relevance",
   catTop: "", catSub: "", pendingCategory: false, favoriteOnly: false,
 };
 
@@ -52,6 +55,8 @@ export function activeFilterCount(f: FilterState): number {
   if (f.imported !== "any") n++;
   if (f.pendingCategory) n++;
   if (f.favoriteOnly) n++;
+  if (f.composition) n++;
+  if (f.component) n++;
   return n;
 }
 
@@ -64,6 +69,8 @@ export function activeConditions(f: FilterState, cats: CategoryLike[]): ActiveCo
   if (f.imported !== "any") out.push({ key: "imported", label: "已导入：" + IMPORTED_LABEL[f.imported] });
   if (f.pendingCategory) out.push({ key: "pendingCategory", label: "待确认" });
   if (f.favoriteOnly) out.push({ key: "favoriteOnly", label: "只看收藏" });
+  if (f.composition) out.push({ key: "composition", label: "组合形式：" + f.composition });
+  if (f.component) out.push({ key: "component", label: "部件：" + (findComponent(f.component)?.label ?? f.component) });
   if (f.catTop) {
     const top = findCategory(cats, f.catTop);
     const sub = f.catSub ? findCategory(cats, f.catSub) : null;

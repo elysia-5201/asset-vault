@@ -6,9 +6,16 @@
  */
 import type {
   AppErrorCode, ArchiveEntry, AssetRow, AvatarMatch, BoothItemMeta, ContainerKind, ItemStatus,
-  ItemAssetScanResult, JobEventRow, JobRow, LibraryRootRow, RootMode, SourceSite, TagRow, UnityPackageAsset,
+  CurrentImportLocation, ItemAssetScanResult, JobEventRow, JobRow, LibraryRootRow, ProjectInventoryFiles, ProjectInventoryItem,
+  ProjectInventoryProject, RootMode, SourceSite, TagRow, UnityPackageAsset, UnitySelectionSourcesResult,
+  LibraryHealthReport, LibraryHealthView, LibraryRecoveryPreview, LibraryRecoveryResult, LibraryRecoverySelection,
 } from "@core/contracts";
+import { LIMIT_BYTES } from "@core/limits";
+import type { LoadoutCheck } from "@core/loadout-outfit";
+import type { ReproductionRecoverySource } from "@core/project-reproduction";
+import type { SearchFacet } from "@core/search-query";
 import { mockHandle, mockMediaUrl, mockEntry, MockHttpError } from "./mock";
+import { formatBytes } from "./util";
 import type {
   AssetDetailResponse, AssetTreeResponse, AvatarCard, AvatarsResponse, BatchCategoryResponse, BoothPeekResponse,
   CategoriesResponse, CategoryConfig, CategoryCounts, CategoryImpact, CategoryNode, CategoryStatCount,
@@ -20,7 +27,7 @@ import type {
   WorkbenchAvatar, WorkbenchAvatarCounts, WorkbenchItem, WorkbenchItemQuery, WorkbenchItemsResponse,
   ProjectUsageResponse, ReclassifyResponse, RecomputeResponse, RelatedLevel, RelatedMatch, ScanUsageResponse,
   RootsResponse, ScanDryRunResponse, ScanPlanItem, ScanPreview, ScanPreviewCounts, ScanPreviewItem, SettingsResponse, StatsResponse, TagListRow, TagsResponse, UnityPackageResponse, WatchEntry,
-  UpdateCheckResponse, ViewMode,
+  UpdateCheckResponse, ViewMode, LibraryMaintenanceResult,
   PrecheckResponse, PrecheckResult, VersionLink,
   Loadout, LoadoutDetail, LoadoutItem, LoadoutState,
   CleanupFilter, CleanupFilterRow, CleanupIgnore, CleanupIgnoresResponse, CleanupRule,
@@ -35,8 +42,11 @@ export type { CategoriesResponse, CategoryConfig, CategoryNode, BatchCategoryRes
 
 // ---------- 扫描变更中心（M1）----------
 export async function listScanPreviews(limit = 30) { return request<{ previews: ScanPreview[] }>("GET", "/scan/previews?limit=" + limit); }
-export async function createScanPreview(input: { rootId?: number | null; path?: string; deep?: boolean }) {
+export async function createScanPreview(input: { rootId?: number | null; path?: string; deep?: boolean; strategy?: "quick" | "full" }) {
   return request<{ previewId: number; state: string; jobId?: number; existing?: boolean }>("POST", "/scan/previews", input, { timeoutMs: 30000 });
+}
+export async function partitionScanPreview(id: number) {
+  return request<{ sourcePreviewId: number; directoriesVisited: number; segments: { previewId: number; jobId: number; path: string; maxDepth: number; rootFilesOnly: boolean }[] }>("POST", "/scan/previews/" + id + "/partition", {}, { timeoutMs: 60000 });
 }
 export async function getScanPreview(id: number) {
   return request<{ preview: ScanPreview; applies: any[]; errors: any[] }>("GET", "/scan/previews/" + id);
@@ -47,6 +57,12 @@ export async function listScanPreviewItems(id: number, opts: { cursor?: number |
 }
 export async function decideScanPreviewItems(id: number, body: { keys?: string[]; change?: string; decision: "accept" | "skip" | "pending" }) {
   return request<{ updated: number; itemCounts: ScanPreview["itemCounts"] }>("POST", "/scan/previews/" + id + "/items", body);
+}
+export function decideScanOwnership(id: number, keys: string[], decision: import("@core/scan-ownership").ScanOwnershipDecision) {
+  return request<{ updated: number; itemCounts: ScanPreview["itemCounts"] }>("POST", "/scan/previews/" + id + "/ownership", { ...decision, keys });
+}
+export function scanOwnershipEvidence(id: number, key: string) {
+  return request<{ entries: string[] }>("GET", "/scan/previews/" + id + "/ownership/evidence?key=" + encodeURIComponent(key));
 }
 export async function applyScanPreview(id: number, body: { planHash?: string | null; mode?: "all"; itemKeys?: string[]; idempotencyKey?: string; selectionToken?: string }) {
   return request<{ previewId: number; applyRunId: number; jobId: number; files: number; missing: number; stale: number; requested: number }>("POST", "/scan/previews/" + id + "/apply", body, { timeoutMs: 30000 });
@@ -168,7 +184,19 @@ function fromMock<T>(method: string, path: string, body?: unknown): T {
   return out.body as T;
 }
 
-async function request<T>(method: string, path: string, body?: unknown, opts: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<T> {
+async function readHttpError(res: Response, message: string, code: AppErrorCode = "INVALID_INPUT"): Promise<ApiError> {
+  let details: { code?: string } | undefined;
+  try {
+    const body = rec(await res.json());
+    const error = rec(body.error);
+    if (typeof error.code === "string") code = error.code as AppErrorCode;
+    if (typeof error.message === "string") message = error.message;
+    if (error.details && typeof error.details === "object") details = error.details as { code?: string };
+  } catch { /* 非 JSON 错误体，保留默认文案 */ }
+  return new ApiError(code, message, res.status, details);
+}
+
+export async function request<T>(method: string, path: string, body?: unknown, opts: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<T> {
   if (mode === "mock") return fromMock<T>(method, path, body);
   const t = timeoutSignal(opts.timeoutMs ?? 20000);
   // 调用方取消（AbortSignal）与超时合并：任一触发都中止请求。旧调用不传 signal，行为不变。
@@ -182,20 +210,7 @@ async function request<T>(method: string, path: string, body?: unknown, opts: { 
       body: body === undefined ? undefined : JSON.stringify(body),
       signal,
     });
-    if (!res.ok) {
-      let code: AppErrorCode = "INVALID_INPUT";
-      let message = method + " " + path + " → HTTP " + res.status;
-      let details: { code?: string } | undefined;
-      try {
-        const j = rec(await res.json());
-        const e = rec(j.error);
-        if (typeof e.code === "string") code = e.code as AppErrorCode;
-        if (typeof e.message === "string") message = e.message;
-        // 子码等附加信息原样带出（不重建对象，保留 itemId/assetId 等附加字段）
-        if (e.details && typeof e.details === "object") details = e.details as { code?: string };
-      } catch { /* 非 JSON 错误体，保留默认文案 */ }
-      throw new ApiError(code, message, res.status, details);
-    }
+    if (!res.ok) throw await readHttpError(res, method + " " + path + " → HTTP " + res.status);
     if (res.status === 204) return undefined as T;
     return (await res.json()) as T;
   } catch (e) {
@@ -229,6 +244,10 @@ export function describeError(e: unknown): string {
     if (e.code === "LOGIN_REQUIRED") return "需要 BOOTH 登录（401 LOGIN_REQUIRED）：" + e.message;
     if (e.code === "UPSTREAM_ERROR") return "上游错误（502 UPSTREAM_ERROR）：" + e.message;
     if (e.code === "NOT_FOUND") return "未找到（404）：" + e.message;
+    if (e.code === LIMIT_BYTES) {
+      const sizes = /^entry too large: (\d+) bytes > maxBytes (\d+)$/.exec(e.message);
+      if (sizes) return `文件超过读取上限（文件 ${formatBytes(Number(sizes[1]))}，上限 ${formatBytes(Number(sizes[2]))}）`;
+    }
     return e.code + "：" + e.message;
   }
   if (e instanceof Error) return e.message;
@@ -251,6 +270,7 @@ export async function getHealth(): Promise<HealthResponse> {
     dbPath: typeof r.dbPath === "string" ? r.dbPath : "",
     roots: pickArray<LibraryRootRow>(raw, "roots"),
     counts: (r.counts && typeof r.counts === "object" ? r.counts : {}) as Record<string, number>,
+    build: raw?.build && typeof raw.build.version === "string" ? raw.build : null,
   };
 }
 
@@ -260,16 +280,17 @@ export async function getHealth(): Promise<HealthResponse> {
  */
 function itemFilterParams(q: ItemQuery): Record<string, unknown> {
   return {
-    q: q.q, avatar: q.avatar, avatarMatch: q.avatarMatch, ownedOnly: q.ownedOnly ? 1 : undefined,
+    q: q.q, avatar: q.avatar, avatarMatch: q.avatarMatch, includeUniversal: q.includeUniversal ? 1 : undefined, ownedOnly: q.ownedOnly ? 1 : undefined,
     site: q.site, status: q.status, tag: q.tag, container: q.container, imported: q.imported,
     // 标签多选（docs/categories-v3.md §4）：tags=a,b + tagsMatch=any|all；旧单值 tag 保持原样
     tags: q.tags && q.tags.length ? q.tags.join(",") : undefined,
     tagsMatch: q.tagsMatch && q.tagsMatch !== "any" ? q.tagsMatch : undefined,
+    composition: q.composition, component: q.component,
     favoriteOnly: q.favoriteOnly ? 1 : undefined,
   };
 }
 
-export async function listItems(q: ItemQuery): Promise<ItemsResponse> {
+export async function listItems(q: ItemQuery, signal?: AbortSignal): Promise<ItemsResponse> {
   const raw = await request<unknown>("GET", "/items" + queryString({
     ...itemFilterParams(q),
     // 契约写法是 catIds=clothing,clothing.tops（服务端按 avatar 的方式 String(x).split(",")，逗号串两种实现都吃）
@@ -278,14 +299,39 @@ export async function listItems(q: ItemQuery): Promise<ItemsResponse> {
     uncategorized: q.uncategorized ? 1 : undefined,
     pendingCategory: q.pendingCategory ? 1 : undefined,
     sort: q.sort, limit: q.limit, offset: q.offset,
-  }));
+  }), undefined, { signal });
   const items = pickArray<ItemCardWeb>(raw, "items");
   const total = numOr(rec(raw).total, items.length);
-  return { total, items };
+  return { total, items, search: rec(raw).search as ItemsResponse["search"] };
 }
 
-export async function getItem(id: number): Promise<ItemDetailWeb> {
-  const raw = await request<ItemDetailWeb>("GET", "/items/" + id);
+export type { SearchFacet } from "@core/search-query";
+export interface SearchIndexState {
+  version: number; lexiconVersion: number; total: number; indexed: number; pending: number; failed: number; paused?: boolean;
+  contentPending: number; contentFailed: number; contentLimited: number; pathLimitedItems: number;
+}
+export function getSearchSuggestions(q: string, signal?: AbortSignal): Promise<{ suggestions: { query: string; label: string }[] }> {
+  return request("GET", "/search/suggestions" + queryString({ q }), undefined, { signal });
+}
+export function getSearchFacets(q: ItemQuery, dimension: SearchFacet, signal?: AbortSignal): Promise<{ options: { value: string; count: number }[] }> {
+  return request("GET", "/search/facets" + queryString({
+    ...itemFilterParams(q), dimension, catIds: q.categoryIds?.join(","), uncategorized: q.uncategorized ? 1 : undefined,
+  }), undefined, { signal });
+}
+export function getSearchAlternatives(q: ItemQuery, signal?: AbortSignal): Promise<{
+  relaxations: { query: string; removed: string; count: number }[]; index: SearchIndexState;
+}> {
+  return request("GET", "/search/alternatives" + queryString({
+    ...itemFilterParams(q), catIds: q.categoryIds?.join(","), uncategorized: q.uncategorized ? 1 : undefined,
+  }), undefined, { signal });
+}
+export function getSearchIndex(): Promise<SearchIndexState> { return request("GET", "/search/index"); }
+export function maintainSearchIndex(action: "pause" | "resume" | "repair" | "rebuild" | "cancel-rebuild"): Promise<SearchIndexState | { jobId: number }> {
+  return request("POST", "/search/index", { action });
+}
+
+export async function getItem(id: number, signal?: AbortSignal): Promise<ItemDetailWeb> {
+  const raw = await request<ItemDetailWeb>("GET", "/items/" + id, undefined, { signal });
   return {
     ...(raw as ItemDetailWeb),
     images: arr(raw?.images),
@@ -373,8 +419,8 @@ function countMap(x: unknown): Record<string, number> {
  * GET /api/categories/counts?<与 /api/items 相同的筛选参数> → { all, uncategorized, tops, subs }
  * 一级分类栏显示的就是这份**当前筛选下**的计数（随关键词/标签/头像/来源/状态/容器/已导入/收藏变化）。
  */
-export async function getCategoryCounts(q: ItemQuery = {}): Promise<CategoryCounts> {
-  const raw = rec(await request<unknown>("GET", "/categories/counts" + queryString(itemFilterParams(q))));
+export async function getCategoryCounts(q: ItemQuery = {}, signal?: AbortSignal): Promise<CategoryCounts> {
+  const raw = rec(await request<unknown>("GET", "/categories/counts" + queryString(itemFilterParams(q)), undefined, { signal }));
   return {
     all: numOr(raw.all, 0),
     uncategorized: numOr(raw.uncategorized, 0),
@@ -446,6 +492,27 @@ export async function batchSetItemCategory(body: {
     requested: numOr(raw.requested, body.itemIds.length),
   };
 }
+
+export interface UndoOperation { id: number; kind: string; label: string; created_at: string; status: string }
+export function listUndoOperations(): Promise<{ operations: UndoOperation[] }> {
+  return request("GET", "/undo");
+}
+export function undoOperation(id: number): Promise<{ undone: true; id: number; restored: number }> {
+  return request("POST", "/undo/" + id, { confirm: true });
+}
+export function batchSetItemTags(body: { itemIds: number[]; tagId: number; mode: "add" | "remove" }): Promise<{ updated: number; requested: number; failed: { itemId: number; reason: string }[] }> {
+  return request("POST", "/items/tags/batch", body);
+}
+export function getCategoryReview(offset: number, signal?: AbortSignal): Promise<{
+  total: number; offset: number; pageSize: number; rows: import("@core/categories/facets").CategoryReviewRow[];
+}> {
+  return request("GET", "/categories/review" + queryString({ offset }), undefined, { signal, timeoutMs: 120000 });
+}
+
+export function applyCategoryReview(choices: import("@core/categories/facets").CategoryReviewChoice[]): Promise<{ updated: number; undoId: number | null }> {
+  return request("POST", "/categories/review", { choices }, { timeoutMs: 120000 });
+}
+
 /** POST /api/categories/reclassify —— 自动分类（apply=false 只出建议；onlyUncategorized 只处理未分类）。 */
 export async function reclassifyCategories(body: {
   itemIds?: number[];
@@ -466,6 +533,9 @@ export async function reclassifyCategories(body: {
   };
 }
 /** PUT /api/categories/config —— 自动/建议阈值（0..1，suggest 不得高于 auto）。 */
+export function maintainLibrary(body: { scope: "all" | "uncategorized"; limit: number; offset?: number }): Promise<LibraryMaintenanceResult> {
+  return request("POST", "/library/maintenance", { ...body, confirm: true }, { timeoutMs: 0 });
+}
 export async function setCategoryConfig(patch: { autoThreshold?: number; suggestThreshold?: number }): Promise<CategoryConfig> {
   const raw = rec(await request<unknown>("PUT", "/categories/config", patch));
   return { autoThreshold: num01(raw.autoThreshold, 0.75), suggestThreshold: num01(raw.suggestThreshold, 0.4) };
@@ -493,6 +563,9 @@ export function restoreItem(id: number): Promise<ItemCardWeb> { return request("
 export function addImages(id: number, body: { paths?: string[]; url?: string; role?: string; origin?: string }): Promise<unknown> {
   return request("POST", "/items/" + id + "/images", body);
 }
+export function refreshItemImages(id: number): Promise<{ downloaded: number; added: number; failed: number }> {
+  return request("POST", "/items/" + id + "/images/refresh", undefined, { timeoutMs: 180000 });
+}
 export function deleteImage(id: number, imageId: number): Promise<unknown> { return request("DELETE", "/items/" + id + "/images/" + imageId); }
 export function setCover(id: number, imageId: number): Promise<unknown> { return request("POST", "/items/" + id + "/images/" + imageId + "/cover"); }
 export function addAsset(id: number, path: string): Promise<AssetRow> { return request("POST", "/items/" + id + "/assets", { path }); }
@@ -513,10 +586,10 @@ export async function getAssetRelocationCandidates(assetId: number): Promise<{ c
   }).filter((candidate) => candidate.assetId > 0 && candidate.itemId > 0 && candidate.path !== "");
   return { candidates, reason: typeof raw.reason === "string" ? raw.reason : undefined };
 }
-export function relocateMissingAsset(assetId: number, body: {
-  expectedItemId: number; expectedPath: string; candidateId: number;
+export function relocateMissingAsset(assetId: number, body: { expectedItemId: number; expectedPath: string } & ({
+  candidateId: number;
   expectedCandidatePath: string; expectedCandidateItemId: number;
-}): Promise<{ ok: true }> {
+} | { newPath: string })): Promise<{ ok: true }> {
   // Hashing the candidate can take longer than the normal API deadline on large or slow disks.
   return request("POST", "/assets/" + assetId + "/relocate", body, { timeoutMs: 0 });
 }
@@ -578,7 +651,13 @@ export interface UnityPackageWeb {
   matched?: boolean;
 }
 /** 探测当前打开的 Unity 编辑器（MCP for Unity）。Unity 没开时返回 {ok:false}，不抛错。 */
-export function unityStatus(): Promise<UnityStatusWeb> { return request("GET", "/unity/status", undefined, { timeoutMs: 12000 }); }
+export function unityStatus(options: { monitor?: boolean; signal?: AbortSignal } = {}): Promise<UnityStatusWeb> {
+  return request("GET", options.monitor ? "/unity/status?monitor=1" : "/unity/status", undefined, { timeoutMs: 12000, signal: options.signal });
+}
+
+export function getUnitySelectionSources(signal?: AbortSignal): Promise<UnitySelectionSourcesResult> {
+  return request("POST", "/unity/selection-sources", undefined, { timeoutMs: 32000, signal });
+}
 /** 这个条目里能导入 Unity 的 .unitypackage（压缩包内的、zip 套 zip 的都列）。传 projectPath 时会标出"哪些是当前工程那个 avatar 的"。 */
 export function unityPackages(itemId: number, projectPath?: string | null, refresh = false): Promise<{ itemId: number; projectAvatar: UnityAvatarHintWeb | null; scanErrors?: number; packages: UnityPackageWeb[] }> {
   return request("GET", "/unity/packages" + queryString({ itemId, project: projectPath ?? undefined, refresh: refresh ? 1 : undefined }), undefined, { timeoutMs: 150000 });
@@ -658,6 +737,14 @@ export async function checkAppUpdate(force = false): Promise<UpdateCheckResponse
   }
 }
 
+export interface BoothUpdateRow {
+  id: number; itemId: number; title: string; sourceItemId: string | null;
+  detectedAt: string; kind: string; detailJson: string | null; applied: number;
+}
+export async function listBoothUpdates(limit = 100) {
+  return request<{ updates: BoothUpdateRow[] }>("GET", "/booth-updates?limit=" + Math.max(1, Math.min(250, Math.floor(limit))));
+}
+
 // ---------------- 头像 ----------------
 export async function listAvatars(q?: { q?: string; ownedOnly?: boolean }): Promise<AvatarsResponse> {
   const raw = await request<unknown>("GET", "/avatars" + queryString({ q: q?.q, ownedOnly: q?.ownedOnly ? 1 : undefined }));
@@ -672,6 +759,10 @@ export function createAvatar(body: { name: string; aliases?: string[]; kind?: st
   return request("POST", "/avatars", body);
 }
 export function patchAvatar(id: number, patch: Record<string, unknown>): Promise<AvatarCard> { return request("PATCH", "/avatars/" + id, patch); }
+export async function listAvatarAliases(id: number): Promise<import("./types").AvatarAliasRow[]> {
+  const raw = await request<unknown>("GET", "/avatars/" + id + "?limit=1");
+  return arr<import("./types").AvatarAliasRow>(rec(raw).aliases);
+}
 export function addAlias(id: number, alias: string, lang?: string, source?: string): Promise<unknown> {
   return request("POST", "/avatars/" + id + "/aliases", { alias, lang, source });
 }
@@ -682,11 +773,11 @@ export async function getAsset(id: number): Promise<AssetDetailResponse> {
   const raw = await request<AssetDetailResponse>("GET", "/assets/" + id);
   return { ...(raw as AssetDetailResponse), avatars: arr(raw?.avatars) };
 }
-export async function getAssetTree(id: number, opts: { nested?: string } = {}): Promise<AssetTreeResponse> {
+export async function getAssetTree(id: number, opts: { nested?: string; quick?: boolean } = {}): Promise<AssetTreeResponse> {
   // root 目录只读 GET；嵌套展开是显式动作，走 POST（GET 不再解包/写临时文件）。
   const raw = opts.nested
     ? await request<AssetTreeResponse>("POST", "/assets/" + id + "/tree", { nested: opts.nested })
-    : await request<AssetTreeResponse>("GET", "/assets/" + id + "/tree");
+    : await request<AssetTreeResponse>("GET", "/assets/" + id + "/tree" + (opts.quick ? "?quick=1" : ""));
   return {
     ...(raw as AssetTreeResponse),
     entries: arr<ArchiveEntry>(raw?.entries),
@@ -725,13 +816,7 @@ export async function readEntry(assetId: number, path: string): Promise<EntryPre
   try {
     const res = await fetch(API_BASE + "/assets/" + assetId + "/entry" + q, { signal: t.signal });
     if (!res.ok) {
-      let message = "读取包内文件失败：HTTP " + res.status;
-      try {
-        const j = rec(await res.json());
-        const m = rec(j.error).message;
-        if (typeof m === "string") message = m;
-      } catch { /* ignore */ }
-      throw new ApiError("NOT_FOUND", message, res.status);
+      throw await readHttpError(res, "读取包内文件失败：HTTP " + res.status, res.status === 404 ? "NOT_FOUND" : "INVALID_INPUT");
     }
     const ct = res.headers.get("content-type") ?? "application/octet-stream";
     if (ct.startsWith("image/")) {
@@ -875,6 +960,22 @@ export type VersionLinkState = VersionLink["state"];
 export async function listVersionLinks(itemId: number, q: { state?: VersionLinkState; limit?: number; offset?: number } = {}): Promise<{ itemId: number; total: number; links: VersionLink[] }> {
   const raw = rec(await request<unknown>("GET", "/items/" + itemId + "/version-links" + queryString({ state: q.state, limit: q.limit, offset: q.offset })));
   return { itemId: numOr(raw.itemId, itemId), total: numOr(raw.total, 0), links: arr<VersionLink>(raw.links) };
+}
+
+export interface VersionDiffReport {
+  itemId: number; generatedAt: string;
+  a: { assetId: number; path: string; size: number; sha256: string | null; signature: unknown };
+  b: { assetId: number; path: string; size: number; sha256: string | null; signature: unknown };
+  content: null | { kind: "unavailable"; reason: string } | { kind: "signature"; sameFileHash: boolean | null; sameStructure: boolean | null; sameGuidSet: boolean | null; note: string }
+    | { kind: "archive"; containerA: string; containerB: string; truncatedA: boolean; truncatedB: boolean; limitedA: unknown; limitedB: unknown; passwordProtectedA: boolean; passwordProtectedB: boolean;
+      counts: { a: number; b: number; added: number; removed: number; sizeChanged: number; samePath: number; contentChanged: number; sameContent: number; unknownContent: number;
+        byCategory: Record<"material" | "texture" | "model", { changed: number; same: number; unknown: number }> };
+      hashLimits: { maxEntries: number; maxEntryBytes: number; totalSourceBytes: number; entriesHashed: number; bytesHashed: number; budgetExceeded: boolean };
+      nestedPackages: unknown[]; entries: { path: string; category: "material" | "texture" | "model" | null; nestedPackage: boolean; state: string; sizeA: number | null; sizeB: number | null; contentChanged: boolean | null; contentHashStatus: string }[] }
+    | { kind: "unitypackage"; truncated: boolean; limitedA: unknown; limitedB: unknown; counts: { a: number; b: number; added: number; removed: number; pathChanged: number; samePath: number; contentChanged: number; sameContent: number; unknownContent: number; byType: Record<string, { added: number; removed: number; contentChanged: number }> }; entries: { guid: string; state: string; aPath: string | null; bPath: string | null; aType: string | null; bType: string | null; aSize: number | null; bSize: number | null; aContentSha256: string | null; bContentSha256: string | null; contentChanged: boolean | null }[] };
+}
+export function getVersionDiff(itemId: number, assetAId: number, assetBId: number): Promise<VersionDiffReport> {
+  return request("GET", "/items/" + itemId + "/version-diff" + queryString({ assetAId, assetBId }), undefined, { timeoutMs: 120000 });
 }
 
 /** POST /api/items/:id/version-links —— 建候选（人工声明，不冒充 proven）。 */
@@ -1056,6 +1157,79 @@ export function recordImport(projectId: number, itemId: number, assetId?: number
   return request("POST", "/projects/" + projectId + "/imports", { itemId, assetId });
 }
 
+export function getInventoryProjects(signal?: AbortSignal): Promise<{ projects: ProjectInventoryProject[] }> {
+  return request("GET", "/project-inventory/projects", undefined, { signal });
+}
+
+export function getProjectAssetSync(path: string, q: string, offset: number, signal?: AbortSignal): Promise<import("@core/contracts").ProjectAssetSyncPage> {
+  return request("GET", "/project-inventory/sync" + queryString({ path, q, offset }), undefined, { signal });
+}
+
+export function setProjectAssetSync(path: string, enabled: boolean): Promise<import("@core/contracts").ProjectAssetSyncPage> {
+  return request("POST", "/project-inventory/sync", { path, enabled });
+}
+
+export function locateSyncedProjectAsset(path: string, guid: string): Promise<{ path: string }> {
+  return request("POST", "/project-inventory/sync/locate", { path, guid }, { timeoutMs: 30000 });
+}
+
+export function locateItemInUnity(itemId: number, projectPath: string): Promise<{ path: string }> {
+  return request("POST", "/items/" + itemId + "/locate-in-unity", { projectPath }, { timeoutMs: 30000 });
+}
+
+export function getAssetOwnership(offset: number, q: string, signal?: AbortSignal): Promise<import("@core/asset-ownership").OwnershipReport> {
+  return request("GET", "/library-health/ownership" + queryString({ offset, q: q || undefined }), undefined, { signal });
+}
+
+export function applyAssetOwnership(selection: import("@core/asset-ownership").OwnershipSelection): Promise<import("@core/asset-ownership").OwnershipResult> {
+  return request("POST", "/library-health/ownership", selection);
+}
+
+export function getLibraryHealth(view: LibraryHealthView, offset: number, signal?: AbortSignal): Promise<LibraryHealthReport> {
+  return request("GET", "/library-health" + queryString({ view, offset }), undefined, { signal });
+}
+
+export function previewLibraryRecovery(directory: string, signal: AbortSignal): Promise<LibraryRecoveryPreview> {
+  return request("POST", "/library-health/recovery/preview", { directory }, { timeoutMs: 120_000, signal });
+}
+
+export function applyLibraryRecovery(directory: string, selections: LibraryRecoverySelection[]):
+  Promise<{ results: LibraryRecoveryResult[] }> {
+  return request("POST", "/library-health/recovery/apply", { directory, selections }, { timeoutMs: 0 });
+}
+
+export function getInventoryItems(path: string, signal?: AbortSignal): Promise<{ items: ProjectInventoryItem[] }> {
+  return request("GET", "/project-inventory" + queryString({ path }), undefined, { signal });
+}
+
+export function getInventoryFiles(path: string, itemId: number, offset: number, check: boolean, signal?: AbortSignal):
+  Promise<ProjectInventoryFiles & { current?: CurrentImportLocation[] }> {
+  return request("GET", "/project-inventory/files" + queryString({ path, itemId, offset, check: check ? "1" : undefined }), undefined, { signal });
+}
+
+export function locateInventoryFile(path: string, itemId: number, guid: string): Promise<{ path: string }> {
+  return request("POST", "/project-inventory/locate", { path, itemId, guid });
+}
+
+export function recheckProjectInventory(path: string): Promise<{
+  checkedAt: string; total: number; unchanged: number; moved: number; missing: number;
+  results: { itemId: number; title: string; guid: string; recordedPath: string; state: string; path?: string }[];
+}> {
+  return request("POST", "/project-inventory/recheck", { path }, { timeoutMs: 0 });
+}
+
+export function downloadProjectInventory(path: string): void {
+  window.location.assign(API_BASE + "/project-inventory/export" + queryString({ path }));
+}
+
+export function runProjectReproduction(
+  path: string,
+  manifest: import("@core/project-reproduction").ProjectReproductionManifest | undefined,
+  signal: AbortSignal,
+): Promise<import("@core/project-reproduction").ProjectReproductionReport> {
+  return request("POST", "/project-inventory/reproduction", { path, manifest }, { signal, timeoutMs: 190_000 });
+}
+
 /** 一次读取所选工程已记录的 GUID 匹配。空结果表示没有引用证据。 */
 export async function getProjectUsage(projectId: number, signal?: AbortSignal): Promise<ProjectUsageResponse> {
   const usage = await request<ProjectUsageResponse>("GET", "/projects/" + projectId + "/usage", undefined, { signal });
@@ -1226,18 +1400,30 @@ export async function getItemDuplicates(itemId: number, min?: number): Promise<I
 }
 
 /** 库级重复组（跨条目的疑似重复聚类）。 */
-export async function getDuplicateGroups(min?: number, limit = 100): Promise<DuplicateGroupsResponse> {
-  const raw = await request<unknown>("GET", "/duplicates" + queryString({ min, limit }));
+export async function getDuplicateGroups(min?: number, limit = 100, includeSameItem = false): Promise<DuplicateGroupsResponse> {
+  const raw = await request<unknown>("GET", "/duplicates" + queryString({ min, limit, includeSameItem: includeSameItem ? 1 : undefined }));
   const r = rec(raw);
   const groups: DuplicateGroup[] = pickArray<unknown>(raw, "groups").map((g) => {
     const gr = rec(g);
     return {
       key: dupStr(gr.key),
       similarity: numOr(gr.similarity, 0),
+      kind: gr.kind === "exact-file" || gr.kind === "similar-content" || gr.kind === "similar-image" || gr.kind === "booth-version" ? gr.kind : undefined,
       items: pickArray<unknown>(g, "items").map(dupGroupItem),
     };
   });
   return { min: numOr(r.min, min ?? 0.9), groups };
+}
+
+export function getSimilarImageGroups(options: { min?: number; limit?: number; offset?: number } = {}): Promise<{
+  groups: DuplicateGroup[];
+  scanned: number;
+  candidates: number;
+  offset: number;
+  nextOffset: number | null;
+  min: number;
+}> {
+  return request("GET", "/duplicates/images" + queryString(options), undefined, { timeoutMs: 60000 });
 }
 
 function relLevel(x: unknown): RelatedLevel { return x === "same-product" ? "same-product" : "likely"; }
@@ -1517,6 +1703,26 @@ function planOf(raw: unknown): ImportPlan {
   const p = outer.plan && typeof outer.plan === "object" ? rec(outer.plan) : outer;
   const unitsSrc = outer.items ?? outer.units ?? p.units ?? p.items ?? p.plan_items;
   const precheckSrc = outer.precheck ?? p.precheck ?? p.precheck_json;
+  const rename = rec(rec(jsonOf(precheckSrc)).folderRenamePreview);
+  const projectDiffs: NonNullable<ImportPlan["projectDiffs"]> = [];
+  for (const value of arr<unknown>(rec(jsonOf(precheckSrc)).projectDiffs)) {
+    const diff = rec(value);
+    const unitId = String(diff.unitId ?? "");
+    if (!/^\d+$/.test(unitId)) continue;
+    if (diff.state === "unavailable") {
+      projectDiffs.push({ unitId, state: "unavailable", reason: String(diff.reason ?? "未能核对工程") });
+    } else if (diff.state === "checked") {
+      const examples = arr<unknown>(diff.examples).flatMap((value) => {
+        const entry = rec(value);
+        const kind = entry.kind;
+        if ((kind !== "new" && kind !== "existing" && kind !== "moved" && kind !== "occupied" && kind !== "parent_file")
+          || typeof entry.path !== "string") return [];
+        return [{ kind, path: entry.path, currentPath: typeof entry.currentPath === "string" ? entry.currentPath : undefined } as const];
+      });
+      projectDiffs.push({ unitId, state: "checked", added: numOr(diff.added, 0), existing: numOr(diff.existing, 0),
+        conflicts: numOr(diff.conflicts, 0), examples });
+    }
+  }
   // run_id / latestRun.id 任一即可接上轮询；latestRun 的绑定校验在 latestRunOf 里做。
   const runId = numField(p, "runId", "run_id")
     ?? numField(outer, "runId", "run_id")
@@ -1532,6 +1738,14 @@ function planOf(raw: unknown): ImportPlan {
     avatarName: strField(p, "avatarName", "avatar_name"),
     projectPath: strField(p, "projectPath", "project_path"),
     projectName: strField(p, "projectName", "project_name"),
+    rootFolderName: strField(rec(jsonOf(precheckSrc)), "rootFolderName", "rootFolderName") ?? undefined,
+    ...(projectDiffs.length ? { projectDiffs } : {}),
+    ...((rename.status === "ready" || rename.status === "skipped") && typeof rename.message === "string"
+      ? { folderRenamePreview: {
+        status: rename.status, message: rename.message,
+        from: typeof rename.from === "string" ? rename.from : undefined,
+        to: typeof rename.to === "string" ? rename.to : undefined,
+      } } : {}),
     precheck: precheckOf(jsonOf(precheckSrc)),
     units: arr<unknown>(unitsSrc).map(planUnitOf),
     mixedWarning: strField(p, "mixedWarning", "mixed_warning"),
@@ -1550,6 +1764,8 @@ function planOf(raw: unknown): ImportPlan {
 }
 function runUnitOf(raw: unknown, idx: number): ImportRunUnit {
   const o = rec(raw);
+  const detail = rec(jsonOf(o.detail_json));
+  const rename = rec(detail.folderRename);
   const itemId = numOr(o.itemId ?? o.item_id, 0);
   return {
     unitId: String(o.unitId ?? o.unit_id ?? o.key ?? "") || [itemId, idx].join(":"),
@@ -1561,8 +1777,18 @@ function runUnitOf(raw: unknown, idx: number): ImportRunUnit {
     startedAt: strField(o, "startedAt", "started_at"),
     finishedAt: strField(o, "finishedAt", "finished_at"),
     // detail_json：verified/partial_success 是扁平形状；unknown 分支是嵌套 verification
-    verification: verificationOf(o.verification) ?? verificationOf(jsonOf(o.detail_json)),
-    consoleErrors: consoleErrorsOf(rec(jsonOf(o.detail_json)).consoleErrors ?? o.consoleErrors),
+    verification: verificationOf(o.verification) ?? verificationOf(detail),
+    consoleErrors: consoleErrorsOf(detail.consoleErrors ?? o.consoleErrors),
+    ...(Array.isArray(detail.locations) ? { locations: detail.locations.filter((x): x is { guid: string; path: string } => {
+      const location = rec(x);
+      return typeof location.guid === "string" && typeof location.path === "string";
+    }) } : {}),
+    ...((rename.status === "renamed" || rename.status === "skipped" || rename.status === "unknown") && typeof rename.message === "string"
+      ? { folderRename: {
+        status: rename.status, message: rename.message,
+        from: typeof rename.from === "string" ? rename.from : undefined,
+        to: typeof rename.to === "string" ? rename.to : undefined,
+      } } : {}),
   };
 }
 function runOf(raw: unknown): ImportRun {
@@ -1571,6 +1797,7 @@ function runOf(raw: unknown): ImportRun {
   return {
     id: numOr(o.id ?? o.runId, 0),
     planId: numOr(o.planId ?? o.plan_id, 0),
+    retryFolderName: typeof outer.retryFolderName === "string" ? outer.retryFolderName : undefined,
     state: String(o.state ?? o.status ?? ""),
     // getRunView 返回**外层** { run, items }；o 是 run 行，没有 units，不能只看 o
     units: arr<unknown>(o.units ?? o.items ?? o.run_items ?? outer.items ?? outer.units).map(runUnitOf),
@@ -1612,14 +1839,23 @@ export async function workbenchItems(q: WorkbenchItemQuery = {}): Promise<Workbe
 export async function createImportPlans(body: {
   projectPath: string;
   unitIds: string[];
+  outfit?: { loadoutId: number; expectedVersion: number };
+  /** 通过验证后改名的新素材目录。 */
+  rootFolderName?: string;
   /** 是否把伴生单元作为 suggested 一起放进计划（会以未勾选状态出现） */
   includeSuggested?: boolean;
+  previewProjectDiff?: boolean;
+  recoverySource?: ReproductionRecoverySource;
 }): Promise<{ plans: ImportPlan[]; errors: { itemId: number | null; message: string }[] }> {
   const raw = await request<unknown>("POST", "/import-plans", {
     unitIds: body.unitIds.map((n) => Number(n)).filter((n) => Number.isFinite(n) && n > 0),
     projectPath: body.projectPath,
     includeSuggested: body.includeSuggested === true,
-  }, { timeoutMs: 30000 });
+    ...(body.previewProjectDiff ? { previewProjectDiff: true } : {}),
+    ...(body.rootFolderName === undefined ? {} : { rootFolderName: body.rootFolderName }),
+    ...(body.outfit ? { outfit: body.outfit } : {}),
+    ...(body.recoverySource ? { recoverySource: body.recoverySource } : {}),
+  }, { timeoutMs: body.previewProjectDiff || body.recoverySource ? 90000 : body.rootFolderName ? 60000 : 30000 });
   const r = rec(raw);
   // 三种返回都吃：{plan,items,precheck} / {plans:[...]} / 裸数组
   const list = Array.isArray(r.plans) ? arr<unknown>(r.plans) : Array.isArray(raw) ? arr<unknown>(raw) : [raw];
@@ -1630,6 +1866,18 @@ export async function createImportPlans(body: {
       itemId: p.itemId, message: p.error?.message ?? "未生成导入检查结果",
     })),
   };
+}
+
+export async function locateImportRunAsset(runId: number, guid: string): Promise<{ path: string }> {
+  return request<{ path: string }>("POST", "/import-runs/" + runId + "/locate", { guid });
+}
+export type ImportLocationStatus = { guid: string; state: "unchanged" | "moved"; path: string } | { guid: string; state: "missing" };
+export async function checkImportRunLocations(runId: number, unitId: string): Promise<{ locations: ImportLocationStatus[] }> {
+  return request("POST", "/import-runs/" + runId + "/location-status", { unitId });
+}
+export async function retryImportRunFolderRename(runId: number): Promise<ImportRun> {
+  const result = await request<unknown>("POST", "/import-runs/" + runId + "/retry-folder-rename", {}, { timeoutMs: 60000 });
+  return runOf(result);
 }
 export async function listImportPlans(itemId?: number): Promise<ImportPlan[]> {
   const raw = await request<unknown>("GET", "/import-plans" + queryString({ itemId, limit: 40 }));
@@ -1678,6 +1926,10 @@ export async function getImportRun(id: number): Promise<ImportRun> {
   return runOf(await request<unknown>("GET", "/import-runs/" + id));
 }
 
+export function downloadImportRunReport(id: number): void {
+  window.location.assign(API_BASE + "/import-runs/" + id + "/report");
+}
+
 // ---------------- staging（unity-staging 缓存，设置面板） ----------------
 /** GET /api/staging —— 落地缓存用量（字节 / 文件数 / 目录数）。 */
 export async function stagingUsage(): Promise<StagingUsage> {
@@ -1719,6 +1971,8 @@ export interface LoadoutPatchBody {
   name?: string;
   note?: string | null;
   sort?: number;
+  coverImageId?: number | null;
+  avatarVersion?: string | null;
   expectedVersion: number;
 }
 
@@ -1726,6 +1980,8 @@ export interface LoadoutItemPatchBody {
   state?: LoadoutState;
   note?: string | null;
   position?: number;
+  packageUnitId?: number | null;
+  confirmAvatarVersion?: boolean;
   expectedVersion: number;
 }
 
@@ -1733,8 +1989,11 @@ export function listAvatarLoadouts(avatarId: number): Promise<{ loadouts: Loadou
   return request("GET", "/avatars/" + avatarId + "/loadouts");
 }
 
-export function createLoadout(avatarId: number, body: { name: string; note?: string | null }): Promise<{ loadout: Loadout }> {
+export function createLoadout(avatarId: number, body: { name: string; note?: string | null; avatarVersion?: string | null }): Promise<{ loadout: Loadout }> {
   return request("POST", "/avatars/" + avatarId + "/loadouts", body);
+}
+export function cloneLoadout(id: number, body: { name: string; note?: string | null }): Promise<{ loadout: Loadout; copied: number }> {
+  return request("POST", "/loadouts/" + id + "/clone", body);
 }
 
 /** 详情：includeTrashedItems 只指「item 当前在回收站」，墓碑行永不返回（spec §6.2）。 */
@@ -1752,6 +2011,14 @@ export function getLoadout(
 
 export function patchLoadout(id: number, body: LoadoutPatchBody): Promise<{ loadout: Loadout }> {
   return request("PATCH", "/loadouts/" + id, body);
+}
+
+export function getLoadoutCheck(id: number, projectPath?: string, signal?: AbortSignal): Promise<LoadoutCheck> {
+  return request("GET", "/loadouts/" + id + "/check" + queryString({ projectPath }), undefined, { signal, timeoutMs: 30000 });
+}
+
+export function collectLoadout(id: number, body: { expectedVersion: number; projectPath?: string }): Promise<LoadoutCheck> {
+  return request("POST", "/loadouts/" + id + "/collect", body, { timeoutMs: 45000 });
 }
 
 export function deleteLoadout(id: number): Promise<{ deleted: boolean }> {

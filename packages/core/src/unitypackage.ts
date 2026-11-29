@@ -20,6 +20,7 @@
  */
 import { createReadStream } from "node:fs";
 import { statSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { createGunzip, type Gunzip } from "node:zlib";
 import { AppError, type UnityPackageAsset, type UnityPackageListing } from "./contracts";
 import { deadlineOf, isCancelledError, isTimeoutError, type AbortOptions, type Deadline } from "./abort";
@@ -258,12 +259,16 @@ function parsePathnameContent(buf: Buffer): string | null {
 // ---------------------------------------------------------------- 公共 API
 
 export interface ListUnityPackageOptions extends AbortOptions {
+  /** Compressed file bytes read, independent of decompression limits. */
+  onProgress?: (bytesRead: number) => void;
   /** 最多解析多少 GUID（默认 10000）；超出 → truncated + limited.code=ENTRIES，并提前停止扫描 */
   maxAssets?: number;
   /** 单个 <guid>/asset 声明字节超过它 → 只标记 limited.code=BYTES（资产仍然列出） */
   maxEntryBytes?: number;
   /** 解压后消费字节上限 → 提前停止 + limited.code=BYTES（超大批量扫描时的总预算） */
   maxTotalBytes?: number;
+  /** Opt-in bounded asset content hashes for version comparison. */
+  includeContentHashes?: boolean;
 }
 
 export interface UnityPackageListingResult extends UnityPackageListing {
@@ -291,7 +296,15 @@ export async function parseUnityPackage(file: string, opts: ListUnityPackageOpti
     return null;
   };
   const opened = openUnityPackage(file);
-  const byGuid = new Map<string, { assetPath: string | null; isDir: boolean; size: number | null; hasPreview: boolean; type: string | null; tarAssetSize: number | null }>();
+  const onProgress = opts.onProgress;
+  let lastProgress = 0;
+  if (onProgress) opened.src.on("data", () => {
+    const at = performance.now();
+    if (lastProgress && at - lastProgress < 160) return;
+    lastProgress = at;
+    try { onProgress(opened.src.bytesRead); } catch { /* progress is observational */ }
+  });
+  const byGuid = new Map<string, { assetPath: string | null; isDir: boolean; size: number | null; hasPreview: boolean; type: string | null; tarAssetSize: number | null; contentSha256?: string | null }>();
   const guidOrder: string[] = [];
   let guidsSeen = 0;
   let truncated = false;
@@ -317,6 +330,7 @@ export async function parseUnityPackage(file: string, opts: ListUnityPackageOpti
         }
         // 只物化 pathname（小），其余一律 skip
         if (leaf === "pathname") return { mode: "buffer" };
+        if (leaf === "asset" && opts.includeContentHashes && size <= (maxEntryBytes ?? 4 * 1024 * 1024)) return { mode: "buffer" };
         if (leaf === "preview.png") return { mode: "skip" };
         return { mode: "skip" };
       },
@@ -338,6 +352,7 @@ export async function parseUnityPackage(file: string, opts: ListUnityPackageOpti
           if (type === "5") rec.isDir = true;
           rec.tarAssetSize = size;
           rec.size = type === "5" ? null : size;
+          if (opts.includeContentHashes && type !== "5") rec.contentSha256 = data ? createHash("sha256").update(data).digest("hex") : null;
         } else if (leaf === "pathname" && data) {
           const p = parsePathnameContent(data);
           if (p) { rec.assetPath = p; rec.type = rec.isDir ? null : unityTypeFromPath(p); }
@@ -357,6 +372,9 @@ export async function parseUnityPackage(file: string, opts: ListUnityPackageOpti
     if (limit) { limited = limit; truncated = true; }
     else throw translateStreamError(err, file);
   } finally {
+    if (onProgress) {
+      try { onProgress(opened.src.bytesRead); } catch { /* progress is observational */ }
+    }
     opened.cleanup();
     deadline?.dispose();
   }
@@ -364,7 +382,8 @@ export async function parseUnityPackage(file: string, opts: ListUnityPackageOpti
   for (const guid of guidOrder) {
     const rec = byGuid.get(guid);
     if (!rec || !rec.assetPath) continue; // 没有 pathname 的 guid 不是资产条目
-    assets.push({ guid, assetPath: rec.assetPath, type: rec.type, size: rec.size, hasPreview: rec.hasPreview });
+    assets.push({ guid, assetPath: rec.assetPath, type: rec.type, size: rec.size, hasPreview: rec.hasPreview,
+      ...(opts.includeContentHashes ? { contentSha256: rec.contentSha256 ?? null } : {}) });
   }
   return { assets, truncated, limited, bytesRead, tarEntries, guidCount: byGuid.size };
 }

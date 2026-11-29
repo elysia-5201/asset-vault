@@ -10,11 +10,12 @@ import { useMemo, useState } from "react";
 import type { CategoryNode, TagRow } from "@core/contracts";
 import { UNCATEGORIZED_ID } from "@core/categories/taxonomy";
 import {
-  categoryApiMessage, createCategory, createTag, deleteCategory, deleteTag,
+  apiMode, categoryApiMessage, createCategory, createTag, deleteCategory, deleteTag,
   getCategoryImpact, mergeCategory, moveCategory, updateCategory, updateTag,
 } from "../api";
 import type { CategoryImpact, CategoryStats, TagListRow } from "../types";
 import { Badge, Spinner } from "./ui";
+import { CategoryReview } from "./CategoryReview";
 
 const bySort = (a: { sort: number; id: string }, b: { sort: number; id: string }): number => a.sort - b.sort || a.id.localeCompare(b.id);
 
@@ -28,7 +29,7 @@ export function CategoryManager(props: {
   /** 分类/标签写成功后：刷新分类树、计数与列表 */
   onChanged: () => void;
 }) {
-  const [tab, setTab] = useState<"cats" | "tags">("cats");
+  const [tab, setTab] = useState<"cats" | "tags" | "review">("cats");
   const [selId, setSelId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [newTop, setNewTop] = useState("");
@@ -119,14 +120,17 @@ export function CategoryManager(props: {
           <div className="seg">
             <button className={tab === "cats" ? "on" : ""} onClick={() => setTab("cats")}>分类</button>
             <button className={tab === "tags" ? "on" : ""} onClick={() => setTab("tags")}>标签</button>
+            <button className={tab === "review" ? "on" : ""} disabled={apiMode() === "mock"} title={apiMode() === "mock" ? "连接本地库后可生成分类预览" : undefined} onClick={() => setTab("review")}>分类预览</button>
           </div>
           {busy && <Spinner />}
           <span className="spacer" />
           <button className="btn tiny" onClick={() => { props.onChanged(); }}>刷新</button>
-          <button className="btn" onClick={props.onClose}>关闭</button>
+          <button className="btn" data-dialog-close onClick={props.onClose}>关闭</button>
         </div>
 
-        {tab === "cats" ? (
+        {tab === "review" ? (
+          <CategoryReview onChanged={props.onChanged} onApplied={(count) => props.onToast("ok", "已整理 " + count + " 件素材，可在撤销记录恢复")} />
+        ) : tab === "cats" ? (
           <div className="drawer-body">
             <div className="left">
               {props.catErr ? <div className="err">{props.catErr}</div> : null}

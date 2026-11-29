@@ -10,113 +10,11 @@
  * <guid>/asset、<guid>/asset.meta（YAML，含 guid + pathname）与可选 preview.png。
  * 生成是确定性的（固定 mtime、内容由路径 md5 派生），可重复执行。
  */
-import { spawnSync } from "node:child_process";
-import { mkdirSync, readdirSync, statSync } from "node:fs";
+import { mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-
-const PY = String.raw`
-import sys, os, io, tarfile, zipfile, hashlib
-
-out = sys.argv[1]
-os.makedirs(out, exist_ok=True)
-
-def guid(path):
-    return hashlib.md5(path.encode("utf-8")).hexdigest()
-
-def upkg_bytes(paths, preview=False):
-    """构建一个真实 unitypackage：tar.gz，里面每个资产一个 <guid>/ 目录。"""
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.USTAR_FORMAT) as tar:
-        for path in paths:
-            g = guid(path)
-            def add(name, data):
-                ti = tarfile.TarInfo(g + "/" + name)
-                ti.size = len(data); ti.mtime = 0; ti.mode = 0o644
-                tar.addfile(ti, io.BytesIO(data))
-            add("pathname", path.encode("utf-8"))
-            add("asset", (path + " fixture content").encode("utf-8"))
-            meta = "fileFormatVersion: 2\nguid: " + g + "\npathname: " + path + "\n"
-            add("asset.meta", meta.encode("utf-8"))
-            if preview:
-                add("preview.png", b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
-    return buf.getvalue()
-
-def write(name, data):
-    p = os.path.join(out, name)
-    with open(p, "wb") as f:
-        f.write(data)
-    return p
-
-def zip_bytes(entries):
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-        for name, data in entries:
-            z.writestr(name, data)
-    return buf.getvalue()
-
-MANUKA = "Assets/Manuka/Manuka_body.fbx"
-MANUKA_MAT = "Assets/Manuka/Manuka_body_MAT.mat"
-MANUKA_TEX = "Assets/Manuka/Manuka_TEX.png"
-KIKYO = "Assets/Kikyo/Kikyo_body.fbx"
-
-# A：外层 zip，2+ 独立 upkg（Manuka 服装/材质 + 另一个 Avatar）+ 说明.pdf
-a = zip_bytes([
-    ("MANUKA_clothing/MANUKA.unitypackage", upkg_bytes([MANUKA])),
-    ("MANUKA_materials/MANUKA_mat.unitypackage", upkg_bytes([MANUKA_MAT])),
-    ("OTHER_AVATAR/Kikyo.unitypackage", upkg_bytes([KIKYO])),
-    ("说明.pdf", b"%PDF-1.4\n% fixture doc\n"),
-])
-write("A_multi_container.zip", a)
-
-# B：单个 upkg 内混合 2 个 Avatar 路径
-b = upkg_bytes([MANUKA, KIKYO], preview=True)
-write("B_mixed.unitypackage", b)
-
-# C：zip 内只含 B（混合包）；外层 zip 不得变成 multi
-c = zip_bytes([("packages/B_mixed.unitypackage", b)])
-write("C_container_mixed.zip", c)
-
-# D：同商品模型/材质/贴图三个独立 upkg（同一 Avatar）
-d = zip_bytes([
-    ("MANUKA_model/MANUKA_model.unitypackage", upkg_bytes([MANUKA])),
-    ("MANUKA_material/MANUKA_material.unitypackage", upkg_bytes([MANUKA_MAT])),
-    ("MANUKA_texture/MANUKA_texture.unitypackage", upkg_bytes([MANUKA_TEX])),
-])
-write("D_companion.zip", d)
-
-# E1：损坏 zip（有 zip 魔数但结构损坏）
-write("E1_corrupt.zip", b"PK\x03\x04" + b"\x00" * 100 + b"this is not a zip file")
-
-# E2：截断的 upkg（合法 gzip 前缀，末尾被截掉）
-full = upkg_bytes([MANUKA, KIKYO])
-write("E2_truncated.unitypackage", full[: max(64, int(len(full) * 0.6))])
-
-# E3：条目数超限 + 单条目字节超限
-e3_entries = [("files/f%03d.txt" % i, (b"x" * 8)) for i in range(60)]
-e3_entries.append(("huge.bin", b"y" * 2048))
-write("E3_overlimit.zip", zip_bytes(e3_entries))
-
-# E4：zip-slip 路径（解析只列出，不落盘；提取/计划必须拒绝越界）
-write("E4_zipslip.zip", zip_bytes([
-    ("../../../evil.unitypackage", upkg_bytes([MANUKA])),
-    ("ok/readme.txt", b"hello"),
-]))
-
-# E5：嵌套 3 层（zip -> zip -> upkg；depth=3 可展开）
-inner_zip = zip_bytes([("deep/inner.unitypackage", upkg_bytes([MANUKA]))])
-middle_zip = zip_bytes([("inner.zip", inner_zip)])
-write("E5_nested3.zip", zip_bytes([("layer1/middle.zip", middle_zip)]))
-
-# E5d：嵌套 4 层（外层 + L1 + L2 + L3 容器，upkg 在 L4；depth>3 → limited）
-l4 = zip_bytes([("deep/pkg.unitypackage", upkg_bytes([MANUKA]))])
-l3 = zip_bytes([("L4/deep.zip", l4)])
-l2 = zip_bytes([("L3/c.zip", l3)])
-l1 = zip_bytes([("L2/b.zip", l2)])
-write("E5_depth4.zip", zip_bytes([("L1/a.zip", l1)]))
-
-print("generated", len(os.listdir(out)), "files")
-`;
+import { createHash } from "node:crypto";
+import { buildTarGz, buildZip } from "../../../packages/core/test/content/fixtures.ts";
 
 export function fixtureDir() {
   return resolve(dirname(fileURLToPath(import.meta.url)), "out");
@@ -128,12 +26,49 @@ export function fixtureDir() {
  */
 export async function generateFixtures(outDir = fixtureDir()) {
   mkdirSync(outDir, { recursive: true });
-  const py = spawnSync("python3", ["-c", PY, outDir], { encoding: "utf8" });
-  if (py.error) throw new Error("python3 不可用（夹具生成需要 zipfile/tarfile）: " + py.error.message);
-  if (py.status !== 0) throw new Error("fixture generation failed: " + (py.stderr || py.stdout));
-  return readdirSync(outDir).filter((n) => !n.startsWith(".")).sort().map((name) => {
-    const path = join(outDir, name);
-    return { name, path, size: statSync(path).size };
+  const guid = path => createHash("md5").update(path, "utf8").digest("hex");
+  const upkg = (paths, preview = false) => {
+    const entries = [];
+    for (const path of paths) {
+      const id = guid(path), prefix = id + "/";
+      entries.push({ name: prefix + "pathname", data: Buffer.from(path) });
+      entries.push({ name: prefix + "asset", data: Buffer.from(path + " fixture content") });
+      entries.push({ name: prefix + "asset.meta", data: Buffer.from(["fileFormatVersion: 2", "guid: " + id, "pathname: " + path, ""].join("\n")) });
+      if (preview) entries.push({ name: prefix + "preview.png", data: Buffer.concat([Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]), Buffer.alloc(16)]) });
+    }
+    return buildTarGz(entries);
+  };
+  const zip = entries => buildZip(entries.map(([name, data]) => ({ name, data, method: "deflate" })));
+  const write = (name, data) => writeFileSync(join(outDir, name), data);
+  const manuka = "Assets/Manuka/Manuka_body.fbx", material = "Assets/Manuka/Manuka_body_MAT.mat";
+  const texture = "Assets/Manuka/Manuka_TEX.png", kikyo = "Assets/Kikyo/Kikyo_body.fbx";
+  const mixed = upkg([manuka, kikyo], true);
+  write("A_multi_container.zip", zip([
+    ["MANUKA_clothing/MANUKA.unitypackage", upkg([manuka])],
+    ["MANUKA_materials/MANUKA_mat.unitypackage", upkg([material])],
+    ["OTHER_AVATAR/Kikyo.unitypackage", upkg([kikyo])], ["\u8bf4\u660e.pdf", Buffer.from("%PDF-1.4\n% fixture doc\n")],
+  ]));
+  write("B_mixed.unitypackage", mixed);
+  write("C_container_mixed.zip", zip([["packages/B_mixed.unitypackage", mixed]]));
+  write("D_companion.zip", zip([
+    ["MANUKA_model/MANUKA_model.unitypackage", upkg([manuka])],
+    ["MANUKA_material/MANUKA_material.unitypackage", upkg([material])],
+    ["MANUKA_texture/MANUKA_texture.unitypackage", upkg([texture])],
+  ]));
+  write("E1_corrupt.zip", Buffer.concat([Buffer.from([0x50,0x4b,0x03,0x04]), Buffer.alloc(100), Buffer.from("this is not a zip file")]));
+  const truncated = upkg([manuka, kikyo]);
+  write("E2_truncated.unitypackage", truncated.subarray(0, Math.max(64, Math.floor(truncated.length * 0.6))));
+  const overLimit = Array.from({ length: 60 }, (_, i) => ["files/f" + String(i).padStart(3,"0") + ".txt", Buffer.alloc(8, 0x78)]);
+  overLimit.push(["huge.bin", Buffer.alloc(2048, 0x79)]);
+  write("E3_overlimit.zip", zip(overLimit));
+  write("E4_zipslip.zip", zip([["../../../evil.unitypackage", upkg([manuka])], ["ok/readme.txt", Buffer.from("hello")]]));
+  const inner = zip([["deep/inner.unitypackage", upkg([manuka])]]), middle = zip([["inner.zip", inner]]);
+  write("E5_nested3.zip", zip([["layer1/middle.zip", middle]]));
+  const l4 = zip([["deep/pkg.unitypackage", upkg([manuka])]]), l3 = zip([["L4/deep.zip", l4]]);
+  const l2 = zip([["L3/c.zip", l3]]), l1 = zip([["L2/b.zip", l2]]);
+  write("E5_depth4.zip", zip([["L1/a.zip", l1]]));
+  return readdirSync(outDir).filter(n => !n.startsWith(".")).sort().map(name => {
+    const path = join(outDir, name); return { name, path, size: statSync(path).size };
   });
 }
 

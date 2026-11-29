@@ -36,6 +36,9 @@ declare global {
     assetVaultDesktop?: {
       getPathForFile(file: File): string | null;
       chooseImportFolder?(defaultPath?: string): Promise<string | null>;
+      chooseMissingAssetFile?(): Promise<string | null>;
+      revealLibraryFile?(assetId: number): Promise<boolean>;
+      exportCatalog?(format: "json" | "csv", includeLocalPaths: boolean): Promise<boolean>;
       prepareArchiveDrag?(entry: ArchiveDragEntry): Promise<{ token: string } | { error: string }>;
       startArchiveDrag?(token: string): Promise<{ ok: true } | { ok: false; error: string; retry?: boolean }>;
     };

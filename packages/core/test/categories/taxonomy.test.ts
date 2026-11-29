@@ -38,22 +38,30 @@ const EXPECTED: { id: string; name: string; subs: { id: string; name: string }[]
     { id: "models.avatar", name: "Avatar" }, { id: "models.body", name: "身体" },
     { id: "models.head", name: "头部" }, { id: "models.animal", name: "动物" },
     { id: "models.pet", name: "宠物" }, { id: "models.prop", name: "道具模型" },
+    { id: "models.avatar_extension", name: "Avatar 部件扩展" },
   ] },
   { id: "textures", name: "材质与纹理", subs: [
     { id: "textures.skin", name: "皮肤" }, { id: "textures.eye", name: "眼睛" },
     { id: "textures.hair", name: "头发" }, { id: "textures.clothing", name: "服饰" },
     { id: "textures.normal", name: "法线贴图" }, { id: "textures.pbr", name: "PBR 贴图" },
+    { id: "textures.multi_part", name: "多部位贴图套装" }, { id: "textures.decals", name: "纹身与贴花" },
   ] },
   { id: "shaders", name: "Shader", subs: [
     { id: "shaders.skin", name: "皮肤 Shader" }, { id: "shaders.hair", name: "头发 Shader" },
     { id: "shaders.cloth", name: "布料 Shader" }, { id: "shaders.effect", name: "特效 Shader" },
     { id: "shaders.general", name: "通用 Shader" },
+    { id: "shaders.lighting", name: "光照与阴影" },
   ] },
   { id: "animation", name: "动画与动作", subs: [
     { id: "animation.idle", name: "待机" }, { id: "animation.walk", name: "行走" },
     { id: "animation.dance", name: "舞蹈" }, { id: "animation.expression", name: "表情" },
     { id: "animation.gesture", name: "手势" }, { id: "animation.pose", name: "姿势" },
     { id: "animation.set", name: "动作套装" },
+  ] },
+  { id: "avatar_features", name: "Avatar 交互与功能", subs: [
+    { id: "avatar_features.touch_audio", name: "触碰音效" }, { id: "avatar_features.touch_feedback", name: "触碰反馈" },
+    { id: "avatar_features.visibility", name: "换装与显隐" }, { id: "avatar_features.menu", name: "菜单控制" },
+    { id: "avatar_features.integration", name: "外部联动" },
   ] },
   { id: "effects", name: "特效", subs: [
     { id: "effects.particle", name: "粒子" }, { id: "effects.light", name: "光效" },
@@ -64,6 +72,7 @@ const EXPECTED: { id: string; name: string; subs: { id: string; name: string }[]
     { id: "tools.unity", name: "Unity 编辑器工具" }, { id: "tools.avatar", name: "Avatar 工具" },
     { id: "tools.installer", name: "安装工具" }, { id: "tools.optimize", name: "优化工具" },
     { id: "tools.script", name: "辅助脚本" },
+    { id: "tools.shape_keys", name: "形态键编辑" }, { id: "tools.package_management", name: "包管理与解包" },
   ] },
   { id: "accessories", name: "饰品", subs: [
     { id: "accessories.earring", name: "耳饰" }, { id: "accessories.necklace", name: "项链" },
@@ -92,27 +101,27 @@ const EXPECTED: { id: string; name: string; subs: { id: string; name: string }[]
 
 /** 契约给定的每主分类子分类数量（与 EXPECTED 互为交叉校验，防止两边一起写错）。 */
 const EXPECTED_SUB_COUNTS: Record<string, number> = {
-  clothing: 8, makeup: 8, hair: 7, models: 6, textures: 6, shaders: 5, animation: 7,
-  effects: 5, tools: 5, accessories: 8, audio: 4, worlds: 5, ui: 4, other: 2, uncategorized: 0,
+  clothing: 8, makeup: 8, hair: 7, models: 7, textures: 8, shaders: 6, animation: 7, avatar_features: 5,
+  effects: 5, tools: 7, accessories: 8, audio: 4, worlds: 5, ui: 4, other: 2, uncategorized: 0,
 };
 
-const TOP_NAMES = ["服饰", "妆容", "头发", "模型", "材质与纹理", "Shader", "动画与动作", "特效", "工具", "饰品", "音频", "场景", "UI", "其他", "未分类"];
+const TOP_NAMES = ["服饰", "妆容", "头发", "模型", "材质与纹理", "Shader", "动画与动作", "Avatar 交互与功能", "特效", "工具", "饰品", "音频", "场景", "UI", "其他", "未分类"];
 
 describe("DEFAULT_TAXONOMY 结构合法", () => {
   test("正例：validateTaxonomy(DEFAULT_TAXONOMY) 返回空错误列表", () => {
     assert.deepEqual(validateTaxonomy(DEFAULT_TAXONOMY), []);
   });
 
-  test("总数 95 = 15 主分类 + 80 子分类（docs/categories-v3.md §1/§2）", () => {
+  test("v4 总数 107 = 16 主分类 + 91 子分类", () => {
     const tops = topCategories(DEFAULT_TAXONOMY);
-    assert.equal(tops.length, 15);
-    assert.equal(DEFAULT_TAXONOMY.length, 95);
-    assert.equal(DEFAULT_TAXONOMY.length - tops.length, 80);
+    assert.equal(tops.length, 16);
+    assert.equal(DEFAULT_TAXONOMY.length, 107);
+    assert.equal(DEFAULT_TAXONOMY.length - tops.length, 91);
   });
 
-  test("契约表交叉校验：子分类数量合计 80（8/8/7/6/6/5/7/5/5/8/4/5/4/2/0）", () => {
-    assert.deepEqual(EXPECTED.map((t) => t.subs.length), [8, 8, 7, 6, 6, 5, 7, 5, 5, 8, 4, 5, 4, 2, 0]);
-    assert.equal(EXPECTED.reduce((n, t) => n + t.subs.length, 0), 80);
+  test("契约表交叉校验：子分类数量合计 91", () => {
+    assert.deepEqual(EXPECTED.map((t) => t.subs.length), [8, 8, 7, 7, 8, 6, 7, 5, 5, 7, 8, 4, 5, 4, 2, 0]);
+    assert.equal(EXPECTED.reduce((n, t) => n + t.subs.length, 0), 91);
     for (const t of EXPECTED) assert.equal(t.subs.length, EXPECTED_SUB_COUNTS[t.id], t.id);
   });
 
@@ -176,7 +185,7 @@ describe("15 个一级分类：ID、名称与顺序与 v3 契约一致", () => {
 
   test("一级分类 sort 严格递增（100 → 1500，步长 100；顺序不依赖 ID 字典序）", () => {
     const tops = topCategories(DEFAULT_TAXONOMY);
-    assert.deepEqual(tops.map((d) => d.sort), [100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100, 1200, 1300, 1400, 1500]);
+    assert.deepEqual(tops.map((d) => d.sort), [100, 200, 300, 400, 500, 600, 700, 750, 800, 900, 1000, 1100, 1200, 1300, 1400, 1500]);
     for (let i = 1; i < tops.length; i++) assert.ok(tops[i]!.sort > tops[i - 1]!.sort, tops[i]!.id);
   });
 
@@ -196,12 +205,12 @@ describe("各一级分类的子分类数量与名称完全符合 v3 契约", () 
     });
   }
 
-  test("交叉校验：EXPECTED 子分类总数 = 80，且与 DEFAULT_TAXONOMY 逐分类一致", () => {
+  test("交叉校验：EXPECTED 子分类总数 = 91，且与 DEFAULT_TAXONOMY 逐分类一致", () => {
     const declared = EXPECTED.reduce((n, t) => n + t.subs.length, 0);
-    assert.equal(declared, 80);
+    assert.equal(declared, 91);
     let fromDefs = 0;
     for (const top of EXPECTED) fromDefs += childrenOf(top.id).length;
-    assert.equal(fromDefs, 80);
+    assert.equal(fromDefs, 91);
   });
 
   test("v2 的旧子分类 ID 在 v3 已不存在（防止规则/测试回退到旧 ID）", () => {
@@ -260,7 +269,7 @@ describe("两层限制：任何子分类的父必须是一级分类", () => {
       for (const k of childrenOf(d.id)) assert.equal(k.parentId, d.id);
     }
     for (const d of DEFAULT_TAXONOMY) if (d.parentId !== null) assert.ok(!DEFAULT_TAXONOMY.some((x) => x.parentId === d.id), d.id + " 不得有孙分类");
-    assert.equal(new Set(DEFAULT_TAXONOMY.map((d) => d.id)).size, 95, "ID 唯一");
+    assert.equal(new Set(DEFAULT_TAXONOMY.map((d) => d.id)).size, 107, "ID 唯一");
   });
 });
 
@@ -295,7 +304,7 @@ describe("ID 唯一 + 查询函数行为", () => {
     assert.deepEqual(childrenOf("clothing.tops"), []);
     assert.deepEqual(childrenOf("uncategorized"), []);
     assert.deepEqual(childrenOf("nope"), []);
-    assert.equal(EXPECTED.flatMap((t) => childrenOf(t.id)).length, 80);
+    assert.equal(EXPECTED.flatMap((t) => childrenOf(t.id)).length, 91);
   });
 
   test("isAncestor：仅直接父返回 true；自身/无关/未知/空返回 false", () => {

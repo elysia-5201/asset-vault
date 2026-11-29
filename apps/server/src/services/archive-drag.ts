@@ -1,13 +1,15 @@
 import { randomBytes } from "node:crypto";
-import { statSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { lstatSync, statSync } from "node:fs";
+import { copyFile, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { extname, join } from "node:path";
+import { basename, extname, join } from "node:path";
 import type { AssetRow } from "../../../../packages/core/src/contracts";
 import { readArchiveEntry, safeEntryPath } from "../../../../packages/core/src/archive/list";
 
 const ARCHIVES = new Set(["zip", "7z", "rar"]);
+const LOOSE_IMPORT_EXT = new Set([".png", ".jpg", ".jpeg", ".tga", ".tif", ".tiff", ".bmp", ".psd", ".psb", ".fbx"]);
 const MIB = 1024 * 1024;
+const MAX_LOOSE_DRAG_BYTES = 512 * MIB;
 const MAX_ENTRY_BYTES = 128 * MIB;
 const MAX_CACHE_BYTES = 512 * MIB;
 const MAX_FILES = 24;
@@ -73,6 +75,14 @@ export function createArchiveDragStaging(getAsset: (id: number) => AssetRef | nu
 
   function currentSource(assetId: number): Source {
     const asset = getAsset(assetId);
+    if (asset?.container === "file") {
+      if (asset.status !== "present" || !LOOSE_IMPORT_EXT.has(extname(asset.path).toLowerCase())) throw new Error("仅支持图片、PSD/PSB 和 FBX 文件的原生拖放");
+      const link = lstatSync(asset.path, { throwIfNoEntry: false });
+      const st = statSync(asset.path, { throwIfNoEntry: false });
+      if (!link?.isFile() || link.isSymbolicLink() || !st?.isFile()) throw new Error("Loose source must be a plain file");
+      if (st.size > MAX_LOOSE_DRAG_BYTES) throw new Error("Loose file exceeds the 1 GiB drag limit");
+      return { path: asset.path, signature: [st.dev, st.ino, st.size, st.mtimeMs, st.ctimeMs].join(":") };
+    }
     if (asset?.status !== "present") throw new Error("源文件不存在或已离线");
     if (!ARCHIVES.has(asset.container)) throw new Error("仅支持 ZIP、7z 或 RAR 压缩包中的文件");
     const st = statSync(asset.path, { throwIfNoEntry: false });
@@ -106,6 +116,17 @@ export function createArchiveDragStaging(getAsset: (id: number) => AssetRef | nu
     root ??= await mkdtemp(join(options.tempDir ?? tmpdir(), "asset-vault-drag-"));
     const dir = await mkdtemp(join(root, "file-"));
     try {
+      const sourceAsset = getAsset(ref.assetId);
+      if (sourceAsset?.container === "file") {
+        if (leaf !== basename(sourceAsset.path)) throw new Error("Loose drag filename must match its registered asset");
+        const stagedFile = join(dir, leaf);
+        await makeRoom(statSync(source.path).size);
+        await copyFile(source.path, stagedFile, 1);
+        if (!sameSource(source, currentSource(ref.assetId))) throw new Error("Loose source changed during staging");
+        const token = randomBytes(24).toString("base64url");
+        files.set(key, { token, dir, file: stagedFile, bytes: statSync(stagedFile).size, assetId: ref.assetId, source, touched: Date.now(), leasedUntil: 0 });
+        return token;
+      }
       let input = source.path;
       if (ref.nested) {
         const ext = extname(ref.nested).slice(1).toLowerCase();

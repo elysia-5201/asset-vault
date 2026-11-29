@@ -1,7 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   addRoot, addWatch, describeError, getSettings, listRoots, listWatches, removeRoot, removeWatch,
-  mediaCacheCleanup, mediaCachePreview, mediaCacheUsage, stagingCleanup, stagingUsage, updateSettings,
+  maintainLibrary, mediaCacheCleanup, mediaCachePreview, mediaCacheUsage, stagingCleanup, stagingUsage, updateSettings,
   unityInstallApply, unityInstallCancelPreview, unityInstallOperation, unityInstallPreview, unityInstallProbe,
   unityInstallRollback, unityInstallStatus,
 } from "../api";
@@ -11,9 +11,23 @@ import {
 import type {
   LibraryRootRow, SettingsResponse, StagingCleanupResult, StagingUsage, UnityInstallOperation,
   UnityInstallPreview, UnityInstallProbe, UnityInstallStatus, WatchEntry,
+  LibraryMaintenanceResult,
 } from "../types";
 import { formatBytes, shortenPath } from "../util";
 import { Badge, Spinner } from "./ui";
+import { BackupPanel } from "./BackupPanel";
+import { DesktopVersion } from "./DesktopVersion";
+
+const SETTINGS_SECTIONS = [
+  ["library", "素材目录"],
+  ["import", "导入与下载"],
+  ["backup", "备份与导出"],
+  ["maintenance", "缓存与维护"],
+  ["unity", "Unity"],
+  ["app", "应用与更新"],
+] as const;
+type SettingsSection = typeof SETTINGS_SECTIONS[number][0];
+import { IMPORT_ORGANIZATION_KEY, readImportOrganization, validateImportRules } from "../import-organization";
 
 /**
  * 设置：库根（扫描范围）、收件箱监听、下载目录 / Unity MCP / 检查更新仓库与 token。
@@ -29,6 +43,8 @@ export function SettingsPanel(props: {
   onCheckUpdate: () => void;
   checkingUpdate: boolean;
 }) {
+  const [section, setSection] = useState<SettingsSection>("library");
+  const content = useRef<HTMLDivElement>(null);
   const [roots, setRoots] = useState<LibraryRootRow[]>([]);
   const [watches, setWatches] = useState<WatchEntry[]>([]);
   const [settings, setSettings] = useState<SettingsResponse | null>(null);
@@ -38,6 +54,7 @@ export function SettingsPanel(props: {
   const [newRoot, setNewRoot] = useState("");
   const [newWatch, setNewWatch] = useState("");
   const [draft, setDraft] = useState({ downloadRoot: "", unityMcpUrl: "", unityMcpAllowRemote: false, updateRepo: "", updateToken: "" });
+  const [importOrg, setImportOrg] = useState(readImportOrganization);
   // staging（导入落地包缓存）用量与清理
   const [staging, setStaging] = useState<StagingUsage | null>(null);
   const [stagingErr, setStagingErr] = useState("");
@@ -56,6 +73,10 @@ export function SettingsPanel(props: {
   const [uiError, setUiError] = useState("");
   const [uiReplace, setUiReplace] = useState(false);
   const [uiBusy, setUiBusy] = useState("");
+  const [maintenanceScope, setMaintenanceScope] = useState<"all" | "uncategorized">("all");
+  const [maintenanceLimit, setMaintenanceLimit] = useState(500);
+  const [maintenanceOffset, setMaintenanceOffset] = useState(0);
+  const [maintenanceResult, setMaintenanceResult] = useState<LibraryMaintenanceResult | null>(null);
 
   const reload = () => Promise.all([listRoots(), listWatches(), getSettings()])
     .then(([r, w, s]) => {
@@ -106,6 +127,15 @@ export function SettingsPanel(props: {
     fn().catch((e) => props.onToast("bad", label + "失败：" + describeError(e))).finally(() => setBusy(""));
   };
 
+  const doMaintenance = (offset = 0) => run("库维护", async () => {
+    if (!window.confirm("按所选范围重新匹配头像并更新自动分类建议。手动分类、已确认分类和手动头像关联会保留。继续？")) return;
+    const r = await maintainLibrary({ scope: maintenanceScope, limit: maintenanceLimit, offset });
+    setMaintenanceResult(r);
+    setMaintenanceOffset(offset);
+    props.onToast("ok", `库维护完成：扫描 ${r.scanned} 项，新增头像关联 ${r.avatarLinksAdded}，自动分类 ${r.categoryApplied}，建议 ${r.categorySuggested}，保护 ${r.protected} 项。`);
+    props.onChanged();
+  });
+
   /** Unity 安装 handler：真实逻辑在 unity-install-view，这里只接 state 与传输。 */
   const uiHandlers = createUnityInstallHandlers({
     api: {
@@ -135,10 +165,10 @@ export function SettingsPanel(props: {
     setNewRoot(""); await reload(); props.onChanged();
   });
 
-  const doDelRoot = (r: LibraryRootRow) => run("删除库根", async () => {
-    if (!window.confirm("删掉库根 #" + r.id + "？\n只删索引根，不删磁盘文件；该根下的素材记录会保留（可再添加回来）。")) return;
+  const doDelRoot = (r: LibraryRootRow) => run("移除库根", async () => {
+    if (!window.confirm("从扫描列表移除这个目录？\n" + r.path + "\n磁盘文件和已入库的素材记录会保留。重新添加同一路径即可恢复。")) return;
     await removeRoot(r.id);
-    props.onToast("info", "已删除库根 #" + r.id);
+    props.onToast("info", "已从扫描列表移除库根");
     await reload(); props.onChanged();
   });
 
@@ -169,19 +199,62 @@ export function SettingsPanel(props: {
     await reload(); props.onChanged();
   });
 
+  const saveImportOrganization = () => {
+    const parsed = validateImportRules(importOrg.rules);
+    if (parsed.error) { props.onToast("bad", parsed.error); return; }
+    try {
+      localStorage.setItem(IMPORT_ORGANIZATION_KEY, JSON.stringify(importOrg));
+      props.onToast("ok", "导入整理规则已保存");
+    } catch { props.onToast("bad", "无法保存导入整理规则"); }
+  };
+
   return (
     <div className="backdrop" hidden={props.hidden} onClick={props.onClose}>
-      <div className="drawer" role="dialog" aria-label="设置" onClick={(e) => e.stopPropagation()}>
+      <div className="drawer settings-drawer" role="dialog" aria-modal="true" aria-label="设置" onClick={(e) => e.stopPropagation()}>
         <div className="drawer-head">
           <h3>设置</h3>
           {loading && <Spinner />}
           {busy && <Badge tone="busy">{busy}…</Badge>}
           <span className="spacer" />
-          <button className="btn" onClick={props.onClose}>关闭</button>
+          <button type="button" className="btn" data-dialog-close onClick={props.onClose}>关闭</button>
         </div>
-        <div className="settings-body">
-          {err && <div className="notice bad">设置接口不可用：{err}</div>}
+        <div className="settings-layout">
+          <nav className="settings-nav" aria-label="设置分类">
+            {SETTINGS_SECTIONS.map(([id, label]) => (
+              <button type="button" key={id} className="btn" aria-current={section === id ? "true" : undefined}
+                aria-controls={"settings-" + id}
+                onClick={() => { setSection(id); if (content.current) content.current.scrollTop = 0; }}>{label}</button>
+            ))}
+          </nav>
+          <div className="settings-body settings-content" ref={content}>
+            {err && <div className="notice bad">设置接口不可用：{err}</div>}
+            <section className="settings-group" id="settings-backup" hidden={section !== "backup"} aria-label="备份与导出">
+              <BackupPanel onToast={props.onToast} />
+            </section>
+            <section className="settings-group" id="settings-import" hidden={section !== "import"} aria-label="导入与下载">
+          <div className="section" data-testid="import-organization-settings">
+            <h4>导入整理规则</h4>
+            <div className="hint">设置默认导入方式、目标目录和可选的文件名规则。符合首条规则时，已确认的整批文件会放入指定子目录；不会把文件名直接用作文件夹名。</div>
+            <label className="hint" style={{ display: "block", marginTop: "8px" }}>默认导入方式</label>
+            <select value={importOrg.mode} onChange={(e) => setImportOrg((s) => ({ ...s, mode: e.target.value === "copy" ? "copy" : "in-place" }))}>
+              <option value="in-place">登记原位置的文件</option>
+              <option value="copy">复制到指定目录</option>
+            </select>
+            <label className="hint" style={{ display: "block", marginTop: "8px" }}>默认目标目录</label>
+            <input style={{ width: "100%" }} value={importOrg.destination} onChange={(e) => setImportOrg((s) => ({ ...s, destination: e.target.value }))} placeholder="可填写绝对目录路径" />
+            <label className="hint" style={{ display: "block", marginTop: "8px" }}>文件名规则（按顺序匹配，首条生效）</label>
+            <textarea rows={4} style={{ width: "100%" }} value={importOrg.rules} onChange={(e) => setImportOrg((s) => ({ ...s, rules: e.target.value }))} placeholder={"# 匹配文字 => 单个文件夹名\navatar => Avatars\nunitypackage => UnityPackages"} />
+            <div className="row settings-form-actions"><button type="button" className="btn primary" onClick={saveImportOrganization}>保存整理规则</button></div>
+          </div>
+          <div className="section">
+            <h4>BOOTH 下载目录</h4>
+            <label className="hint" htmlFor="settings-download-root">保存到</label>
+            <input id="settings-download-root" type="text" value={draft.downloadRoot} onChange={(e) => setDraft((d) => ({ ...d, downloadRoot: e.target.value }))} placeholder="留空使用数据目录下的 downloads" />
+            <div className="row settings-form-actions"><button type="button" className="btn primary" disabled={!!busy} onClick={doSave}>保存设置</button></div>
+          </div>
+            </section>
 
+            <section className="settings-group" id="settings-library" hidden={section !== "library"} aria-label="素材目录">
           <div className="section">
             <h4>库根（扫描范围）</h4>
             <div className="hint" style={{ marginBottom: "6px" }}>
@@ -194,12 +267,12 @@ export function SettingsPanel(props: {
                 <Badge tone={r.mode === "managed" ? "busy" : "muted"}>{r.mode === "managed" ? "托管" : "就地索引"}</Badge>
                 {r.enabled ? null : <Badge tone="warn">已停用</Badge>}
                 <button className="btn tiny" disabled={!!busy} onClick={() => props.onOpenScan(r.id)}>扫描库…</button>
-                <button className="btn tiny" disabled={!!busy} onClick={() => doDelRoot(r)}>删除</button>
+                <button className="btn tiny" disabled={!!busy} onClick={() => doDelRoot(r)}>移除</button>
               </div>
             ))}
             {!roots.length && !loading && <div className="hint">还没有库根。加一个目录就能开始扫。</div>}
             <div className="row" style={{ gap: "6px", marginTop: "8px" }}>
-              <input style={{ flex: 1 }} value={newRoot} onChange={(e) => setNewRoot(e.target.value)} placeholder="例如 E:\game\vrchatcache\素材库 或 /mnt/e/game/..." />
+              <input type="text" aria-label="库根路径" style={{ flex: 1 }} value={newRoot} onChange={(e) => setNewRoot(e.target.value)} placeholder="例如 D:\素材库" />
               <button className="btn" disabled={!!busy} onClick={doAddRoot}>添加库根</button>
             </div>
           </div>
@@ -218,11 +291,13 @@ export function SettingsPanel(props: {
             ))}
             {!watches.length && !loading && <div className="hint">没有监听目录。</div>}
             <div className="row" style={{ gap: "6px", marginTop: "8px" }}>
-              <input style={{ flex: 1 }} value={newWatch} onChange={(e) => setNewWatch(e.target.value)} placeholder="例如 E:\Downloads\booth" />
+              <input type="text" aria-label="监听目录" style={{ flex: 1 }} value={newWatch} onChange={(e) => setNewWatch(e.target.value)} placeholder="例如 D:\Downloads\booth" />
               <button className="btn" disabled={!!busy} onClick={doAddWatch}>添加监听</button>
             </div>
           </div>
+            </section>
 
+            <section className="settings-group" id="settings-maintenance" hidden={section !== "maintenance"} aria-label="缓存与维护">
           <div className="section">
             <h4>导入落地缓存（staging）</h4>
             <div className="hint" style={{ marginBottom: "6px" }}>
@@ -264,6 +339,25 @@ export function SettingsPanel(props: {
             <div className="hint" style={{ marginTop: "4px" }}>dry-run 只统计不删除；「执行清理」会二次确认。</div>
           </div>
 
+          <div className="section" data-testid="library-maintenance" aria-label="库维护">
+            <h4>库维护</h4>
+            <div className="hint">重新匹配头像并更新自动分类建议，保留手动或已确认的关联和分类。</div>
+            <div className="row wrap" style={{ gap: "6px", marginTop: "7px" }}>
+              <select aria-label="维护范围" value={maintenanceScope} onChange={(e) => { setMaintenanceScope(e.target.value as "all" | "uncategorized"); setMaintenanceOffset(0); setMaintenanceResult(null); }}>
+                <option value="all">全部素材</option>
+                <option value="uncategorized">只处理未分类素材</option>
+              </select>
+              <label className="hint">每批条数
+                <input type="number" min={1} max={5000} value={maintenanceLimit} onChange={(e) => setMaintenanceLimit(Math.max(1, Math.min(5000, Number(e.target.value) || 1)))} style={{ width: "74px", marginLeft: "5px" }} />
+              </label>
+              <button className="btn" disabled={!!busy} onClick={() => doMaintenance(0)}>开始维护</button>
+            </div>
+            {maintenanceResult && <div className="hint" role="status" style={{ marginTop: "6px" }}>
+              本批处理 {maintenanceResult.scanned} 项，共 {maintenanceResult.totalInScope} 项。新增头像关联 {maintenanceResult.avatarLinksAdded} 项，自动分类 {maintenanceResult.categoryApplied} 项，保留人工分类 {maintenanceResult.protected} 项。
+              {maintenanceResult.nextOffset !== null && <button className="btn tiny" disabled={!!busy} onClick={() => doMaintenance(maintenanceResult.nextOffset!)}>继续下一批</button>}
+              {maintenanceResult.errors.length > 0 && <div className="notice">{maintenanceResult.errors.length} 项失败。首项 #{maintenanceResult.errors[0]?.itemId} {maintenanceResult.errors[0]?.message}</div>}
+            </div>}
+          </div>
           <div className="section" data-testid="media-cache-panel" aria-label="托管缩略图缓存">
             <h4>托管缩略图缓存</h4>
             <div className="hint">只清理 dataDir/media 下 24h 前、无任何条目引用的托管副本；原资源/压缩包/其它缓存不动。</div>
@@ -276,14 +370,13 @@ export function SettingsPanel(props: {
             {mcPreview && <div className="hint">预览：{mcPreview.candidates.length} 个文件 / {formatBytes(mcPreview.candidates.reduce((n, c) => n + c.size, 0))}；确认后仅删这些。</div>}
             {mcResult && <div className="hint">已清理 {mcResult.deleted} 个 / {formatBytes(mcResult.bytesFreed)}；跳过 {mcResult.skipped}，失败 {mcResult.failed}。</div>}
           </div>
+            </section>
 
+            <section className="settings-group" id="settings-unity" hidden={section !== "unity"} aria-label="Unity">
           <div className="section">
-            <h4>下载与集成</h4>
-            <div className="hint" style={{ marginBottom: "6px" }}>数据目录：<span className="mono">{settings?.dataDir ?? "—"}</span></div>
-            <label className="hint" style={{ display: "block", marginTop: "6px" }}>BOOTH 下载保存目录</label>
-            <input style={{ width: "100%" }} value={draft.downloadRoot} onChange={(e) => setDraft((d) => ({ ...d, downloadRoot: e.target.value }))} placeholder="留空 = 数据目录下 downloads/" />
-            <label className="hint" style={{ display: "block", marginTop: "6px" }}>Unity MCP 地址（可选，留空自动探测）</label>
-            <input style={{ width: "100%" }} value={draft.unityMcpUrl} onChange={(e) => setDraft((d) => ({ ...d, unityMcpUrl: e.target.value }))} placeholder={settings?.unityMcpCandidates?.join(" → ") ?? "http://127.0.0.1:8080/mcp"} />
+            <h4>连接 Unity</h4>
+            <label className="hint" htmlFor="settings-unity-mcp">Unity MCP 地址（可选，留空自动探测）</label>
+            <input id="settings-unity-mcp" type="text" value={draft.unityMcpUrl} onChange={(e) => setDraft((d) => ({ ...d, unityMcpUrl: e.target.value }))} placeholder={settings?.unityMcpCandidates?.join(" → ") ?? "http://127.0.0.1:8080/mcp"} />
             <label className="chk" style={{ marginTop: "6px" }}>
               <input
                 type="checkbox"
@@ -296,19 +389,7 @@ export function SettingsPanel(props: {
               风险：HTTP 端点没有账号/token 保护，内网里任何能访问该端口的程序都能驱动你的 Unity 执行 C#、导入素材。
               只在确实需要时打开；打开后仍会拒绝 file://、内嵌用户名/密码等非法地址，关掉时已保存的远程地址会一起清除。
             </div>
-            <label className="hint" style={{ display: "block", marginTop: "6px" }}>检查更新用的仓库（owner/repo，留空用内置默认）</label>
-            <input style={{ width: "100%" }} value={draft.updateRepo} onChange={(e) => setDraft((d) => ({ ...d, updateRepo: e.target.value }))} placeholder="elysia-5201/asset-vault" />
-            <label className="hint" style={{ display: "block", marginTop: "6px" }}>
-              GitHub token（可选，提升限流额度；{settings?.updateTokenSet ? "当前已配置" : "当前未配置"}）
-            </label>
-            <input style={{ width: "100%" }} type="password" value={draft.updateToken} onChange={(e) => setDraft((d) => ({ ...d, updateToken: e.target.value }))} placeholder={settings?.updateTokenSet ? "已配置（留空则不修改）" : "github_pat_…"} />
-            <div className="hint" style={{ marginTop: "4px" }}>token 只进不出：保存后接口只回「是否已配置」，不会回显值。</div>
-            <div className="row" style={{ gap: "6px", marginTop: "10px" }}>
-              <button className="btn" disabled={!!busy} onClick={doSave}>保存设置</button>
-              <button className="btn" disabled={props.checkingUpdate} onClick={props.onCheckUpdate}>
-                {props.checkingUpdate ? "检查中…" : "检查更新"}
-              </button>
-            </div>
+            <div className="row settings-form-actions"><button type="button" className="btn primary" disabled={!!busy} onClick={doSave}>保存设置</button></div>
           </div>
 
           <div className="section" data-testid="unity-install-section" aria-label="Unity 一键安装">
@@ -348,6 +429,12 @@ export function SettingsPanel(props: {
                     前置：{uiPreview.prerequisites.map((p) => p.id + "=" + p.status + (p.detail ? "（" + p.detail + "）" : "")).join(" · ")}
                   </div>
                 )}
+                {!!uiPreview.dependencyHints?.length && <details className="hint">
+                  <summary>UPM 依赖预检（{uiPreview.dependencyHints.length}）</summary>
+                  {uiPreview.dependencyHints.map((hint) => <div key={hint.packageId}>
+                    <span className="mono">{hint.packageId}</span> · {hint.status} · {hint.detail}
+                  </div>)}
+                </details>}
                 {uiPreview.warnings.length > 0 && (
                   <div className="hint" style={{ color: "var(--warn)" }}>警告：{uiPreview.warnings.join("；")}</div>
                 )}
@@ -394,6 +481,26 @@ export function SettingsPanel(props: {
                   : "Editor：未连接（unknown 不当作成功）"}
               </div>
             )}
+          </div>
+            </section>
+
+            <section className="settings-group" id="settings-app" hidden={section !== "app"} aria-label="应用与更新">
+              {!props.hidden && <DesktopVersion />}
+              <div className="section">
+                <h4>更新设置</h4>
+                <div className="hint">数据目录 <span className="mono">{settings?.dataDir ?? "—"}</span></div>
+                <label className="hint" htmlFor="settings-update-repo">更新仓库（owner/repo，留空使用默认仓库）</label>
+                <input id="settings-update-repo" type="text" value={draft.updateRepo} onChange={(e) => setDraft((d) => ({ ...d, updateRepo: e.target.value }))} placeholder="elysia-5201/asset-vault" />
+                <label className="hint" htmlFor="settings-update-token">GitHub token（可选，{settings?.updateTokenSet ? "已配置" : "未配置"}）</label>
+                <input id="settings-update-token" type="password" value={draft.updateToken} onChange={(e) => setDraft((d) => ({ ...d, updateToken: e.target.value }))} placeholder={settings?.updateTokenSet ? "留空保留原值" : "github_pat_…"} />
+                <div className="row settings-form-actions">
+                  <button type="button" className="btn" disabled={props.checkingUpdate} onClick={props.onCheckUpdate}>
+                    {props.checkingUpdate ? "检查中…" : "检查更新"}
+                  </button>
+                  <button type="button" className="btn primary" disabled={!!busy} onClick={doSave}>保存设置</button>
+                </div>
+              </div>
+            </section>
           </div>
         </div>
       </div>

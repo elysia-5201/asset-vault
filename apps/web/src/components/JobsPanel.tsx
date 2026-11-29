@@ -5,6 +5,7 @@ import { describeError, jobEvents } from "../api";
 import { formatDate, stateTone } from "../util";
 import { Badge, Spinner } from "./ui";
 import { PipelinePanel } from "./PipelinePanel";
+import { ScanProgress } from "./ScanProgress";
 
 type Action = "pause" | "resume" | "cancel" | "retry" | "abandon";
 
@@ -24,6 +25,10 @@ const KIND_LABEL: Record<string, string> = {
   import_url: "导入链接", import_file: "导入文件", scan: "扫库", reindex: "重解析",
   check_update: "检查更新", download: "下载", match_avatars: "头像匹配",
 };
+
+export function isOwnershipGalleryJob(job: JobRow): boolean {
+  return job.kind === "import_url" && !!job.payload?.includes('"ownershipGallery"');
+}
 
 export function JobsPanel(props: {
   jobs: JobRow[];
@@ -87,7 +92,7 @@ export function JobsPanel(props: {
               <div className="top">
                 <span className="id">#{j.id}</span>
                 <Badge tone={stateTone(j.state)}>{j.state}</Badge>
-                <span className="hint">{KIND_LABEL[j.kind] ?? j.kind}</span>
+                <span className="hint">{isOwnershipGalleryJob(j) ? "同步 BOOTH 图集" : KIND_LABEL[j.kind] ?? j.kind}</span>
                 <span className="spacer" />
                 <span className="hint" title={"attempts / MAX_ATTEMPTS=" + MAX_ATTEMPTS}>尝试 {j.attempts}/{MAX_ATTEMPTS}</span>
               </div>
@@ -104,6 +109,7 @@ export function JobsPanel(props: {
                 <button className="btn tiny ghost" onClick={() => toggleEvents(j.id)}>{openEvents === j.id ? "收起" : "事件"}</button>
                 {busy.includes(j.id) && <Spinner />}
               </div>
+              {j.progress && <ScanProgress value={j.progress} />}
               <div className="hint">{formatDate(j.created_at)}{j.finished_at ? " → " + formatDate(j.finished_at) : ""}</div>
               {openEvents === j.id && (
                 <div className="events">

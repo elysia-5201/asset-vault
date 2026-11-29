@@ -125,6 +125,28 @@ test("合成包: 顺序/目录资产/缺 pathname/非 GUID 条目 全部按预�
   } finally { cleanup(dir); }
 });
 
+test("opt-in asset hashes detect changed bytes when GUID, path and size stay equal", async () => {
+  const dir = tmpDir("up-hash");
+  try {
+    const guid = "e".repeat(32);
+    const make = (name: string, bytes: Buffer) => {
+      const file = join(dir, name);
+      writeFileSync(file, buildTarGz([
+        { name: `${guid}/asset`, data: bytes },
+        { name: `${guid}/pathname`, data: Buffer.from("Assets/Materials/Surface.mat") },
+      ]));
+      return file;
+    };
+    const left = await parseUnityPackage(make("a.unitypackage", Buffer.from("mat-A")), { includeContentHashes: true, maxEntryBytes: 64 });
+    const right = await parseUnityPackage(make("b.unitypackage", Buffer.from("mat-B")), { includeContentHashes: true, maxEntryBytes: 64 });
+    assert.equal(left.assets[0].guid, right.assets[0].guid);
+    assert.equal(left.assets[0].assetPath, right.assets[0].assetPath);
+    assert.equal(left.assets[0].size, right.assets[0].size);
+    assert.notEqual(left.assets[0].contentSha256, right.assets[0].contentSha256);
+    assert.equal(left.assets[0].type, "Material");
+  } finally { cleanup(dir); }
+});
+
 test("listUnityPackage: 冻结接口形态 + maxAssets 截断", async (t) => {
   if (!has(SAMPLES.unitypackage)) return t.skip("unitypackage sample missing");
   const l = await listUnityPackage(SAMPLES.unitypackage);

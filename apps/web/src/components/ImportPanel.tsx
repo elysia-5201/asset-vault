@@ -15,6 +15,7 @@ import {
   shouldAcceptExternalBatch, splitDraftPaths, type ExternalBatch,
 } from "../file-intake";
 import { Badge, Section, Spinner } from "./ui";
+import { folderForImportPath, readImportOrganization, validateImportRules } from "../import-organization";
 
 /** toast 里展示非法草稿行：截断，避免长行撑爆提示。 */
 function shortText(s: string, n = 40): string {
@@ -128,9 +129,10 @@ export function ImportPanel(props: {
     setDropDialog(fromDrop);
     if (fromDrop) {
       dropRequest.current++;
-      const previous = lastDestination();
+      const organization = readImportOrganization();
+      const previous = organization.destination || lastDestination();
       setDestination(previous);
-      setDestinationMode(previous ? "copy" : "in-place");
+      setDestinationMode(organization.mode === "copy" ? "copy" : "in-place");
       setBoothLink("");
       setDropError("");
     }
@@ -180,8 +182,16 @@ export function ImportPanel(props: {
       .map((r) => acceptedFileOf(r))
       .filter((x): x is NonNullable<typeof x> => x !== null);
     if (!files.length) { props.onToast("bad", "没有可导入的文件（缺 expected 元数据的行不能导入）"); return; }
-    const target = dropDialog && destinationMode === "copy" ? destination.trim() : "";
+    let target = dropDialog && destinationMode === "copy" ? destination.trim() : "";
     if (dropDialog && destinationMode === "copy" && !target) return;
+    if (dropDialog && destinationMode === "copy") {
+      const organization = readImportOrganization();
+      const parsedRules = validateImportRules(organization.rules);
+      if (parsedRules.error) { setDropError(parsedRules.error); return; }
+      const chosen = precheck.results.filter((row) => selected[row.pathNorm]).map((row) => row.path);
+      const folder = chosen.map((path) => folderForImportPath(path, parsedRules.rules)).find(Boolean);
+      if (folder) target = target.replace(/[\\/]+$/, "") + (target.includes("\\") ? "\\" : "/") + folder;
+    }
     setDropError("");
     setImporting(true);
     importAcceptedFiles(files, dropDialog ? { destination: target || undefined, boothUrl: boothLink.trim() || undefined } : undefined)
@@ -337,96 +347,22 @@ export function ImportPanel(props: {
   return (
     <div className="col-scroll">
       <div className="pane-body" style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
-        <Section title={<>导入 BOOTH 链接 {props.mode === "mock" && <Badge tone="warn">mock</Badge>}</>}>
-          <div className="row">
-            <input type="url" placeholder="https://booth.pm/ja/items/6115428" value={url} onChange={(e) => setUrl(e.target.value)} />
-            <button className="btn" disabled={!url.trim() || peeking} onClick={doPeek}>{peeking ? "…" : "预览"}</button>
-          </div>
-          {url.trim() && !looksLikeBoothUrl(url) && <div className="hint" style={{ color: "var(--warn)" }}>看起来不是 booth.pm 链接，仍会交给后端解析。</div>}
-          {meta && (
-            <div className="peek" style={{ marginTop: "8px" }}>
-              <img src={meta.images[0]?.resized ?? meta.images[0]?.original ?? ""} alt="" />
-              <div style={{ minWidth: 0, flex: 1 }}>
-                <div className="t">{meta.title}</div>
-                <div className="row wrap" style={{ marginTop: "4px" }}>
-                  <Badge>{meta.priceText ?? "—"}</Badge>
-                  {meta.isAdult && <Badge tone="bad">R18</Badge>}
-                  <Badge tone="muted">{meta.shop?.name ?? "—"}</Badge>
-                  <Badge tone="muted">{meta.category?.name ?? "—"}</Badge>
-                  <Badge tone="muted">{meta.images.length} 图</Badge>
-                </div>
-                <div className="row wrap" style={{ marginTop: "4px" }}>
-                  {meta.tags.slice(0, 8).map((t) => <Badge key={t.name} tone="violet">{t.name}</Badge>)}
-                </div>
-                {meta.variations[0]?.files[0] && <div className="hint" style={{ marginTop: "4px" }}>文件：{meta.variations[0].files[0].name}（{meta.variations[0].files[0].file_size ?? "?"}）</div>}
-                <div className="row" style={{ marginTop: "6px" }}>
-                  {peek?.inLibrary && <Badge tone="warn">库中已有 item #{peek.inLibrary.itemId}</Badge>}
-                  <span className="spacer" />
-                  <button className="btn primary" disabled={busy === "url"} onClick={doImportUrl}>{busy === "url" ? <Spinner /> : "导入"}</button>
-                </div>
-              </div>
-            </div>
-          )}
-          {!meta && <div className="hint" style={{ marginTop: "6px" }}>GET /booth/peek?url= — 只读预览，不落库。</div>}
-        </Section>
-
-        <Section title="下载（两阶段：预检后确认）">
-          <div className="row">
-            <input type="url" placeholder="https://booth.pm/downloadables/…" value={dlUrl} onChange={(e) => setDlUrl(e.target.value)} />
-            <input type="text" placeholder="商品号（可选）" value={dlItemId} onChange={(e) => setDlItemId(e.target.value)} style={{ width: "110px" }} />
-            <button className="btn" disabled={!dlUrl.trim() || dlBusy} onClick={doStageDownload}>{dlBusy ? <Spinner /> : "下载并预检"}</button>
-            {dlBusy && <button className="btn danger" onClick={cancelDownload}>取消</button>}
-          </div>
-          <div className="hint" style={{ marginTop: "4px" }}>固定 stage=true：下载后只做只读预检（不建 item/asset/job），确认后才登记；跳过时文件保留、不自动删除。</div>
-          {staged && (
-            <div style={{ marginTop: "8px" }}>
-              <div className="row wrap">
-                <Badge tone="busy">已暂存</Badge>
-                <span className="mono" style={{ fontSize: "11px", wordBreak: "break-all" }}>{staged.fileName}</span>
-                <span className="hint">{staged.bytes} B</span>
-                <span className="spacer" />
-                <button className="btn primary" disabled={committing} onClick={() => doCommit("import")}>{committing ? <Spinner /> : "导入"}</button>
-                <button className="btn" disabled={committing} onClick={() => doCommit("skip")}>跳过</button>
-              </div>
-              <div className="hint" style={{ marginTop: "3px" }}>
-                {staged.meta ? "元数据：" + staged.meta.title : "元数据未取到，不影响文件与预检"}
-              </div>
-              {staged.precheck.results.map((row) => (
-                <div key={row.pathNorm} className="hint" style={{ marginTop: "2px", wordBreak: "break-all" }}>
-                  <Badge tone={row.summary === "exact" ? "bad" : row.summary === "unknown" ? "muted" : "warn"}>{summaryLabel(row.summary)}</Badge>{" "}
-                  {row.path} · {sizeText(row)} · {mtimeText(row)}
-                  {row.match.pathCollision ? " · " + pathCollisionText(row.match.pathCollision) : ""}
-                  {warningText(row) ? " · " + warningText(row) : ""}
-                </div>
-              ))}
-            </div>
-          )}
-        </Section>
-
-        <button className="btn" onClick={props.onOpenScan}>扫描库…</button>
-
-        <Section title="本地路径导入">
-          <textarea rows={4} placeholder={"C:\\Downloads\\pkg.zip\n/home/u/素材库/abc 目录"} value={paths} onChange={(e) => updatePaths(() => e.target.value)} />
-          <div className="hint" style={{ marginTop: "3px" }}>只接受绝对路径；%变量%、相对路径与普通文字会留在草稿里但不送预检。</div>
-          <div className="row" style={{ marginTop: "6px" }}>
+        <Section title="导入本地素材">
+          <div className="hint" onDrop={onDrop}>可选择文件，或把文件和文件夹拖到窗口中。</div>
+          <textarea rows={3} aria-label="本地素材路径" placeholder={"也可粘贴绝对路径，每行一条\nD:\\Downloads\\素材.zip"}
+            value={paths} onChange={(e) => updatePaths(() => e.target.value)} />
+          <div className="row wrap" style={{ marginTop: "6px" }}>
             <input ref={fileRef} type="file" multiple style={{ display: "none" }} onChange={(e) => { handleFiles(e.target.files); e.target.value = ""; }} />
-            <button className="btn tiny" onClick={() => fileRef.current?.click()}>选择文件</button>
+            <button type="button" className="btn" onClick={() => fileRef.current?.click()}>选择文件</button>
+            <button type="button" className="btn ghost" onClick={props.onOpenScan}>扫描库…</button>
             <span className="spacer" />
+            {!dropDialog && (precheck || prechecking) && <button type="button" className="btn ghost" onClick={cancelPrecheck}>取消预检</button>}
+            <button type="button" className="btn primary" disabled={prechecking || splitDraftPaths(paths).valid.length === 0}
+              onClick={() => doPrecheck()}>{prechecking ? <Spinner /> : "预览导入"}</button>
           </div>
         </Section>
 
-        <Section title="导入预检（只读）">
-          <div className="row">
-            <span className="hint">对上方「本地路径导入」里的路径做只读预检：不写库、不建 job。</span>
-            <span className="spacer" />
-            <button className="btn" disabled={prechecking || splitDraftPaths(paths).valid.length === 0} onClick={() => doPrecheck()}>{prechecking ? <Spinner /> : "预检"}</button>
-            {!dropDialog && (precheck || prechecking) && (
-              <button className="btn tiny ghost" onClick={cancelPrecheck} title="取消当前预检（含待确认卡），草稿保留">
-                取消预检
-              </button>
-            )}
-          </div>
-          {precheck && !dropDialog && (
+        {precheck && !dropDialog && <Section title="确认本地文件">
             <div style={{ marginTop: "8px" }}>
               <div className="hint">
                 预检于 {precheck.checkedAt} · {precheck.results.length} 个文件
@@ -523,28 +459,81 @@ export function ImportPanel(props: {
                 </button>
               </div>
             </div>
+        </Section>}
+
+        <Section title={<>导入 BOOTH 链接 {props.mode === "mock" && <Badge tone="warn">mock</Badge>}</>}>
+          <div className="row">
+            <input type="url" placeholder="https://booth.pm/ja/items/6115428" value={url} onChange={(e) => setUrl(e.target.value)} />
+            <button className="btn" disabled={!url.trim() || peeking} onClick={doPeek}>{peeking ? "…" : "预览"}</button>
+          </div>
+          {url.trim() && !looksLikeBoothUrl(url) && <div className="hint" style={{ color: "var(--warn)" }}>看起来不是 booth.pm 链接，仍会交给后端解析。</div>}
+          {meta && (
+            <div className="peek" style={{ marginTop: "8px" }}>
+              <img src={meta.images[0]?.resized ?? meta.images[0]?.original ?? ""} alt="" />
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <div className="t">{meta.title}</div>
+                <div className="row wrap" style={{ marginTop: "4px" }}>
+                  <Badge>{meta.priceText ?? "—"}</Badge>
+                  {meta.isAdult && <Badge tone="bad">R18</Badge>}
+                  <Badge tone="muted">{meta.shop?.name ?? "—"}</Badge>
+                  <Badge tone="muted">{meta.category?.name ?? "—"}</Badge>
+                  <Badge tone="muted">{meta.images.length} 图</Badge>
+                </div>
+                <div className="row wrap" style={{ marginTop: "4px" }}>
+                  {meta.tags.slice(0, 8).map((t) => <Badge key={t.name} tone="violet">{t.name}</Badge>)}
+                </div>
+                {meta.variations[0]?.files[0] && <div className="hint" style={{ marginTop: "4px" }}>文件：{meta.variations[0].files[0].name}（{meta.variations[0].files[0].file_size ?? "?"}）</div>}
+                <div className="row" style={{ marginTop: "6px" }}>
+                  {peek?.inLibrary && <Badge tone="warn">库中已有 item #{peek.inLibrary.itemId}</Badge>}
+                  <span className="spacer" />
+                  <button className="btn primary" disabled={busy === "url"} onClick={doImportUrl}>{busy === "url" ? <Spinner /> : "导入"}</button>
+                </div>
+              </div>
+            </div>
           )}
         </Section>
 
-        <Section title="拖拽导入">
-          {/* F7：本地拖入只由 App 级 GlobalDrop 处理（唯一入口）；这里只保留说明与「选择文件」。 */}
-          <div className="drop" onDrop={onDrop} onClick={() => fileRef.current?.click()} title="点击选择文件；拖入请拖到页面任意位置">
-            拖入文件 / 文件夹 / 路径文本：拖到页面任意位置即可（统一入口）
-            <div className="hint" style={{ marginTop: "4px" }}>浏览器不提供本地绝对路径时，请改用「本地路径导入」粘贴。</div>
+        <Section title="下载 BOOTH 文件">
+          <div className="row">
+            <input type="url" placeholder="https://booth.pm/downloadables/…" value={dlUrl} onChange={(e) => setDlUrl(e.target.value)} />
+            <input type="text" placeholder="商品号（可选）" value={dlItemId} onChange={(e) => setDlItemId(e.target.value)} style={{ width: "110px" }} />
+            <button className="btn" disabled={!dlUrl.trim() || dlBusy} onClick={doStageDownload}>{dlBusy ? <Spinner /> : "下载并预检"}</button>
+            {dlBusy && <button className="btn danger" onClick={cancelDownload}>取消</button>}
           </div>
-          <div className="row wrap" style={{ marginTop: "6px" }}>
-            {["C:\\Downloads\\a.zip", "/home/u/素材库/b.7z"].map((s) => (
-              <button key={s} className="btn tiny" onClick={() => updatePaths((p) => mergePathDraft(p, [s]))} title="插入示例路径">+ 示例</button>
-            ))}
-          </div>
+          <div className="hint" style={{ marginTop: "4px" }}>下载后可检查文件并选择是否入库。</div>
+          {staged && (
+            <div style={{ marginTop: "8px" }}>
+              <div className="row wrap">
+                <Badge tone="busy">已暂存</Badge>
+                <span className="mono" style={{ fontSize: "11px", wordBreak: "break-all" }}>{staged.fileName}</span>
+                <span className="hint">{staged.bytes} B</span>
+                <span className="spacer" />
+                <button className="btn primary" disabled={committing} onClick={() => doCommit("import")}>{committing ? <Spinner /> : "导入"}</button>
+                <button className="btn" disabled={committing} onClick={() => doCommit("skip")}>跳过</button>
+              </div>
+              <div className="hint" style={{ marginTop: "3px" }}>
+                {staged.meta ? "元数据：" + staged.meta.title : "元数据未取到，不影响文件与预检"}
+              </div>
+              {staged.precheck.results.map((row) => (
+                <div key={row.pathNorm} className="hint" style={{ marginTop: "2px", wordBreak: "break-all" }}>
+                  <Badge tone={row.summary === "exact" ? "bad" : row.summary === "unknown" ? "muted" : "warn"}>{summaryLabel(row.summary)}</Badge>{" "}
+                  {row.path} · {sizeText(row)} · {mtimeText(row)}
+                  {row.match.pathCollision ? " · " + pathCollisionText(row.match.pathCollision) : ""}
+                  {warningText(row) ? " · " + warningText(row) : ""}
+                </div>
+              ))}
+            </div>
+          )}
         </Section>
+
+
       </div>
       {dropDialog && createPortal(
         <div className="backdrop import-confirm-backdrop" onClick={() => { if (!importing) cancelPrecheck(); }}>
           <div className="drawer import-confirm" role="dialog" aria-modal="true" aria-label="确认导入文件" onClick={(event) => event.stopPropagation()}>
             <div className="drawer-head">
               <h3>确认导入文件</h3>
-              <button className="btn" disabled={importing} onClick={cancelPrecheck}>取消</button>
+              <button className="btn" data-dialog-close disabled={importing} onClick={cancelPrecheck}>取消</button>
             </div>
             <div className="import-confirm-body">
               <label>导入位置

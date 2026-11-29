@@ -1,20 +1,21 @@
 import type { FastifyInstance, FastifyReply } from "fastify";
-import { createReadStream, readFileSync, statSync, existsSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { createReadStream, existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { listArchive } from "../../../../packages/core/src/archive/list";
 import { listUnityPackage, readUnityPackageAsset } from "../../../../packages/core/src/unitypackage";
 import { basename, extname } from "node:path";
-import { normalizePath } from "../../../../packages/core/src/pathnorm";
-import { normKey, type AssetRow } from "../../../../packages/core/src/contracts";
+import { isSubPath, normalizePath } from "../../../../packages/core/src/pathnorm";
+import { AppError, normKey, type AssetRow } from "../../../../packages/core/src/contracts";
 import { BoothClient, parseBoothUrl } from "../../../../packages/core/src/source/booth";
 import { walkCandidates, registerAssets } from "../services/scan";
 import { matchItem } from "../services/match";
 import { productKeysOf } from "../../../../packages/core/src/related";
 import { indexAsset } from "../services/indexing";
 import { buildApplyPlan } from "../services/scanpreview";
+import { canEditScanPreview, saveScanOwnership, scanOwnershipPackageEvidence } from "../services/scan-ownership";
 import { scanItemAssets } from "../services/item-asset-scan";
-import { createImportPlan, createImportPlanBatch, confirmImportPlan, getPlanView, precheckImportPlanWithRisk, applyPlanRisk, getRunView, cancelImportRun, sweepStaging } from "../services/structure";
-import { unityMcpBoundary, unityEndpointPlan, validateUnityMcpUrl, publicMcpUrl, sanitizeMcpUrl, isLoopbackMcpUrl, redactUrlCredentials } from "../services/unity";
+import { createImportPlan, createImportPlanBatch, confirmImportPlan, getPlanView, precheckImportPlanWithRisk, applyPlanRisk, getRunView, cancelImportRun, retryImportFolderRename, sweepStaging } from "../services/structure";
+import { unityMcpBoundary, unityEndpointPlan, validateUnityMcpUrl, publicMcpUrl, sanitizeMcpUrl, isLoopbackMcpUrl, redactUrlCredentials, type UnityEndpointPlan } from "../services/unity";
 import type { ItemQuery, Repo } from "../db/repo";
 import type { MediaStore } from "../services/media";
 import type { JobRunner } from "../jobs/runner";
@@ -24,14 +25,26 @@ import { now, toInt } from "../util";
 import { join } from "node:path";
 import { mkdirSync } from "node:fs";
 import { parseProtocolUrl, downloadBoothFile, isAllowedBoothUrl } from "../services/download";
-import { importBoothUrl } from "../services/booth";
-import { UnityMcp, UNITY_MCP_URLS, unityEditorInfo, listUnityPackageCandidates, stageUnityPackage, matchAvatarByText, setUnityLogger, baseName } from "../services/unity";
+import { importBoothUrl, refreshBoothImages } from "../services/booth";
+import { saveSearchConcept } from "../services/search";
+import { SEARCH_PAUSE_KEY, searchIndexStatus } from "../services/search-index";
+import { runSearchRead, type SearchReader } from "../services/search-reader";
+import { SEARCH_FACETS } from "../../../../packages/core/src/search-query";
+import { UnityMcp, UNITY_MCP_URLS, unityEditorInfo, listUnityPackageCandidates, stageUnityPackage, matchAvatarByText, setUnityLogger, baseName, type UnityPackageCandidate } from "../services/unity";
 import { findDuplicatesForItem, listDuplicateGroups, recomputeSignatures } from "../services/dedupe";
 import { itemUsage, projectUsage, scanProjectUsage } from "../services/projectusage";
+import { inventoryProjectPath, listInventoryFiles, listInventoryItems, listInventoryProjects, requireInventoryFile } from "../services/project-inventory";
+import { ProjectAssetSync } from "../services/project-asset-sync";
+import { itemDependencyReport } from "../services/unity-dependencies";
+import { findUnitySelectionSources, locateItemInUnity } from "../services/unity-selection-sources";
+import { planScanSegments } from "../services/scan-segments";
+import { checkUnityImportLocations, locateUnityImportAsset } from "../services/unity-import-location";
+import { recordUndo, type UndoChange } from "../services/undo";
 import { relateItems } from "../../../../packages/core/src/related";
 import { compareVersions, parseVersion, stripVersionPrefix } from "../../../../packages/core/src/version";
 import { evidenceToJson } from "../../../../packages/core/src/categories/classify";
 import { applyCategoryEvidence, getCategoryConfig, recommendForItem, reclassifyCategories, setCategoryConfig, suggestTagsFor } from "../services/categories";
+import { applyCategoryReview, previewCategoryReview } from "../services/category-review";
 import type { IndexPipeline } from "../services/pipeline/pipeline";
 import type { DerivedCache } from "../services/pipeline/cache";
 import { nonDefaultLimits, resolveLimits, type PipelineLimits } from "../services/pipeline/limits";
@@ -41,11 +54,26 @@ import { createImportPathJobs, verifyExpectedOrThrow } from "../services/import-
 import { stageDownload } from "../services/stage-commit";
 import { registerImportPrecheckRoutes } from "./routes/import-precheck";
 import { registerLoadoutRoutes } from "./routes/loadouts";
+import { registerOutfitCheckRoutes } from "./routes/outfit-check";
+import { associateLoadoutImportPlans, validateLoadoutImportRequest, validateLoadoutImportUnits } from "../services/loadout-imports";
 import { registerCleanupRoutes } from "./routes/cleanup";
 import { registerMissingAssetRoutes } from "./routes/missing-assets";
+import { registerLibraryHealthRoutes } from "./routes/library-health";
+import { registerLibraryMaintenanceRoutes } from "./routes/library-maintenance";
+import { registerUndoRoutes } from "./routes/undo";
 import { registerAvatarRegistrationRoutes } from "./routes/avatar-registration";
 import { registerBoothCorrectionRoutes } from "./routes/booth-correction";
+import { registerBoothExtensionRoutes } from "./routes/booth-extension";
+import { registerBoothUpdateRoutes } from "./routes/booth-updates";
 import { registerUnityInstallRoutes } from "./routes/unity-install";
+import { registerInventoryReportRoutes } from "./routes/inventory-reports";
+import { registerUnityDependencyRoutes } from "./routes/unity-dependencies";
+import { registerAvatarHealthRoutes } from "./routes/avatar-health";
+import { registerImportReportRoutes } from "./routes/import-reports";
+import { registerVersionDiffRoutes } from "./routes/version-diff";
+import { registerVersionHistoryRoutes } from "./routes/version-history";
+import { registerDuplicateImageRoutes } from "./routes/duplicate-images";
+import { registerSafeCleanupRoutes } from "./routes/safe-cleanup";
 
 export interface RouteDeps {
   repo: Repo; media: MediaStore; booth: BoothClient; runner: JobRunner; watcher?: InboxWatcher;
@@ -56,11 +84,13 @@ export interface RouteDeps {
   limits?: PipelineLimits;
   /** task-51：构建信息（/api/health.build；开发运行可为 null） */
   build?: any;
+  unityForImport?: () => UnityMcp;
   /**
    * P1-T5：stage token codec。缺省在 registerRoutes 内用进程随机密钥 + 随机 epoch 构造一次，
    * stage 下载与 commit 共用同一实例（重启即失效）。测试可注入已知 codec，不改变生产行为。
    */
   stageCodec?: StageTokenCodec;
+  searchReader?: SearchReader;
 }
 
 const DEFAULT_DOWNLOAD_SUBDIR = "downloads";
@@ -120,9 +150,10 @@ const csvParam = (v: unknown): string[] =>
  */
 function parseItemQuery(q: any): ItemQuery {
   return {
-    q: q.q,
+    q: typeof q.q === "string" ? q.q : undefined,
     avatarIds: String(q.avatar ?? "").split(",").map((s) => toInt(s, NaN)).filter((n) => Number.isFinite(n)),
     avatarMatch: q.avatarMatch === "all" ? "all" : "any",
+    includeUniversal: isTrue(q.includeUniversal),
     ownedOnly: isTrue(q.ownedOnly),
     site: q.site, status: q.status, tag: q.tag, container: q.container,
     imported: q.imported === "1" || q.imported === "true" ? true : q.imported === "0" || q.imported === "false" ? false : undefined,
@@ -131,8 +162,10 @@ function parseItemQuery(q: any): ItemQuery {
     uncategorized: isTrue(q.uncategorized),
     pendingCategory: isTrue(q.pendingCategory),
     tagNames: csvParam(q.tags), tagMatch: q.tagsMatch === "all" ? "all" : "any",
+    composition: q.composition, component: q.component,
     favoriteOnly: isTrue(q.favoriteOnly),
-    sort: q.sort === "title" || q.sort === "size" ? q.sort : "updated",
+    sort: q.sort === "title" || q.sort === "size" || q.sort === "updated" || q.sort === "relevance" ? q.sort : undefined,
+    searchDebug: isTrue(q.debug),
     limit: toInt(q.limit, 60), offset: toInt(q.offset, 0),
   };
 }
@@ -245,7 +278,16 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
   deps_log = deps.log;
   setUnityLogger(deps.log);
   const { repo, media, booth } = deps;
+  const readSearch = async (task: Parameters<SearchReader["read"]>[0], reply: FastifyReply) => {
+    if (!deps.searchReader) return runSearchRead(repo, task);
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    reply.raw.once("close", cancel);
+    try { return await deps.searchReader.read(task, controller.signal); }
+    finally { reply.raw.off("close", cancel); }
+  };
   const itemAssetScans = new Map<number, ReturnType<typeof scanItemAssets>>();
+  const boothImageRefreshes = new Map<number, ReturnType<typeof refreshBoothImages>>();
   /** P1-T5：stage 下载与 commit 共用同一 codec（进程内一次构造；epoch 随进程变化）。 */
   const stageCodec = deps.stageCodec ?? createStageTokenCodec(randomBytes(32), randomUUID());
 
@@ -280,9 +322,70 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
     try {
       // 参数解析统一走 parseItemQuery（与 /api/categories/counts 同一口径）：
       // 关键词/分类(catIds+catMatch)/标签(tags+tagsMatch，或旧的 tag=)/收藏/未分类/待确认/来源/状态/容器/已导入/头像 全部落到真实 SQL。
-      return repo.listItems(parseItemQuery(req.query as any));
+      return await readSearch({ kind: "items", query: parseItemQuery(req.query) }, reply);
     } catch (e) { return fail(reply, e); }
   });
+
+  app.get("/api/search/suggestions", async (req, reply) => {
+    try { return await readSearch({ kind: "suggestions", input: String((req.query as { q?: string }).q ?? "") }, reply); }
+    catch (e) { return fail(reply, e); }
+  });
+  app.get("/api/search/facets", async (req, reply) => {
+    try {
+      const query = req.query as Record<string, string>;
+      const dimension = SEARCH_FACETS.find((d) => d === query.dimension);
+      if (!dimension) return reply.status(400).send({ error: { code: "INVALID_INPUT", message: "请选择有效的筛选维度" } });
+      return await readSearch({ kind: "facets", dimension, query: parseItemQuery(query) }, reply);
+    } catch (e) { return fail(reply, e); }
+  });
+  app.get("/api/search/alternatives", async (req, reply) => {
+    try {
+      return await readSearch({ kind: "alternatives", query: parseItemQuery(req.query) }, reply);
+    } catch (e) { return fail(reply, e); }
+  });
+  app.get("/api/search/index", async () => ({
+    ...searchIndexStatus(repo.connection), paused: repo.getSetting(SEARCH_PAUSE_KEY) === "1",
+  }));
+  app.post("/api/search/index", async (req, reply) => {
+    try {
+      const { action } = (req.body ?? {}) as { action?: string };
+      if (action === "pause" || action === "resume") {
+        repo.setSetting(SEARCH_PAUSE_KEY, action === "pause" ? "1" : "0");
+      } else if (action === "cancel-rebuild") {
+        repo.connection.transaction(() => {
+          const jobs = repo.connection.prepare("SELECT id,state FROM jobs WHERE kind='reindex' AND state IN ('queued','resolving','paused')"
+            + " AND json_extract(payload,'$.searchMaintenance')='rebuild'").all() as { id: number; state: string }[];
+          for (const job of jobs) {
+            if (job.state === "paused") repo.transitionJob(job.id, "resume");
+            repo.transitionJob(job.id, "stop");
+            repo.transitionJob(job.id, "cancel_apply");
+          }
+          repo.connection.prepare("DELETE FROM search_dirty WHERE refresh_only=1").run();
+        }).immediate();
+      } else if (action === "rebuild" || action === "repair") {
+        const job = repo.connection.transaction(() => {
+          const queued = repo.connection.prepare("SELECT id FROM jobs WHERE kind='reindex' AND state IN ('queued','resolving','paused')"
+            + " AND json_extract(payload,'$.searchMaintenance')=? ORDER BY id DESC LIMIT 1").pluck().get(action);
+          return queued ? { id: Number(queued) } : repo.createJob("reindex", null, { searchMaintenance: action });
+        }).immediate();
+        return { jobId: job.id };
+      } else return reply.status(400).send({ error: { code: "INVALID_INPUT", message: "未知搜索维护操作" } });
+      return { ...searchIndexStatus(repo.connection), paused: repo.getSetting(SEARCH_PAUSE_KEY) === "1" };
+    } catch (e) { return fail(reply, e); }
+  });
+  app.get("/api/search/lexicon", async () => ({
+    concepts: (repo.connection.prepare("SELECT concept_json FROM search_lexicon ORDER BY id").pluck().all() as string[]).map((json) => JSON.parse(json)),
+  }));
+  app.put("/api/search/lexicon/:id", async (req, reply) => {
+    try {
+      const id = (req.params as { id: string }).id;
+      saveSearchConcept(repo.connection, { ...(req.body as Parameters<typeof saveSearchConcept>[1]), id });
+      return { id };
+    } catch (e) { return fail(reply, e); }
+  });
+  app.delete("/api/search/lexicon/:id", async (req) => ({
+    removed: repo.connection.prepare("DELETE FROM search_lexicon WHERE id=?").run((req.params as { id: string }).id).changes > 0,
+  }));
 
   app.get("/api/items/:id", async (req, reply) => {
     try {
@@ -308,6 +411,21 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
     } catch (e) { return fail(reply, e); }
   });
 
+  function updateItemWithTrashCheck(id: number, patch: Parameters<Repo["updateItem"]>[1]) {
+    if (patch.status !== "trashed") return repo.updateItem(id, patch);
+    return repo.connection.transaction(() => {
+      const item = repo.itemRow(id);
+      if (!item) throw new AppError("NOT_FOUND", "条目不存在", 404);
+      if (item.status !== "trashed") {
+        const usage = itemDependencyReport(repo, id);
+        if (usage.projectRefs.length || usage.projectImports.length || usage.loadouts.length) {
+          throw new AppError("CONFLICT", "此素材有工程或 Avatar 搭配记录，请先检查条目的「素材依赖」", 409, { code: "ITEM_HAS_DEPENDENCIES" });
+        }
+      }
+      return repo.updateItem(id, patch);
+    }).immediate();
+  }
+
   app.patch("/api/items/:id", async (req, reply) => {
     try {
       const id = toInt((req.params as any).id, 0);
@@ -315,7 +433,7 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
       const tags = Array.isArray(body.tags) ? body.tags.map(String) : null;
       const patch = { ...body };
       delete patch.tags;
-      if (Object.keys(patch).length > 0) repo.updateItem(id, patch);
+      if (Object.keys(patch).length > 0) updateItemWithTrashCheck(id, patch);
       if (tags) repo.setItemTags(id, tags, "manual");
       // §5-4：元数据变了 → 分类证据也变了，重跑一次（走 applyAutoCategory，manual/confirmed 受保护）。
       // 纯 UI 开关（favorite/status/notes/rating…）不触发。分类失败绝不阻断 PATCH。
@@ -339,16 +457,8 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
     try {
       const id = toInt((req.params as any).id, 0);
       const tagId = toInt((req.params as any).tagId, 0);
-      const detail = repo.getItem(id);
-      if (!detail) return reply.status(404).send({ error: { code: "NOT_FOUND", message: "条目不存在" } });
-      // 标签表在真实库里有几百条（596 实测）：循环外取一次，别在 filter 里按条目标签数重复查全表
-      const allTags = repo.listTags() as any[];
-      const remaining = detail.tags.filter((t) => {
-        const [ns, name] = t.includes(":") ? [t.slice(0, t.indexOf(":")), t.slice(t.indexOf(":") + 1)] : [null, t];
-        const row = allTags.find((x: any) => x.name === name && (x.namespace ?? null) === ns);
-        return !row || Number(row.id) !== tagId;
-      });
-      repo.setItemTags(id, remaining, "manual");
+      if (!repo.itemRow(id)) return reply.status(404).send({ error: { code: "NOT_FOUND", message: "条目不存在" } });
+      repo.removeItemTag(id, tagId);
       return repo.getItem(id);
     } catch (e) { return fail(reply, e); }
   });
@@ -362,7 +472,7 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
   });
 
   app.delete("/api/items/:id", async (req, reply) => {
-    try { return repo.updateItem(toInt((req.params as any).id, 0), { status: "trashed" }); }
+    try { return updateItemWithTrashCheck(toInt((req.params as any).id, 0), { status: "trashed" }); }
     catch (e) { return fail(reply, e); }
   });
   app.post("/api/items/:id/restore", async (req, reply) => {
@@ -394,6 +504,18 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
       // 传 setCover:false 可关闭；随时可用详情页的「封面」按钮改回去。
       if (added.length > 0 && b.setCover !== false) repo.setCover(itemId, added[0]!.id);
       return added;
+    } catch (e) { return fail(reply, e); }
+  });
+
+  app.post<{ Params: { id: string } }>("/api/items/:id/images/refresh", async (req, reply) => {
+    const id = toInt(req.params.id, 0);
+    try {
+      let pending = boothImageRefreshes.get(id);
+      if (!pending) {
+        pending = refreshBoothImages(repo, media, booth, id).finally(() => boothImageRefreshes.delete(id));
+        boothImageRefreshes.set(id, pending);
+      }
+      return await pending;
     } catch (e) { return fail(reply, e); }
   });
 
@@ -567,6 +689,38 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
           listing: null, completeness: "not-applicable", truncated: null, stoppedReason: null, flags: [], contentReadLimited: false, mode: null,
         };
       }
+      // Fast, read-only first view for archives that have not reached the index cache yet.
+      // The quick pass is bounded and never writes archive_entries/archive_listing; the regular
+      // index pipeline remains responsible for the complete, strict listing and derived data.
+      if (String((req.query as any).quick ?? "") === "1" && !entries.length && !listing &&
+          (a.container === "zip" || a.container === "7z" || a.container === "rar")) {
+        const quick = await listArchive(a.path, {
+          metadataOnly: true,
+          maxEntries: 10000,
+          maxMetadataBytes: 8 * 1024 * 1024,
+          timeoutMs: 10000,
+        });
+        // The stored container came from an earlier scan. Refuse to present a replacement
+        // file whose detected format no longer matches that identity.
+        if (quick.container !== a.container) {
+          throw new AppError("NOT_AN_ARCHIVE", `archive format changed since indexing (${a.container} → ${quick.container})`, 400);
+        }
+        const quickListing = {
+          mode: quick.mode,
+          complete: quick.complete,
+          contentReadLimited: quick.contentReadLimited,
+          stoppedReason: quick.stoppedReason,
+          flags: quick.flags,
+        };
+        return {
+          container: a.container, path: a.path, entries: quick.entries, cached: false,
+          ready: true, quick: true, listing: quickListing,
+          completeness: quick.complete ? "complete" : "truncated",
+          truncated: quick.truncated, stoppedReason: quick.stoppedReason,
+          flags: quick.flags, contentReadLimited: quick.contentReadLimited,
+          passwordProtected: quick.passwordProtected, note: quick.note ?? "快速元数据预览；完整索引会在后台继续。",
+        };
+      }
       const ready = entries.length > 0 || listing !== null;
       if (!ready) {
         return {
@@ -633,17 +787,15 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
       } else if (a.container === "zip" || a.container === "7z" || a.container === "rar") {
         const found = (await listUnityPackageCandidates(repo, a.item_id)).packages.filter((c) => c.assetId === id).slice(0, 6);
         if (found.length) {
-          const stagingDir = join(deps.dataDir, "unity-staging");
-          const idx = new Map<string, { pkgFile: string; guid: string }>();
+          const idx: PackageIndex = new Map();
           for (const c of found) {
             const src = c.innerEntryPath ? c.entryPath + " › " + c.innerEntryPath : (c.entryPath ?? a.path);
             try {
-              const staged = await stageUnityPackage(c, stagingDir);
-              const listing = await listUnityPackage(staged.path, { maxAssets: 20000 });
+              const listing = await withPreviewPackage(c, (path) => listUnityPackage(path, { maxAssets: 20000 }));
               packages.push({ label: c.label, source: src, size: c.size, assets: listing.assets.length, note: c.note });
               for (const x of listing.assets) {
                 assets.push({ ...x, package: c.label });
-                idx.set(String(x.assetPath), { pkgFile: staged.path, guid: String(x.guid) });
+                idx.set(String(x.assetPath), { candidate: c, guid: String(x.guid) });
               }
             } catch { packages.push({ label: c.label, source: src, size: c.size, assets: 0 }); }
           }
@@ -670,7 +822,8 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
         const idx = await upkgIndexFor(a);
         const hit = idx.get(p);
         if (hit) {
-          const buf = await readUnityPackageAsset(hit.pkgFile, hit.guid, 64 * 1024 * 1024);
+          const read = (path: string) => readUnityPackageAsset(path, hit.guid, 64 * 1024 * 1024);
+          const buf = hit.candidate ? await withPreviewPackage(hit.candidate, read) : await read(a.path);
           if (buf) return reply.header("content-type", ct).send(buf);
           return reply.status(404).send({ error: { code: "NOT_FOUND", message: "包里没有这个文件（guid " + hit.guid.slice(0, 8) + " 缺少 asset 条目）" } });
         }
@@ -810,6 +963,7 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
     ...p,
     counts: p.counts_json ? JSON.parse(p.counts_json) : null,
     scan: p.scan_json ? JSON.parse(p.scan_json) : null,
+    progress: deps.runner?.progressForPreview?.(p.id),
     itemCounts: repo.scanPreviewItemCounts(p.id),
   });
   const previewOr404 = (id: number) => {
@@ -826,12 +980,69 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
       const path = String(b.path ?? rootRow?.path ?? "").trim();
       if (!path) return reply.status(400).send({ error: { code: "INVALID_INPUT", message: "需要 rootId 或 path" } });
       const deep = !!b.deep;
-      const prior = repo.findActiveScanPreview(normalizePath(path), deep);
-      const preview = repo.createScanPreview({ rootId: rootRow?.id ?? null, path, deep });
-      if (prior) return { previewId: preview.id, state: preview.state, existing: true };
-      const job = repo.createJob("scan", null, { mode: "preview", previewId: preview.id, path: preview.path, rootId: preview.root_id, deep }, 3);
-      return reply.status(202).send({ previewId: preview.id, state: preview.state, jobId: job.id, existing: false });
+      const strategy = b.strategy === "quick" || b.strategy === "full" ? b.strategy : undefined;
+      if (b.strategy !== undefined && !strategy) throw new AppError("INVALID_INPUT", "未知的扫描方式。", 400);
+      const result = repo.transaction(() => {
+        const prior = repo.findActiveScanPreview(normalizePath(path), deep);
+        const preview = repo.createScanPreview({ rootId: rootRow?.id ?? null, path, deep, refresh: strategy !== undefined });
+        if (prior?.id === preview.id) return { previewId: preview.id, state: preview.state, existing: true };
+        const job = repo.createJob("scan", null, { mode: "preview", previewId: preview.id, path: preview.path, rootId: preview.root_id, deep, strategy }, 3);
+        return { previewId: preview.id, state: preview.state, jobId: job.id, existing: false };
+      });
+      return reply.status(result.existing ? 200 : 202).send(result);
     } catch (e) { return fail(reply, e); }
+  });
+
+  app.post("/api/scan/previews/:id/partition", async (req, reply) => {
+    try {
+      const id = toInt((req.params as any).id, 0);
+      const preview = repo.getScanPreview(id);
+      if (!preview) return reply.status(404).send({ error: { code: "NOT_FOUND", message: "扫描预览不存在" } });
+      if (preview.state !== "partial" || Number(preview.truncated) !== 1) {
+        return reply.status(409).send({ error: { code: "PREVIEW_NOT_PARTITIONABLE", message: "只能拆分因达到文件上限而不完整的预览" } });
+      }
+      let previous: any = {};
+      try { previous = preview.scan_json ? JSON.parse(preview.scan_json) : {}; } catch { previous = {}; }
+      if (previous.partition?.rootFilesOnly === true) {
+        return reply.status(409).send({ error: { code: "FLAT_SEGMENT_LIMIT", message: "此分段是超过单段上限的平铺文件集合；请按子目录整理，或提高扫描上限" } });
+      }
+      const maxDepth = Number.isInteger(previous.partition?.maxDepth) ? Number(previous.partition.maxDepth) : (preview.deep ? 10 : 6);
+      const planned = await planScanSegments(String(preview.path), maxDepth);
+      if (planned.segments.length < 2) {
+        return reply.status(409).send({ error: { code: "FLAT_SEGMENT_LIMIT", message: "此目录没有可拆分的子目录，直接文件数超过单段上限" } });
+      }
+      const segments = repo.connection.transaction(() => {
+        const activePreviews = repo.connection.prepare("SELECT id,path_norm FROM scan_previews WHERE state IN ('scanning','ready','partial','applying')").all() as { id: number; path_norm: string }[];
+        const all = planned.segments.map((segment) => {
+          const deep = segment.rootFilesOnly ? !!preview.deep : segment.maxDepth > 6;
+          const segmentPath = normalizePath(segment.path);
+          const conflict = activePreviews.find((row) => row.id !== preview.id && (isSubPath(segmentPath, row.path_norm) || isSubPath(row.path_norm, segmentPath)));
+          if (conflict) throw Object.assign(new Error(`路径与活动预览 #${conflict.id} 重叠：${segment.path}；请先完成或删除该预览`), { code: "SEGMENT_PREVIEW_CONFLICT", previewId: conflict.id });
+          return { ...segment, deep };
+        });
+        const sessionId = Number(preview.id);
+        repo.updateScanPreview(preview.id, { state: "expired", finished_at: now(), scan_json: JSON.stringify({ ...previous, partitionSession: { id: sessionId, state: "partitioned", segmentCount: all.length } }) });
+        return all.map((segment, index) => {
+          const child = repo.createScanPreview({ rootId: preview.root_id ?? null, path: segment.path, deep: segment.deep });
+          const partition = { sessionId, sourcePreviewId: preview.id, index: index + 1, total: all.length, maxDepth: segment.maxDepth, rootFilesOnly: segment.rootFilesOnly };
+          repo.updateScanPreview(child.id, { scan_json: JSON.stringify({ partition }) });
+          const job = repo.createJob("scan", null, { mode: "preview", previewId: child.id, path: child.path, rootId: child.root_id, deep: segment.deep, strategy: "full", partition }, 3);
+          return { previewId: child.id, jobId: job.id, path: child.path, maxDepth: segment.maxDepth, rootFilesOnly: segment.rootFilesOnly };
+        });
+      }).immediate();
+      return reply.status(202).send({ sourcePreviewId: id, directoriesVisited: planned.directoriesVisited, segments });
+    } catch (e) {
+      const code = String((e as any)?.code ?? "");
+      const status = code === "SEGMENT_PREVIEW_CONFLICT" ? 409 : code === "SEGMENT_LIMIT" ? 413 : code === "SEGMENT_LINK" || code === "SEGMENT_READ_ERROR" ? 409 : undefined;
+      if (status) {
+        const message = code === "SEGMENT_PREVIEW_CONFLICT" ? String((e as any)?.message ?? e)
+          : code === "SEGMENT_LIMIT" ? "目录结构拆分数量超过安全上限，请在更深层目录重新拆分"
+            : code === "SEGMENT_LINK" ? "检测到符号链接，无法证明分段覆盖完整范围；未创建分段"
+              : "无法读取完整目录结构，未创建分段";
+        return reply.status(status).send({ error: { code: code || "SEGMENT_FAILED", message, previewId: (e as any)?.previewId } });
+      }
+      return fail(reply, e);
+    }
   });
 
   app.get("/api/scan/previews", async (req, reply) => {
@@ -866,13 +1077,45 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
     } catch (e) { return fail(reply, e); }
   });
 
+  app.post("/api/scan/previews/:id/ownership", async (req, reply) => {
+    try {
+      const id = toInt((req.params as { id: string }).id, 0);
+      if (!previewOr404(id)) throw new AppError("NOT_FOUND", "扫描预览不存在", 404);
+      const b = (req.body ?? {}) as { keys?: unknown; action?: unknown; title?: unknown; itemId?: unknown; reference?: unknown };
+      if (!Array.isArray(b.keys) || !b.keys.length || b.keys.length > 500 || b.keys.some((key) => typeof key !== "string" || !key || key.length > 32768)) {
+        throw new AppError("INVALID_INPUT", "请选择本次要核对归属的文件", 400);
+      }
+      const keys: string[] = [...new Set(b.keys)];
+      const action = b.action;
+      const title = typeof b.title === "string" ? b.title : undefined;
+      let updated: number;
+      if (action === "confirm" || action === "separate") updated = saveScanOwnership(repo, id, keys, { action });
+      else if (action === "merge" && title !== undefined) updated = saveScanOwnership(repo, id, keys, { action, title });
+      else if (action === "existing" && typeof b.itemId === "number" && Number.isSafeInteger(b.itemId) && b.itemId > 0) {
+        updated = saveScanOwnership(repo, id, keys, { action, itemId: b.itemId });
+      } else if (action === "booth" && typeof b.reference === "string" && b.reference.length < 1000) {
+        updated = saveScanOwnership(repo, id, keys, { action, reference: b.reference, title });
+      } else throw new AppError("INVALID_INPUT", "选择有效的归属操作与目标", 400);
+      return { updated, itemCounts: repo.scanPreviewItemCounts(id) };
+    } catch (e) { return fail(reply, e); }
+  });
+
+  app.get("/api/scan/previews/:id/ownership/evidence", async (req, reply) => {
+    try {
+      const id = toInt((req.params as { id: string }).id, 0);
+      const { key } = req.query as { key?: unknown };
+      if (typeof key !== "string" || !key) throw new AppError("INVALID_INPUT", "需要扫描文件键", 400);
+      return { entries: await scanOwnershipPackageEvidence(repo, id, key) };
+    } catch (e) { return fail(reply, e); }
+  });
+
   /** 勾选/取消：{keys:[path_norm...], decision:'accept'|'skip'|'pending'} 或 {change:'new', decision} 批量按类型。 */
   app.post("/api/scan/previews/:id/items", async (req, reply) => {
     try {
       const id = toInt((req.params as any).id, 0);
       const p = previewOr404(id);
       if (!p) return reply.status(404).send({ error: { code: "NOT_FOUND", message: "预览不存在" } });
-      if (!["ready", "partial"].includes(p.state)) return reply.status(409).send({ error: { code: "PREVIEW_NOT_READY", message: "预览当前状态不可修改: " + p.state } });
+      if (!canEditScanPreview(repo, id, p.state)) return reply.status(409).send({ error: { code: "PREVIEW_NOT_READY", message: "预览当前状态不可修改: " + p.state } });
       const b = (req.body ?? {}) as any;
       const decision = b.decision === "skip" ? "skip" : b.decision === "pending" ? "pending" : "accept";
       const keys: string[] = Array.isArray(b.keys) ? b.keys.map(String) : [];
@@ -890,15 +1133,15 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
       repo.expireScanPreviews();
       const p = previewOr404(id);
       if (!p) return reply.status(404).send({ error: { code: "NOT_FOUND", message: "预览不存在" } });
-      if (p.state === "applying") return reply.status(409).send({ error: { code: "PREVIEW_NOT_READY", message: "该预览正在应用中" } });
-      if (!["ready", "partial"].includes(p.state)) return reply.status(409).send({ error: { code: "PREVIEW_NOT_READY", message: "预览当前状态不可应用: " + p.state } });
-      if (p.expires_at && p.expires_at < now()) { repo.updateScanPreview(id, { state: "expired", finished_at: now() }); return reply.status(410).send({ error: { code: "PREVIEW_EXPIRED", message: "预览已过期，请重新扫描" } }); }
       const b = (req.body ?? {}) as any;
+      const idem = b.idempotencyKey ? String(b.idempotencyKey) : null;
+      if (idem) { const run = repo.findScanApplyRunByKey(id, idem); if (run) return { previewId: id, applyRunId: run.id, jobId: run.job_id, existing: true }; }
+      if (p.state === "applying") return reply.status(409).send({ error: { code: "PREVIEW_NOT_READY", message: "该预览正在应用中" } });
+      if (!canEditScanPreview(repo, id, p.state)) return reply.status(409).send({ error: { code: "PREVIEW_NOT_READY", message: "预览当前状态不可应用: " + p.state } });
+      if (p.expires_at && p.expires_at < now()) { repo.updateScanPreview(id, { state: "expired", finished_at: now() }); return reply.status(410).send({ error: { code: "PREVIEW_EXPIRED", message: "预览已过期，请重新扫描" } }); }
       if (b.planHash && p.plan_hash && String(b.planHash) !== String(p.plan_hash)) {
         return reply.status(409).send({ error: { code: "STALE_PREVIEW", message: "预览内容已变化（planHash 不一致），请重新扫描" } });
       }
-      const idem = b.idempotencyKey ? String(b.idempotencyKey) : null;
-      if (idem) { const run = repo.findScanApplyRunByKey(id, idem); if (run) return { previewId: id, applyRunId: run.id, jobId: run.job_id, existing: true }; }
       if (b.selectionToken !== undefined && (b.mode === "all" || Array.isArray(b.itemKeys)
         || b.selectionToken !== repo.scanPreviewItemCounts(id).selectionToken)) {
         return reply.status(409).send({ error: { code: "STALE_PREVIEW", message: "已勾选的变化发生变动，请刷新预览后确认" } });
@@ -991,13 +1234,18 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
 
   // ---------- jobs ----------
   app.get("/api/jobs", async (req, reply) => {
-    try { const q = req.query as any; return { jobs: repo.listJobs(q.state, toInt(q.limit, 100)) }; } catch (e) { return fail(reply, e); }
+    try {
+      const q = req.query as any;
+      return { jobs: repo.listJobs(q.state, toInt(q.limit, 100)).map((job) => ({
+        ...job, progress: deps.runner?.progressForJob?.(job.id),
+      })) };
+    } catch (e) { return fail(reply, e); }
   });
   app.get("/api/jobs/:id", async (req, reply) => {
     try {
       const job = repo.getJob(toInt((req.params as any).id, 0));
       if (!job) return reply.status(404).send({ error: { code: "NOT_FOUND", message: "job not found" } });
-      return { job };
+      return { job: { ...job, progress: deps.runner?.progressForJob?.(job.id) } };
     } catch (e) { return fail(reply, e); }
   });
   app.get("/api/jobs/:id/events", async (req, reply) => {
@@ -1142,7 +1390,7 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
       const b = (req.body ?? {}) as any;
       if (!b?.path) return reply.status(400).send({ error: { code: "INVALID_INPUT", message: "path 必填" } });
       if (!existsSync(String(b.path))) return reply.status(400).send({ error: { code: "INVALID_INPUT", message: "路径不存在" } });
-      return repo.ensureRoot(String(b.path), b.mode ?? "index_in_place");
+      return repo.ensureRoot(String(b.path), b.mode ?? "index_in_place", { enable: true });
     } catch (e) { return fail(reply, e); }
   });
   app.delete("/api/roots/:id", async (req, reply) => {
@@ -1200,12 +1448,17 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
     } catch (e) { return fail(reply, e); }
   });
   // ---------- 工程"实际引用"（登记导入 ≠ 工程里真的有）----------
+  const projectAssetSync = new ProjectAssetSync(repo);
+  app.addHook("onClose", () => projectAssetSync.close());
   /** 扫工程 Assets/ 的 GUID 与素材库 GUID 求交，整表替换 project_refs。可能要跑几十秒（预算默认 45s）。 */
   app.post("/api/projects/:id/scan-usage", async (req, reply) => {
     try {
       const b = (req.body ?? {}) as any;
       const budgetMs = b?.budgetMs !== undefined ? toInt(b.budgetMs, 0) : 0;
-      return await scanProjectUsage(repo, toInt((req.params as any).id, 0), budgetMs > 0 ? { budgetMs } : {});
+      const id = toInt((req.params as any).id, 0);
+      const report = await scanProjectUsage(repo, id, budgetMs > 0 ? { budgetMs } : {});
+      projectAssetSync.refreshLibraryLinks(id);
+      return report;
     } catch (e) { return fail(reply, e); }
   });
   /** 这个条目被哪些工程**真的用到**（没扫过 → projects 为空数组，不是错误）。 */
@@ -1226,24 +1479,105 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
     } catch (e) { return fail(reply, e); }
   });
 
+  function inventoryPath(value: unknown): string {
+    if (typeof value !== "string" || !value.trim() || value.includes("\0")) {
+      throw new AppError("INVALID_INPUT", "请选择 Unity 工程", 400);
+    }
+    return inventoryProjectPath(value.trim());
+  }
+  function inventoryItemId(value: unknown): number {
+    const id = typeof value === "string" || typeof value === "number" ? Number(value) : NaN;
+    if (!Number.isSafeInteger(id) || id <= 0) throw new AppError("INVALID_INPUT", "素材编号无效", 400);
+    return id;
+  }
+  const inventoryUnity = () => deps.unityForImport?.() ?? new UnityMcp(unityMcpBoundary(repo).urls, 8000);
+  registerUnityDependencyRoutes(app, { repo, unity: inventoryUnity });
+  registerAvatarHealthRoutes(app, () => deps.unityForImport?.() ?? new UnityMcp(unityMcpBoundary(repo).urls, 16000));
+  app.get<{ Querystring: { path?: string; q?: string; offset?: string } }>("/api/project-inventory/sync", async (req, reply) => {
+    try {
+      reply.header("cache-control", "no-store");
+      const path = inventoryPath(req.query.path);
+      const offset = Number(req.query.offset ?? 0);
+      if (!Number.isSafeInteger(offset) || offset < 0) throw new AppError("INVALID_INPUT", "页码无效", 400);
+      return projectAssetSync.page(path, typeof req.query.q === "string" ? req.query.q.slice(0, 200) : "", offset);
+    } catch (e) { return fail(reply, e); }
+  });
+  app.post<{ Body: { path?: unknown; enabled?: unknown } }>("/api/project-inventory/sync", async (req, reply) => {
+    try {
+      const body = req.body ?? {};
+      const path = inventoryPath(body.path);
+      if (body.enabled === true) await projectAssetSync.start(path);
+      else if (body.enabled === false) await projectAssetSync.stop(path);
+      else throw new AppError("INVALID_INPUT", "同步状态无效", 400);
+      return projectAssetSync.page(path);
+    } catch (e) { return fail(reply, e); }
+  });
+  app.post<{ Params: { id: string }; Body: { projectPath?: unknown } }>("/api/items/:id/locate-in-unity", async (req, reply) => {
+    try {
+      return await locateItemInUnity(repo, inventoryUnity(), inventoryItemId(req.params.id), inventoryPath(req.body?.projectPath));
+    } catch (e) { return fail(reply, e); }
+  });
+  app.post<{ Body: { path?: unknown; guid?: unknown } }>("/api/project-inventory/sync/locate", async (req, reply) => {
+    try {
+      const path = inventoryPath(req.body?.path);
+      const guid = typeof req.body?.guid === "string" ? req.body.guid : "";
+      projectAssetSync.requireFile(path, guid);
+      return await locateUnityImportAsset(inventoryUnity(), path, guid);
+    } catch (e) { return fail(reply, e); }
+  });
+  app.get("/api/project-inventory/projects", async () => ({ projects: listInventoryProjects(repo) }));
+  app.get<{ Querystring: { path?: string } }>("/api/project-inventory", async (req, reply) => {
+    try { return { items: listInventoryItems(repo, inventoryPath(req.query.path)) }; }
+    catch (e) { return fail(reply, e); }
+  });
+  app.get<{ Querystring: { path?: string; itemId?: string; offset?: string; check?: string } }>("/api/project-inventory/files", async (req, reply) => {
+    try {
+      const path = inventoryPath(req.query.path);
+      const offset = Number(req.query.offset ?? 0);
+      if (!Number.isSafeInteger(offset) || offset < 0) throw new AppError("INVALID_INPUT", "页码无效", 400);
+      const files = listInventoryFiles(repo, path, inventoryItemId(req.query.itemId), offset);
+      if (req.query.check !== "1") return files;
+      return { ...files, current: await checkUnityImportLocations(inventoryUnity(), path, files.files) };
+    } catch (e) { return fail(reply, e); }
+  });
+  app.post<{ Body: { path?: unknown; itemId?: unknown; guid?: unknown } }>("/api/project-inventory/locate", async (req, reply) => {
+    try {
+      const body = req.body ?? {};
+      const path = inventoryPath(body.path);
+      const guid = typeof body.guid === "string" ? body.guid : "";
+      requireInventoryFile(repo, path, inventoryItemId(body.itemId), guid);
+      return await locateUnityImportAsset(inventoryUnity(), path, guid);
+    } catch (e) { return fail(reply, e); }
+  });
+
   /**
-   * unitypackage 里的资产路径 → {已落地的包文件, guid}。
-   * 预览"包里的某个文件"时要按 pathname 反查 guid，压缩包还得先解出内层包 —— 所以缓存一份。
+   * 包内路径映射只保存在内存。预览按需解出对应包，读完释放磁盘临时文件。
    */
-  type PackageIndex = Map<string, { pkgFile: string; guid: string }>;
-  const upkgIndex = new Map<number, { path: string; mtime: string | null; entries: PackageIndex }>();
+  type PackageIndex = Map<string, { candidate?: UnityPackageCandidate; guid: string }>;
+  const upkgIndex = new Map<number, { path: string; mtime: string | null; size: number; entries: PackageIndex }>();
   const UPKG_INDEX_MAX = 32;
+
+  async function withPreviewPackage<T>(candidate: UnityPackageCandidate, read: (path: string) => Promise<T>): Promise<T> {
+    const staging = join(deps.dataDir, "unity-staging");
+    mkdirSync(staging, { recursive: true });
+    if (!lstatSync(staging).isDirectory()) throw new Error("Invalid Unity staging directory");
+    const dir = mkdtempSync(join(staging, "preview-"));
+    try {
+      const staged = await stageUnityPackage(candidate, dir);
+      return await read(staged.path);
+    } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); }
+  }
 
   function rememberPackageIndex(asset: AssetRow, entries: PackageIndex) {
     if (!entries.size) return;
-    upkgIndex.set(asset.id, { path: asset.path, mtime: asset.mtime, entries });
+    upkgIndex.set(asset.id, { path: asset.path, mtime: asset.mtime, size: asset.size, entries });
     if (upkgIndex.size > UPKG_INDEX_MAX) { const oldest = upkgIndex.keys().next().value; if (oldest !== undefined) upkgIndex.delete(oldest); }
   }
 
   async function upkgIndexFor(a: AssetRow): Promise<PackageIndex> {
     const { id: assetId, item_id: itemId } = a;
     const cached = upkgIndex.get(assetId);
-    if (cached && cached.path === a.path && cached.mtime === a.mtime) return cached.entries;
+    if (cached && cached.path === a.path && cached.mtime === a.mtime && cached.size === a.size) return cached.entries;
     const map: PackageIndex = new Map();
     if (a.container === "unitypackage") {
       let rows = repo.getUnityPackageAssets(assetId) as any[];
@@ -1252,15 +1586,13 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
         repo.replaceUnityPackageAssets(assetId, listing.assets);
         rows = repo.getUnityPackageAssets(assetId) as any[];
       }
-      for (const r of rows) map.set(String(r.assetPath), { pkgFile: a.path, guid: String(r.guid) });
+      for (const r of rows) map.set(String(r.assetPath), { guid: String(r.guid) });
     } else if (a.container === "zip" || a.container === "7z" || a.container === "rar") {
-      const stagingDir = join(deps.dataDir, "unity-staging");
       const cands = (await listUnityPackageCandidates(repo, itemId)).packages.filter((c) => c.assetId === assetId).slice(0, 6);
       for (const c of cands) {
         try {
-          const staged = await stageUnityPackage(c, stagingDir);
-          const listing = await listUnityPackage(staged.path, { maxAssets: 20000 });
-          for (const x of listing.assets) map.set(String(x.assetPath), { pkgFile: staged.path, guid: String(x.guid) });
+          const listing = await withPreviewPackage(c, (path) => listUnityPackage(path, { maxAssets: 20000 }));
+          for (const x of listing.assets) map.set(String(x.assetPath), { candidate: c, guid: String(x.guid) });
         } catch { /* 单个包失败不影响其他的 */ }
       }
     }
@@ -1270,19 +1602,46 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
   }
 
   // ---------- Unity 编辑器（mcp-for-unity）：把素材真正导入"当前打开的那个工程" ----------
-  app.get("/api/unity/status", async () => {
-    const plan = unityEndpoints();
-    // 状态探测用短超时的独立客户端：Unity 没开时不能把请求吊住。
-    const u = new UnityMcp(plan.urls, 8000);
+  async function readUnityStatus(u: UnityMcp, plan: UnityEndpointPlan) {
     const base = { endpoint: sanitizeMcpUrl(u.endpoint), candidates: plan.candidates, dropped: plan.dropped.length, allowRemote: plan.allowRemote };
     try {
       const editor = await unityEditorInfo(u);
+      if (!editor.projectPath) throw new Error("Unity 未返回当前工程");
       const proj = (repo.listProjects() as any[]).find((p) => p.path_norm === normalizePath(editor.projectPath));
-      return { ok: true, ...base, serverName: u.serverName, editor, projectAvatar: projectAvatarOf(editor.projectPath), projectId: proj?.id ?? null, registered: !!proj };
+      return { ok: true, ...base, endpoint: editor.endpoint, serverName: u.serverName, editor, projectAvatar: projectAvatarOf(editor.projectPath), projectId: proj?.id ?? null, registered: !!proj };
     } catch (e) {
       // 连不上是常态（Unity 没开）；错误文本也要脱敏：URL 里可能有 ?token 或旧库的 userinfo。
       return { ok: false, ...base, serverName: "", error: redactUrlCredentials(String((e as Error)?.message ?? e)), projectAvatar: null };
     }
+  }
+  let statusMonitor: {
+    key: string;
+    client: UnityMcp;
+    pending?: ReturnType<typeof readUnityStatus>;
+  } | undefined;
+  app.get<{ Querystring: { monitor?: string } }>("/api/unity/status", async (req, reply) => {
+    reply.header("cache-control", "no-store");
+    const plan = unityEndpoints();
+    if (req.query.monitor !== "1") return readUnityStatus(new UnityMcp(plan.urls, 8000), plan);
+
+    // 后台轮询复用一个 MCP 会话，多窗口同时读取时共享正在进行的探测。
+    const key = JSON.stringify([plan.urls, plan.allowRemote, plan.dropped]);
+    if (statusMonitor?.key !== key) statusMonitor = { key, client: new UnityMcp(plan.urls, 2200) };
+    const monitor = statusMonitor;
+    monitor.pending ??= readUnityStatus(monitor.client, plan).then((status) => {
+      if (!status.ok) monitor.client = new UnityMcp(plan.urls, 2200);
+      return status;
+    }).finally(() => { monitor.pending = undefined; });
+    return monitor.pending;
+  });
+
+  app.post("/api/unity/selection-sources", async (_req, reply) => {
+    const abort = new AbortController();
+    const onClose = () => { if (!reply.raw.writableEnded) abort.abort(); };
+    reply.raw.once("close", onClose);
+    try { return await findUnitySelectionSources(repo, abort.signal); }
+    catch (err) { return fail(reply, err); }
+    finally { reply.raw.off("close", onClose); }
   });
 
   /**
@@ -1391,7 +1750,8 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
    * 恒等式：counts.all === GET /api/items（同一 query）.total。
    */
   app.get("/api/categories/counts", async (req, reply) => {
-    try { return repo.categoryCounts(parseItemQuery(req.query as any)); } catch (e) { return fail(reply, e); }
+    try { return await readSearch({ kind: "counts", query: parseItemQuery(req.query) }, reply); }
+    catch (e) { return fail(reply, e); }
   });
 
   app.post("/api/categories", async (req, reply) => {
@@ -1470,6 +1830,17 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
     } catch (e) { return fail(reply, e); }
   });
 
+  app.get("/api/categories/review", async (req, reply) => {
+    try {
+      const offset = Math.max(0, toInt((req.query as { offset?: unknown }).offset, 0));
+      return previewCategoryReview(repo, offset);
+    } catch (e) { return fail(reply, e); }
+  });
+  app.post("/api/categories/review", async (req, reply) => {
+    try { return applyCategoryReview(repo, (req.body as { choices?: unknown } | undefined)?.choices); }
+    catch (e) { return fail(reply, e); }
+  });
+
   app.put("/api/categories/config", async (req, reply) => {
     try {
       const b = (req.body ?? {}) as any;
@@ -1514,10 +1885,16 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
       const subCategoryId = b?.subCategoryId === undefined || b?.subCategoryId === null ? null : String(b.subCategoryId);
       let updated = 0;
       const failed: { itemId: number; reason: string }[] = [];
+      const undoChanges: UndoChange[] = [];
+      repo.transaction(() => {
       for (const itemId of ids) {
         const row = repo.itemRow(itemId);
         if (!row) { failed.push({ itemId, reason: "条目不存在" }); continue; }
         try {
+          const columns = mode === "resuggest"
+            ? ["cat_suggest_id", "cat_suggest_sub_id", "cat_suggest_confidence", "cat_suggest_reason", "cat_suggest_evidence", "cat_suggest_at"]
+            : ["cat_id", "cat_sub_id", "cat_source", "cat_confidence", "cat_reason", "cat_evidence", "cat_assigned_at", "cat_suggest_id", "cat_suggest_sub_id", "cat_suggest_confidence", "cat_suggest_reason", "cat_suggest_evidence", "cat_suggest_at"];
+          const before = Object.fromEntries(columns.map((key) => [key, (row as any)[key]]));
           if (mode === "set") {
             repo.setItemCategory(itemId, { categoryId, subCategoryId, source: "manual" });
           } else if (mode === "clear_sub") {
@@ -1534,10 +1911,49 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
               reason: rec.reason, evidence: evidenceToJson(rec),
             });
           }
+          const afterRow = repo.itemRow(itemId) as any;
+          const after = Object.fromEntries(columns.map((key) => [key, afterRow?.[key]]));
+          undoChanges.push({ table: "items", key: { id: itemId }, before, after, columns });
           updated++;
         } catch (e) { failed.push({ itemId, reason: String((e as any)?.message ?? e) }); }
       }
+      recordUndo(repo, { kind: "category_batch", label: `批量调整分类（${updated} 项）`, changes: undoChanges });
+      });
       return { updated, failed, requested: requested.length };
+    } catch (e) { return fail(reply, e); }
+  });
+
+  /** 批量增加或移除一个已有标签；其他标签关系保持原样。 */
+  app.post("/api/items/tags/batch", async (req, reply) => {
+    try {
+      const b = (req.body ?? {}) as any;
+      const mode = String(b?.mode ?? "");
+      const tagId = toInt(b?.tagId, 0);
+      const ids = [...new Set(Array.isArray(b?.itemIds) ? (b.itemIds as unknown[]).map((n) => toInt(n, 0)).filter((n) => n > 0) : [])];
+      if (mode !== "add" && mode !== "remove") return reply.status(400).send({ error: { code: "INVALID_INPUT", message: "mode 必须为 add 或 remove" } });
+      if (!tagId || !ids.length) return reply.status(400).send({ error: { code: "INVALID_INPUT", message: "请选择标签和至少一个素材" } });
+      if (!(repo.connection.prepare("SELECT 1 FROM tags WHERE id=?").get(tagId))) return reply.status(404).send({ error: { code: "NOT_FOUND", message: "标签不存在" } });
+      let updated = 0;
+      const failed: { itemId: number; reason: string }[] = [];
+      const undoChanges: UndoChange[] = [];
+      repo.transaction(() => {
+        for (const itemId of ids) {
+          if (!repo.itemRow(itemId)) { failed.push({ itemId, reason: "素材不存在" }); continue; }
+          const existing = repo.connection.prepare("SELECT item_id,tag_id,source FROM item_tags WHERE item_id=? AND tag_id=?").get(itemId, tagId) as { item_id: number; tag_id: number; source: string } | undefined;
+          if (mode === "add" && !existing) {
+            const after = { source: "manual" };
+            repo.connection.prepare("INSERT INTO item_tags(item_id,tag_id,source) VALUES (?,?,?)").run(itemId, tagId, "manual");
+            undoChanges.push({ table: "item_tags", key: { item_id: itemId, tag_id: tagId }, before: null, after, columns: ["source"] });
+            repo.syncFts(itemId); updated++;
+          } else if (mode === "remove" && existing) {
+            repo.connection.prepare("DELETE FROM item_tags WHERE item_id=? AND tag_id=?").run(itemId, tagId);
+            undoChanges.push({ table: "item_tags", key: { item_id: itemId, tag_id: tagId }, before: { source: existing.source }, after: null, columns: ["source"] });
+            repo.syncFts(itemId); updated++;
+          }
+        }
+        recordUndo(repo, { kind: "tag_batch", label: `批量${mode === "add" ? "添加" : "移除"}标签（${updated} 项）`, changes: undoChanges });
+      });
+      return { updated, failed, requested: ids.length };
     } catch (e) { return fail(reply, e); }
   });
 
@@ -1690,7 +2106,8 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
       const min = Number.isFinite(rawMin) ? Math.min(1, Math.max(0, rawMin)) : 0.9;
       const limit = Math.min(1000, Math.max(1, toInt(q.limit, 100)));
       const recompute = q.recompute === "1" || q.recompute === "true";
-      const groups = await listDuplicateGroups(repo, { minSimilarity: min, limit, recompute });
+      const includeSameItem = q.includeSameItem === "1" || q.includeSameItem === "true";
+      const groups = await listDuplicateGroups(repo, { minSimilarity: min, limit, recompute, includeSameItem });
       return { min, groups };
     } catch (e) { return fail(reply, e); }
   });
@@ -1966,9 +2383,31 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
   app.post("/api/import-plans", async (req, reply) => {
     try {
       const b = (req.body ?? {}) as any;
+      const outfit = b.outfit && typeof b.outfit === "object" ? b.outfit : null;
+      const outfitRequest = outfit ? { loadoutId: toInt(outfit.loadoutId, 0), expectedVersion: toInt(outfit.expectedVersion, -1) } : null;
+      if (outfitRequest) {
+        if (outfitRequest.loadoutId <= 0 || outfitRequest.expectedVersion < 0) throw Object.assign(new Error("Invalid outfit import scope."), { code: "INVALID_INPUT", status: 400 });
+        validateLoadoutImportRequest(repo, outfitRequest);
+      }
       const unitIds = Array.isArray(b.unitIds) ? b.unitIds.map((n: any) => toInt(n, 0)).filter((n: number) => n > 0) : [];
+      if (outfitRequest) validateLoadoutImportUnits(repo, outfitRequest, unitIds);
       // 必修 1：建计划路径异步（全内容哈希流式且不阻塞事件循环）。
-      const batch = await createImportPlanBatch(repo, { unitIds, projectPath: String(b.projectPath ?? ""), includeSuggested: b.includeSuggested === true });
+      const batch = await createImportPlanBatch(repo, {
+        unitIds, projectPath: String(b.projectPath ?? ""), includeSuggested: !outfitRequest && b.includeSuggested === true,
+        rootFolderName: b.rootFolderName, previewProjectDiff: b.previewProjectDiff === true, recoverySource: b.recoverySource,
+      }, deps.unityForImport?.() ?? new UnityMcp(unityMcpBoundary(repo).urls, 5000));
+      if (outfitRequest) {
+        const views = batch.single ? [batch.view] : batch.plans;
+        const planIds = views.flatMap((view) => view?.plan?.id ? [Number(view.plan.id)] : []);
+        try {
+          associateLoadoutImportPlans(repo, outfitRequest, planIds);
+        } catch (error) {
+          repo.connection.transaction(() => {
+            for (const id of planIds) repo.updateImportPlan(id, { status: "blocked" });
+          }).immediate();
+          throw error;
+        }
+      }
       // task-51：建计划即写入风险；warning/unknown → needs_confirmation，blocked → blocked
       if (batch.single) {
         const withRisk = (await applyPlanRisk(repo, batch.view.plan.id)) ?? batch.view;
@@ -2034,6 +2473,55 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
     } catch (e) { return fail(reply, e); }
   });
 
+  app.post("/api/import-runs/:id/retry-folder-rename", async (req, reply) => {
+    try {
+      const unity = deps.unityForImport?.() ?? new UnityMcp(unityMcpBoundary(repo).urls, 8000);
+      return await retryImportFolderRename(repo, unity, toInt((req.params as any).id, 0));
+    } catch (e) { return fail(reply, e); }
+  });
+
+  app.post("/api/import-runs/:id/locate", async (req, reply) => {
+    try {
+      const { guid } = (req.body ?? {}) as { guid?: unknown };
+      if (typeof guid !== "string" || !/^[a-f0-9]{32}$/.test(guid)) {
+        return reply.status(400).send({ error: { code: "INVALID_INPUT", message: "素材 GUID 无效" } });
+      }
+      const view = getRunView(repo, toInt((req.params as any).id, 0));
+      const recorded = view?.items.some((item) => {
+        try {
+          const locations = JSON.parse(item.detail_json ?? "{}")?.locations;
+          return Array.isArray(locations) && locations.some((location) => location?.guid === guid);
+        } catch { return false; }
+      });
+      if (!view || !recorded) {
+        return reply.status(404).send({ error: { code: "NOT_FOUND", message: "这次导入没有记录该素材的位置" } });
+      }
+      const unity = deps.unityForImport?.() ?? new UnityMcp(unityMcpBoundary(repo).urls, 8000);
+      return await locateUnityImportAsset(unity, String(view.run.project_path), guid);
+    } catch (e) { return fail(reply, e); }
+  });
+
+  app.post("/api/import-runs/:id/location-status", async (req, reply) => {
+    try {
+      const { unitId } = (req.body ?? {}) as { unitId?: unknown };
+      if (typeof unitId !== "string" || !/^\d+$/.test(unitId)) {
+        return reply.status(400).send({ error: { code: "INVALID_INPUT", message: "导入单元无效" } });
+      }
+      const view = getRunView(repo, toInt((req.params as any).id, 0));
+      const unit = view?.items.find((item) => String(item.unit_id) === unitId);
+      if (!view || !unit) {
+        return reply.status(404).send({ error: { code: "NOT_FOUND", message: "导入单元不存在" } });
+      }
+      let recorded: unknown;
+      try { recorded = JSON.parse(unit.detail_json ?? "{}")?.locations; } catch { /* Older records may be incomplete. */ }
+      const locations = Array.isArray(recorded) ? recorded.filter((entry) =>
+        typeof entry?.path === "string" && typeof entry?.guid === "string" && /^[a-f0-9]{32}$/i.test(entry.guid),
+      ).slice(0, 12) : [];
+      const unity = deps.unityForImport?.() ?? new UnityMcp(unityMcpBoundary(repo).urls, 8000);
+      return { locations: await checkUnityImportLocations(unity, String(view.run.project_path), locations) };
+    } catch (e) { return fail(reply, e); }
+  });
+
   /** task-51：取消执行（终态幂等；可能副作用写 possible_side_effect）。 */
   app.post("/api/import-runs/:id/cancel", async (req, reply) => {
     try { return cancelImportRun(repo, toInt((req.params as any).id, 0)); }
@@ -2090,10 +2578,22 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
   // test/http/feature123-wiring.test.ts 用真实 Fastify.inject 实测。
   registerImportPrecheckRoutes(app, { repo, codec: stageCodec, media, booth, log: deps.log });
   registerLoadoutRoutes(app, { repo, log: deps.log });
+  registerOutfitCheckRoutes(app, repo);
   registerCleanupRoutes(app, { repo, log: deps.log });
   registerMissingAssetRoutes(app, repo);
+  registerLibraryHealthRoutes(app, repo);
+  registerLibraryMaintenanceRoutes(app, repo, deps.log);
+  registerUndoRoutes(app, repo);
   registerAvatarRegistrationRoutes(app, { repo, log: deps.log });
   registerBoothCorrectionRoutes(app, { repo, booth, log: deps.log });
+  registerBoothExtensionRoutes(app, repo);
+  registerBoothUpdateRoutes(app, repo);
+  registerInventoryReportRoutes(app, { repo, unity: inventoryUnity });
+  registerImportReportRoutes(app, repo);
+  registerVersionDiffRoutes(app, repo);
+  registerVersionHistoryRoutes(app, repo);
+  registerDuplicateImageRoutes(app, repo, join(deps.dataDir, "media"));
+  registerSafeCleanupRoutes(app, repo);
 
   // ---------- Unity 一键安装（T3）：只读 probe/status + 预览/应用/回滚 ----------
   // 独立模块；loopback 双门与 id/客户端路径校验都在模块内，root 只做一次注册。

@@ -6,8 +6,9 @@
  * 所有树都建在 mkdtemp 的临时目录里，不碰真实素材库。
  */
 import { test, describe, after } from "node:test";
+import { symlinkOrSkip } from "../helpers/symlink";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, chmodSync, rmSync, readdirSync, statSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, rmSync, readdirSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, extname, basename } from "node:path";
 import Database from "better-sqlite3";
@@ -128,10 +129,10 @@ describe("walkCandidates：显式栈与旧递归实现逐字段等价", () => {
 });
 
 describe("walkCandidates：读取失败被记录（不再静默吞）", () => {
-  test("目录项 stat 失败（悬空符号链接）→ entriesStatFailed + errors(op=stat)", async () => {
+  test("目录项 stat 失败（悬空符号链接）→ entriesStatFailed + errors(op=stat)", async (t) => {
     const root = mkDir("err/stat");
     mkFile("err/stat/ok.zip", 10);
-    symlinkSync(join(root, "does-not-exist.zip"), join(root, "dangling.zip"));
+    if (!symlinkOrSkip(t, join(root, "does-not-exist.zip"), join(root, "dangling.zip"))) return;
     const got = await walkCandidates(root, {});
     assert.equal(got.files, 1);
     assert.equal(got.readability.entriesStatFailed, 1);
@@ -263,7 +264,7 @@ describe("scanpreview：流式分类与一次性分类完全等价", () => {
       { id: 1, path: "C:\\lib\\old\\dup.zip", path_norm: "c:/lib/old/dup.zip", size: 100, mtime: "2026-01-01T00:00:00.000Z", item_id: 1 },
       { id: 99, path: "C:\\lib\\keep.zip", path_norm: "c:/lib/keep.zip", size: 500, mtime: "2026-01-01T00:00:00.000Z", item_id: 1 },
     ];
-    const stub = { presentAssetsUnderPath: () => existing } as any;
+    const stub = { presentAssetsUnderPath: () => existing, safeCleanupRetiredUnderPath: () => [] } as any;
     const files: ScannedFile[] = [
       { path: "C:\\lib\\new1.zip", size: 42, mtime: "2026-02-01T00:00:00.000Z", container: "zip", kind: "archive" },
       { path: "C:\\lib\\keep.zip", size: 500, mtime: "2026-01-01T00:00:00.000Z", container: "zip", kind: "archive" },

@@ -8,10 +8,10 @@
  *   node --import tsx scripts/acceptance-pipeline.mjs
  *   node --import tsx scripts/acceptance-pipeline.mjs --keep
  */
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { spawnSync } from "node:child_process";
+import { buildZip } from "../packages/core/test/content/fixtures.ts";
 import { openDatabase, SCHEMA_VERSION } from "../apps/server/src/db/migrate.ts";
 import { Repo } from "../apps/server/src/db/repo.ts";
 import { MediaStore } from "../apps/server/src/services/media.ts";
@@ -35,26 +35,17 @@ const check = (name, cond, detail = "") => {
 // ---- fixtures：正常 zip / 嵌套 zip / 损坏 zip / 大 zip ----
 const png = Buffer.from("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6360000002000154a24f6c0000000049454e44ae426082", "hex");
 const img = Buffer.concat([png, Buffer.alloc(20000)]);
-const py = String.raw`
-import zipfile, io, os, sys
-lib = sys.argv[1]
-png = bytes.fromhex('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6360000002000154a24f6c0000000049454e44ae426082')
-img = png + b'\0' * 20000
-inner = io.BytesIO()
-with zipfile.ZipFile(inner, 'w', zipfile.ZIP_DEFLATED) as z:
-    z.writestr('preview.png', img)
-with zipfile.ZipFile(os.path.join(lib, 'normal.zip'), 'w', zipfile.ZIP_DEFLATED) as z:
-    z.writestr('readme.txt', 'hello')
-    z.writestr('preview.png', img)
-    z.writestr('nested/inner.zip', inner.getvalue())
-with zipfile.ZipFile(os.path.join(lib, 'big.zip'), 'w', zipfile.ZIP_STORED, allowZip64=True) as z:
-    z.writestr('large.bin', b'\0' * (30 * 1024 * 1024))
-    z.writestr('preview.png', img)
-open(os.path.join(lib, 'broken.zip'), 'wb').write(b'PK\x03\x04' + b'\0' * 64)
-print('ok')
-`;
-const rr = spawnSync("python3", ["-", LIB], { input: py, encoding: "utf8" });
-if (rr.status !== 0) { console.error(rr.stderr); process.exit(1); }
+const inner = buildZip([{ name: "preview.png", data: img, method: "deflate" }]);
+writeFileSync(join(LIB, "normal.zip"), buildZip([
+  { name: "readme.txt", data: Buffer.from("hello"), method: "deflate" },
+  { name: "preview.png", data: img, method: "deflate" },
+  { name: "nested/inner.zip", data: inner, method: "deflate" },
+]));
+writeFileSync(join(LIB, "big.zip"), buildZip([
+  { name: "large.bin", data: Buffer.alloc(30 * 1024 * 1024) },
+  { name: "preview.png", data: img },
+]));
+writeFileSync(join(LIB, "broken.zip"), Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.alloc(64)]));
 
 const db = openDatabase(join(DATA, "vault.db"));
 const repo = new Repo(db);

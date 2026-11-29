@@ -6,7 +6,7 @@
  * 只需要三件事——initialize → notifications/initialized → tools/call。
  * 端点优先取 settings.unity_mcp_url，缺省按 UNITY_MCP_URLS 逐个探测。
  */
-import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { basename, join } from "node:path";
 import { tmpdir } from "node:os";
@@ -342,6 +342,10 @@ export async function unityEditorInfo(u: UnityMcp): Promise<UnityEditorInfo> {
 
 /** 归档资产里所有 .unitypackage 的 assetPath（按内容匹配 avatar 用）；带内存缓存。 */
 const pkgPathsCache = new Map<string, string[]>();
+/** Return nested package paths only when already discovered by matching; classification never opens archives. */
+export function cachedUnityPackagePathsOf(asset: { id: number; size: number; mtime?: string | null }): string[] {
+  return pkgPathsCache.get(asset.id + ":" + asset.size + ":" + String(asset.mtime ?? "")) ?? [];
+}
 export async function unityPackagePathsOf(repo: Repo, asset: { id: number; item_id: number; container: string; size: number; mtime?: string | null }): Promise<string[]> {
   if (asset.container === "unitypackage") return (repo.getUnityPackageAssets(asset.id) as any[]).map((a) => String(a.assetPath));
   if (asset.container !== "zip" && asset.container !== "7z" && asset.container !== "rar") return [];
@@ -463,10 +467,14 @@ export async function stageUnityPackage(cand: UnityPackageCandidate, stagingDir:
   const dest = join(dir, safe);
   let outerBuf: Buffer;
   if (cand.innerEntryPath) {
-    const tmp = join(tmpdir(), "av-unity-" + process.pid + "-" + Date.now() + "-inner.zip");
-    writeFileSync(tmp, await readArchiveEntry(cand.sourcePath, cand.entryPath!, MAX_PACKAGE_BYTES));
-    try { outerBuf = await readArchiveEntry(tmp, cand.innerEntryPath, MAX_PACKAGE_BYTES); }
-    finally { try { unlinkSync(tmp); } catch { /* ignore */ } }
+    const scratch = mkdtempSync(join(dir, "inner-"));
+    const tmp = join(scratch, "inner.zip");
+    try {
+      writeFileSync(tmp, await readArchiveEntry(cand.sourcePath, cand.entryPath, MAX_PACKAGE_BYTES));
+      outerBuf = await readArchiveEntry(tmp, cand.innerEntryPath, MAX_PACKAGE_BYTES);
+    } finally {
+      rmSync(scratch, { recursive: true, force: true, maxRetries: 3 });
+    }
   } else {
     outerBuf = await readArchiveEntry(cand.sourcePath, cand.entryPath, MAX_PACKAGE_BYTES);
   }
@@ -474,11 +482,23 @@ export async function stageUnityPackage(cand: UnityPackageCandidate, stagingDir:
   return { path: dest, bytes: outerBuf.length };
 }
 
+export function unityProjectGuard(projectPath: string): string[] {
+  const encoded = Buffer.from(toHostPath(projectPath), "utf8").toString("base64");
+  return [
+    'var expectedPath = System.Text.Encoding.UTF8.GetString(System.Convert.FromBase64String("' + encoded + '"));',
+    "var expectedProject = System.IO.Path.GetFullPath(expectedPath).TrimEnd((char)47, (char)92);",
+    "var actualProject = System.IO.Directory.GetParent(Application.dataPath).FullName.TrimEnd((char)47, (char)92);",
+    "var comparison = System.IO.Path.DirectorySeparatorChar == (char)92 ? System.StringComparison.OrdinalIgnoreCase : System.StringComparison.Ordinal;",
+    'if (!System.String.Equals(expectedProject, actualProject, comparison)) return "PROJECT_MISMATCH";',
+  ];
+}
+
 /** 真正导入：交给 Unity 的 AssetDatabase.ImportPackage(path, interactive:false)。 */
-export async function importPackagesIntoUnity(u: UnityMcp, paths: string[]): Promise<{ queued: string[]; failed: string[]; raw: string }> {
+export async function importPackagesIntoUnity(u: UnityMcp, paths: string[], projectPath?: string): Promise<{ queued: string[]; failed: string[]; raw: string }> {
   if (!paths.length) return { queued: [], failed: [], raw: "" };
   const literals = paths.map((p) => '@"' + toHostPath(p).replace(/"/g, '""') + '"').join(", ");
   const code =
+    (projectPath ? unityProjectGuard(projectPath).join("\n") + "\n" : "") +
     "var ps = new string[] { " + literals + " };\n" +
     "var lines = new System.Collections.Generic.List<string>();\n" +
     "foreach (var p in ps) {\n" +
@@ -489,6 +509,7 @@ export async function importPackagesIntoUnity(u: UnityMcp, paths: string[]): Pro
     "return string.Join(System.Environment.NewLine, lines.ToArray());";
   const raw = await u.csharp(code);
   const queued: string[] = []; const failed: string[] = [];
+  if (String(raw).trim() === "PROJECT_MISMATCH") failed.push("当前打开的 Unity 工程和导入计划不一致");
   for (const line of String(raw).split(/\r?\n/)) {
     const [tag, ...rest] = line.split("|");
     if (tag === "QUEUED") queued.push(rest.join("|"));

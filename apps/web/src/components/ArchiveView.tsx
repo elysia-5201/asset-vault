@@ -4,6 +4,10 @@ import { getAsset, getAssetTree, getUnityPackage, readEntry, reindexAsset, descr
 import { useArchiveFileDrag } from "../archive-file-drag";
 import { buildTree, extOf, filterTree, formatBytes, isImageish, isTextish, type TreeNode } from "../util";
 import { Badge, Collapsible, EvidenceLine, Section } from "./ui";
+import { AssetIndexProgress } from "./AssetIndexProgress";
+
+const INITIAL_CHILDREN = 200;
+const ROOT_ENTRIES = "";
 
 /** 压缩包里解析出来的 .unitypackage 资产多带一个"来自哪个包"。 */
 type UpAssetRow = UnityPackageAsset & { package?: string };
@@ -14,14 +18,18 @@ const NESTABLE = /\.(zip|7z|rar)$/i;
 
 function TreeNodeView(props: {
   node: TreeNode; depth: number; expanded: Set<string>; toggle: (p: string) => void; onFile: (p: string) => void;
+  needle: string;
+  visibleCounts: ReadonlyMap<string, number>; showMore: (p: string) => void;
   canNest: boolean; nestedOpen: Set<string>; nested: Record<string, ArchiveEntry[]>; nestedBusy: string | null; onNested: (p: string) => void;
   dragFile?: (path: string, nested?: string) => HTMLAttributes<HTMLSpanElement> | undefined;
 }) {
   const { node } = props;
-  const open = node.isDir ? props.expanded.has(node.path) : false;
+  const open = node.isDir ? props.expanded.has(node.path) || !!props.needle.trim() : false;
   const nestable = props.canNest && !node.isDir && NESTABLE.test(node.path);
   const nOpen = props.nestedOpen.has(node.path);
   const kids = props.nested[node.path] ?? [];
+  const visible = props.visibleCounts.get(node.path) ?? INITIAL_CHILDREN;
+  const remaining = (node.isDir ? node.children.length : kids.length) - visible;
   const fileDrag = node.isDir ? undefined : props.dragFile?.(node.path);
   const pad = (d: number) => ({ paddingLeft: 4 + d * 12 });
   return (
@@ -34,18 +42,23 @@ function TreeNodeView(props: {
             : <span className="nm" {...fileDrag} onClick={() => props.onFile(node.path)} title={fileDrag ? "单击预览，拖动到 Unity 的 Project 面板" : "读取包内文件预览"}>📄 {node.name}</span>}
         <span className="sz">{node.isDir ? node.fileCount + " 项 · " + formatBytes(node.totalSize) : formatBytes(node.size)}</span>
       </div>
-      {open && node.children.map((c) => <TreeNodeView key={c.path} {...props} node={c} depth={props.depth + 1} />)}
+      {open && node.children.slice(0, visible).map((c) => <TreeNodeView key={c.path} {...props} node={c} depth={props.depth + 1} />)}
       {nestable && nOpen && (
         props.nestedBusy === node.path
           ? <div className="tree-node file" style={pad(props.depth + 1)}><span className="hint"><span className="spin" /> 解内层包…</span></div>
           : kids.length === 0
             ? <div className="tree-node file" style={pad(props.depth + 1)}><span className="hint">（内层包读不出条目）</span></div>
-            : kids.map((e) => (
+            : kids.slice(0, visible).map((e) => (
                 <div className={"tree-node " + (e.isDir ? "dir" : "file")} key={node.path + "/" + e.path} style={pad(props.depth + 1)} title="内层包内容（预览请先解出来再看）">
                   <span className="nm" {...(!e.isDir ? props.dragFile?.(e.path, node.path) : undefined)}>{e.isDir ? "📁 " : "📄 "}{e.path}</span>
                   {!e.isDir && <span className="sz">{formatBytes(e.size)}</span>}
                 </div>
               ))
+      )}
+      {(open || nOpen) && remaining > 0 && (
+        <button className="btn tiny" style={pad(props.depth + 1)} onClick={() => props.showMore(node.path)}>
+          再显示 {Math.min(INITIAL_CHILDREN, remaining)} 项
+        </button>
       )}
     </>
   );
@@ -61,6 +74,8 @@ export function ArchiveView(props: { asset: AssetRow; onToast: (kind: "ok" | "ba
   const [pkgLoadingId, setPkgLoadingId] = useState<number | null>(null);
   const inFlight = useRef<Set<number>>(new Set());
   const mountedRef = useRef(true);
+  const currentAssetId = useRef(asset.id);
+  currentAssetId.current = asset.id;
   const [meta, setMeta] = useState<{
     truncated?: boolean | null; passwordProtected?: boolean; note?: string;
     /** 目录枚举摘要（null = 旧条目无记录 → 完整性未知，不冒充完整） */
@@ -68,6 +83,7 @@ export function ArchiveView(props: { asset: AssetRow; onToast: (kind: "ok" | "ba
     completeness?: string;
     stoppedReason?: { code: string; message: string } | null;
     contentReadLimited?: boolean;
+    quick?: boolean;
     ready?: boolean;
     reason?: string;
     message?: string;
@@ -77,23 +93,32 @@ export function ArchiveView(props: { asset: AssetRow; onToast: (kind: "ok" | "ba
   const [needle, setNeedle] = useState("");
   const [typeFilter, setTypeFilter] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const [visibleCounts, setVisibleCounts] = useState<ReadonlyMap<string, number>>(() => new Map());
   const [nested, setNested] = useState<Record<string, ArchiveEntry[]>>({});
   const [nestedOpen, setNestedOpen] = useState<Set<string>>(new Set());
   const [nestedBusy, setNestedBusy] = useState<string | null>(null);
   const [preview, setPreview] = useState<{ path: string; data: EntryPreview } | null>(null);
   const [assetAvatars, setAssetAvatars] = useState<{ avatar_id: number; entry_prefix: string | null; confidence: number; evidence: string | null }[]>([]);
-  const dragFile = useArchiveFileDrag(asset.id, asset.status === "present" && /^(zip|7z|rar)$/.test(asset.container ?? "") && !meta.passwordProtected, props.onToast);
+  const looseDragAllowed = asset.container === "file" && /\.(png|jpe?g|tga|tiff?|bmp|psd|psb|fbx)$/i.test(asset.path);
+  const archiveDragAllowed = /^(zip|7z|rar)$/.test(asset.container ?? "") && !meta.passwordProtected;
+  const dragFile = useArchiveFileDrag(asset.id, asset.status === "present" && (archiveDragAllowed || looseDragAllowed), props.onToast);
+  const looseFileName = asset.path.split(/[\\/]/).filter(Boolean).pop() ?? "";
+  const looseDragProps = looseDragAllowed ? dragFile?.(looseFileName) : undefined;
 
   // 资产切换：重置 + 拉"包内目录"（压缩包）或直接进 unitypackage 页（.unitypackage 本体）
   useEffect(() => {
     let alive = true;
     setErr(""); setPreview(null); setEntries([]);
     setNested({}); setNestedOpen(new Set()); setNeedle(""); setTypeFilter(null);
+    setExpanded(new Set()); setVisibleCounts(new Map());
     setTab(isUp ? "unitypackage" : "tree");
     getAsset(asset.id).then((d) => { if (alive) setAssetAvatars(d.avatars ?? []); }).catch(() => { /* 证据可缺省 */ });
-    if (!isUp) {
+    if (asset.container === "file") {
+      setLoading(false);
+      setMeta({ ready: true, note: "支持的图片、PSD/PSB 和 FBX 文件可拖入 Unity 项目。" });
+    } else if (!isUp) {
       setLoading(true);
-      getAssetTree(asset.id)
+      getAssetTree(asset.id, { quick: true })
         .then((d) => {
           if (!alive) return;
           setEntries(d.entries);
@@ -102,12 +127,25 @@ export function ArchiveView(props: { asset: AssetRow; onToast: (kind: "ok" | "ba
             listing: d.listing ?? null, completeness: d.completeness,
             stoppedReason: d.stoppedReason ?? null, contentReadLimited: !!d.contentReadLimited,
             ready: d.ready, reason: d.reason, message: d.message,
+            quick: d.quick,
           });
         })
         .catch((e) => { if (alive) setErr(describeError(e)); })
         .finally(() => { if (alive) setLoading(false); });
     }
     return () => { alive = false; };
+  }, [asset.id, isUp, asset.container]);
+
+  const refreshCachedTree = useCallback(() => {
+    if (isUp) return;
+    const id = asset.id;
+    getAssetTree(id).then((d) => {
+      if (!mountedRef.current || currentAssetId.current !== id || d.ready === false) return;
+      setEntries(d.entries);
+      setMeta((m) => ({ ...m, truncated: d.truncated, passwordProtected: d.passwordProtected, note: d.note,
+        listing: d.listing ?? null, completeness: d.completeness, stoppedReason: d.stoppedReason ?? null,
+        contentReadLimited: !!d.contentReadLimited, ready: d.ready, reason: d.reason, message: d.message, quick: false }));
+    }).catch(() => { /* keep the fast preview visible if the cache refresh races indexing */ });
   }, [asset.id, isUp]);
 
   useEffect(() => () => { mountedRef.current = false; }, []);
@@ -145,7 +183,9 @@ export function ArchiveView(props: { asset: AssetRow; onToast: (kind: "ok" | "ba
     }
   }, [isUp, upAssets, entries.length]);
 
-  const tree = useMemo(() => filterTree(buildTree(entries), needle), [entries, needle]);
+  const archiveTree = useMemo(() => buildTree(entries), [entries]);
+  const tree = useMemo(() => filterTree(archiveTree, needle), [archiveTree, needle]);
+  const visibleRoots = visibleCounts.get(ROOT_ENTRIES) ?? INITIAL_CHILDREN;
   const typeStats = useMemo<[string, number][]>(() => {
     if (upByType && Object.keys(upByType).length) return Object.entries(upByType).sort((a, b) => b[1] - a[1]);
     const m = new Map<string, number>();
@@ -161,6 +201,7 @@ export function ArchiveView(props: { asset: AssetRow; onToast: (kind: "ok" | "ba
   const multiPkg = upPackages.length > 1;
 
   const toggle = (p: string) => setExpanded((s) => { const n = new Set(s); if (n.has(p)) n.delete(p); else n.add(p); return n; });
+  const showMore = (p: string) => setVisibleCounts((counts) => new Map(counts).set(p, (counts.get(p) ?? INITIAL_CHILDREN) + INITIAL_CHILDREN));
 
   const openNested = useCallback((p: string) => {
     setNestedOpen((s) => { const n = new Set(s); if (n.has(p)) n.delete(p); else n.add(p); return n; });
@@ -198,6 +239,11 @@ export function ArchiveView(props: { asset: AssetRow; onToast: (kind: "ok" | "ba
         <Badge tone="muted">{asset.discovered_by}</Badge>
       </div>
       <div className="evidence" style={{ marginBottom: "6px" }} title="assets.path">{asset.path}</div>
+      {looseDragProps && <div className="row wrap archive-drag-hint" style={{ marginBottom: "6px" }}>
+        <span className="btn tiny" {...looseDragProps}>按住拖到 Unity Project</span>
+        <span className="hint">放到 Unity Project 窗口中的目标文件夹；文件先复制到临时拖放区，原库文件不会移动。同名文件由 Unity 提示处理。</span>
+      </div>}
+      <AssetIndexProgress assetId={asset.id} active={asset.status === "present"} onArchiveReady={isUp ? undefined : refreshCachedTree} />
       {assetAvatars.length > 0 && (
         <div style={{ marginBottom: "6px" }}>
           <Collapsible label="该资产的适配模型证据（GET /assets/:id → avatars）" count={assetAvatars.length} defaultOpen={assetAvatars.length <= 3}>
@@ -236,6 +282,7 @@ export function ArchiveView(props: { asset: AssetRow; onToast: (kind: "ok" | "ba
           {meta.message ?? "目录缓存未就绪；请使用「重解析」显式重建。"}
         </div>
       )}
+      {meta.quick && <div className="hint">快速目录预览；条目可能受上限影响，完整索引仍在后台运行。</div>}
 
       {tab === "tree" && !loading && !err && (
         <>
@@ -244,12 +291,13 @@ export function ArchiveView(props: { asset: AssetRow; onToast: (kind: "ok" | "ba
             <div className="hint" style={{ marginBottom: "4px" }}>📦 的行是内层压缩包，点一下展开它的目录</div>
           )}
           {tree.length
-            ? <div className="tree">{tree.map((n) => (
+            ? <div className="tree">{tree.slice(0, visibleRoots).map((n) => (
                 <TreeNodeView
-                  key={n.path} node={n} depth={0} expanded={expanded} toggle={toggle} onFile={openFile}
+                  key={n.path} node={n} depth={0} expanded={expanded} toggle={toggle} onFile={openFile} needle={needle}
+                  visibleCounts={visibleCounts} showMore={showMore}
                   canNest nestedOpen={nestedOpen} nested={nested} nestedBusy={nestedBusy} onNested={openNested} dragFile={dragFile}
                 />
-              ))}</div>
+              ))}{tree.length > visibleRoots && <button className="btn tiny" onClick={() => showMore(ROOT_ENTRIES)}>再显示 {Math.min(INITIAL_CHILDREN, tree.length - visibleRoots)} 项</button>}</div>
             : <div className="hint">无条目</div>}
         </>
       )}

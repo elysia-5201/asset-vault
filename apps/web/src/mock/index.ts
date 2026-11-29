@@ -4,6 +4,7 @@
  * 因此非法操作会产生真实的 409 INVALID_TRANSITION。
  */
 import { MAX_ATTEMPTS, resolveTransition } from "@core/contracts";
+import { COMPOSITION, CONTENTS, findComponent } from "@core/categories/facets";
 import type {
   AppErrorCode, ArchiveEntry, AssetRow, AvatarMatch, ContainerKind, ItemCard, ItemRow,
   JobEvent, JobEventRow, JobRow, JobState, SourceSite, UnityPackageAsset,
@@ -128,11 +129,16 @@ function filterItems(q: URLSearchParams, withCategory = true): ItemRow[] {
   // 标签多选（v3 §4）：tags=a,b&tagsMatch=any|all；旧单值 tag 与新参数并存（都过滤，AND 关系）
   const tagList = (q.getAll("tags").join(",") || "").split(",").map((s) => s.trim()).filter(Boolean);
   const tagsMatch: "any" | "all" = q.get("tagsMatch") === "all" ? "all" : "any";
+  const composition = q.get("composition");
+  const component = findComponent(q.get("component") ?? "");
+  const matchesComponent = (i: ItemRow, part: NonNullable<typeof component>) =>
+    i.cat_sub_id === part.id || (itemTags.get(i.id) ?? []).includes(CONTENTS + ":" + part.label);
   const favoriteOnly = q.get("favoriteOnly") === "1" || q.get("favoriteOnly") === "true";
   const container = q.get("container") ?? "";
   const ownedOnly = q.get("ownedOnly") === "1" || q.get("ownedOnly") === "true";
   const avatarIds = (q.getAll("avatar").join(",") || "").split(",").map((s) => Number(s.trim())).filter((n) => Number.isFinite(n) && n > 0);
   const match = (q.get("avatarMatch") ?? "any") as AvatarMatch;
+  const includeUniversal = q.get("includeUniversal") === "1" || q.get("includeUniversal") === "true";
   // 分类筛选：URL 键是 catIds（契约写法是逗号分隔；这里两种都吃：catIds=a,b 与 catIds=a&catIds=b）
   const catIds = (q.getAll("catIds").join(",") || "").split(",").map((s) => s.trim()).filter(Boolean);
   const catMatch: "any" | "all" = q.get("catMatch") === "all" ? "all" : "any";
@@ -148,6 +154,8 @@ function filterItems(q: URLSearchParams, withCategory = true): ItemRow[] {
     return tagsMatch === "all" ? tagList.every((t) => own.includes(t)) : tagList.some((t) => own.includes(t));
   });
   if (favoriteOnly) rows = rows.filter((i) => i.favorite === 1);
+  if (composition) rows = rows.filter((i) => (itemTags.get(i.id) ?? []).includes(COMPOSITION + ":" + composition));
+  if (component) rows = rows.filter((i) => matchesComponent(i, component));
   if (withCategory) {
     if (catIds.length) rows = rows.filter((i) => catMatches(i, catIds, catMatch));
     // 未分类 = cat_id 为空 **或** 指向系统分类「未分类」（v3 §1：两者是同一集合）
@@ -155,16 +163,20 @@ function filterItems(q: URLSearchParams, withCategory = true): ItemRow[] {
     if (pendingCategory) rows = rows.filter((i) => i.cat_suggest_id !== null);
   }
   if (text) {
+    const part = findComponent(text);
     // v3.1：标签并入搜索（与服务端一致：搜"哥特风"能命中带该标签的素材，标题里没有也行）
     rows = rows.filter((i) => {
       const fields = [i.title, i.shop_name, i.author, i.category_name, i.description, i.notes, i.source_item_id];
       if (fields.some((f) => (f ?? "").toLowerCase().includes(text))) return true;
-      return (itemTags.get(i.id) ?? []).some((t) => t.toLowerCase().includes(text));
+      return (part && matchesComponent(i, part)) || (itemTags.get(i.id) ?? []).some((t) => t.toLowerCase().includes(text));
     });
   }
   if (avatarIds.length) {
-    const owns = (itemId: number, aid: number) => itemAvatars.some((x) => x.item_id === itemId && x.avatar_id === aid);
-    rows = rows.filter((i) => (match === "all" ? avatarIds.every((a) => owns(i.id, a)) : avatarIds.some((a) => owns(i.id, a))));
+    const owns = (itemId: number, aid: number) => itemAvatars.some((x) => x.item_id === itemId && x.avatar_id === aid && x.match !== "exclude");
+    rows = rows.filter((i) => {
+      const universal = includeUniversal && !itemAvatars.some((x) => x.item_id === i.id);
+      return universal || (match === "all" ? avatarIds.every((a) => owns(i.id, a)) : avatarIds.some((a) => owns(i.id, a)));
+    });
   }
   if (ownedOnly) {
     const ownedIds = new Set(avatars.filter((a) => a.owned).map((a) => a.id));
@@ -298,6 +310,16 @@ export function mockHandle(method: string, rawPath: string, query: URLSearchPara
     return { status: 200, body: { ok: true, version: "0.1.0-mock", dbPath: "<repo>/data/mock.db", roots, counts: { items: items.length, assets: assets.length, images: images.length, avatars: avatars.length, jobs: jobs.length } } };
   }
 
+  if (seg[0] === "library" && seg[1] === "maintenance" && M === "POST") {
+    if (b.confirm !== true || (b.scope !== "all" && b.scope !== "uncategorized")) fail("INVALID_INPUT", "请选择维护范围并确认", 400);
+    const scope = b.scope as "all" | "uncategorized";
+    const rows = items.filter((item) => item.status !== "trashed" && (scope === "all" || !item.cat_id || item.cat_id === "uncategorized"));
+    const offset = Math.max(0, Number(b.offset) || 0);
+    const limit = Math.max(1, Math.min(5000, Number(b.limit) || 500));
+    const count = Math.max(0, Math.min(limit, rows.length - offset));
+    return { status: 200, body: { scope, scanned: count, matched: count, avatarLinksAdded: 0, categoryApplied: 0,
+      categorySuggested: 0, protected: 0, skipped: 0, errors: [], totalInScope: rows.length, nextOffset: offset + count < rows.length ? offset + count : null } };
+  }
   if (seg[0] === "items") {
     if (seg.length === 1 && M === "GET") return { status: 200, body: listItems(query) };
     if (seg.length === 1 && M === "POST") {
@@ -357,6 +379,10 @@ export function mockHandle(method: string, rawPath: string, query: URLSearchPara
     if (!item) fail("NOT_FOUND", "条目 " + seg[1] + " 不存在", 404);
 
     if (seg.length === 2 && M === "GET") return { status: 200, body: detailOf(item) };
+    if (seg.length === 3 && seg[2] === "dependencies" && M === "GET") {
+      return { status: 200, body: { itemId: id, projectRefs: [], projectImports: [], loadouts: [], avatarAssociations: [],
+        safeCleanup: { conclusion: "unknown", reason: "演示数据。连接本地后端后可检查已登记的使用记录。" } } };
+    }
     if (seg.length === 2 && M === "PATCH") {
       const allowed: [string, keyof ItemRow][] = [["title", "title"], ["status", "status"], ["notes", "notes"], ["rating", "rating"], ["favorite", "favorite"], ["shopName", "shop_name"], ["author", "author"], ["categoryName", "category_name"]];
       for (const [k, col] of allowed) if (k in b) (item as unknown as Record<string, unknown>)[col] = b[k];
@@ -672,11 +698,12 @@ export function mockHandle(method: string, rawPath: string, query: URLSearchPara
     }
     if (seg.length === 2 && M === "GET") {
       const aid = Number(seg[1]);
-      if (!avatars.some((a) => a.id === aid)) fail("NOT_FOUND", "头像 " + seg[1] + " 不存在", 404);
+      const avatar = avatars.find((a) => a.id === aid);
+      if (!avatar) fail("NOT_FOUND", "头像 " + seg[1] + " 不存在", 404);
       const ids = new Set(itemAvatars.filter((x) => x.avatar_id === aid).map((x) => x.item_id));
       const q2 = new URLSearchParams(query);
       const all = listItems(q2);
-      return { status: 200, body: { ...all, items: all.items.filter((c) => ids.has(c.id)) } };
+      return { status: 200, body: { ...all, aliases: avatar!.aliases, items: all.items.filter((c) => ids.has(c.id)) } };
     }
     if (seg.length === 2 && M === "PATCH") {
       const a = avatars.find((x) => x.id === Number(seg[1]));

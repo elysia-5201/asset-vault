@@ -42,8 +42,15 @@ export function registerMissingAssetRoutes(app: FastifyInstance, repo: Repo) {
     const onClose = () => { if (!reply.raw.writableEnded) abort.abort(); };
     reply.raw.once("close", onClose);
     try {
+      const source = sourceSelection(req.body);
+      if (req.body.newPath !== undefined) {
+        if (req.body.candidateId !== undefined) throw invalid("新位置");
+        return await relocateMissingAsset(repo, assetId(req.params.id), {
+          ...source, newPath: pathField(req.body, "newPath").trim(),
+        }, abort.signal);
+      }
       return await relocateMissingAsset(repo, assetId(req.params.id), {
-        ...sourceSelection(req.body), candidateId: numberField(req.body, "candidateId"),
+        ...source, candidateId: numberField(req.body, "candidateId"),
         expectedCandidatePath: pathField(req.body, "expectedCandidatePath"),
         expectedCandidateItemId: numberField(req.body, "expectedCandidateItemId"),
       }, abort.signal);

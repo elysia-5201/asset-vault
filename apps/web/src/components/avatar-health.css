@@ -1,0 +1,44 @@
+.avatar-health { width: min(1080px, 100%); }
+.ah-content { flex: 1; min-height: 0; overflow: auto; overscroll-behavior-y: contain; scrollbar-gutter: stable;
+  display: flex; flex-direction: column; gap: 14px; padding: 14px; }
+.ah-content > * { flex: 0 0 auto; min-width: 0; }
+.ah-toolbar, .ah-overview { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; align-items: center; }
+.ah-toolbar p, .ah-overview p, .ah-scope, .ah-finding p { margin: 4px 0 0; color: var(--fg-dim); }
+.ah-toolbar .btn { min-width: 94px; }
+.ah-platform { display: flex; gap: 6px; align-items: center; }
+.ah-overview { background: var(--bg-card); border: 1px solid var(--line); border-radius: 9px; padding: 12px; }
+.ah-overview h4 { font-size: 16px; margin: 0; overflow-wrap: anywhere; }
+.ah-overview p { overflow-wrap: anywhere; }
+.ah-rank { display: flex; gap: 8px; align-items: center; }
+.ah-upload-limits { padding: 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--bg-card); }
+.ah-upload-limits h4 { margin: 0 0 8px; }
+.ah-upload-head { justify-content: space-between; align-items: center; margin-bottom: 8px; }
+.ah-upload-head h4 { margin: 0; }
+.ah-upload-limits dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 20px; margin: 0; }
+.ah-upload-limits dl > div { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline;
+  gap: 4px 12px; padding-top: 7px; border-top: 1px solid var(--line); }
+.ah-upload-limits dd, .ah-metric-badges { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin: 0; }
+.ah-upload-limits dd strong { font-variant-numeric: tabular-nums; }
+.ah-upload-limits p { margin: 10px 0 0; color: var(--fg-dim); }
+.ah-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.ah-metric { display: grid; align-content: start; gap: 5px; padding: 10px 12px; min-height: 101px;
+  border: 1px solid var(--line); border-radius: 8px; background: var(--bg-card); }
+.ah-metric > strong { font-size: 21px; font-variant-numeric: tabular-nums; }
+.ah-meter { height: 4px; border-radius: 3px; background: var(--bg-soft); overflow: hidden; }
+.ah-meter span { height: 100%; display: block; background: var(--ok); }
+.ah-meter.warn span { background: var(--warn); }
+.ah-meter.bad span { background: var(--bad); }
+.ah-extra summary, .ah-finding summary { cursor: pointer; }
+.ah-extra .ah-metrics { margin-top: 8px; }
+.ah-feedback { border: 1px solid var(--line); padding: 8px 10px; border-radius: 6px; }
+.ah-findings h4 { margin: 0; }
+.ah-filters { display: flex; gap: 4px; flex-wrap: wrap; }
+.ah-finding { margin: 8px 0; padding: 9px 10px; border: 1px solid var(--line); border-radius: 7px; }
+.ah-finding summary > * { margin-left: 6px; }
+.ah-finding summary .hint { white-space: nowrap; }
+.ah-example { justify-content: space-between; gap: 6px; padding: 7px 0; border-top: 1px solid var(--line); margin-top: 6px; }
+.ah-example > div { flex: 1; min-width: 180px; overflow-wrap: anywhere; }
+@media (max-width: 640px) {
+  .ah-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ah-upload-limits dl { grid-template-columns: minmax(0, 1fr); }
+}

@@ -13,7 +13,9 @@
     "typecheck": "tsc --noEmit",
     "desktop:bundle": "node apps/desktop/build.mjs",
     "desktop:dev": "node apps/desktop/build.mjs && electron .",
-    "desktop:dist": "node apps/desktop/build.mjs && electron-builder --win dir"
+    "desktop:dist": "npm run build:web && npm run desktop:bundle && electron-builder --win dir",
+    "desktop:dist:mac": "npm run build:web && npm run desktop:bundle && electron-builder --mac zip",
+    "desktop:dist:linux": "npm run build:web && npm run desktop:bundle && electron-builder --linux AppImage"
   },
   "dependencies": {
     "7zip-bin": "^5.2.0",
@@ -64,15 +66,7 @@
       "!**/*.map",
       "!**/*.bak",
       "!**/node_modules/better-sqlite3/deps/**",
-      "!**/node_modules/better-sqlite3/src/**",
-      "!**/node_modules/better-sqlite3/build/**",
-      "!**/node_modules/better-sqlite3/prebuilds/linux*.node",
-      "!**/node_modules/better-sqlite3/prebuilds/darwin*.node",
-      "!**/node_modules/better-sqlite3/prebuilds/win32-arm64.node",
-      "!**/node_modules/7zip-bin/linux/**",
-      "!**/node_modules/7zip-bin/mac/**",
-      "!**/node_modules/7zip-bin/win/arm64/**",
-      "!**/node_modules/7zip-bin/win/ia32/**"
+      "!**/node_modules/better-sqlite3/src/**"
     ],
     "asarUnpack": [
       "**/node_modules/better-sqlite3/**",

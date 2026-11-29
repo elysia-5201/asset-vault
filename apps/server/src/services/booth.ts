@@ -1,10 +1,11 @@
 import { sha256Text } from "../util";
-import type { BoothItemMeta } from "../../../../packages/core/src/contracts";
+import { AppError, type BoothItemMeta } from "../../../../packages/core/src/contracts";
 import { BoothClient, parseBoothUrl } from "../../../../packages/core/src/source/booth";
 import { parseDeclaredCount } from "../../../../packages/core/src/avatars/normalize";
 import type { Repo } from "../db/repo";
 import type { MediaStore } from "./media";
 import { applyCategoryEvidence } from "./categories";
+import { appendUndo } from "./undo";
 
 export interface ImageStats { requested: number; downloaded: number; added: number; reused: number; duplicates: number; failed: number }
 export interface ImportOutcome { itemId: number; created: boolean; images: number; meta: BoothItemMeta; files: number; imageStats: ImageStats }
@@ -21,20 +22,28 @@ function buildFields(parsed: { itemId: string; canonicalUrl: string }, meta: Boo
   };
 }
 
-/** 抓图集 + 写快照（幂等：已存在同 source_url 的图会跳过）。 */
-async function attachImagesAndSnapshot(repo: Repo, media: MediaStore, client: BoothClient, itemId: number, meta: BoothItemMeta): Promise<{ images: number; files: number; imageStats: ImageStats }> {
-  // requested = 去重后的 URL 数；重复 URL 同次只处理一次。
+const MAX_IMAGES = 12;
+
+async function downloadBoothGallery(
+  media: MediaStore, client: BoothClient, itemId: number, meta: BoothItemMeta,
+  options: { beforeImage?: () => boolean; refresh?: boolean } = {},
+) {
   const urls = [...new Set(meta.images.slice(0, MAX_IMAGES).map((u) => u.original))];
-  const requested = urls.length;
-  // 媒体 I/O 在事务外：对每个 URL 真实下载验证可用（含已见 URL，避免 added=0 永久不清默认）。
   const pending: { url: string; saved: Awaited<ReturnType<MediaStore["saveImage"]>> }[] = [];
   for (const url of urls) {
+    if (options.beforeImage && !options.beforeImage()) break;
     try {
       const { bytes } = await client.fetchImage(url);
-      const saved = await media.saveImage(itemId, bytes, "jpg");
+      const saved = await media.saveImage(itemId, bytes, "jpg", { refresh: options.refresh });
       pending.push({ url, saved });
     } catch { /* 单图失败不影响建档 */ }
   }
+  return { pending, requested: urls.length };
+}
+
+/** 抓图集 + 写快照（图片按内容去重）。 */
+async function attachImagesAndSnapshot(repo: Repo, media: MediaStore, client: BoothClient, itemId: number, meta: BoothItemMeta): Promise<{ images: number; files: number; imageStats: ImageStats }> {
+  const { pending, requested } = await downloadBoothGallery(media, client, itemId, meta);
   const downloaded = pending.length;
   const preexisting = new Set(repo.listImages(itemId).map((i) => i.sha256).filter(Boolean) as string[]);
   let added = 0, reused = 0, duplicates = 0;
@@ -78,7 +87,86 @@ async function attachImagesAndSnapshot(repo: Repo, media: MediaStore, client: Bo
   return { images: ids.size, files: files.length, imageStats };
 }
 
-const MAX_IMAGES = 12;
+/** 重新下载商品图和缩略图，按内容补齐图集并保留已有封面与顺序。 */
+export async function refreshBoothImages(repo: Repo, media: MediaStore, client: BoothClient, itemId: number): Promise<ImageStats> {
+  const item = repo.itemRow(itemId);
+  if (!item) throw new AppError("NOT_FOUND", "条目不存在", 404);
+  if (item.status === "trashed") throw new AppError("CONFLICT", "请先恢复回收站中的条目", 409);
+  const boothId = item.source_item_id ?? parseBoothUrl(item.source_url ?? "")?.itemId;
+  if (item.source_site !== "booth" || !boothId) throw new AppError("INVALID_INPUT", "请先关联 BOOTH 商品");
+  const checkBinding = () => {
+    const current = repo.itemRow(itemId);
+    if (!current || current.status === "trashed" || current.source_site !== "booth"
+      || (current.source_item_id ?? parseBoothUrl(current.source_url ?? "")?.itemId) !== boothId) {
+      throw new AppError("CONFLICT", "条目的 BOOTH 来源已变更，请重试", 409);
+    }
+    return true;
+  };
+  const meta = await client.fetchItem(boothId);
+  if (meta.itemId !== boothId) throw new AppError("UPSTREAM_ERROR", "BOOTH 返回了不同的商品编号", 502);
+  const { pending, requested } = await downloadBoothGallery(media, client, itemId, meta, { beforeImage: checkBinding, refresh: true });
+  return repo.connection.transaction(() => {
+    checkBinding();
+    if (!requested) throw new AppError("NOT_FOUND", "BOOTH 商品页没有可获取的图片", 404);
+    if (!pending.length) throw new AppError("UPSTREAM_ERROR", "BOOTH 图片下载失败，请稍后重试", 502);
+    const seen = new Set<string>();
+    const hasImages = repo.listImages(itemId).length > 0;
+    let added = 0;
+    let reused = 0;
+    for (const { url, saved } of pending) {
+      if (seen.has(saved.sha256)) continue;
+      seen.add(saved.sha256);
+      const existing = repo.findImageBySha(itemId, saved.sha256);
+      const fields = {
+        source_url: url, file_path: saved.filePath, thumb_path: saved.thumbPath,
+        width: saved.width, height: saved.height, bytes: saved.bytes,
+      };
+      if (existing) {
+        if (existing.origin === "booth") repo.updateImage(existing.id, fields);
+        reused++;
+      } else {
+        repo.addImage(itemId, { ...fields, origin: "booth", role: hasImages || added > 0 ? "gallery" : "cover", sha256: saved.sha256 },
+          { setCover: false });
+        added++;
+      }
+    }
+    return { requested, downloaded: pending.length, added, reused, duplicates: pending.length - seen.size, failed: requested - pending.length };
+  }).immediate();
+}
+
+/** A new split already has a source. Attach only its gallery under the same undo record. */
+export async function attachOwnershipGallery(
+  repo: Repo, media: MediaStore, client: BoothClient, itemId: number, boothId: string, undoId: number, ensureLease: () => void,
+): Promise<number> {
+  const current = () => {
+    ensureLease();
+    const item = repo.itemRow(itemId);
+    return !!item && item.status !== "trashed" && item.source_site === "booth" && item.source_item_id === boothId
+      && repo.listImages(itemId).length === 0
+      && !!repo.connection.prepare("SELECT 1 FROM undo_operations WHERE id=? AND kind='ownership_split' AND status='available'").get(undoId);
+  };
+  if (!current()) return 0;
+  const meta = await client.fetchItem(boothId);
+  if (meta.itemId !== boothId) throw new Error("BOOTH 返回了不同的商品编号");
+  const { pending, requested } = await downloadBoothGallery(media, client, itemId, meta, { beforeImage: current });
+  return repo.connection.transaction(() => {
+    if (!current()) return 0;
+    if (requested > 0 && !pending.length) throw new Error("BOOTH 商品图集下载失败");
+    const changes = [];
+    const hashes = new Set<string>();
+    for (const { url, saved } of pending) {
+      if (hashes.has(saved.sha256)) continue;
+      hashes.add(saved.sha256);
+      const { id, ...image } = repo.addImage(itemId, {
+        role: changes.length ? "gallery" : "cover", origin: "booth", source_url: url,
+        file_path: saved.filePath, thumb_path: saved.thumbPath, width: saved.width, height: saved.height, bytes: saved.bytes, sha256: saved.sha256,
+      }, { setCover: false });
+      changes.push({ table: "item_images" as const, key: { id }, columns: Object.keys(image), before: null, after: image });
+    }
+    appendUndo(repo, undoId, { kind: "ownership_split", label: "补全拆分商品图集", changes });
+    return changes.length;
+  }).immediate();
+}
 
 /**
  * 分类钩子（§5-2）：BOOTH 元数据（标题/描述/BOOTH 分类/店铺/标签）落地后重跑一次分类。

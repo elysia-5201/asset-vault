@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { test } from "node:test";
 import Fastify from "fastify";
@@ -8,6 +8,7 @@ import { Repo } from "../../apps/server/src/db/repo";
 import { registerRoutes, type RouteDeps } from "../../apps/server/src/http/routes";
 import { createImportPlan, precheckImportPlan } from "../../apps/server/src/services/structure";
 import { normalizePath } from "../../packages/core/src/pathnorm";
+import type { LibraryHealthReport, LibraryRecoveryPreview, LibraryRecoveryResult, LibraryRecoverySelection } from "../../packages/core/src/contracts";
 import { addAsset, addItem, addRoot, openTempDb, type TempDb } from "../schema/_db";
 
 const hash = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
@@ -67,6 +68,86 @@ const removeMissing = (app: any, x: ReturnType<typeof fixture>, over: Record<str
   payload: { expectedPath: x.sourcePath, expectedItemId: x.sourceItemId, ...over },
 });
 
+test("library health groups identical indexed files, lists missing files and flags unlinked cards", async () => {
+  const t = openTempDb();
+  const { app } = setup(t);
+  try {
+    const source = fixture(t, { sourceHash: null });
+    const linked = addItem(t.db, { title: "Linked", source_item_id: "1234" });
+    const copy = join(source.candidateRootPath, " copy.zip");
+    addAsset(t.db, linked, source.candidateRootId, normalizePath(copy), {
+      path: copy, size: source.bytes.length, sha256: hash(source.bytes), sha256_state: "ok", status: "present",
+    });
+    const missing = await app.inject("/api/library-health");
+    assert.equal(missing.statusCode, 200, missing.body);
+    const health = missing.json<LibraryHealthReport>();
+    assert.deepEqual(health.counts, { missing: 1, duplicates: 1, unlinked: 1 });
+    assert.equal(health.files[0]?.hasHash, false);
+    const duplicates = (await app.inject("/api/library-health?view=duplicates")).json<LibraryHealthReport>();
+    assert.deepEqual(duplicates.groups[0]?.files.map((file) => file.itemId).sort(), [source.sourceItemId, linked].sort());
+    const unlinked = (await app.inject("/api/library-health?view=unlinked")).json<LibraryHealthReport>();
+    assert.deepEqual(unlinked.items.map((item) => item.itemId), [source.sourceItemId]);
+  } finally { await app.close(); t.close(); }
+});
+
+test("batch recovery previews exact matches and revalidates selected files without moving them", async () => {
+  const t = openTempDb();
+  const { app, repo } = setup(t);
+  try {
+    const visibleRoot = fixture(t);
+    const movedRoot = fixture(t, { sourceStatus: "present", candidateItemId: addItem(t.db, { title: "Second intake" }) });
+    rmSync(movedRoot.sourceRootPath, { recursive: true });
+    const renamed = join(movedRoot.candidateRootPath, "新文件名.zip");
+    const misleading = join(movedRoot.candidateRootPath, "同样大小.zip");
+    writeFileSync(renamed, movedRoot.bytes);
+    writeFileSync(misleading, Buffer.alloc(movedRoot.bytes.length));
+    const gone = fixture(t);
+    writeFileSync(gone.sourcePath, gone.bytes);
+
+    const reply = await app.inject({ method: "POST", url: "/api/library-health/recovery/preview", payload: { directory: movedRoot.candidateRootPath } });
+    assert.equal(reply.statusCode, 200, reply.body);
+    const preview = reply.json<LibraryRecoveryPreview>();
+    assert.equal(preview.groups.length, 1);
+    const [group] = preview.groups;
+    assert.deepEqual(group.sources.map((file) => [file.assetId, file.unavailable]).sort(),
+      [[visibleRoot.sourceId, false], [movedRoot.sourceId, true]].sort());
+    assert.deepEqual(group.targets.map((file) => normalizePath(file.path)).sort(),
+      [normalizePath(realpathSync.native(renamed)), normalizePath(realpathSync.native(movedRoot.candidatePath))].sort());
+    assert.equal(repo.getAsset(movedRoot.sourceId)?.path, movedRoot.sourcePath);
+    const build = (x: ReturnType<typeof fixture>, path: string): LibraryRecoverySelection => ({
+      assetId: x.sourceId, expectedItemId: x.sourceItemId, expectedPath: x.sourcePath, sha256: group.sha256,
+      target: group.targets.find((file) => normalizePath(file.path) === normalizePath(realpathSync.native(path)))!,
+    });
+    const moved = build(movedRoot, movedRoot.candidatePath);
+    assert.equal(moved.target.registered?.assetId, movedRoot.candidateId);
+    const visible = build(visibleRoot, renamed);
+    const apply = (selections: LibraryRecoverySelection[]) => app.inject({
+      method: "POST", url: "/api/library-health/recovery/apply", payload: { directory: preview.directory, selections },
+    });
+    assert.equal((await apply([visible, { ...moved, target: visible.target }])).statusCode, 400);
+    assert.equal((await apply([{ ...visible, target: { path: visibleRoot.candidatePath } }])).statusCode, 400);
+    assert.equal((await apply([moved])).json<{ results: LibraryRecoveryResult[] }>().results[0]?.ok, false);
+    writeFileSync(renamed, Buffer.alloc(visibleRoot.bytes.length));
+    const result = await apply([{ ...moved, acceptUnavailableSource: true }, visible]);
+    assert.equal(result.statusCode, 200, result.body);
+    assert.deepEqual(result.json<{ results: LibraryRecoveryResult[] }>().results.map((row) => row.ok), [true, false]);
+    assert.equal(repo.getAsset(movedRoot.sourceId)?.path_norm, normalizePath(moved.target.path));
+    assert.equal(repo.getAsset(movedRoot.sourceId)?.item_id, movedRoot.sourceItemId);
+    assert.equal(repo.getAsset(movedRoot.candidateId)?.status, "trashed");
+    assert.deepEqual(readFileSync(movedRoot.candidatePath), movedRoot.bytes);
+    assert.equal(repo.getAsset(visibleRoot.sourceId)?.status, "missing");
+
+    writeFileSync(renamed, visibleRoot.bytes);
+    writeFileSync(visibleRoot.sourcePath, visibleRoot.bytes);
+    assert.equal((await apply([visible])).json<{ results: LibraryRecoveryResult[] }>().results[0]?.ok, false);
+    unlinkSync(visibleRoot.sourcePath);
+    const retry = await apply([{ ...moved, acceptUnavailableSource: true }, visible]);
+    assert.deepEqual(retry.json<{ results: LibraryRecoveryResult[] }>().results.map((row) => row.ok), [true, true]);
+    assert.equal(repo.getAsset(visibleRoot.sourceId)?.path_norm, normalizePath(visible.target.path));
+    assert.deepEqual(readFileSync(renamed), visibleRoot.bytes);
+  } finally { await app.close(); t.close(); }
+});
+
 test("relocation preserves source identity and card; retires duplicate and frees candidate path", async () => {
   const t = openTempDb();
   const { app, repo } = setup(t);
@@ -91,6 +172,37 @@ test("relocation preserves source identity and card; retires duplicate and frees
     assert.equal(repo.getAssetByPathNorm(normalizePath(x.candidatePath))?.id, x.sourceId);
     assert.deepEqual(t.db.prepare("SELECT title, notes, status FROM items WHERE id=?").get(x.sourceItemId), sourceCard);
     assert.equal(existsSync(x.candidatePath), true, "relocation changes database association, not the user's file");
+  } finally { await app.close(); t.close(); }
+});
+
+test("a manually selected unregistered file is relinked only after checking the original content", async () => {
+  const t = openTempDb();
+  const { app, repo } = setup(t);
+  try {
+    const x = fixture(t);
+    const outside = join(t.dir, "selected");
+    mkdirSync(outside);
+    const file = join(outside, "renamed.zip");
+    writeFileSync(file, Buffer.alloc(x.bytes.length));
+    const submit = (newPath: string) => app.inject({
+      method: "POST", url: `/api/assets/${x.sourceId}/relocate`,
+      payload: { expectedPath: x.sourcePath, expectedItemId: x.sourceItemId, newPath },
+    });
+    assert.equal((await submit("renamed.zip")).statusCode, 400);
+    assert.equal((await submit(x.candidatePath)).statusCode, 409, "registered candidates use the explicit candidate workflow");
+    assert.equal((await submit(file)).statusCode, 409, "same size does not prove an exact match");
+    assert.equal(repo.getAsset(x.sourceId)!.status, "missing");
+    writeFileSync(file, x.bytes);
+    const rootsBefore = repo.listRoots();
+    const result = await submit(file);
+    assert.equal(result.statusCode, 200, result.body);
+    const asset = repo.getAsset(x.sourceId)!;
+    assert.equal(asset.path_norm, normalizePath(realpathSync.native(file)));
+    assert.equal(asset.status, "present");
+    assert.equal(asset.item_id, x.sourceItemId);
+    assert.equal((repo.itemRow(x.sourceItemId) as any).notes, "keep source card");
+    assert.deepEqual(repo.listRoots(), rootsBefore, "manual relink does not add a directory to scanning");
+    assert.equal(repo.getAsset(x.candidateId)!.status, "present");
   } finally { await app.close(); t.close(); }
 });
 

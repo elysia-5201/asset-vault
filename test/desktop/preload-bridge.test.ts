@@ -19,13 +19,13 @@ interface FakeWebUtils { getPathForFile: (f: unknown) => string }
 function loadPreload(webUtils: FakeWebUtils) {
   const calls: Array<{ key: string; api: Record<string, unknown> }> = [];
   const required: string[] = [];
-  const invoked: [string, unknown][] = [];
+  const invoked: [string, ...unknown[]][] = [];
   const fakeElectron = {
     contextBridge: {
       exposeInMainWorld: (key: string, api: Record<string, unknown>) => { calls.push({ key, api }); },
     },
-    ipcRenderer: { invoke: (channel: string, value: unknown) => {
-      invoked.push([channel, value]);
+    ipcRenderer: { invoke: (channel: string, ...values: unknown[]) => {
+      invoked.push([channel, ...values]);
       return Promise.resolve(channel === "archive-drag:prepare" ? { token: "fixture-token" } : { ok: true });
     } },
     webUtils,
@@ -47,9 +47,17 @@ test("preload：只暴露固定的桌面操作", () => {
   assert.equal(calls.length, 1, "exposeInMainWorld 必须恰好调用一次");
   assert.equal(calls[0]?.key, "assetVaultDesktop");
   const api = calls[0]?.api ?? {};
-  assert.deepEqual(Object.keys(api), ["getPathForFile", "prepareArchiveDrag", "startArchiveDrag", "chooseImportFolder"]);
+  assert.deepEqual(Object.keys(api), ["getPathForFile", "prepareArchiveDrag", "startArchiveDrag", "chooseImportFolder", "chooseMissingAssetFile", "revealLibraryFile", "exportCatalog"]);
   assert.equal(typeof api.getPathForFile, "function");
+  assert.equal(typeof api.chooseMissingAssetFile, "function");
   assert.deepEqual(required, ["electron"], "preload 只能 require electron");
+});
+
+test("preload：通过素材文件 ID 请求在系统中定位", async () => {
+  const { calls, invoked } = loadPreload({ getPathForFile: () => "" });
+  const { revealLibraryFile } = calls[0]!.api as { revealLibraryFile: (assetId: number) => Promise<unknown> };
+  await revealLibraryFile(42);
+  assert.deepEqual(invoked, [["library-file:reveal", 42]]);
 });
 
 test("preload：把包内引用和令牌发往固定的拖出通道", async () => {

@@ -2,10 +2,11 @@
  * Web 侧 API 形状 —— 严格按 docs/api.md (FROZEN v1) + packages/core/src/contracts.ts
  * 契约类型从 @core/contracts 只读复用，不重新定义字段名。
  */
+import type { LoadoutPackagePin } from "@core/loadout-outfit";
 import type {
   ArchiveEntry, AssetAvatarRow, AssetRow, AvatarAliasRow, AvatarKind, AvatarMatch,
   BoothItemMeta, CategoryLevel, CategoryNode, ContainerKind, ImageRow, ItemCard, ItemRow, ItemStatus, JobEventRow,
-  JobRow, LibraryRootRow, SourceSite, TagRow, UnityPackageAsset, UpdateKind,
+  JobRow, LibraryRootRow, ScanJobProgress, SourceSite, TagRow, UnityPackageAsset, UpdateKind,
 } from "@core/contracts";
 // 仅类型引用（编译期擦除，无运行时循环）：Unity 安装探测的 editor 形状由 api.ts 的既有导出定义，
 // 这里不复制 9 个字段、也不搬动既有公共类型。
@@ -79,11 +80,27 @@ export interface HealthResponse {
   dbPath: string;
   roots: LibraryRootRow[];
   counts: Record<string, number>;
+  build?: DesktopBuildInfo | null;
+}
+
+export interface DesktopBuildInfo {
+  version: string;
+  commit?: string;
+  dirty?: boolean | null;
+  builtAt?: string;
+  serverSha256?: string;
+  platform?: string;
+  arch?: string;
+  update?: string;
 }
 
 export interface ItemsResponse {
   total: number;
   items: ItemCardWeb[];
+  search?: {
+    filters: import("@core/search-query").SearchFilter[];
+    intents: { text: string; label: string; start: number; end: number; field: string }[];
+  };
 }
 export interface AvatarsResponse {
   avatars: AvatarCard[];
@@ -152,6 +169,8 @@ export interface AssetTreeResponse {
   path?: string;
   /** 目录缓存是否就绪（false 时 entries 为空，不得当作合法空目录） */
   ready?: boolean;
+  /** Bounded metadata listing returned without persisting the archive index. */
+  quick?: boolean;
   /** CACHE_MISSING | NESTED_NOT_CACHED | NOT_APPLICABLE */
   reason?: string;
   /** 面向用户的未就绪说明 */
@@ -306,6 +325,8 @@ export interface ItemQuery {
   q?: string;
   avatar?: number[];
   avatarMatch?: AvatarMatch;
+  /** Include items with no avatar association in avatar-scoped material picking. */
+  includeUniversal?: boolean;
   ownedOnly?: boolean;
   site?: SourceSite | "";
   status?: ItemStatus | "";
@@ -322,11 +343,13 @@ export interface ItemQuery {
   pendingCategory?: boolean;
   /** 标签多选（URL 键是 tags=a,b；与旧的单值 tag 并存，两者都会被服务端 OR 到同一条件上） */
   tags?: string[];
+  composition?: string;
+  component?: string;
   /** 多标签语义：any=命中任一（默认）；all=必须同时具有全部 */
   tagsMatch?: "any" | "all";
   /** 只看收藏（URL 键 favoriteOnly=1） */
   favoriteOnly?: boolean;
-  sort?: "updated" | "title" | "size";
+  sort?: "relevance" | "updated" | "title" | "size";
   limit?: number;
   offset?: number;
 }
@@ -393,10 +416,14 @@ export interface ScanPreview {
   id: number; uid: string; root_id: number | null; path: string; path_norm: string; deep: number;
   state: string; plan_hash: string | null; truncated: number; complete: number;
   files: number; dirs: number; bytes: number; error_count: number;
-  counts: ScanPreviewCounts | null; scan: { readability?: unknown; missingProposed?: boolean; reasons?: string[] } | null;
+  counts: ScanPreviewCounts | null; scan: { readability?: unknown; missingProposed?: boolean; reasons?: string[];
+    strategy?: "quick" | "full"; fallback?: boolean; fallbackReason?: string; superseded?: number; maxDepth?: number;
+    partition?: { sessionId: number; sourcePreviewId: number; index: number; total: number; maxDepth: number; rootFilesOnly: boolean };
+    partitionSession?: { id: number; state: string; segmentCount: number } } | null;
+  progress?: ScanJobProgress;
   error: string | null; apply_job_id: number | null;
   created_at: string; finished_at: string | null; expires_at: string | null;
-  itemCounts: { total: number; accepted: number; applied: number; pending: number; failed?: number; byChange?: Record<string, number>; selectionToken?: string };
+  itemCounts: { total: number; accepted: number; applied: number; pending: number; failed?: number; byChange?: Record<string, number>; selectionToken?: string; ownershipReview?: number; ownershipTotal?: number };
 }
 
 /** GET /api/tags 的一条：TagRow + 被多少条目使用（契约 §4 补 itemCount）。 */
@@ -433,6 +460,11 @@ export interface ReclassifyResponse {
   skipped: number;
   protected: number;
   results: ReclassifyRow[];
+}
+export interface LibraryMaintenanceResult {
+  scope: "all" | "uncategorized"; scanned: number; matched: number; avatarLinksAdded: number;
+  categoryApplied: number; categorySuggested: number; protected: number; skipped: number;
+  errors: { itemId: number; message: string }[]; totalInScope: number; nextOffset: number | null;
 }
 
 // ---------------- 疑似重复（/api/duplicates*，后端契约已冻结） ----------------
@@ -482,6 +514,7 @@ export interface DuplicateGroupItem {
 export interface DuplicateGroup {
   key: string;
   similarity: number;
+  kind?: "exact-file" | "similar-content" | "similar-image" | "booth-version";
   items: DuplicateGroupItem[];
 }
 export interface DuplicateGroupsResponse {
@@ -782,6 +815,13 @@ export interface PlanLatestRun {
 
 export interface ImportPlan {
   id: number;
+  rootFolderName?: string;
+  folderRenamePreview?: { status: "ready" | "skipped"; message: string; from?: string; to?: string };
+  projectDiffs?: (
+    | { unitId: string; state: "checked"; added: number; existing: number; conflicts: number;
+        examples: { kind: "new" | "existing" | "moved" | "occupied" | "parent_file"; path: string; currentPath?: string }[] }
+    | { unitId: string; state: "unavailable"; reason: string }
+  )[];
   /** 计划所属条目（后端 import_plans.item_id）；跨条目建计划时后端按 item 拆成多个 PlanView。 */
   itemId: number | null;
   itemTitle?: string | null;
@@ -838,10 +878,13 @@ export interface ImportRunUnit {
   verification: VerificationStats | null;
   /** 该单元导入后读到的控制台 error 消息；null = 未提供，[] = 明确 0 条 */
   consoleErrors: string[] | null;
+  locations?: { guid: string; path: string }[];
+  folderRename?: { status: "renamed" | "skipped" | "unknown"; message: string; from?: string; to?: string };
 }
 export interface ImportRun {
   id: number;
   planId: number;
+  retryFolderName?: string;
   state: string;
   units: ImportRunUnit[];
   error: { code: string; message: string } | null;
@@ -947,6 +990,9 @@ export interface Loadout {
   stateCounts: { planned: number; imported: number; verified: number };
   trashedCount: number;
   updatedAt: string;
+  coverImageId?: number | null;
+  coverPreviewImageId?: number | null;
+  avatarVersion?: string | null;
   version?: number;
   createdAt?: string;
 }
@@ -969,6 +1015,8 @@ export interface LoadoutItem {
     verifiedAt: string | null;
   };
   item: ItemCardWeb;
+  packagePin?: LoadoutPackagePin | null;
+  assetMetadata?: { total: number; truncated: boolean; assets: { assetId: number; path: string; size: number; kind: string; container: string; status: string; sha256: string | null; versionKey: string | null }[] };
 }
 
 /** GET /api/loadouts/:id 响应（spec §6.1）。 */
@@ -1082,6 +1130,7 @@ export interface UnityInstallPreview {
   diff: string;
   backup: { dir: string; files: Array<{ path: string; sha256: string; bytes: number }> };
   prerequisites: UnityInstallPrerequisite[];
+  dependencyHints?: { packageId: string; spec: string; source: "registry" | "git" | "local" | "unknown"; status: "resolved" | "pending" | "missing" | "outside_project" | "invalid"; detail: string }[];
   warnings: string[];
   previewHash: string;
 }
