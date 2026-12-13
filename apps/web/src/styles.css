@@ -1,90 +1,96 @@
 /* AssetVault Web —— Obsidian / Paper Studio 视觉系统（纯 CSS，无外部框架依赖） */
 :root {
   color-scheme: dark;
-  --bg: #080a0f;
-  --bg-soft: #0e1118;
-  --bg-card: #131823;
-  --bg-hi: #1b2231;
-  --bg-glass: rgba(14, 17, 24, 0.82);
-  --surface-input: #0b0e15;
-  --surface-code: #0a0d13;
-  --surface-media: #090c12;
-  --surface-inset: #101520;
-  --surface-pill: rgba(255, 255, 255, 0.045);
-  --line: rgba(255, 255, 255, 0.09);
-  --line-soft: rgba(255, 255, 255, 0.055);
-  --line-hi: rgba(255, 255, 255, 0.16);
-  --fg: #edf2fa;
-  --fg-dim: #a5b4c8;
-  --fg-mute: #76859b;
-  --accent: #5e9eff;
-  --accent-2: #8c7aff;
-  --accent-soft: rgba(94, 158, 255, 0.14);
-  --accent-glow: rgba(94, 158, 255, 0.28);
+  --bg: #121728;
+  --bg-solid: #161b2f;
+  --bg-soft: rgba(16, 21, 37, 0.54);
+  --bg-card: rgba(20, 26, 44, 0.72);
+  --bg-hi: rgba(31, 39, 66, 0.86);
+  --bg-glass: rgba(16, 21, 37, 0.64);
+  --surface-input: rgba(10, 14, 26, 0.62);
+  --surface-code: rgba(10, 13, 24, 0.76);
+  --surface-media: #0e1323;
+  --surface-inset: rgba(12, 16, 30, 0.52);
+  --surface-pill: rgba(210, 224, 255, 0.055);
+  --line: rgba(186, 206, 255, 0.115);
+  --line-soft: rgba(186, 206, 255, 0.068);
+  --line-hi: rgba(186, 206, 255, 0.21);
+  --fg: #eef3fc;
+  --fg-dim: #b0bfd6;
+  --fg-mute: #7f90ab;
+  --accent: #68a4ff;
+  --accent-2: #9882ff;
+  --accent-soft: rgba(94, 158, 255, 0.16);
+  --accent-glow: rgba(94, 158, 255, 0.3);
   --ok: #3cd080;
   --warn: #ebb038;
   --bad: #f06a5c;
-  --violet: #b18aff;
-  --violet-soft: rgba(177, 138, 255, 0.15);
+  --violet: #b690ff;
+  --violet-soft: rgba(177, 138, 255, 0.17);
   --radius: 13px;
   --radius-md: 10px;
   --radius-sm: 8px;
-  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.24);
-  --shadow-card: 0 4px 16px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.05);
-  --shadow-card-hover: 0 14px 34px rgba(0, 0, 0, 0.48), 0 0 0 1px rgba(94, 158, 255, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.09);
-  --shadow-pop: 0 24px 68px rgba(0, 0, 0, 0.62), inset 0 1px 0 rgba(255, 255, 255, 0.07);
-  --ambient: radial-gradient(ellipse 75% 42% at 55% -12%, rgba(94, 158, 255, 0.09), transparent 72%),
-    radial-gradient(ellipse 45% 35% at 10% -5%, rgba(140, 122, 255, 0.06), transparent 68%);
+  --shadow-sm: 0 2px 8px rgba(4, 7, 18, 0.28);
+  --shadow-card: 0 4px 18px rgba(4, 7, 18, 0.32), inset 0 1px 0 rgba(215, 228, 255, 0.06);
+  --shadow-card-hover: 0 14px 34px rgba(4, 7, 18, 0.5), 0 0 0 1px rgba(104, 164, 255, 0.48), inset 0 1px 0 rgba(215, 228, 255, 0.1);
+  --shadow-pop: 0 24px 68px rgba(4, 7, 18, 0.64), inset 0 1px 0 rgba(215, 228, 255, 0.08);
+  --ambient:
+    linear-gradient(108deg, rgba(94, 158, 255, 0.14) 0%, rgba(122, 136, 255, 0.11) 46%, rgba(177, 138, 255, 0.16) 100%),
+    radial-gradient(ellipse 68% 50% at 15% 0%, rgba(94, 158, 255, 0.1), transparent 68%),
+    radial-gradient(ellipse 60% 50% at 90% 100%, rgba(177, 138, 255, 0.11), transparent 70%);
   --mono: ui-monospace, "Cascadia Mono", SFMono-Regular, Menlo, Consolas, "Noto Sans Mono CJK JP", monospace;
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 :root[data-theme="light"] {
   color-scheme: light;
-  --bg: #f3f5fa;
-  --bg-soft: #fafbfe;
-  --bg-card: #ffffff;
-  --bg-hi: #eef2f9;
-  --bg-glass: rgba(250, 251, 254, 0.84);
-  --surface-input: #ffffff;
-  --surface-code: #f5f7fc;
-  --surface-media: #ebeff6;
-  --surface-inset: #f6f8fc;
-  --surface-pill: rgba(15, 23, 42, 0.045);
-  --line: rgba(15, 23, 42, 0.1);
-  --line-soft: rgba(15, 23, 42, 0.06);
-  --line-hi: rgba(15, 23, 42, 0.18);
+  --bg: #eef2fb;
+  --bg-solid: #ffffff;
+  --bg-soft: rgba(250, 251, 255, 0.68);
+  --bg-card: rgba(255, 255, 255, 0.86);
+  --bg-hi: rgba(235, 240, 252, 0.92);
+  --bg-glass: rgba(248, 250, 255, 0.74);
+  --surface-input: rgba(255, 255, 255, 0.88);
+  --surface-code: rgba(245, 247, 253, 0.9);
+  --surface-media: #e7ecf7;
+  --surface-inset: rgba(242, 245, 253, 0.72);
+  --surface-pill: rgba(30, 48, 92, 0.05);
+  --line: rgba(30, 48, 92, 0.11);
+  --line-soft: rgba(30, 48, 92, 0.065);
+  --line-hi: rgba(30, 48, 92, 0.2);
   --fg: #151c28;
   --fg-dim: #4b5a70;
   --fg-mute: #74849a;
   --accent: #3b7ef6;
   --accent-2: #6d5ce7;
-  --accent-soft: rgba(59, 126, 246, 0.11);
+  --accent-soft: rgba(59, 126, 246, 0.12);
   --accent-glow: rgba(59, 126, 246, 0.22);
   --ok: #179c56;
   --warn: #c7830e;
   --bad: #d94338;
   --violet: #784ee6;
-  --violet-soft: rgba(120, 78, 230, 0.11);
+  --violet-soft: rgba(120, 78, 230, 0.12);
   --shadow-sm: 0 2px 6px rgba(15, 23, 42, 0.06);
   --shadow-card: 0 2px 10px rgba(15, 23, 42, 0.055), 0 1px 2px rgba(15, 23, 42, 0.04);
   --shadow-card-hover: 0 12px 28px rgba(15, 23, 42, 0.12), 0 0 0 1px rgba(59, 126, 246, 0.42);
   --shadow-pop: 0 24px 64px rgba(15, 23, 42, 0.18), 0 4px 16px rgba(15, 23, 42, 0.08);
-  --ambient: radial-gradient(ellipse 75% 42% at 55% -12%, rgba(59, 126, 246, 0.08), transparent 72%),
-    radial-gradient(ellipse 45% 35% at 10% -5%, rgba(120, 78, 230, 0.05), transparent 68%);
+  --ambient:
+    linear-gradient(108deg, rgba(59, 126, 246, 0.1) 0%, rgba(109, 92, 231, 0.06) 50%, rgba(140, 92, 246, 0.1) 100%);
 }
 
 * { box-sizing: border-box; }
 html, body, #root { height: 100%; margin: 0; }
 body {
-  background: var(--bg);
+  background-color: var(--bg);
   background-image: var(--ambient);
+  background-attachment: fixed;
   color: var(--fg);
   font: 13px/1.55 "Segoe UI Variable", "Inter", system-ui, -apple-system, "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK JP", sans-serif;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
 }
 button, input, select, textarea { font: inherit; color: inherit; }
+select option { background: var(--bg-solid); color: var(--fg); }
 button { cursor: pointer; }
 a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
@@ -412,7 +418,8 @@ button.card-title:hover { color: var(--accent); }
 }
 :root[data-theme="light"] .backdrop { background: rgba(15, 23, 42, 0.36); }
 .drawer {
-  background: var(--bg); border: 1px solid var(--line-hi); border-radius: 16px;
+  background-color: var(--bg); background-image: var(--ambient);
+  border: 1px solid var(--line-hi); border-radius: 16px;
   width: min(1220px, 100%); display: flex; flex-direction: column; overflow: hidden;
   box-shadow: var(--shadow-pop);
   animation: av-pop-in .18s var(--ease-out);
@@ -746,9 +753,10 @@ button.tag-chip.on { color: var(--accent); background: var(--accent-soft); borde
 
 .batch-bar {
   padding: 9px 16px; border-bottom: 1px solid var(--line);
-  background: linear-gradient(90deg, var(--accent-soft), var(--violet-soft));
+  background: linear-gradient(90deg, rgba(94, 158, 255, 0.14), rgba(177, 138, 255, 0.16));
   display: flex; flex-direction: column;
 }
+.batch-bar select { width: auto; max-width: 240px; }
 .batch-loadout select { max-width: 220px; }
 .batch-loadout-input { width: 170px; max-width: 100%; }
 .cat-failed { margin-top: 6px; border: 1px solid rgba(240, 106, 92, 0.35); background: rgba(240, 106, 92, 0.08); border-radius: 8px; padding: 6px 8px; }

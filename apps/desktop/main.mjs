@@ -10,8 +10,8 @@ const PROTOCOL = "booth-library-manager";
 const SERVER_ONLY = process.argv.includes("--server-only");
 const BOOT_SPLASH_URL = "data:text/html;charset=utf-8," + encodeURIComponent(
   "<!doctype html><meta charset=\"utf-8\"><title>AssetVault</title>"
-  + "<style>html,body{margin:0;height:100%;background:#080a0f;background-image:radial-gradient(ellipse 75% 45% at 50% -10%,rgba(94,158,255,.16),transparent 70%);color:#edf2fa;font:13.5px/1.6 'Segoe UI Variable',system-ui,-apple-system,sans-serif;display:grid;place-items:center}"
-  + ".card{text-align:center;padding:28px 34px;border-radius:16px;background:rgba(19,24,35,.85);border:1px solid rgba(255,255,255,.09);box-shadow:0 24px 68px rgba(0,0,0,.6)}"
+  + "<style>html,body{margin:0;height:100%;background:#121728;background-image:linear-gradient(108deg,rgba(94,158,255,.14) 0%,rgba(122,136,255,.11) 46%,rgba(177,138,255,.16) 100%);color:#eef3fc;font:13.5px/1.6 'Segoe UI Variable',system-ui,-apple-system,sans-serif;display:grid;place-items:center}"
+  + ".card{text-align:center;padding:28px 34px;border-radius:16px;background:rgba(20,26,44,.78);border:1px solid rgba(186,206,255,.14);box-shadow:0 24px 68px rgba(4,7,18,.6)}"
   + ".logo{width:46px;height:46px;margin:0 auto 14px;border-radius:13px;background:linear-gradient(135deg,#5e9eff,#8c7aff);display:grid;place-items:center;box-shadow:0 8px 24px rgba(94,158,255,.35);animation:p 1.8s ease-in-out infinite}"
   + "@keyframes p{0%,100%{transform:scale(1);opacity:1}50%{transform:scale(1.04);opacity:.9}}"
   + ".title{font-weight:700;font-size:15px;letter-spacing:-.01em}.sub{color:#76859b;font-size:12px;margin-top:5px}</style>"
@@ -183,7 +183,7 @@ if (!isFirstInstance) {
 
   function createWindow(url) {
     win = new BrowserWindow({
-      width: 1560, height: 980, minWidth: 1100, minHeight: 700, backgroundColor: "#0f1115",
+      width: 1560, height: 980, minWidth: 1100, minHeight: 700, backgroundColor: "#14192b",
       title: "AssetVault 资源库", webPreferences: { contextIsolation: true, nodeIntegration: false, preload: join(here, "preload.cjs") },
     });
     win.loadURL(url);
