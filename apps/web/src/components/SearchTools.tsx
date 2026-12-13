@@ -1,12 +1,26 @@
-import { memo, useEffect, useState } from "react";
-import { getSearchAlternatives, getSearchFacets, getSearchIndex, getSearchSuggestions, maintainSearchIndex, describeError, type SearchFacet, type SearchIndexState } from "../api";
+import { memo, useEffect, useState, type ReactNode } from "react";
+import { getSearchAlternatives, getSearchFacets, getSearchSuggestions, describeError, type SearchFacet } from "../api";
 import type { ItemQuery, ItemsResponse } from "../types";
 import { useDebounced } from "./ui";
 
+export type SearchToolPanel = "facets" | "saved" | null;
+
 const facetLabels: Record<SearchFacet, string> = {
-  avatar: "Avatar", author: "作者", tag: "标签", color: "颜色", style: "风格", site: "来源", status: "状态",
-  format: "文件格式", available: "可用状态", size: "文件大小", added: "入库时间", updated: "更新时间",
-  favorite: "收藏", imported: "Unity 导入", update: "版本状态",
+  author: "作者 / 店铺",
+  tag: "标签",
+  color: "颜色",
+  style: "风格",
+  size: "文件大小",
+  added: "入库时间",
+  updated: "更新时间",
+  update: "版本状态",
+  available: "可用状态",
+  format: "文件格式",
+  site: "来源",
+  status: "状态",
+  favorite: "收藏",
+  imported: "Unity 导入",
+  avatar: "Avatar（按命中统计）",
 };
 const facetValues: Record<string, string> = {
   favorite: "已收藏", "-favorite": "未收藏", imported: "已导入", "-imported": "未导入",
@@ -26,23 +40,26 @@ function storeList(key: string, list: string[]) {
 }
 
 export const SearchTools = memo(function SearchTools(props: {
-  text: string; query: ItemQuery; result: ItemsResponse["search"]; loading: boolean; total: number;
-  onText: (text: string) => void; listView: boolean; onListView: (list: boolean) => void;
-  onGlobal: () => void; onRefresh: () => void;
+  panel: SearchToolPanel;
+  text: string;
+  query: ItemQuery;
+  result: ItemsResponse["search"];
+  loading: boolean;
+  total: number;
+  onText: (text: string) => void;
+  homeSearchActions?: ReactNode;
 }) {
-  const [panel, setPanel] = useState<"facets" | "saved" | "index" | null>(null);
-  const [facet, setFacet] = useState<SearchFacet>("avatar");
+  const { panel } = props;
+  const [facet, setFacet] = useState<SearchFacet>("author");
   const [options, setOptions] = useState<{ value: string; count: number }[]>([]);
   const [history, setHistory] = useState(() => readList(historyKey));
   const [saved, setSaved] = useState(() => readList(savedKey));
-  const [index, setIndex] = useState<SearchIndexState | null>(null);
   const [message, setMessage] = useState("");
   const [alternatives, setAlternatives] = useState<Awaited<ReturnType<typeof getSearchAlternatives>>>();
   const [related, setRelated] = useState<{ query: string; label: string }[]>([]);
   const settled = useDebounced(props.text, 700);
   const offset = props.text.length - props.text.trimStart().length;
   const replace = (start: number, end: number) => props.onText((props.text.slice(0, start + offset) + props.text.slice(end + offset)).trim());
-  const updatePanel = (next: typeof panel) => { setMessage(""); setPanel(panel === next ? null : next); };
 
   useEffect(() => {
     const text = settled.trim();
@@ -54,7 +71,9 @@ export const SearchTools = memo(function SearchTools(props: {
       return next;
     });
   }, [settled]);
+
   useEffect(() => {
+    setMessage("");
     if (panel !== "facets") return;
     const request = new AbortController();
     setOptions([]);
@@ -62,15 +81,7 @@ export const SearchTools = memo(function SearchTools(props: {
       .catch((error) => { if (!request.signal.aborted) setMessage(describeError(error)); });
     return () => request.abort();
   }, [panel, facet, props.query]);
-  useEffect(() => {
-    if (panel !== "index") return;
-    let active = true;
-    const load = () => getSearchIndex().then((data) => { if (active) setIndex(data); })
-      .catch((error) => { if (active) setMessage(describeError(error)); });
-    void load();
-    const timer = setInterval(() => { if (document.visibilityState === "visible") void load(); }, 4000);
-    return () => { active = false; clearInterval(timer); };
-  }, [panel]);
+
   useEffect(() => {
     setAlternatives(undefined); setRelated([]);
     if (props.loading || props.total || !props.query.q?.trim()) return;
@@ -97,60 +108,51 @@ export const SearchTools = memo(function SearchTools(props: {
     const next = saved.includes(text) ? saved.filter((v) => v !== text) : [text, ...saved].slice(0, 12);
     setSaved(next); storeList(savedKey, next);
   };
-  const act = async (action: Parameters<typeof maintainSearchIndex>[0]) => {
-    setMessage("");
-    try {
-      const result = await maintainSearchIndex(action);
-      if ("jobId" in result) setMessage("作业 #" + result.jobId + " 已排队");
-      else setIndex(result);
-    } catch (error) { setMessage(describeError(error)); }
-  };
   const current = props.query.q === props.text.trim() ? props.result : undefined;
+  const visibleIntents = current ? current.intents.filter((v) => v.label !== "插件") : [];
+  const hasParsedTokens = !!current && (current.filters.length > 0 || visibleIntents.length > 0);
+  const showEmptyHelp = !props.loading && !props.total && !!props.query.q
+    && (!!alternatives?.index.pending || !!alternatives?.index.contentPending || !!alternatives?.relaxations.some((v) => v.count > 0) || related.length > 0);
+
+  if (!panel && !hasParsedTokens && !message && !showEmptyHelp) return null;
+
   const edit = (start: number, end: number) => {
     const input = document.querySelector<HTMLInputElement>('input[aria-label="搜索素材"]');
     input?.focus();
     input?.setSelectionRange(start + offset, end + offset);
   };
+
   return <section className="search-tools" aria-label="搜索工具">
-    <div className="row wrap">
-      <button type="button" className="btn tiny" onClick={props.onGlobal}>搜索全库</button>
-      <button type="button" className="btn tiny" aria-expanded={panel === "facets"} onClick={() => updatePanel("facets")}>结果筛选</button>
-      <button type="button" className="btn tiny" aria-expanded={panel === "saved"} onClick={() => updatePanel("saved")}>历史与收藏搜索</button>
-      <button type="button" className="btn tiny" aria-expanded={panel === "index"} onClick={() => updatePanel("index")}>搜索索引</button>
-      <button type="button" className="btn tiny" onClick={() => props.onListView(!props.listView)}>{props.listView ? "卡片视图" : "列表视图"}</button>
-    </div>
-    {!!current && <div className="row wrap">
+    {hasParsedTokens && current && <div className="row wrap">
       {current.filters.map((filter) => <span className="chip" key={filter.start + ":" + filter.end}>
         <button type="button" onClick={() => edit(filter.start, filter.end)} title="编辑此筛选条件">{props.text.slice(filter.start + offset, filter.end + offset)}</button>
         <button type="button" onClick={() => replace(filter.start, filter.end)} title="移除此筛选条件" aria-label="移除此筛选条件">×</button></span>)}
-      {current.intents.filter((v) => v.label !== "插件").map((v) => <button type="button" className="chip search-intent" key={v.start + ":" + v.end + ":" + v.text}
+      {visibleIntents.map((v) => <button type="button" className="chip search-intent" key={v.start + ":" + v.end + ":" + v.text}
         onClick={() => replace(v.start, v.end)} title="移除此搜索词">{v.label} ×</button>)}
     </div>}
-    {panel === "facets" && <div className="row wrap">
-      <select aria-label="筛选维度" value={facet} onChange={(e) => { setMessage(""); setFacet(e.target.value as SearchFacet); }}>
+    {panel === "facets" && <div className="search-facets-panel">
+      <select className="facet-select" aria-label="探索维度" value={facet} onChange={(e) => { setMessage(""); setFacet(e.target.value as SearchFacet); }}>
         {Object.entries(facetLabels).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
       </select>
-      {options.map((v) => <button type="button" className="btn tiny" key={v.value} onClick={() => addFacet(v.value)}>{facetValues[v.value] ?? v.value} · {v.count}</button>)}
+      <div className="row wrap" style={{ flex: 1, minWidth: 0 }}>
+        {options.map((v) => <button type="button" className="btn tiny" key={v.value} onClick={() => addFacet(v.value)}>{facetValues[v.value] ?? v.value} · {v.count}</button>)}
+        {!options.length && !message && <span className="hint">当前维度暂无统计项</span>}
+      </div>
     </div>}
     {panel === "saved" && <div className="search-saved">
-      <button type="button" className="btn tiny" disabled={!props.text.trim()} onClick={toggleSave}>{saved.includes(props.text.trim()) ? "移除已保存搜索" : "保存当前搜索"}</button>
-      {!!saved.length && <div className="row wrap"><span className="hint">已保存</span>{saved.map((q) => <button type="button" className="chip" key={q} onClick={() => props.onText(q)}>{q}</button>)}</div>}
+      <div className="row wrap">
+        <button type="button" className="btn tiny" disabled={!props.text.trim()} onClick={toggleSave}>
+          {saved.includes(props.text.trim()) ? "取消收藏当前词" : "收藏当前搜索词"}
+        </button>
+        {props.homeSearchActions}
+      </div>
+      {!!saved.length && <div className="row wrap"><span className="hint">已收藏</span>{saved.map((q) => <button type="button" className="chip" key={q} onClick={() => props.onText(q)}>{q}</button>)}</div>}
       {!!history.length && <div className="row wrap"><span className="hint">最近</span>{history.map((q) => <button type="button" className="chip" key={q} onClick={() => props.onText(q)}>{q}</button>)}
-        <button type="button" className="btn tiny" onClick={() => { setHistory([]); storeList(historyKey, []); }}>清空历史</button></div>}
-    </div>}
-    {panel === "index" && <div className="row wrap">
-      {index && <span className="hint">已索引 {index.indexed}/{index.total} · 待处理 {index.pending} · 失败 {index.failed}{index.paused ? " · 已暂停" : ""}
-        {index.contentPending > 0 && " · 包内待解析 " + index.contentPending}
-        {index.contentFailed > 0 && " · 包内解析失败 " + index.contentFailed}
-        {(index.contentLimited > 0 || index.pathLimitedItems > 0) && " · 部分包只索引了部分路径"}</span>}
-      <button type="button" className="btn tiny" onClick={() => void act(index?.paused ? "resume" : "pause")}>{index?.paused ? "继续索引" : "暂停索引"}</button>
-      <button type="button" className="btn tiny" onClick={() => void act("repair")}>增量更新与修复</button>
-      <button type="button" className="btn tiny" onClick={() => void act("rebuild")}>后台重建</button>
-      <button type="button" className="btn tiny" onClick={() => void act("cancel-rebuild")}>取消重建</button>
-      <button type="button" className="btn tiny" onClick={props.onRefresh}>刷新结果</button>
+        <button type="button" className="btn tiny ghost" onClick={() => { setHistory([]); storeList(historyKey, []); }}>清空历史</button></div>}
+      {!saved.length && !history.length && <span className="hint">暂无收藏或最近搜索记录</span>}
     </div>}
     {message && <div className="hint" role="status">{message}</div>}
-    {!props.loading && !props.total && props.query.q && <div className="row wrap" aria-label="搜索建议">
+    {showEmptyHelp && <div className="row wrap" aria-label="搜索建议">
       {alternatives && alternatives.index.pending > 0 && <span className="hint">有 {alternatives.index.pending} 条索引尚未完成</span>}
       {alternatives && alternatives.index.contentPending > 0 && <span className="hint">有 {alternatives.index.contentPending} 个包的内容尚未解析完整</span>}
       {alternatives?.relaxations.filter((v) => v.count > 0).map((v) => <button type="button" className="btn tiny" key={v.query}

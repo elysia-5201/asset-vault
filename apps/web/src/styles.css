@@ -328,8 +328,11 @@ input[type=checkbox] { accent-color: var(--accent); }
 .search-results-list .card-body > .row.wrap { max-height: 24px; }
 .card-search-reasons { font-size: 11px; color: var(--accent); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .card-title mark { color: inherit; background: color-mix(in srgb, var(--accent) 30%, transparent); border-radius: 3px; padding: 0 2px; }
-.search-tools { display: grid; gap: 6px; padding: 6px 16px 9px; border-bottom: 1px solid var(--line-soft); background: var(--bg-soft); }
+.search-tools { display: grid; gap: 7px; padding: 8px 16px 10px; border-bottom: 1px solid var(--line-soft); background: var(--bg-soft); }
 .search-tools > .row:empty { display: none; }
+.search-facets-panel { display: flex; align-items: flex-start; gap: 8px; flex-wrap: wrap; }
+.facet-select { width: auto; min-width: 126px; flex: 0 0 auto; height: 28px; padding: 2px 8px; font-size: 12px; }
+.btn.ghost.on { background: var(--accent-soft); border-color: rgba(94, 158, 255, 0.4); color: var(--accent); }
 .search-intent { color: var(--fg-dim); }
 .search-saved { display: grid; gap: 5px; }
 .search-suggestions {

@@ -10,9 +10,9 @@ import type { AvatarCard, CategoryCounts, CategoryStats, HealthResponse, ItemCar
 import { formatBytes, formatDate, parseAtQuery, resolveAvatarNames } from "./util";
 import { AvatarRail } from "./components/AvatarRail";
 import { SearchBar } from "./components/SearchBar";
-import { SearchTools } from "./components/SearchTools";
+import { SearchTools, type SearchToolPanel } from "./components/SearchTools";
 import { VirtualSearchResults } from "./components/VirtualSearchResults";
-import { EMPTY_FILTERS, clearFilters, pushEscLayer, dropEscLayer, isTopEscLayer, type FilterState } from "./ui-state";
+import { EMPTY_FILTERS, activeFilterCount, clearFilters, pushEscLayer, dropEscLayer, isTopEscLayer, type FilterState } from "./ui-state";
 import { ItemCardView } from "./components/ItemCardView";
 import { isOwnershipGalleryJob, JobsPanel } from "./components/JobsPanel";
 import { ImportPanel } from "./components/ImportPanel";
@@ -45,11 +45,12 @@ const LibraryMigrationPanel = lazy(() => import("./components/LibraryMigrationPa
 const BoothUpdateCenter = lazy(() => import("./components/BoothUpdateCenter").then((module) => ({ default: module.BoothUpdateCenter })));
 const UndoHistoryPanel = lazy(() => import("./components/UndoHistoryPanel").then((module) => ({ default: module.UndoHistoryPanel })));
 const ImportHistoryPanel = lazy(() => import("./components/ImportHistoryPanel").then((module) => ({ default: module.ImportHistoryPanel })));
+const SearchIndexPanel = lazy(() => import("./components/SearchIndexPanel").then((module) => ({ default: module.SearchIndexPanel })));
 const HOME_SEARCH_KEY = "av.homeSearch";
 const THEME_KEY = "av.theme";
 type ThemeMode = "dark" | "light";
 type HomeSearch = { text: string; filters: FilterState; selectedAvatarIds: number[]; avatarMatch: AvatarMatch; ownedOnly: boolean };
-type MaintenanceTab = "health" | "cleanup" | "safe-cleanup" | "duplicates" | "booth-updates" | "undo" | "migration";
+type MaintenanceTab = "health" | "cleanup" | "safe-cleanup" | "duplicates" | "booth-updates" | "search-index" | "undo" | "migration";
 type UnityTab = "lookup" | "inventory" | "timeline" | "avatar-health" | "history";
 
 function readTheme(): ThemeMode {
@@ -108,6 +109,7 @@ export default function App() {
   const [text, setText] = useState(() => savedHome?.text ?? "");
   const debounced = useDebounced(text, 180);
   const [searchListView, setSearchListView] = useState(false);
+  const [searchToolPanel, setSearchToolPanel] = useState<SearchToolPanel>(null);
   const [searchInfo, setSearchInfo] = useState<ItemsResponse["search"]>();
   const [selectedAvatarIds, setSelectedAvatarIds] = useState<number[]>(() => savedHome?.selectedAvatarIds ?? []);
   const [avatarMatch, setAvatarMatch] = useState<AvatarMatch>(() => savedHome?.avatarMatch ?? "any");
@@ -732,6 +734,7 @@ export default function App() {
     { id: "safe-cleanup", label: "安全清理", hint: "核对无依赖重复包与未登记文件", disabled: mode === "mock" },
     { id: "duplicates", label: "库级查重", hint: "查找重复压缩包与相似图片" },
     { id: "booth-updates", label: "BOOTH 更新", hint: "查看已检测到的 BOOTH 商品变更" },
+    { id: "search-index", label: "搜索索引", hint: "查看全文/包内搜索索引进度、暂停或重建索引", disabled: mode === "mock" },
     { id: "undo", label: "撤销记录", hint: "回滚近期扫描、分类或清理操作" },
     { id: "migration", label: "迁移素材库", hint: "批量替换素材根目录路径" },
   ], [mode]);
@@ -885,14 +888,52 @@ export default function App() {
           categories={categories} catCounts={catCounts}
           countsScope={catCounts ? "filtered" : "global"} catErr={catErr}
           avatarCount={effAvatarIds.length} onClearAll={clearAll}
-          homeSearchActions={<>
-            {savedHome && <button type="button" className="btn tiny" onClick={applyHomeSearch}>恢复首页搜索</button>}
-            <button type="button" className="btn tiny" onClick={saveHomeSearch}>{savedHome ? "更新首页搜索" : "保存为首页搜索"}</button>
-          </>}
+          homeSearchActions={mode === "live" ? (
+            <div className="row wrap" style={{ gap: "5px" }}>
+              {text.trim() && (effAvatarIds.length > 0 || filters.catTop !== "" || activeFilterCount(filters) > 0) && (
+                <button type="button" className="btn tiny" onClick={searchGlobally} title="清除当前头像和筛选范围，在全库搜索此关键词">搜索全库</button>
+              )}
+              <button
+                type="button"
+                className={"btn tiny ghost" + (searchToolPanel === "facets" ? " on" : "")}
+                aria-expanded={searchToolPanel === "facets"}
+                title="按作者、标签、文件大小、入库时间等维度统计筛选"
+                onClick={() => setSearchToolPanel((cur) => (cur === "facets" ? null : "facets"))}
+              >按属性探索</button>
+              <button
+                type="button"
+                className={"btn tiny ghost" + (searchToolPanel === "saved" ? " on" : "")}
+                aria-expanded={searchToolPanel === "saved"}
+                title="首页搜索、已收藏搜索与最近搜索记录"
+                onClick={() => setSearchToolPanel((cur) => (cur === "saved" ? null : "saved"))}
+              >搜索记录</button>
+              <div className="seg" role="group" aria-label="视图切换">
+                <button type="button" className={!searchListView ? "on" : ""} onClick={() => setSearchListView(false)}>卡片</button>
+                <button type="button" className={searchListView ? "on" : ""} onClick={() => setSearchListView(true)}>列表</button>
+              </div>
+            </div>
+          ) : (
+            <>
+              {savedHome && <button type="button" className="btn tiny" onClick={applyHomeSearch}>恢复首页搜索</button>}
+              <button type="button" className="btn tiny" onClick={saveHomeSearch}>{savedHome ? "更新首页搜索" : "保存为首页搜索"}</button>
+            </>
+          )}
         />
-        {mode === "live" && <SearchTools text={text} query={searchScope} result={itemsScope === queryScope ? searchInfo : undefined}
-          loading={itemsLoading || !!itemsErr || text !== debounced} total={total} onText={setText}
-          listView={searchListView} onListView={setSearchListView} onGlobal={searchGlobally} onRefresh={refreshAfterScan} />}
+        {mode === "live" && (
+          <SearchTools
+            panel={searchToolPanel}
+            text={text}
+            query={searchScope}
+            result={itemsScope === queryScope ? searchInfo : undefined}
+            loading={itemsLoading || !!itemsErr || text !== debounced}
+            total={total}
+            onText={setText}
+            homeSearchActions={<>
+              {savedHome && <button type="button" className="btn tiny" onClick={applyHomeSearch}>恢复首页搜索</button>}
+              <button type="button" className="btn tiny" onClick={saveHomeSearch}>{savedHome ? "更新首页搜索" : "保存为首页搜索"}</button>
+            </>}
+          />
+        )}
         {selectMode && (
           <CategoryBatchBar
             selectedIds={selectedIds}
@@ -1100,6 +1141,9 @@ export default function App() {
                 onClose={closeMaintenanceHub}
                 onOpenItem={(id) => { setUnitySource(null); setSelectedItemId(id); }}
               />
+            )}
+            {maintenanceTab === "search-index" && (
+              <SearchIndexPanel onRefresh={refreshAfterScan} />
             )}
             {maintenanceTab === "undo" && (
               <UndoHistoryPanel onClose={closeMaintenanceHub} onChanged={refreshAfterScan} onToast={toast} />
