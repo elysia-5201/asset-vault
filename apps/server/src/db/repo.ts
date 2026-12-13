@@ -1,20 +1,20 @@
 import type Database from "better-sqlite3";
-import { now, uid, sha256Text } from "../util";
+import { now, uid } from "../util";
 import { normalizePath } from "../../../../packages/core/src/pathnorm";
 import { AppError, normKey, type AssetRow, type AvatarAliasRow, type AvatarKind, type AvatarMatch, type AvatarRow, type CategoryAssignment, type CategoryNode, type CategoryRefSource, type CategorySuggestion, type ImageOrigin, type ImageRole, type ImageRow, type ItemCard, type ItemDetail, type ItemRow, type ItemStatus, type JobEvent, type JobKind, type JobRow, type JobState, type RootMode, type SourceSite, type UpdateKind } from "../../../../packages/core/src/contracts";
 import { UNCATEGORIZED_ID, type CategoryDef } from "../../../../packages/core/src/categories/taxonomy";
 import { COMPOSITION, COMPOSITIONS, CONTENTS, findComponent, splitFacetKey } from "../../../../packages/core/src/categories/facets";
-import { resolveTransition } from "../../../../packages/core/src/contracts";
 import { mergeLoadoutItemsTx, type MergeLoadoutItemsResult } from "./loadouts";
 import { mergeCleanupIgnoresTx } from "./cleanup";
+import { RepoCategories } from "./repo-categories";
+import { RepoJobs } from "./repo-jobs";
+import { RepoScanPreviews } from "./repo-scan-previews";
 import { compileSearch, scopeSearch, searchFacetWords, searchPathPreviews, type SearchOmit, type SearchPlan, type SearchWhere } from "../services/search";
 import type { SearchFacet } from "../../../../packages/core/src/search-query";
 
 const ACTIVE_UNIT_RELATIONS = `FROM unit_relations r
   JOIN asset_units fu ON fu.id=r.from_unit_id JOIN assets fa ON fa.id=fu.asset_id AND fa.status<>'trashed'
   JOIN asset_units tu ON tu.id=r.to_unit_id JOIN assets ta ON ta.id=tu.asset_id AND ta.status<>'trashed'`;
-
-const SCAN_OWNER_PENDING = "COALESCE(json_extract(detail_json,'$.ownership.review'),0)=1 AND json_extract(detail_json,'$.ownership.confirmed') IS NULL";
 
 export interface ItemQuery {
   q?: string; avatarIds?: number[]; avatarMatch?: "any" | "all"; ownedOnly?: boolean;
@@ -112,8 +112,6 @@ export function normalizeEventRetention(raw: unknown): EventRetentionConfig {
   };
 }
 
-/** 在飞（可被过期回收）的状态集合；paused 是用户显式暂停，绝不自动回收。 */
-const LEASABLE_JOB_STATES = "'resolving','fetching','materializing','indexing','matching','releasing','releasing_done'";
 /** FIX-07：围栏子句（追加在 WHERE 后，参数由调用方按 jobId/holder/token 顺序补）。 */
 const JOB_FENCE_SQL = " AND EXISTS (SELECT 1 FROM jobs j WHERE j.id=? AND j.holder=? AND j.lease_token=?)";
 /** 仍在飞/可恢复的 job 状态（预览清扫时据此保护；paused 由用户持有，不判死）。 */
@@ -122,14 +120,37 @@ const ACTIVE_JOB_STATES_SQL = "'queued','resolving','fetching','materializing','
 const PRUNEVENT_PROTECT =
   "NOT EXISTS (SELECT 1 FROM index_tasks t WHERE t.id=e.task_id AND t.state IN ('queued','running','waiting_retry')) " +
   "AND NOT EXISTS (SELECT 1 FROM index_tasks t2 WHERE t2.asset_id=e.asset_id AND t2.state IN ('queued','running','waiting_retry'))";
-const leaseUntilOf = (atIso: string, leaseMs: number): string => new Date(Date.parse(atIso) + Math.max(1, leaseMs)).toISOString();
 
 export class Repo {
   /** 预编译语句缓存：热路径（claim/finish/syncFts/transition）每次 prepare 实测占索引 CPU 的 ~20%。 */
   private stmtCache = new Map<string, any>();
   private returningSupported: boolean | null = null;
+  private readonly jobsRepo: RepoJobs;
+  private readonly categoriesRepo: RepoCategories;
+  private readonly scanPreviewsRepo: RepoScanPreviews;
   constructor(private db: Database.Database, opts: { disableReturning?: boolean } = {}) {
     if (opts.disableReturning) this.returningSupported = false;
+    const stmt = (sql: string) => this.stmt(sql);
+    this.jobsRepo = new RepoJobs({
+      db: this.db,
+      stmt,
+      resetRunningTasksForJob: (jobId) => this.resetRunningTasksForJob(jobId),
+      getEventRetentionConfig: () => this.getEventRetentionConfig(),
+    });
+    this.categoriesRepo = new RepoCategories({
+      db: this.db,
+      stmt,
+      itemRow: (id) => this.itemRow(id),
+      getSetting: (key) => this.getSetting(key),
+      logAudit: (action, entity, entityId, before, after) => this.logAudit(action, entity, entityId, before, after),
+      compileItemSearch: (q, omit) => this.compileItemSearch(q, omit),
+      buildWhere: (q, search) => this.buildWhere(q, search),
+    });
+    this.scanPreviewsRepo = new RepoScanPreviews({
+      db: this.db,
+      stmt,
+      transactionIfNeeded: (fn) => this.transactionIfNeeded(fn),
+    });
   }
   /** 底层连接（测试/诊断用；不改变任何写路径语义）。 */
   get connection(): Database.Database { return this.db; }
@@ -1105,211 +1126,18 @@ export class Repo {
     });
   }
 
-  // ---------- jobs ----------
-  createJob(kind: JobKind, itemId: number | null, payload: unknown, priority = 0): JobRow {
-    if (itemId !== null) {
-      const existing = this.stmt(`SELECT * FROM jobs WHERE item_id=? AND kind=? AND state IN ('queued','resolving','fetching','materializing','indexing','matching','releasing','releasing_done','paused')`).get(itemId, kind) as JobRow | undefined;
-      if (existing) return existing;
-    }
-    const info = this.stmt("INSERT INTO jobs(kind, item_id, payload, state, attempts, priority, created_at) VALUES (?,?,?,'queued',0,?,?)")
-      .run(kind, itemId, payload === undefined ? null : JSON.stringify(payload), priority, now());
-    return this.getJob(Number(info.lastInsertRowid))!;
-  }
-  getJob(id: number): JobRow | null { return (this.stmt("SELECT * FROM jobs WHERE id=?").get(id) as JobRow) ?? null; }
-  listJobs(state?: string, limit = 100): JobRow[] {
-    if (state) return this.stmt("SELECT * FROM jobs WHERE state=? ORDER BY priority DESC, id DESC LIMIT ?").all(state, limit) as JobRow[];
-    return this.stmt("SELECT * FROM jobs ORDER BY id DESC LIMIT ?").all(limit) as JobRow[];
-  }
-  nextQueuedJob(): JobRow | null { return (this.stmt("SELECT * FROM jobs WHERE state='queued' ORDER BY priority DESC, id ASC LIMIT 1").get() as JobRow) ?? null; }
-  /**
-   * CAS 领取 + 租约：queued → resolving 原子完成（verifier A1）。
-   * 多 runner / 多进程抢同一条时，只有 changes=1 的那个拿到；失败者返回 null，绝不能 stopFail 别人的作业。
-   * v6：同一 UPDATE 写 holder/lease_until/heartbeat_at，并把 lease_token+1（fencing token）——
-   * 旧持有者即使还活着，之后的写入也会因为 token 不匹配被拒绝。
-   */
-  claimNextJob(holder: string = "local#" + process.pid, opts: { leaseMs?: number; now?: string } = {}): JobWithLease | null {
-    const pick = this.stmt("SELECT id FROM jobs WHERE state='queued' ORDER BY priority DESC, id ASC LIMIT 1").get() as { id: number } | undefined;
-    if (!pick) return null;
-    const at = opts.now ?? now();
-    const until = leaseUntilOf(at, opts.leaseMs ?? DEFAULT_JOB_LEASE_MS);
-    const tx = this.db.transaction(() => {
-      const info = this.stmt(
-        "UPDATE jobs SET state='resolving', started_at=?, attempts=attempts+1, holder=?, lease_until=?, heartbeat_at=?, lease_token=lease_token+1 " +
-        "WHERE id=? AND state='queued'"
-      ).run(at, holder, until, at, pick.id);
-      if (info.changes !== 1) return null;
-      this.stmt("INSERT INTO job_events(job_id, at, from_state, to_state, event, detail) VALUES (?,?,?,?,?,?)").run(pick.id, at, "queued", "resolving", "start", null);
-      return this.getJob(pick.id) as JobWithLease;
-    });
-    return tx() as JobWithLease | null;
-  }
-  /**
-   * 续租：只续"仍是自己的"那一行。false = 已丢租约（被用户暂停/取消、或已被接管）——
-   * 调用方必须立即停止作业写入；仓库层不在这里改状态（避免第二套状态机）。
-   */
-  renewLease(id: number, lease: JobLease, opts: { leaseMs?: number; now?: string } = {}): boolean {
-    const at = opts.now ?? now();
-    const until = leaseUntilOf(at, opts.leaseMs ?? DEFAULT_JOB_LEASE_MS);
-    const info = this.stmt("UPDATE jobs SET lease_until=?, heartbeat_at=? WHERE id=? AND holder=? AND lease_token=?")
-      .run(until, at, id, lease.holder, lease.token);
-    return info.changes === 1;
-  }
-  /** 只读检查：当前是否仍持有租约（诊断用；不作为写入许可）。 */
-  holdsLease(id: number, lease: JobLease): boolean {
-    const row = this.stmt("SELECT holder, lease_token FROM jobs WHERE id=?").get(id) as { holder: string | null; lease_token: number } | undefined;
-    return !!row && row.holder === lease.holder && Number(row.lease_token) === Number(lease.token);
-  }
-  /**
-   * 过期租约回收（v6）：把租约已失效的在飞作业退回 queued，供任意 runner 重新领取。
-   *
-   * 逐行 CAS（id + state + lease_token + **UPDATE 里重新判过期**）：
-   *  - 心跳已续租的活作业不会被误伤（不认 SELECT 时的旧快照）；
-   *  - 已完成/已暂停的作业不会被复活（不在状态集合里，且行级 CAS 失败）；
-   *  - 旧持有者的迟到写入随后会被 token 围栏拒绝。
-   * 事件沿用 `recovered`（毒作业计数口径不变），detail 区分 service restart / lease expired。
-   *
-   * protectHolder：**不要回收这个 holder 的过期租约**。JobRunner 的 maintenance 定时器必须传自己：
-   * 事件循环被长同步段阻塞 > leaseMs 时，heartbeat 与 maintenance 可能同时到期；若 maintenance 先跑，
-   * 会把本进程仍在执行的作业 reap 成 queued（重复执行）。自己的租约只能由自己的心跳续/丢，跨进程
-   * 接管仍按过期正常进行（其他 holder 不受保护）。
-   */
-  reapExpiredLeases(opts: { now?: string; reason?: "service restart" | "lease expired"; protectHolder?: string } = {}): number {
-    const at = opts.now ?? now();
-    const reason = opts.reason ?? "lease expired";
-    // 自己的行永不回收；holder IS NULL 是 v5 遗留（无主）行，仍按过期/NULL 回收。
-    const stamp = " AND (holder IS NULL OR holder <> ?)"; // 仅在 protectHolder 存在时拼接（预编译语句按 SQL 文本缓存）
-    const rows = this.stmt(
-      `SELECT id, state, holder, lease_token, lease_until FROM jobs
-       WHERE state IN (${LEASABLE_JOB_STATES}) AND (lease_until IS NULL OR lease_until < ?)` + (opts.protectHolder ? stamp : "")
-    ).all(...(opts.protectHolder ? [at, opts.protectHolder] : [at])) as { id: number; state: JobState; holder: string | null; lease_token: number; lease_until: string | null }[];
-    let requeued = 0;
-    const tx = this.db.transaction(() => {
-      for (const j of rows) {
-        // 反复崩溃的"毒作业"不能让服务无限重启循环：同一作业恢复 >=3 次即放弃并留证据。
-        const rec = this.stmt("SELECT COUNT(*) c FROM job_events WHERE job_id=? AND event='recovered'").get(j.id) as any;
-        if (Number(rec?.c) >= 3) {
-          const info = this.stmt("UPDATE jobs SET state='failed', finished_at=?, error=?, holder=NULL, lease_until=NULL WHERE id=? AND state=? AND lease_token=?")
-            .run(at, "反复崩溃（已恢复 " + Number(rec.c) + " 次），自动放弃以免无限重启", j.id, j.state, j.lease_token);
-          if (info.changes === 1) {
-            this.stmt("INSERT INTO job_events(job_id, at, from_state, to_state, event, detail) VALUES (?,?,?,?,?,?)")
-              .run(j.id, at, j.state, "failed", "abandoned_after_recoveries", "too many recoveries");
-            // v7：作业被放弃也不是"子任务永远 running"的理由——退回 queued 让流水线收尾（内容索引与作业终态独立）
-            this.resetRunningTasksForJob(j.id);
-          }
-          continue;
-        }
-        const detail = reason === "service restart"
-          ? "service restart"
-          : "lease expired (holder=" + (j.holder ?? "?") + ", token=" + j.lease_token + ", until=" + (j.lease_until ?? "null") + ")";
-        // 行级 CAS：再次校验过期 + 保护自己的 holder（防"SELECT 后自己刚续租/刚重新领取"的窗口）
-        const info = opts.protectHolder
-          ? this.stmt(
-              "UPDATE jobs SET state='queued', started_at=NULL, error=NULL, holder=NULL, lease_until=NULL, lease_token=lease_token+1 " +
-              "WHERE id=? AND state=? AND lease_token=? AND (lease_until IS NULL OR lease_until < ?) AND (holder IS NULL OR holder <> ?)"
-            ).run(j.id, j.state, j.lease_token, at, opts.protectHolder)
-          : this.stmt(
-              "UPDATE jobs SET state='queued', started_at=NULL, error=NULL, holder=NULL, lease_until=NULL, lease_token=lease_token+1 " +
-              "WHERE id=? AND state=? AND lease_token=? AND (lease_until IS NULL OR lease_until < ?)"
-            ).run(j.id, j.state, j.lease_token, at);
-        if (info.changes !== 1) continue;
-        // v7：同一事务里把该作业名下的 running 子任务退回 queued 并换租约（旧 worker 立即被围栏）
-        this.resetRunningTasksForJob(j.id);
-        this.stmt("INSERT INTO job_events(job_id, at, from_state, to_state, event, detail) VALUES (?,?,?,?,?,?)")
-          .run(j.id, at, j.state, "queued", "recovered", detail);
-        requeued++;
-      }
-    });
-    tx();
-    return requeued;
-  }
-  /**
-   * CAS 转移：只允许冻结转移表里的边；非法事件 409；失败态复读由调用方处理。
-   *
-   * v6 租约围栏：传入 lease 时，CAS 追加 holder + lease_token 条件。0 行 ⇒ LeaseLostError(409)，
-   * **且绝不写事件** —— 旧持有者（崩溃后复活 / 心跳中断后被接管）的迟到写入只能被拒绝。
-   * 未传 lease 的调用是"用户操作"（HTTP pause/cancel/retry），行为与旧版完全一致。
-   * 到 paused / 终态时释放 holder/lease_until（token 保留，继续围栏旧持有者）。
-   */
-  transitionJob(id: number, event: JobEvent, detail?: string, lease?: JobLease): JobRow {
-    const job = this.getJob(id);
-    if (!job) throw Object.assign(new Error("job not found"), { code: "NOT_FOUND", status: 404 });
-    const to = resolveTransition(job.state, event, { attempts: job.attempts });
-    if (!to) throw Object.assign(new Error(`非法转移: ${job.state} --${event}-->`), { code: "INVALID_TRANSITION", status: 409 });
-    const attempts = event === "retry" && to === "queued" ? job.attempts + 1 : job.attempts;
-    const started = job.started_at ?? (to === "resolving" ? now() : null);
-    const finished = (to === "done" || to === "cancelled" || to === "abandoned" || to === "failed") ? now() : null;
-    const errorValue = to === "failed" ? (detail ?? job.error ?? null) : (to === "done" ? null : job.error);
-    const release = (to === "done" || to === "failed" || to === "cancelled" || to === "abandoned" || to === "paused") ? 1 : 0;
-    // 状态与事件必须原子：崩溃窗口里"状态已前进、事件丢失"会让崩溃取证断链（verifier R5）
-    const tx = this.db.transaction(() => {
-      const info = lease
-        ? this.stmt("UPDATE jobs SET state=?, attempts=?, started_at=?, finished_at=?, error=?, " +
-            "holder=CASE WHEN ?=1 THEN NULL ELSE holder END, lease_until=CASE WHEN ?=1 THEN NULL ELSE lease_until END " +
-            "WHERE id=? AND state=? AND holder=? AND lease_token=?")
-          .run(to, attempts, started, finished, errorValue, release, release, id, job.state, lease.holder, lease.token)
-        : this.stmt("UPDATE jobs SET state=?, attempts=?, started_at=?, finished_at=?, error=?, " +
-            "holder=CASE WHEN ?=1 THEN NULL ELSE holder END, lease_until=CASE WHEN ?=1 THEN NULL ELSE lease_until END " +
-            "WHERE id=? AND state=?")
-          .run(to, attempts, started, finished, errorValue, release, release, id, job.state);
-      if (info.changes !== 1) {
-        if (lease) throw new LeaseLostError("租约已失效：job " + id + " 已不属于 " + lease.holder + "#" + lease.token);
-        throw Object.assign(new Error("状态已被并发修改"), { code: "CONFLICT", status: 409 });
-      }
-      this.stmt("INSERT INTO job_events(job_id, at, from_state, to_state, event, detail) VALUES (?,?,?,?,?,?)").run(id, now(), job.state, to, event, detail ?? null);
-    });
-    tx();
-    return this.getJob(id)!;
-  }
-  /**
-   * 追加诊断事件（不改状态）。带 lease 时做围栏：只允许当前持有者写；
-   * 过期持有者的迟到事件被静默丢弃（返回 false），不抛错、不污染事件流。
-   *
-   * v0.6.1 task-13：唯一可能高频的诊断事件 `discovery_throttled` 在 coalesceWindowMs 窗口内合并到
-   * **同一 job_id + event** 的最后一条（只更新 detail 的 count/lastAt，不新增行）；绝不跨 job 合并。
-   * 关键状态转移事件不经过这里（transitionJob 自己写），因此永不被合并。
-   */
-  logJobEvent(id: number, from: JobState | null, to: JobState, event: string, detail?: string, lease?: JobLease): boolean {
-    if (event === "discovery_throttled") {
-      if (lease && !this.holdsLease(id, lease)) return false;
-      if (this.coalesceJobEvent(id, event, detail, lease)) return true;
-    }
-    if (lease) {
-      const info = this.stmt(
-        "INSERT INTO job_events(job_id, at, from_state, to_state, event, detail) " +
-        "SELECT ?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM jobs WHERE id=? AND holder=? AND lease_token=?)"
-      ).run(id, now(), from, to, event, detail ?? null, id, lease.holder, lease.token);
-      return info.changes === 1;
-    }
-    this.stmt("INSERT INTO job_events(job_id, at, from_state, to_state, event, detail) VALUES (?,?,?,?,?,?)").run(id, now(), from, to, event, detail ?? null);
-    return true;
-  }
-  /** 把同一 job+event 的高频诊断合并进窗口内最后一条（返回 true=已合并，不新增行）。 */
-  private coalesceJobEvent(id: number, event: string, detail: string | undefined, lease?: JobLease): boolean {
-    const cfg = this.getEventRetentionConfig();
-    if (!(cfg.coalesceWindowMs > 0)) return false;
-    const atIso = now();
-    const last = this.stmt("SELECT id, at, detail FROM job_events WHERE job_id=? AND event=? ORDER BY id DESC LIMIT 1").get(id, event) as any;
-    if (!last) return false;
-    const lastAt = Date.parse(String(last.at));
-    if (!Number.isFinite(lastAt) || Date.parse(atIso) - lastAt > cfg.coalesceWindowMs) return false;
-    let prev: any = null, next: any = null;
-    try { prev = JSON.parse(String(last.detail ?? "{}")); } catch { return false; }
-    try { next = JSON.parse(String(detail ?? "{}")); } catch { return false; }
-    if (!prev || typeof prev !== "object" || Array.isArray(prev) || !next || typeof next !== "object" || Array.isArray(next)) return false;
-    const merged = { ...prev, ...next, count: Number(prev.count ?? 1) + 1, lastAt: atIso };
-    const info = lease
-      ? this.stmt(
-          "UPDATE job_events SET detail=? WHERE id=? AND EXISTS (SELECT 1 FROM jobs WHERE id=? AND holder=? AND lease_token=?)"
-        ).run(JSON.stringify(merged), last.id, id, lease.holder, lease.token)
-      : this.stmt("UPDATE job_events SET detail=? WHERE id=?").run(JSON.stringify(merged), last.id);
-    return info.changes === 1;
-  }
-  listJobEvents(id: number) { return this.stmt("SELECT * FROM job_events WHERE job_id=? ORDER BY id").all(id); }
-  /**
-   * 启动恢复：租约感知的过期回收（保留旧入口名/签名）。
-   * 只动"从未领取（NULL 租约，旧库）"或"租约已过期"的在飞作业；**有效租约一律不碰** ——
-   * 这样另一个活实例正在执行的作业不会被本实例启动时误伤（旧实现的无条件 requeue 已修）。
-   */
+  // ---------- jobs (delegated to RepoJobs) ----------
+  createJob(kind: JobKind, itemId: number | null, payload: unknown, priority = 0): JobRow { return this.jobsRepo.createJob(kind, itemId, payload, priority); }
+  getJob(id: number): JobRow | null { return this.jobsRepo.getJob(id); }
+  listJobs(state?: string, limit = 100): JobRow[] { return this.jobsRepo.listJobs(state, limit); }
+  nextQueuedJob(): JobRow | null { return this.jobsRepo.nextQueuedJob(); }
+  claimNextJob(holder: string = "local#" + process.pid, opts: { leaseMs?: number; now?: string } = {}): JobWithLease | null { return this.jobsRepo.claimNextJob(holder, opts); }
+  renewLease(id: number, lease: JobLease, opts: { leaseMs?: number; now?: string } = {}): boolean { return this.jobsRepo.renewLease(id, lease, opts); }
+  holdsLease(id: number, lease: JobLease): boolean { return this.jobsRepo.holdsLease(id, lease); }
+  reapExpiredLeases(opts: { now?: string; reason?: "service restart" | "lease expired"; protectHolder?: string } = {}): number { return this.jobsRepo.reapExpiredLeases(opts); }
+  transitionJob(id: number, event: JobEvent, detail?: string, lease?: JobLease): JobRow { return this.jobsRepo.transitionJob(id, event, detail, lease); }
+  logJobEvent(id: number, from: JobState | null, to: JobState, event: string, detail?: string, lease?: JobLease): boolean { return this.jobsRepo.logJobEvent(id, from, to, event, detail, lease); }
+  listJobEvents(id: number) { return this.jobsRepo.listJobEvents(id); }
   recoverInFlight(): number { return this.reapExpiredLeases({ reason: "service restart" }); }
 
   // ---------- snapshots / updates ----------
@@ -1375,430 +1203,33 @@ export class Repo {
     this.stmt("INSERT OR REPLACE INTO project_imports(project_id, item_id, asset_id, imported_at, note) VALUES (?,?,?,?,?)").run(projectId, itemId, assetId, now(), note);
   }
 
-  // ---------- categories（物品分类）----------
-  // 定义真源：packages/core/src/categories/taxonomy.ts（首次建库由 migrate 播种进 categories 表）
-  private _catDefs: CategoryDef[] | null = null;
-
-  /** 分类定义（进程内缓存；写操作后调用 invalidateCategories()）。 */
-  categoryDefs(force = false): CategoryDef[] {
-    if (!this._catDefs || force) {
-      const rows = this.stmt("SELECT id, name, parent_id, sort, enabled, builtin FROM categories ORDER BY sort, id").all() as any[];
-      this._catDefs = rows.map((r) => ({ id: r.id, name: r.name, parentId: r.parent_id ?? null, sort: r.sort ?? 0, enabled: r.enabled !== 0, builtin: r.builtin !== 0 }));
-    }
-    return this._catDefs;
-  }
-  invalidateCategories(): void { this._catDefs = null; }
-
-  /** 供 API 返回的分类树（含计数）。counts 由 categoryStats() 提供。 */
-  listCategories(): CategoryNode[] {
-    const defs = this.categoryDefs();
-    const counts = new Map<string, number>();
-    for (const c of this.categoryStats().counts) counts.set(c.id, c.count);
-    const build = (parentId: string | null): CategoryNode[] =>
-      defs.filter((d) => d.parentId === parentId).sort((a, b) => a.sort - b.sort || a.id.localeCompare(b.id))
-        .map((d) => ({ id: d.id, name: d.name, parentId: d.parentId, sort: d.sort, enabled: d.enabled, builtin: d.builtin, itemCount: counts.get(d.id) ?? 0, children: d.parentId === null ? build(d.id) : undefined }));
-    const tree = build(null);
-    // 兜底：父分类已被删/未知的孤儿（数据被手改过时也不至于整棵树丢掉）
-    const known = new Set(defs.map((d) => d.id));
-    for (const c of counts.keys()) if (!known.has(c)) tree.push({ id: c, name: c, parentId: null, sort: 9999, enabled: false, builtin: false, itemCount: counts.get(c) ?? 0, children: [] });
-    return tree;
-  }
-
-  private static parseJsonOrNull(s: string | null | undefined): unknown[] | null {
-    if (!s) return null;
-    try { const v = JSON.parse(s); return Array.isArray(v) ? v : null; } catch { return null; }
-  }
-
-  categoryAssignment(r: any): CategoryAssignment | null {
-    const id = (r?.cat_id ?? null) as string | null;
-    // 「未分类」是系统分类，不是一条归属：UI 上要显示灰 chip「未分类」，所以这里返回 null
-    if (!id || id === UNCATEGORIZED_ID) return null;
-    const defs = this.categoryDefs();
-    const cat = defs.find((d) => d.id === id) ?? null;
-    const sub = r.cat_sub_id ? defs.find((d) => d.id === r.cat_sub_id) ?? null : null;
-    return {
-      categoryId: id, categoryName: cat?.name ?? id,
-      subCategoryId: sub?.id ?? null, subCategoryName: sub?.name ?? r.cat_sub_id ?? null,
-      source: (r.cat_source ?? null) as CategoryRefSource | null,
-      confidence: r.cat_confidence ?? null,
-      evidence: Repo.parseJsonOrNull(r.cat_evidence),
-      reason: r.cat_reason ?? null,
-      assignedAt: r.cat_assigned_at ?? null,
-    };
-  }
-
-  categorySuggestion(r: any): CategorySuggestion | null {
-    const id = (r?.cat_suggest_id ?? null) as string | null;
-    if (!id) return null;
-    const defs = this.categoryDefs();
-    const cat = defs.find((d) => d.id === id) ?? null;
-    const sub = r.cat_suggest_sub_id ? defs.find((d) => d.id === r.cat_suggest_sub_id) ?? null : null;
-    return {
-      categoryId: id, categoryName: cat?.name ?? id,
-      subCategoryId: sub?.id ?? null, subCategoryName: sub?.name ?? r.cat_suggest_sub_id ?? null,
-      confidence: r.cat_suggest_confidence ?? 0,
-      reason: r.cat_suggest_reason ?? null,
-      evidence: Repo.parseJsonOrNull(r.cat_suggest_evidence),
-      suggestedAt: r.cat_suggest_at ?? null,
-    };
-  }
-
-  /** 建分类（用户自定义）。父分类必须已存在（两层限制由 DB 的 ON DELETE RESTRICT + 服务层校验兜底）。 */
-  createCategory(input: { id?: string; name: string; parentId?: string | null; sort?: number }): CategoryNode {
-    const parentId = input.parentId ?? null;
-    if (parentId) {
-      const parent = this.categoryDefs().find((d) => d.id === parentId);
-      if (!parent) throw Object.assign(new Error("父分类不存在: " + parentId), { code: "INVALID_INPUT", status: 400 });
-      // 结构固定两层：父必须是主分类，否则会建出第三层（validateTaxonomy 会报错、UI 也渲染不出）
-      if (parent.parentId !== null) {
-        throw Object.assign(new Error("父分类必须是主分类（分类结构固定两层）: " + parentId), { code: "INVALID_INPUT", status: 400 });
-      }
-    }
-    const id = (input.id ?? "").trim() || ("c" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6));
-    if (this.categoryDefs().some((d) => d.id === id)) throw Object.assign(new Error("分类 ID 已存在: " + id), { code: "CONFLICT", status: 409 });
-    const t = now();
-    const sort = input.sort ?? (parentId ? (this.stmt("SELECT COALESCE(MAX(sort),0)+10 s FROM categories WHERE IFNULL(parent_id,'')=IFNULL(?,'')").get(parentId) as any).s : 2000);
-    this.stmt("INSERT INTO categories(id, name, parent_id, sort, enabled, builtin, created_at, updated_at) VALUES (?,?,?,?,1,0,?,?)")
-      .run(id, input.name.trim(), parentId, sort, t, t);
-    this.invalidateCategories();
-    this.logAudit("category.create", "category", id, null, { id, name: input.name, parentId });
-    const node = this.listCategories().flatMap((n) => [n, ...(n.children ?? [])]).find((n) => n.id === id);
-    return node ?? { id, name: input.name, parentId, sort, enabled: true, builtin: false, itemCount: 0, children: parentId ? undefined : [] };
-  }
-
-  updateCategory(id: string, patch: { name?: string; parentId?: string | null; sort?: number; enabled?: boolean }): CategoryNode {
-    const defs = this.categoryDefs();
-    const cur = defs.find((d) => d.id === id);
-    if (!cur) throw Object.assign(new Error("分类不存在: " + id), { code: "NOT_FOUND", status: 404 });
-    const sets: string[] = []; const params: unknown[] = [];
-    if (patch.name !== undefined) { sets.push("name = ?"); params.push(String(patch.name).trim()); }
-    if (patch.sort !== undefined) { sets.push("sort = ?"); params.push(patch.sort); }
-    if (patch.enabled !== undefined) { sets.push("enabled = ?"); params.push(patch.enabled ? 1 : 0); }
-    if (patch.parentId !== undefined && patch.parentId !== cur.parentId) {
-      // v3 §6.2：允许把**子分类移动到另一个一级分类**下（ID 不变；ID 是稳定标识，不随位置变化）。
-      // 主分类不能变成子分类（它的 ID 是一级的），有子分类的分类不能移动。
-      if (patch.parentId === null) {
-        throw Object.assign(new Error("不支持把分类提升为一级分类（ID 已固定，请新建一级分类再合并）"), { code: "INVALID_INPUT", status: 400 });
-      }
-      const target = defs.find((d) => d.id === patch.parentId);
-      if (!target) throw Object.assign(new Error("父分类不存在: " + patch.parentId), { code: "INVALID_INPUT", status: 400 });
-      if (target.parentId !== null) throw Object.assign(new Error("目标必须是主分类（结构固定两层）: " + patch.parentId), { code: "INVALID_INPUT", status: 400 });
-      // 顺序有意：先报"还有子分类"（409），再报"一级骨架不能下挂"（400）——两者都拦，但先给更具体的冲突
-      const kids = defs.filter((d) => d.parentId === id).length;
-      if (kids > 0) throw Object.assign(new Error("该分类下还有 " + kids + " 个子分类，不能移动"), { code: "CONFLICT", status: 409 });
-      if (cur.parentId === null) throw Object.assign(new Error("一级分类不能挂到别的分类下（请新建普通子分类，或把子分类移动到目标一级下）"), { code: "INVALID_INPUT", status: 400 });
-      sets.push("parent_id = ?"); params.push(patch.parentId);
-    }
-    if (sets.length === 0) return this.listCategories().flatMap((n) => [n, ...(n.children ?? [])]).find((n) => n.id === id)!;
-    sets.push("updated_at = ?"); params.push(now(), id);
-    this.stmt(`UPDATE categories SET ${sets.join(", ")} WHERE id = ?`).run(...params as any[]);
-    this.invalidateCategories();
-    this.logAudit("category.update", "category", id, cur, patch);
-    return this.listCategories().flatMap((n) => [n, ...(n.children ?? [])]).find((n) => n.id === id)!;
-  }
-
-  /** 删除分类：其下素材退回未分类（不删素材）。有子分类时拒绝（先处理子分类）。 */
-  deleteCategory(id: string, opts: { transferTo?: string | null } = {}): { moved: number; movedSubs: number; movedSuggestions: number; deleted: number } {
-    const defs = this.categoryDefs();
-    const self = defs.find((d) => d.id === id);
-    if (!self) throw Object.assign(new Error("分类不存在: " + id), { code: "NOT_FOUND", status: 404 });
-    // 内置分类不能删：migrate 每次启动会按 ID 播种（DO NOTHING 只护住"已存在"的行），删了下次启动就复活。
-    // 想让它从选择列表消失请用 PATCH enabled=false（已有归属不会被静默改数据）。
-    if (self.builtin) throw Object.assign(new Error("内置分类不能删除，请改用停用（enabled=false）"), { code: "CONFLICT", status: 409 });
-    const kids = defs.filter((d) => d.parentId === id).length;
-    if (kids > 0) throw Object.assign(new Error(`该分类下还有 ${kids} 个子分类，请先删除或移动`), { code: "CONFLICT", status: 409 });
-    // 转移目标：指定分类（一级或子级）或未分类（缺省）。
-    // 绝不删除素材、不碰磁盘文件、不动来源/导入/回收站等任何其它关系（v3 §6.3）。
-    const transferTo = opts.transferTo ?? null;
-    let tTop: string | null = null; let tSub: string | null = null;
-    if (transferTo) {
-      const target = this.categoryDefs().find((d) => d.id === transferTo);
-      if (!target) throw Object.assign(new Error("转移目标不存在: " + transferTo), { code: "INVALID_INPUT", status: 400 });
-      if (target.parentId === null) tTop = target.id === UNCATEGORIZED_ID ? null : target.id;
-      else { tTop = target.parentId; tSub = target.id; }
-    }
-    // 显式指定「未分类」作为转移目标 → 素材整条降级（清主分类 + 子分类），语义与文案一致
-    const explicitUncat = transferTo !== null && tTop === null && tSub === null;
-    const clearAll = "UPDATE items SET cat_id=NULL, cat_sub_id=NULL, cat_source=NULL, cat_confidence=NULL, cat_reason=NULL, cat_evidence=NULL, cat_assigned_at=NULL, updated_at=? WHERE ";
-    const tx = this.db.transaction(() => {
-      const t = now();
-      // 子分类被删：素材改指转移目标（或清空子分类，主分类仍在）
-      // 未给 transferTo：只清子分类，主分类保留（默认语义）
-      // 给了 transferTo：**cat_id 与 cat_sub_id 一起写**，避免"子分类属于 A、主分类还是 B"的不自洽
-      const movedSubs = transferTo === null
-        ? this.stmt("UPDATE items SET cat_sub_id=NULL, updated_at=? WHERE cat_sub_id=?").run(t, id).changes
-        : explicitUncat
-          ? this.stmt(clearAll + "cat_sub_id=?").run(t, id).changes
-          : this.stmt("UPDATE items SET cat_id=?, cat_sub_id=?, cat_source='manual', cat_assigned_at=?, updated_at=? WHERE cat_sub_id=?").run(tTop, tSub, t, t, id).changes;
-      // 一级分类被删：素材改指转移目标（或整体回未分类）
-      const moved = (tTop === null && tSub === null)
-        ? this.stmt(clearAll + "cat_id=?").run(t, id).changes
-        : this.stmt("UPDATE items SET cat_id=?, cat_sub_id=?, cat_source='manual', cat_assigned_at=?, updated_at=? WHERE cat_id=?").run(tTop, tSub, t, t, id).changes;
-      // 指向它的待确认建议：目标存在则改指目标，否则清掉（不留悬空 ID）
-      const movedSuggestions = tTop === null
-        ? this.stmt(`UPDATE items SET cat_suggest_id=NULL, cat_suggest_sub_id=NULL, cat_suggest_confidence=NULL, cat_suggest_reason=NULL,
-            cat_suggest_evidence=NULL, cat_suggest_at=NULL WHERE cat_suggest_id=? OR cat_suggest_sub_id=?`).run(id, id).changes
-        : this.stmt("UPDATE items SET cat_suggest_id=?, cat_suggest_sub_id=? WHERE cat_suggest_id=? OR cat_suggest_sub_id=?").run(tTop, tSub, id, id).changes;
-      const deleted = this.stmt("DELETE FROM categories WHERE id=?").run(id).changes;
-      this.logAudit("category.delete", "category", id, defs.find((d) => d.id === id) ?? null, { moved, movedSubs, movedSuggestions, transferTo });
-      return { moved, movedSubs, movedSuggestions, deleted };
-    });
-    const r = tx();
-    this.invalidateCategories();
-    return r;
-  }
-
-  /** 用户路径：无条件写入分类归属（手选/采纳建议/批量）。同时清掉待确认建议（用户已经决定了）。 */
-  setItemCategory(itemId: number, input: { categoryId: string | null; subCategoryId?: string | null; source: CategoryRefSource; confidence?: number | null; reason?: string | null; evidence?: string | null }): ItemRow {
-    const defs = this.categoryDefs();
-    let catId = input.categoryId ?? null;
-    let subId = input.subCategoryId ?? null;
-    if (catId) {
-      const cat = defs.find((d) => d.id === catId);
-      if (!cat) throw Object.assign(new Error("分类不存在: " + catId), { code: "INVALID_INPUT", status: 400 });
-      if (cat.parentId !== null) { subId = cat.id; catId = cat.parentId; } // 传了子分类 ID → 自动归位到其主分类
-      if (subId) {
-        const sub = defs.find((d) => d.id === subId);
-        if (!sub || sub.parentId !== catId) subId = null; // 非法子分类 → 清空，绝不留下非法关联
-      }
-    } else {
-      subId = null;
-    }
-    const before = this.stmt("SELECT cat_id, cat_sub_id, cat_source FROM items WHERE id=?").get(itemId) as any;
-    const t = now();
-    this.stmt(`UPDATE items SET cat_id=?, cat_sub_id=?, cat_source=?, cat_confidence=?, cat_reason=?, cat_evidence=?, cat_assigned_at=?,
-        cat_suggest_id=NULL, cat_suggest_sub_id=NULL, cat_suggest_confidence=NULL, cat_suggest_reason=NULL, cat_suggest_evidence=NULL, cat_suggest_at=NULL,
-        updated_at=? WHERE id=?`)
-      .run(catId, subId, catId ? input.source : null, catId ? (input.confidence ?? (input.source === "manual" ? 1 : null)) : null,
-        catId ? (input.reason ?? null) : null, catId ? (input.evidence ?? null) : null, catId ? t : null, t, itemId);
-    this.logAudit("item.category", "item", String(itemId), before ?? null, { catId, subId, source: input.source });
-    return this.itemRow(itemId);
-  }
-
-  /** 只写建议，不动已有归属。 */
-  suggestItemCategory(itemId: number, rec: { categoryId: string; subCategoryId?: string | null; confidence: number; reason?: string | null; evidence?: string | null }): void {
-    const defs = this.categoryDefs();
-    if (!defs.some((d) => d.id === rec.categoryId)) return;
-    let subId = rec.subCategoryId ?? null;
-    if (subId && !defs.some((d) => d.id === subId && d.parentId === rec.categoryId)) subId = null;
-    this.stmt(`UPDATE items SET cat_suggest_id=?, cat_suggest_sub_id=?, cat_suggest_confidence=?, cat_suggest_reason=?, cat_suggest_evidence=?, cat_suggest_at=? WHERE id=?`)
-      .run(rec.categoryId, subId, rec.confidence, rec.reason ?? null, rec.evidence ?? null, now(), itemId);
-  }
-
-  clearItemCategorySuggestion(itemId: number): void {
-    this.stmt(`UPDATE items SET cat_suggest_id=NULL, cat_suggest_sub_id=NULL, cat_suggest_confidence=NULL, cat_suggest_reason=NULL, cat_suggest_evidence=NULL, cat_suggest_at=NULL WHERE id=?`).run(itemId);
-  }
-
-  /**
-   * 自动路径（扫库/补全元数据/Inbox/后台任务）。**绝不覆盖用户已定分类**（manual/confirmed）：
-   * 那种情况下只写待确认建议。返回是否真落到了归属上。
-   */
-  applyAutoCategory(itemId: number, rec: { categoryId: string; subCategoryId?: string | null; confidence: number; reason?: string | null; evidence?: string | null }): { applied: boolean; protected: boolean } {
-    const cur = this.stmt("SELECT cat_id, cat_source FROM items WHERE id=?").get(itemId) as any;
-    const userDecided = cur && (cur.cat_source === "manual" || cur.cat_source === "confirmed");
-    if (userDecided) {
-      if (cur.cat_id !== rec.categoryId) this.suggestItemCategory(itemId, rec);
-      else this.clearItemCategorySuggestion(itemId); // 与用户既有选择一致 → 不需要打扰
-      return { applied: false, protected: true };
-    }
-    this.setItemCategory(itemId, { categoryId: rec.categoryId, subCategoryId: rec.subCategoryId ?? null, source: "auto", confidence: rec.confidence, reason: rec.reason ?? null, evidence: rec.evidence ?? null });
-    return { applied: true, protected: false };
-  }
-
+  // ---------- categories & tags (delegated to RepoCategories) ----------
+  categoryDefs(force = false): CategoryDef[] { return this.categoriesRepo.categoryDefs(force); }
+  invalidateCategories(): void { this.categoriesRepo.invalidateCategories(); }
+  listCategories(): CategoryNode[] { return this.categoriesRepo.listCategories(); }
+  categoryAssignment(r: any): CategoryAssignment | null { return this.categoriesRepo.categoryAssignment(r); }
+  categorySuggestion(r: any): CategorySuggestion | null { return this.categoriesRepo.categorySuggestion(r); }
+  createCategory(input: { id?: string; name: string; parentId?: string | null; sort?: number }): CategoryNode { return this.categoriesRepo.createCategory(input); }
+  updateCategory(id: string, patch: { name?: string; parentId?: string | null; sort?: number; enabled?: boolean }): CategoryNode { return this.categoriesRepo.updateCategory(id, patch); }
+  deleteCategory(id: string, opts: { transferTo?: string | null } = {}): { moved: number; movedSubs: number; movedSuggestions: number; deleted: number } { return this.categoriesRepo.deleteCategory(id, opts); }
+  setItemCategory(itemId: number, input: { categoryId: string | null; subCategoryId?: string | null; source: CategoryRefSource; confidence?: number | null; reason?: string | null; evidence?: string | null }): ItemRow { return this.categoriesRepo.setItemCategory(itemId, input); }
+  suggestItemCategory(itemId: number, rec: { categoryId: string; subCategoryId?: string | null; confidence: number; reason?: string | null; evidence?: string | null }): void { this.categoriesRepo.suggestItemCategory(itemId, rec); }
+  clearItemCategorySuggestion(itemId: number): void { this.categoriesRepo.clearItemCategorySuggestion(itemId); }
+  applyAutoCategory(itemId: number, rec: { categoryId: string; subCategoryId?: string | null; confidence: number; reason?: string | null; evidence?: string | null }): { applied: boolean; protected: boolean } { return this.categoriesRepo.applyAutoCategory(itemId, rec); }
   itemRow(id: number): ItemRow { return this.stmt("SELECT * FROM items WHERE id=?").get(id) as ItemRow; }
-
-  /** 分类统计（§8）：每个分类的素材数 + 已拥有/已收藏；另给未分类、待确认、缺文件数。全部按"未删除"口径，DISTINCT 计数避免 join 放大。 */
-  categoryStats(): {
-    counts: { id: string; name: string; parentId: string | null; count: number; topCount: number; owned: number; favorite: number }[];
-    uncategorized: number; pending: number; total: number; missingFiles: number;
-  } {
-    const defs = this.categoryDefs();
-    const one = (sql: string) => (this.stmt(sql).get() as any).v as number;
-    const directTop = new Map<string, { count: number; owned: number; favorite: number }>();
-    const directSub = new Map<string, { count: number; owned: number; favorite: number }>();
-    const ownedExpr = "EXISTS(SELECT 1 FROM item_avatars ia JOIN avatars av ON av.id=ia.avatar_id WHERE ia.item_id=i.id AND av.owned=1)";
-    const rows = this.stmt(`SELECT i.cat_id AS top, i.cat_sub_id AS sub, COUNT(*) AS c,
-        SUM(CASE WHEN ${ownedExpr} THEN 1 ELSE 0 END) AS owned,
-        SUM(CASE WHEN i.favorite=1 THEN 1 ELSE 0 END) AS fav
-      FROM items i WHERE i.status<>'trashed' AND i.cat_id IS NOT NULL GROUP BY i.cat_id, i.cat_sub_id`).all() as any[];
-    for (const r of rows) {
-      const rec = { count: r.c as number, owned: (r.owned ?? 0) as number, favorite: (r.fav ?? 0) as number };
-      const t = directTop.get(r.top) ?? { count: 0, owned: 0, favorite: 0 };
-      directTop.set(r.top, { count: t.count + rec.count, owned: t.owned + rec.owned, favorite: t.favorite + rec.favorite });
-      if (r.sub) {
-        const s = directSub.get(r.sub) ?? { count: 0, owned: 0, favorite: 0 };
-        directSub.set(r.sub, { count: s.count + rec.count, owned: s.owned + rec.owned, favorite: s.favorite + rec.favorite });
-      }
-    }
-    const uncategorizedCount = one("SELECT COUNT(*) v FROM items WHERE status<>'trashed' AND (cat_id IS NULL OR cat_id = 'uncategorized')");
-    const counts = defs.map((d) => {
-      const direct = d.parentId === null ? directTop.get(d.id) : directSub.get(d.id);
-      const c = d.id === UNCATEGORIZED_ID ? uncategorizedCount : (direct?.count ?? 0);
-      return { id: d.id, name: d.name, parentId: d.parentId, count: c, topCount: c, owned: direct?.owned ?? 0, favorite: direct?.favorite ?? 0 };
-    });
-    return {
-      counts,
-      uncategorized: uncategorizedCount,
-      pending: one("SELECT COUNT(*) v FROM items WHERE status<>'trashed' AND cat_suggest_id IS NOT NULL"),
-      total: one("SELECT COUNT(*) v FROM items WHERE status<>'trashed'"),
-      missingFiles: one("SELECT COUNT(DISTINCT a.item_id) v FROM assets a JOIN items i ON i.id=a.item_id WHERE a.status='missing' AND i.status<>'trashed'"),
-    };
-  }
-
+  categoryStats() { return this.categoriesRepo.categoryStats(); }
   logAudit(action: string, entity: string, entityId: string | null, before: unknown, after: unknown): void {
     this.stmt("INSERT INTO audit_log(at, actor, action, entity, entity_id, before_json, after_json) VALUES (?,?,?,?,?,?,?)")
       .run(now(), "user", action, entity, entityId, before === undefined || before === null ? null : JSON.stringify(before), after === undefined || after === null ? null : JSON.stringify(after));
   }
   listAudit(limit = 100) { return this.stmt("SELECT * FROM audit_log ORDER BY id DESC LIMIT ?").all(limit); }
-
-  // ---------- categories：筛选计数 / 影响面 / 移动 / 合并 ----------
-  /**
-   * 当前筛选下的分类计数（**一次 GROUP BY**，不是每个分类查一次）。
-   * 分类筛选本身不参与计数（否则只会剩被选中的那个分类）；其它筛选（关键词/标签/avatar/来源/状态/容器/已导入/收藏）都生效。
-   */
-  categoryCounts(q: ItemQuery = {}): { all: number; uncategorized: number; tops: Record<string, number>; subs: Record<string, number> } {
-    const scope = { ...q, categoryIds: undefined, categoryMatch: undefined, uncategorized: false, pendingCategory: false };
-    const search = this.compileItemSearch(scope, "type");
-    const { prefix, sql: where, params } = scopeSearch(search, this.buildWhere(scope, search));
-    const rows = this.stmt(prefix + `SELECT i.cat_id AS top, i.cat_sub_id AS sub, COUNT(*) count
-      FROM items i${search?.join ?? ""}${where} GROUP BY i.cat_id, i.cat_sub_id`).all(...params) as {
-      top: string | null; sub: string | null; count: number;
-    }[];
-    let all = 0;
-    let uncategorized = 0;
-    const tops: Record<string, number> = {}; const subs: Record<string, number> = {};
-    for (const { top, sub, count } of rows) {
-      all += count;
-      if (top === null || top === UNCATEGORIZED_ID) uncategorized += count;
-      if (!top) continue;
-      tops[top] = (tops[top] ?? 0) + count;
-      if (sub) subs[sub] = (subs[sub] ?? 0) + count;
-    }
-    tops[UNCATEGORIZED_ID] = uncategorized; // 未分类也作为一个"一级分类"参与导航计数
-    return { all, uncategorized, tops, subs };
-  }
-
-  /** 删除/合并前的影响面（UI 二次确认要显示的数字）。 */
-  categoryImpact(id: string): { items: number; direct: number; subs: number; suggestions: number; children: { id: string; name: string }[] } {
-    const defs = this.categoryDefs();
-    const self = defs.find((d) => d.id === id);
-    if (!self) throw Object.assign(new Error("分类不存在: " + id), { code: "NOT_FOUND", status: 404 });
-    const one = (sql: string, ...p: unknown[]) => (this.stmt(sql).get(...p as any[]) as any).c as number;
-    const direct = self.parentId === null
-      ? one("SELECT COUNT(*) c FROM items WHERE status<>'trashed' AND cat_id=?", id)
-      : one("SELECT COUNT(*) c FROM items WHERE status<>'trashed' AND cat_sub_id=?", id);
-    const items = self.parentId === null
-      ? one("SELECT COUNT(*) c FROM items WHERE status<>'trashed' AND (cat_id=? OR cat_sub_id IN (SELECT id FROM categories WHERE parent_id=?))", id, id)
-      : direct;
-    return {
-      items, direct,
-      subs: defs.filter((d) => d.parentId === id).length,
-      suggestions: one("SELECT COUNT(*) c FROM items WHERE cat_suggest_id=? OR cat_suggest_sub_id=?", id, id),
-      children: defs.filter((d) => d.parentId === id).map((d) => ({ id: d.id, name: d.name })),
-    };
-  }
-
-  /** 把子分类移动到另一个一级分类下（ID 不变）。 */
-  moveCategory(id: string, parentId: string): CategoryDef {
-    const defs = this.categoryDefs();
-    const self = defs.find((d) => d.id === id);
-    if (!self) throw Object.assign(new Error("分类不存在: " + id), { code: "NOT_FOUND", status: 404 });
-    if (self.parentId === null) throw Object.assign(new Error("只支持把子分类移动到另一个一级分类下（一级骨架不可移动）"), { code: "INVALID_INPUT", status: 400 });
-    const target = defs.find((d) => d.id === parentId);
-    if (!target) throw Object.assign(new Error("目标分类不存在: " + parentId), { code: "INVALID_INPUT", status: 400 });
-    if (target.parentId !== null) throw Object.assign(new Error("目标必须是一级分类: " + parentId), { code: "INVALID_INPUT", status: 400 });
-    if (target.id === self.parentId) return self;
-    this.stmt("UPDATE categories SET parent_id=?, updated_at=? WHERE id=?").run(parentId, now(), id);
-    this.invalidateCategories();
-    this.logAudit("category.move", "category", id, { parentId: self.parentId }, { parentId });
-    return this.categoryDefs().find((d) => d.id === id)!;
-  }
-
-  /** 合并分类：from 的素材与建议迁到 into，然后删除 from（事务）。只允许同级合并。 */
-  mergeCategories(fromId: string, intoId: string): { moved: number; movedSuggestions: number; deleted: number } {
-    if (fromId === intoId) throw Object.assign(new Error("不能合并到自己"), { code: "INVALID_INPUT", status: 400 });
-    const defs = this.categoryDefs();
-    const from = defs.find((d) => d.id === fromId); const into = defs.find((d) => d.id === intoId);
-    if (!from || !into) throw Object.assign(new Error("分类不存在: " + (from ? intoId : fromId)), { code: "NOT_FOUND", status: 404 });
-    if (from.builtin) throw Object.assign(new Error("系统分类不能作为合并源（可以合并到系统分类）"), { code: "CONFLICT", status: 409 });
-    const fromTop = from.parentId === null; const intoTop = into.parentId === null;
-    if (fromTop !== intoTop) throw Object.assign(new Error("只能同级合并（一级↔一级、子↔子）"), { code: "INVALID_INPUT", status: 400 });
-    const tx = this.db.transaction(() => {
-      const t = now();
-      let moved = 0; let movedSuggestions = 0; let deleted = 0;
-      if (fromTop) {
-        moved += this.stmt("UPDATE items SET cat_id=?, updated_at=? WHERE cat_id=?").run(into.id, t, fromId).changes;
-        movedSuggestions += this.stmt("UPDATE items SET cat_suggest_id=?, cat_suggest_sub_id=NULL WHERE cat_suggest_id=?").run(into.id, fromId).changes;
-        for (const kid of defs.filter((d) => d.parentId === fromId).map((d) => d.id)) {
-          moved += this.stmt("UPDATE items SET cat_sub_id=NULL, updated_at=? WHERE cat_sub_id=?").run(t, kid).changes;
-          this.stmt("UPDATE items SET cat_suggest_sub_id=NULL WHERE cat_suggest_sub_id=?").run(kid);
-          deleted += this.stmt("DELETE FROM categories WHERE id=?").run(kid).changes;
-        }
-      } else {
-        moved += this.stmt("UPDATE items SET cat_sub_id=?, updated_at=? WHERE cat_sub_id=?").run(into.id, t, fromId).changes;
-        movedSuggestions += this.stmt("UPDATE items SET cat_suggest_sub_id=? WHERE cat_suggest_sub_id=?").run(into.id, fromId).changes;
-      }
-      deleted += this.stmt("DELETE FROM categories WHERE id=?").run(fromId).changes;
-      this.logAudit("category.merge", "category", fromId, { from: fromId }, { into: intoId, moved, movedSuggestions, deleted });
-      return { moved, movedSuggestions, deleted };
-    });
-    const r = tx();
-    this.invalidateCategories();
-    return r;
-  }
-
-  // ---------- tags（v3：重命名 / 改色 / 删除 / 默认标签播种）----------
-  private tagRow(id: number) { return this.stmt("SELECT t.*, (SELECT COUNT(*) FROM item_tags it WHERE it.tag_id=t.id) AS itemCount FROM tags t WHERE t.id=?").get(id); }
-
-  updateTag(id: number, patch: { name?: string; color?: string | null; sort?: number }): any {
-    const cur = this.tagRow(id) as any;
-    if (!cur) throw Object.assign(new Error("标签不存在: " + id), { code: "NOT_FOUND", status: 404 });
-    const sets: string[] = []; const params: unknown[] = [];
-    if (patch.name !== undefined) {
-      const name = String(patch.name).trim();
-      if (!name) throw Object.assign(new Error("标签名不能为空"), { code: "INVALID_INPUT", status: 400 });
-      const dup = this.stmt("SELECT id FROM tags WHERE IFNULL(namespace,'')=IFNULL(?,'') AND name=? AND id<>?").get(cur.namespace, name, id) as any;
-      if (dup) throw Object.assign(new Error("已有同名标签（id=" + dup.id + "），可以合并到它"), { code: "CONFLICT", status: 409 });
-      sets.push("name = ?"); params.push(name);
-    }
-    if (patch.color !== undefined) { sets.push("color = ?"); params.push(patch.color); }
-    if (patch.sort !== undefined) { sets.push("sort = ?"); params.push(patch.sort); }
-    if (sets.length === 0) return this.tagRow(id);
-    params.push(id);
-    this.stmt("UPDATE tags SET " + sets.join(", ") + " WHERE id=?").run(...params as any[]);
-    this.logAudit("tag.update", "tag", String(id), { name: cur.name, color: cur.color }, patch);
-    return this.tagRow(id);
-  }
-
-  /** 删除标签：同时删掉关联（不删素材、不删文件）。 */
-  deleteTag(id: number): { removed: number } {
-    const cur = this.tagRow(id) as any;
-    if (!cur) throw Object.assign(new Error("标签不存在: " + id), { code: "NOT_FOUND", status: 404 });
-    const tx = this.db.transaction(() => {
-      const removed = this.stmt("DELETE FROM item_tags WHERE tag_id=?").run(id).changes;
-      this.stmt("DELETE FROM tags WHERE id=?").run(id);
-      this.logAudit("tag.delete", "tag", String(id), { name: cur.name }, { removed });
-      return { removed };
-    });
-    return tx();
-  }
-
-  /** 默认标签只播种一次（settings.tags_seed_version）；用户删掉的不会被复活。 */
-  seedDefaultTags(tags: readonly { name: string; color?: string; namespace?: string; sort?: number }[], version: string): number {
-    if (this.getSetting("tags_seed_version") === version) return 0;
-    const tx = this.db.transaction(() => {
-      let added = 0;
-      for (const t of tags) {
-        const exists = this.stmt("SELECT id FROM tags WHERE IFNULL(namespace,'')=IFNULL(?,'') AND name=?").get(t.namespace ?? null, t.name) as any;
-        if (exists) continue;
-        this.stmt("INSERT INTO tags(name, namespace, color, sort) VALUES (?,?,?,?)").run(t.name, t.namespace ?? null, t.color ?? null, t.sort ?? 0);
-        added++;
-      }
-      this.stmt("INSERT INTO settings(key, value) VALUES ('tags_seed_version', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(version);
-      return added;
-    });
-    return tx();
-  }
+  categoryCounts(q: ItemQuery = {}) { return this.categoriesRepo.categoryCounts(q); }
+  categoryImpact(id: string) { return this.categoriesRepo.categoryImpact(id); }
+  moveCategory(id: string, parentId: string): CategoryDef { return this.categoriesRepo.moveCategory(id, parentId); }
+  mergeCategories(fromId: string, intoId: string) { return this.categoriesRepo.mergeCategories(fromId, intoId); }
+  updateTag(id: number, patch: { name?: string; color?: string | null; sort?: number }): any { return this.categoriesRepo.updateTag(id, patch); }
+  deleteTag(id: number): { removed: number } { return this.categoriesRepo.deleteTag(id); }
+  seedDefaultTags(tags: readonly { name: string; color?: string; namespace?: string; sort?: number }[], version: string): number { return this.categoriesRepo.seedDefaultTags(tags, version); }
 
   // ---------- 扫描变更中心（M1）：持久化预览 ----------
   /** 比 listPresentAssetsUnderPath 多带 size/mtime/item_id（预览判「变化/未变」要用）；边界条件与它完全一致。 */
@@ -1825,260 +1256,33 @@ export class Repo {
       .all(base || "/", base + "/", base + "0") as { path_norm: string; size: number; mtime: string | null }[];
   }
 
-  /** 同一「根路径 + 深度」是否已有活跃预览（幂等键）。 */
-  findActiveScanPreview(pathNorm: string, deep: boolean): any {
-    return this.stmt(
-      "SELECT * FROM scan_previews WHERE path_norm=? AND deep=? AND state IN ('scanning','ready','partial','applying') ORDER BY id DESC LIMIT 1"
-    ).get(normalizePath(pathNorm), deep ? 1 : 0) ?? null;
-  }
-
-  /** 建预览（幂等：同参数已有活跃预览时直接返回它，不新建）。 */
-  createScanPreview(input: { rootId: number | null; path: string; deep: boolean; ttlMs?: number; refresh?: boolean }): any {
-    const pn = normalizePath(input.path);
-    return this.transactionIfNeeded(() => {
-      const active = this.findActiveScanPreview(pn, input.deep);
-      if (active) {
-        if (!input.refresh || (active.state !== "ready" && active.state !== "partial")) return active;
-        this.stmt("UPDATE scan_previews SET state='expired', scan_json=json_set(COALESCE(scan_json,'{}'), '$.superseded', 1) WHERE id=?")
-          .run(active.id);
-      }
-      const ttl = input.ttlMs ?? 24 * 3600 * 1000;
-      const info = this.stmt(
-        "INSERT INTO scan_previews(uid, root_id, path, path_norm, deep, state, generator_version, created_at, expires_at) VALUES (?,?,?,?,?,'scanning',1,?,?)"
-      ).run(uid(), input.rootId, input.path, pn, input.deep ? 1 : 0, now(), new Date(Date.now() + ttl).toISOString());
-      return this.getScanPreview(Number(info.lastInsertRowid));
-    });
-  }
-
-  getScanPreview(id: number): any { return this.stmt("SELECT * FROM scan_previews WHERE id=?").get(id) ?? null; }
-  listScanPreviews(limit = 50): any[] {
-    return this.stmt("SELECT * FROM scan_previews ORDER BY id DESC LIMIT ?").all(Math.min(200, Math.max(1, limit)));
-  }
-  updateScanPreview(id: number, patch: Record<string, unknown>): any {
-    const allowed = ["state", "plan_hash", "truncated", "complete", "files", "dirs", "bytes", "error_count",
-      "counts_json", "scan_json", "error", "apply_job_id", "finished_at", "expires_at"];
-    const sets: string[] = []; const params: unknown[] = [];
-    for (const [k, v] of Object.entries(patch)) { if (allowed.includes(k) && v !== undefined) { sets.push(k + " = ?"); params.push(v as any); } }
-    if (sets.length) { params.push(id); this.stmt("UPDATE scan_previews SET " + sets.join(", ") + " WHERE id=?").run(...params as any[]); }
-    return this.getScanPreview(id);
-  }
-
-  /** 整表替换预览条目（预览是快照语义，重新生成时全量覆盖）。分块写入避免大事务。 */
-  replaceScanPreviewItems(previewId: number, rows: { path: string; path_norm: string; change: string; size?: number | null; mtime?: string | null;
-    prevSize?: number | null; prevMtime?: string | null; assetId?: number | null; itemId?: number | null;
-    container?: string | null; kind?: string | null; detail?: unknown }[]): number {
-    const t = now();
-    const ins = this.stmt(
-      "INSERT OR REPLACE INTO scan_preview_items(preview_id, item_key, path, path_norm, change, size, mtime, prev_size, prev_mtime, asset_id, item_id, container, kind, decision, applied, detail_json, created_at) " +
-      "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',0,?,?)"
-    );
-    let n = 0;
-    const tx = this.db.transaction((batch: typeof rows) => {
-      for (const r of batch) {
-        ins.run(previewId, r.path_norm, r.path, r.path_norm, r.change, r.size ?? null, r.mtime ?? null, r.prevSize ?? null, r.prevMtime ?? null,
-          r.assetId ?? null, r.itemId ?? null, r.container ?? null, r.kind ?? null, r.detail === undefined ? null : JSON.stringify(r.detail), t);
-        n++;
-      }
-    });
-    this.stmt("DELETE FROM scan_preview_items WHERE preview_id=?").run(previewId);
-    for (let i = 0; i < rows.length; i += 500) tx(rows.slice(i, i + 500));
-    return n;
-  }
-
-  countScanPreviewItems(previewId: number): Record<string, number> {
-    const out: Record<string, number> = {};
-    for (const r of this.stmt("SELECT change, COUNT(*) c FROM scan_preview_items WHERE preview_id=? GROUP BY change").all(previewId) as any[]) out[r.change] = r.c;
-    return out;
-  }
-  scanPreviewItemCounts(previewId: number) {
-    const one = (sql: string) => (this.stmt(sql).get(previewId) as any).c as number;
-    const acceptedRows = this.stmt(`SELECT id, change, json_extract(detail_json,'$.ownership.confirmed') AS owner FROM scan_preview_items
-      WHERE preview_id=? AND decision='accept' AND applied=0 AND change IN ('new','changed','duplicate_suspected','missing')
-      ORDER BY id`).all(previewId) as { id: number; change: string; owner: string | null }[];
-    const byChange: Record<string, number> = {};
-    for (const row of acceptedRows) byChange[row.change] = (byChange[row.change] ?? 0) + 1;
-    return {
-      total: one("SELECT COUNT(*) c FROM scan_preview_items WHERE preview_id=?"),
-      accepted: acceptedRows.length,
-      byChange,
-      selectionToken: sha256Text(JSON.stringify(acceptedRows.map((row) => [row.id, row.owner]))),
-      ownershipReview: one(`SELECT COUNT(*) c FROM scan_preview_items WHERE preview_id=? AND applied=0 AND decision<>'skip' AND ${SCAN_OWNER_PENDING}`),
-      ownershipTotal: one("SELECT COUNT(*) c FROM scan_preview_items WHERE preview_id=? AND change IN ('new','changed','duplicate_suspected') AND json_extract(detail_json,'$.ownership') IS NOT NULL"),
-      applied: one("SELECT COUNT(*) c FROM scan_preview_items WHERE preview_id=? AND applied=1"),
-      pending: one("SELECT COUNT(*) c FROM scan_preview_items WHERE preview_id=? AND applied=0 AND decision<>'skip'"),
-      failed: one("SELECT COUNT(*) c FROM scan_preview_items WHERE preview_id=? AND applied=0 AND error IS NOT NULL AND error NOT LIKE 'stale:%' AND change IN ('new','changed','duplicate_suspected','missing')"),
-    };
-  }
-  /** 分页读预览条目（keyset 分页：cursor = 上一页最后一条 id）。 */
-  listScanPreviewItems(previewId: number, opts: { cursor?: number; limit?: number; change?: string } = {}): { items: any[]; nextCursor: number | null } {
-    const limit = Math.min(500, Math.max(1, opts.limit ?? 100));
-    const w = ["preview_id = ?"]; const p: unknown[] = [previewId];
-    if (opts.change === "ownership" || opts.change === "ownership_review") {
-      w.push("json_extract(detail_json,'$.ownership') IS NOT NULL");
-      if (opts.change === "ownership_review") w.push("applied=0 AND decision<>'skip' AND " + SCAN_OWNER_PENDING);
-    } else if (opts.change) {
-      const changes = opts.change === "changes" ? ["new", "changed"] : opts.change.split(",").filter(Boolean);
-      w.push("change IN (" + changes.map(() => "?").join(",") + ")"); p.push(...changes);
-    }
-    if (opts.cursor && opts.cursor > 0) { w.push("id > ?"); p.push(opts.cursor); }
-    const rows = this.stmt("SELECT * FROM scan_preview_items WHERE " + w.join(" AND ") + " ORDER BY id LIMIT ?").all(...p as any[], limit + 1) as any[];
-    const more = rows.length > limit;
-    const items = more ? rows.slice(0, limit) : rows;
-    return { items, nextCursor: more ? items[items.length - 1].id : null };
-  }
-
-  /** 设置条目决策（accept/skip/pending）。返回受影响行数。 */
-  setScanPreviewDecisions(previewId: number, keys: string[], decision: "accept" | "skip" | "pending"): number {
-    if (keys.length === 0) return 0;
-    const upd = this.stmt("UPDATE scan_preview_items SET decision=? WHERE preview_id=? AND item_key=? AND applied=0"
-      + (decision === "accept" ? " AND NOT (" + SCAN_OWNER_PENDING + ")" : ""));
-    const tx = this.db.transaction(() => {
-      let n = 0;
-      for (const k of keys) n += upd.run(decision, previewId, k).changes;
-      return n;
-    });
-    return tx();
-  }
-
-  setScanPreviewDecisionsByChange(previewId: number, changes: string[], decision: "accept" | "skip" | "pending"): number {
-    const allowed = changes.filter((c) => ["new", "unchanged", "changed", "missing", "duplicate_suspected", "unreadable", "error"].includes(c));
-    if (!allowed.length) return 0;
-    return this.stmt("UPDATE scan_preview_items SET decision=? WHERE preview_id=? AND applied=0 AND change IN (" + allowed.map(() => "?").join(",") + ")"
-      + (decision === "accept" ? " AND NOT (" + SCAN_OWNER_PENDING + ")" : ""))
-      .run(decision, previewId, ...allowed).changes;
-  }
-
-  listFailedScanPreviewItems(previewId: number): any[] {
-    return this.stmt("SELECT * FROM scan_preview_items WHERE preview_id=? AND applied=0 AND error IS NOT NULL AND error NOT LIKE 'stale:%' AND change IN ('new','changed','duplicate_suspected','missing') ORDER BY id").all(previewId) as any[];
-  }
-
-  /** 待应用的条目：decision=accept 且尚未应用，且变化类型可应用（new/changed/missing）。 */
-  scanPreviewItemsForApply(previewId: number, opts: { keys?: string[]; retryFailedOnly?: boolean } = {}): any[] {
-    const base = "SELECT * FROM scan_preview_items WHERE preview_id=? AND decision='accept' AND applied=0 AND change IN ('new','changed','duplicate_suspected','missing')";
-    if (opts.retryFailedOnly) {
-      return this.stmt(base + " AND error IS NOT NULL AND error NOT LIKE 'stale:%' ORDER BY id").all(previewId) as any[];
-    }
-    if (opts.keys) {
-      if (!opts.keys.length) return [];
-      return this.stmt(base + " AND item_key IN (" + opts.keys.map(() => "?").join(",") + ") ORDER BY id").all(previewId, ...opts.keys) as any[];
-    }
-    return this.stmt(base + " ORDER BY id").all(previewId) as any[];
-  }
-
-  setScanPreviewItemResult(itemId: number, applied: boolean, error: string | null): void {
-    this.stmt("UPDATE scan_preview_items SET applied=?, error=? WHERE id=?").run(applied ? 1 : 0, error, itemId);
-  }
-
-  addScanPreviewErrors(previewId: number, rows: { stage: string; path?: string | null; code?: string | null; message: string }[]): void {
-    if (rows.length === 0) return;
-    const t = now();
-    const ins = this.stmt("INSERT INTO scan_preview_errors(preview_id, at, stage, path, code, message) VALUES (?,?,?,?,?,?)");
-    const tx = this.db.transaction(() => { for (const r of rows) ins.run(previewId, t, r.stage, r.path ?? null, r.code ?? null, r.message); });
-    tx();
-  }
-  listScanPreviewErrors(previewId: number, limit = 100): any[] {
-    return this.stmt("SELECT * FROM scan_preview_errors WHERE preview_id=? ORDER BY id LIMIT ?").all(previewId, Math.min(500, limit));
-  }
-
-  createScanApplyRun(input: { previewId: number; idempotencyKey?: string | null; requested: number; jobId?: number | null }): any {
-    const info = this.stmt(
-      "INSERT INTO scan_apply_runs(preview_id, job_id, idempotency_key, state, requested, created_at) VALUES (?,?,?,'running',?,?)"
-    ).run(input.previewId, input.jobId ?? null, input.idempotencyKey ?? null, input.requested, now());
-    return this.stmt("SELECT * FROM scan_apply_runs WHERE id=?").get(Number(info.lastInsertRowid));
-  }
-  getScanApplyRun(id: number): any { return this.stmt("SELECT * FROM scan_apply_runs WHERE id=?").get(id) ?? null; }
-  listScanApplyRuns(previewId: number, limit = 20): any[] {
-    return this.stmt("SELECT * FROM scan_apply_runs WHERE preview_id=? ORDER BY id DESC LIMIT ?").all(previewId, Math.min(100, limit));
-  }
-  findScanApplyRunByKey(previewId: number, key: string): any {
-    return this.stmt("SELECT * FROM scan_apply_runs WHERE preview_id=? AND idempotency_key=?").get(previewId, key) ?? null;
-  }
-  updateScanApplyRun(id: number, patch: Record<string, unknown>): any {
-    const allowed = ["state", "job_id", "applied", "failed", "stale", "skipped", "detail_json", "finished_at"];
-    const sets: string[] = []; const params: unknown[] = [];
-    for (const [k, v] of Object.entries(patch)) { if (allowed.includes(k) && v !== undefined) { sets.push(k + " = ?"); params.push(v as any); } }
-    if (sets.length) { params.push(id); this.stmt("UPDATE scan_apply_runs SET " + sets.join(", ") + " WHERE id=?").run(...params as any[]); }
-    return this.getScanApplyRun(id);
-  }
-
-  deleteScanPreview(id: number): boolean { return this.stmt("DELETE FROM scan_previews WHERE id=?").run(id).changes > 0; }
-
-  /**
-   * CAS 更新（v0.6.1 FIX-01）：只有当前 state ∈ expectedStates 才写；未命中返回 null。
-   * 预览生成/应用收尾用它写终态 —— 被用户取消/已被清扫成终态后，迟到的结果直接丢弃。
-   */
-  updateScanPreviewIf(id: number, expectedStates: string[], patch: Record<string, unknown>): any | null {
-    const allowed = ["state", "plan_hash", "truncated", "complete", "files", "dirs", "bytes", "error_count",
-      "counts_json", "scan_json", "error", "apply_job_id", "finished_at", "expires_at"];
-    const sets: string[] = []; const params: unknown[] = [];
-    for (const [k, v] of Object.entries(patch)) { if (allowed.includes(k) && v !== undefined) { sets.push(k + " = ?"); params.push(v as any); } }
-    if (!sets.length || expectedStates.length === 0) return null;
-    params.push(id, ...expectedStates);
-    const changes = this.stmt(
-      "UPDATE scan_previews SET " + sets.join(", ") + " WHERE id=? AND state IN (" + expectedStates.map(() => "?").join(",") + ")"
-    ).run(...params as any[]).changes;
-    return changes === 1 ? this.getScanPreview(id) : null;
-  }
-  /** CAS 更新 apply run（同上）；被取消/清扫后迟到的收尾结果丢弃。 */
-  updateScanApplyRunIf(id: number, expectedStates: string[], patch: Record<string, unknown>): any | null {
-    const allowed = ["state", "job_id", "applied", "failed", "stale", "skipped", "detail_json", "finished_at"];
-    const sets: string[] = []; const params: unknown[] = [];
-    for (const [k, v] of Object.entries(patch)) { if (allowed.includes(k) && v !== undefined) { sets.push(k + " = ?"); params.push(v as any); } }
-    if (!sets.length || expectedStates.length === 0) return null;
-    params.push(id, ...expectedStates);
-    const changes = this.stmt(
-      "UPDATE scan_apply_runs SET " + sets.join(", ") + " WHERE id=? AND state IN (" + expectedStates.map(() => "?").join(",") + ")"
-    ).run(...params as any[]).changes;
-    return changes === 1 ? this.getScanApplyRun(id) : null;
-  }
-  /** 作业是否仍在飞（paused 也算，用户可能恢复）。 */
-  isJobActive(jobId: number | null | undefined): boolean {
-    if (!jobId) return false;
-    const row = this.stmt("SELECT 1 AS x FROM jobs WHERE id=? AND state IN (" + ACTIVE_JOB_STATES_SQL + ")").get(jobId);
-    return !!row;
-  }
-  /** 按 payload.previewId 找生成中的 job（json_extract；无 JSON1 时抛错由调用方兜底）。 */
-  findActiveJobByPreview(previewId: number): any {
-    return this.stmt(
-      "SELECT * FROM jobs WHERE json_extract(payload,'$.previewId')=? AND state IN (" + ACTIVE_JOB_STATES_SQL + ") ORDER BY id DESC LIMIT 1"
-    ).get(previewId) ?? null;
-  }
-
-  /**
-   * 清扫预览/应用失联状态（v0.6.1 FIX-01）。启动 + 列表/入口调用。
-   * - scanning 且 expires_at 过期且无在飞生成 job → expired
-   * - applying 且 apply_job_id 缺失/对应 job 非在飞 → failed（应用中断）
-   * - scan_apply_runs running 且 job 缺失/非在飞 → failed
-   * 同时保留旧语义：ready/partial 过期 → expired。返回受影响行数总和。
-   */
-  expireScanPreviews(): number {
-    const at = now();
-    let n = 0;
-    n += this.stmt(
-      "UPDATE scan_previews SET state='expired', finished_at=?, error=COALESCE(error,'扫描超时（无在飞作业）') " +
-      "WHERE state='ready' AND expires_at IS NOT NULL AND expires_at < ?"
-    ).run(at, at).changes;
-    n += this.stmt(
-      "UPDATE scan_previews SET state='expired', finished_at=?, error=COALESCE(error,'扫描超时（无在飞作业）') " +
-      "WHERE state='partial' AND expires_at IS NOT NULL AND expires_at < ?"
-    ).run(at, at).changes;
-    n += this.stmt(
-      "UPDATE scan_previews SET state='expired', finished_at=?, error=COALESCE(error,'扫描超时（无在飞作业）') " +
-      "WHERE state='scanning' AND expires_at IS NOT NULL AND expires_at < ? " +
-      "AND NOT EXISTS (SELECT 1 FROM jobs j WHERE json_extract(j.payload,'$.previewId')=scan_previews.id AND j.state IN (" + ACTIVE_JOB_STATES_SQL + "))"
-    ).run(at, at).changes;
-    n += this.stmt(
-      "UPDATE scan_previews SET state='failed', finished_at=?, error=COALESCE(error,'应用中断（作业已失效）') " +
-      "WHERE state='applying' AND (apply_job_id IS NULL OR NOT EXISTS (" +
-      "SELECT 1 FROM jobs j WHERE j.id=scan_previews.apply_job_id AND j.state IN (" + ACTIVE_JOB_STATES_SQL + ")))"
-    ).run(at).changes;
-    n += this.stmt(
-      "UPDATE scan_apply_runs SET state='failed', finished_at=?, detail_json=COALESCE(detail_json,'apply job dead') " +
-      "WHERE state='running' AND (job_id IS NULL OR NOT EXISTS (" +
-      "SELECT 1 FROM jobs j WHERE j.id=scan_apply_runs.job_id AND j.state IN (" + ACTIVE_JOB_STATES_SQL + ")))"
-    ).run(at).changes;
-    return n;
-  }
+  findActiveScanPreview(pathNorm: string, deep: boolean): any { return this.scanPreviewsRepo.findActiveScanPreview(pathNorm, deep); }
+  createScanPreview(input: { rootId: number | null; path: string; deep: boolean; ttlMs?: number; refresh?: boolean }): any { return this.scanPreviewsRepo.createScanPreview(input); }
+  getScanPreview(id: number): any { return this.scanPreviewsRepo.getScanPreview(id); }
+  listScanPreviews(limit = 50): any[] { return this.scanPreviewsRepo.listScanPreviews(limit); }
+  updateScanPreview(id: number, patch: Record<string, unknown>): any { return this.scanPreviewsRepo.updateScanPreview(id, patch); }
+  replaceScanPreviewItems(previewId: number, rows: { path: string; path_norm: string; change: string; size?: number | null; mtime?: string | null; prevSize?: number | null; prevMtime?: string | null; assetId?: number | null; itemId?: number | null; container?: string | null; kind?: string | null; detail?: unknown }[]): number { return this.scanPreviewsRepo.replaceScanPreviewItems(previewId, rows); }
+  countScanPreviewItems(previewId: number): Record<string, number> { return this.scanPreviewsRepo.countScanPreviewItems(previewId); }
+  scanPreviewItemCounts(previewId: number) { return this.scanPreviewsRepo.scanPreviewItemCounts(previewId); }
+  listScanPreviewItems(previewId: number, opts: { cursor?: number; limit?: number; change?: string } = {}): { items: any[]; nextCursor: number | null } { return this.scanPreviewsRepo.listScanPreviewItems(previewId, opts); }
+  setScanPreviewDecisions(previewId: number, keys: string[], decision: "accept" | "skip" | "pending"): number { return this.scanPreviewsRepo.setScanPreviewDecisions(previewId, keys, decision); }
+  setScanPreviewDecisionsByChange(previewId: number, changes: string[], decision: "accept" | "skip" | "pending"): number { return this.scanPreviewsRepo.setScanPreviewDecisionsByChange(previewId, changes, decision); }
+  listFailedScanPreviewItems(previewId: number): any[] { return this.scanPreviewsRepo.listFailedScanPreviewItems(previewId); }
+  scanPreviewItemsForApply(previewId: number, opts: { keys?: string[]; retryFailedOnly?: boolean } = {}): any[] { return this.scanPreviewsRepo.scanPreviewItemsForApply(previewId, opts); }
+  setScanPreviewItemResult(itemId: number, applied: boolean, error: string | null): void { this.scanPreviewsRepo.setScanPreviewItemResult(itemId, applied, error); }
+  addScanPreviewErrors(previewId: number, rows: { stage: string; path?: string | null; code?: string | null; message: string }[]): void { this.scanPreviewsRepo.addScanPreviewErrors(previewId, rows); }
+  listScanPreviewErrors(previewId: number, limit = 100): any[] { return this.scanPreviewsRepo.listScanPreviewErrors(previewId, limit); }
+  createScanApplyRun(input: { previewId: number; idempotencyKey?: string | null; requested: number; jobId?: number | null }): any { return this.scanPreviewsRepo.createScanApplyRun(input); }
+  getScanApplyRun(id: number): any { return this.scanPreviewsRepo.getScanApplyRun(id); }
+  listScanApplyRuns(previewId: number, limit = 20): any[] { return this.scanPreviewsRepo.listScanApplyRuns(previewId, limit); }
+  findScanApplyRunByKey(previewId: number, key: string): any { return this.scanPreviewsRepo.findScanApplyRunByKey(previewId, key); }
+  updateScanApplyRun(id: number, patch: Record<string, unknown>): any { return this.scanPreviewsRepo.updateScanApplyRun(id, patch); }
+  deleteScanPreview(id: number): boolean { return this.scanPreviewsRepo.deleteScanPreview(id); }
+  updateScanPreviewIf(id: number, expectedStates: string[], patch: Record<string, unknown>): any | null { return this.scanPreviewsRepo.updateScanPreviewIf(id, expectedStates, patch); }
+  updateScanApplyRunIf(id: number, expectedStates: string[], patch: Record<string, unknown>): any | null { return this.scanPreviewsRepo.updateScanApplyRunIf(id, expectedStates, patch); }
+  isJobActive(jobId: number | null | undefined): boolean { return this.scanPreviewsRepo.isJobActive(jobId); }
+  findActiveJobByPreview(previewId: number): any { return this.scanPreviewsRepo.findActiveJobByPreview(previewId); }
+  expireScanPreviews(): number { return this.scanPreviewsRepo.expireScanPreviews(); }
 
 
   // ---------- 深度索引流水线（v5）----------
