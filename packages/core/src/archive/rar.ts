@@ -11,9 +11,9 @@
  * readRarEntry 支持 deadline（解包写入临时目录，无法中断 WASM 内部的单条目解码，
  * 但每条目之间都有检查点；超时/取消后临时目录仍会被 finally 清掉）。
  */
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { AppError } from "../contracts";
 import type { Deadline } from "../abort";
 import { LimitError, type ListingLimit } from "../limits";
@@ -214,6 +214,67 @@ export async function readRarEntry(file: string, entryPath: string, maxBytes: nu
     }
     return buf;
   } catch (err) {
+    throw translateUnrarError(err, file);
+  } finally {
+    try { rmSync(target, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+}
+
+/**
+ * 流式/直写磁盘版 RAR 单条目解压（不经 Buffer 读回内存，适合大文件拖出）。
+ * 解到 destPath 同目录临时文件夹再原子 rename，避免跨盘拷贝与半成品残留。
+ */
+export async function extractRarEntryToFile(
+  file: string,
+  entryPath: string,
+  destPath: string,
+  maxBytes: number,
+  opts: RarReadOptions = {},
+): Promise<{ bytes: number }> {
+  const deadline = opts.deadline ?? null;
+  const wanted = entryPath.replace(/\\/g, "/");
+  const target = mkdtempSync(join(dirname(destPath), ".av-rar-"));
+  try {
+    deadline?.check();
+    const mod = await loadUnrar();
+    const factory = mod.createExtractorFromFile ?? mod.default?.createExtractorFromFile;
+    if (typeof factory !== "function") throw new AppError("INVALID_INPUT", "node-unrar-js: createExtractorFromFile not found", 400);
+    let seq = 0;
+    const extractor = await factory({
+      filepath: file,
+      targetPath: target,
+      filenameTransform: () => `entry-${seq++}.bin`,
+    });
+    let header: any = null;
+    for (const h of (extractor.getFileList()?.fileHeaders ?? []) as Iterable<any>) {
+      deadline?.check();
+      if (normalizeHeader(h).path === wanted) { header = h; break; }
+    }
+    if (!header) throw new AppError("NOT_FOUND", `entry not found in rar: ${entryPath}`, 404);
+    if (header?.flags?.directory) throw new AppError("INVALID_INPUT", `entry is a directory: ${entryPath}`, 400);
+    const declared = Number(header?.unpSize ?? 0);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      throw new LimitError("BYTES", `entry too large: ${declared} bytes > maxBytes ${maxBytes}`);
+    }
+    deadline?.check();
+    const stream = extractor.extract({ files: (h: any) => normalizeHeader(h).path === wanted });
+    for (const _f of stream.files as Iterable<any>) { deadline?.check(); void _f; }
+    deadline?.check();
+    const written = readdirSync(target);
+    if (written.length === 0) throw new AppError("NOT_FOUND", `entry not found in rar: ${entryPath}`, 404);
+    const extracted = join(target, written[0]);
+    const bytes = statSync(extracted).size;
+    if (bytes > maxBytes) {
+      throw new LimitError("BYTES", `entry too large: ${bytes} bytes > maxBytes ${maxBytes}`);
+    }
+    try {
+      renameSync(extracted, destPath);
+    } catch {
+      copyFileSync(extracted, destPath);
+    }
+    return { bytes };
+  } catch (err) {
+    try { rmSync(destPath, { force: true }); } catch { /* ignore */ }
     throw translateUnrarError(err, file);
   } finally {
     try { rmSync(target, { recursive: true, force: true }); } catch { /* ignore */ }

@@ -31,14 +31,14 @@
  *   - sha256 流式恒定内存（648MB / 3.7s / 峰值 +0MB）
  */
 import { spawn } from "node:child_process";
-import { accessSync, chmodSync, closeSync, constants as fsConstants, copyFileSync, existsSync, mkdtempSync, openSync, readSync, statSync } from "node:fs";
+import { accessSync, chmodSync, closeSync, constants as fsConstants, copyFileSync, createWriteStream, existsSync, mkdtempSync, openSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createRequire } from "node:module";
 import { AppError, type AppErrorCode, type ArchiveEntry, type ArchiveListing, type ContainerKind } from "../contracts";
 import { CancelledError, TimeoutError, deadlineOf, isCancelledError, isTimeoutError, type AbortOptions, type Deadline } from "../abort";
 import { LimitError, normalizeLimit, type ListingLimit } from "../limits";
-import { listRar, readRarEntry } from "./rar";
+import { extractRarEntryToFile, listRar, readRarEntry } from "./rar";
 import { listFromScan, nameScore, readZipCentralDirectorySize, readZipEntryFromCentralDirectory, scanZipCentralDirectory } from "./zip-cd";
 
 const require_ = createRequire(import.meta.url);
@@ -481,6 +481,84 @@ async function readZipEntry(file: string, entryPath: string, maxBytes: number, d
   }
 }
 
+async function extractZipEntryToFile(
+  file: string,
+  entryPath: string,
+  destPath: string,
+  maxBytes: number,
+  deadline: Deadline | null,
+): Promise<{ bytes: number }> {
+  let zip: any;
+  try {
+    deadline?.check();
+    const opened = await openZipDecoded(file, deadline);
+    zip = opened.zip;
+    const e = (await zip.entry(entryPath)) as ZipEntryLike | undefined;
+    if (!e) throw new AppError("NOT_FOUND", `entry not found in zip: ${entryPath}`, 404);
+    if (e.isDirectory) throw new AppError("INVALID_INPUT", `entry is a directory: ${entryPath}`, 400);
+    const declared = Number(e.size ?? 0);
+    if (declared > maxBytes) {
+      throw new LimitError("BYTES", `entry too large: ${declared} bytes > maxBytes ${maxBytes}`);
+    }
+    deadline?.check();
+    const readable = await zip.stream(entryPath);
+    const bytes = await new Promise<number>((resolve, reject) => {
+      const ws = createWriteStream(destPath, { flags: "wx" });
+      let written = 0;
+      let done = false;
+      let offStop: (() => void) | null = null;
+      const cleanup = () => { if (offStop) { offStop(); offStop = null; } };
+      const fail = (err: unknown) => {
+        if (done) return;
+        done = true;
+        cleanup();
+        try { readable.destroy(); } catch { /* ignore */ }
+        try { ws.destroy(); } catch { /* ignore */ }
+        reject(err);
+      };
+      if (deadline) {
+        offStop = deadline.onStop(() => fail(deadline.errorNow() ?? new TimeoutError(`extractZipEntryToFile ${file}:${entryPath}`)));
+      }
+      readable.on("data", (chunk: Buffer) => {
+        if (done) return;
+        written += chunk.length;
+        if (written > maxBytes) {
+          fail(new LimitError("BYTES", `entry too large: ${written} bytes > maxBytes ${maxBytes}`));
+          return;
+        }
+        if (!ws.write(chunk)) {
+          readable.pause();
+          ws.once("drain", () => { if (!done) readable.resume(); });
+        }
+      });
+      readable.on("error", fail);
+      ws.on("error", fail);
+      readable.on("end", () => { if (!done) ws.end(); });
+      ws.on("finish", () => {
+        if (done) return;
+        done = true;
+        cleanup();
+        resolve(written);
+      });
+    });
+    deadline?.check();
+    return { bytes };
+  } catch (err) {
+    try { rmSync(destPath, { force: true }); } catch { /* ignore */ }
+    const limit = limitFromStop(err);
+    if (limit) throw limit.code === "CANCELLED" ? new CancelledError(limit.message) : new TimeoutError(limit.message);
+    if (isMaliciousEntryError(err)) {
+      const data = await readZipEntryFromCentralDirectory(file, entryPath, maxBytes, { deadline });
+      writeFileSync(destPath, data, { flag: "wx" });
+      return { bytes: data.length };
+    }
+    if (err instanceof AppError) throw err;
+    throw translateArchiveError(err, file, "zip", entryPath);
+  } finally {
+    try { if (zip) await zip.close(); } catch { /* ignore */ }
+  }
+}
+
 // ---------------------------------------------------------------- 7z (7zip-bin)
 
 let cached7za: string | null = null;
@@ -759,6 +837,142 @@ async function readSevenZipEntry(file: string, container: "7z" | "rar", entryPat
   return res.stdoutBytes;
 }
 
+async function extractSevenZipEntryToFile(
+  file: string,
+  container: "7z" | "rar",
+  entryPath: string,
+  destPath: string,
+  maxBytes: number,
+  deadline: Deadline | null,
+): Promise<{ bytes: number }> {
+  const stat = await statSevenZipEntry(file, entryPath, deadline);
+  if (!stat) throw new AppError("NOT_FOUND", `entry not found in ${container}: ${entryPath}`, 404);
+  if (stat.isDir) throw new AppError("INVALID_INPUT", `entry is a directory: ${entryPath}`, 400);
+  if (stat.encrypted) throw new AppError("ARCHIVE_PASSWORD", `${container} entry is encrypted: ${entryPath}`, 400);
+  if (stat.size > maxBytes) throw new LimitError("BYTES", `entry too large: ${stat.size} bytes > maxBytes ${maxBytes}`);
+
+  const bin = resolve7za();
+  const args = ["x", "-so", "-y", "-bd", "-p", "-spd", "--", file, entryPath];
+  const res = await new Promise<{
+    code: number | null;
+    stderr: string;
+    written: number;
+    timedOut: boolean;
+    cancelled: boolean;
+    bytesExceeded: boolean;
+    spawnError?: Error;
+    writeError?: Error;
+  }>((resolve) => {
+    let child: ReturnType<typeof spawn>;
+    let ws: ReturnType<typeof createWriteStream>;
+    try {
+      ws = createWriteStream(destPath, { flags: "wx" });
+      child = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    } catch (err) {
+      resolve({ code: null, stderr: "", written: 0, timedOut: false, cancelled: false, bytesExceeded: false, spawnError: err as Error });
+      return;
+    }
+    const errChunks: Buffer[] = [];
+    let written = 0;
+    let stop: "cancel" | "deadline" | "timeout" | "bytes" | "write" | null = null;
+    let writeError: Error | undefined;
+    let settled = false;
+    const kill = (reason: "cancel" | "deadline" | "timeout" | "bytes" | "write") => {
+      if (!stop) stop = reason;
+      try { child.kill("SIGKILL"); } catch { /* 已退出 */ }
+      try { ws.destroy(); } catch { /* ignore */ }
+    };
+    let offStop: (() => void) | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    if (deadline) {
+      offStop = deadline.onStop(() => {
+        const err = deadline.errorNow();
+        kill(err && isCancelledError(err) ? "cancel" : "deadline");
+      });
+      const ms = deadline.remainingMs();
+      if (ms !== null) {
+        timer = setTimeout(() => kill("deadline"), ms);
+        timer.unref?.();
+      }
+    } else {
+      timer = setTimeout(() => kill("timeout"), SEVEN_ZIP_TIMEOUT_MS);
+      timer.unref?.();
+    }
+    const cleanup = () => {
+      if (timer) { clearTimeout(timer); timer = null; }
+      if (offStop) { offStop(); offStop = null; }
+    };
+    const finish = (code: number | null, spawnError?: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve({
+        code,
+        stderr: Buffer.concat(errChunks).toString("utf8"),
+        written,
+        timedOut: stop === "deadline" || stop === "timeout",
+        cancelled: stop === "cancel",
+        bytesExceeded: stop === "bytes",
+        spawnError,
+        writeError,
+      });
+    };
+
+    let wsFinished = false;
+    let childClosed = false;
+    let exitCode: number | null = null;
+    const maybeFinish = () => {
+      if (childClosed && (wsFinished || stop !== null)) finish(exitCode);
+    };
+
+    ws.on("error", (err) => { writeError = err; kill("write"); });
+    ws.on("finish", () => { wsFinished = true; maybeFinish(); });
+    child.stderr?.on("data", (c: Buffer) => errChunks.push(c));
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (stop) return;
+      written += chunk.length;
+      if (written > maxBytes) { kill("bytes"); return; }
+      if (!ws.write(chunk)) {
+        child.stdout?.pause();
+        ws.once("drain", () => { if (!stop) child.stdout?.resume(); });
+      }
+    });
+    child.stdout?.on("end", () => { if (!stop) ws.end(); });
+    child.on("error", (err) => { try { ws.destroy(); } catch { /* ignore */ } finish(null, err); });
+    child.on("close", (code) => { exitCode = code; childClosed = true; if (!stop && !ws.writableEnded) ws.end(); maybeFinish(); });
+  });
+
+  try {
+    if (res.bytesExceeded) throw new LimitError("BYTES", `entry too large: ${res.written} bytes > maxBytes ${maxBytes}`);
+    if (res.writeError) throw res.writeError;
+    const stopped = stopError(
+      { code: res.code, stdout: "", stdoutBytes: Buffer.alloc(0), stderr: res.stderr, timedOut: res.timedOut, cancelled: res.cancelled, spawnError: res.spawnError },
+      `7za extract ${file}:${entryPath}`,
+    );
+    if (stopped) throw stopped;
+    if (res.code !== 0) {
+      const translated = sevenZipFailureToError(
+        { code: res.code, stdout: "", stdoutBytes: Buffer.alloc(0), stderr: res.stderr, timedOut: false, cancelled: false },
+        file,
+        "extract",
+      );
+      if (!translated) throw new AppError("ARCHIVE_PASSWORD", `${container} entry is encrypted: ${entryPath}`, 400);
+      throw translated;
+    }
+    if (res.written !== stat.size) {
+      throw new AppError(
+        "NOT_AN_ARCHIVE",
+        `7za ${container} extract size mismatch for ${entryPath}: got ${res.written}, declared ${stat.size}`,
+        400,
+      );
+    }
+    return { bytes: res.written };
+  } catch (err) {
+    try { rmSync(destPath, { force: true }); } catch { /* ignore */ }
+    throw err;
+  }
+}
+
 // ---------------------------------------------------------------- 公共 API
 
 export interface ListArchiveOptions extends AbortOptions {
@@ -886,6 +1100,38 @@ export async function readArchiveEntry(file: string, entryPath: string, maxBytes
     if (container === "zip") return await readZipEntry(file, entryPath.replace(/\\/g, "/"), cap, deadline);
     if (container === "rar") return await readRarEntry(file, entryPath, cap, { deadline });
     if (container === "7z") return await readSevenZipEntry(file, container, entryPath, cap, deadline);
+    throw new AppError("NOT_AN_ARCHIVE", `unsupported container for ${file}: ${container ?? "unknown"}`, 400);
+  } finally {
+    deadline?.dispose();
+  }
+}
+
+/**
+ * extractArchiveEntryToFile：流式将归档内单个文件直接解压到 destPath（不经整文件 Buffer 驻留内存）。
+ * 适用于大文件原生拖出等场景；失败时自动清理半成品 destPath。
+ */
+export async function extractArchiveEntryToFile(
+  file: string,
+  entryPath: string,
+  destPath: string,
+  maxBytes?: number,
+  opts: ReadEntryOptions = {},
+): Promise<{ bytes: number }> {
+  assertReadableFile(file);
+  if (typeof entryPath !== "string" || entryPath.length === 0) {
+    throw new AppError("INVALID_INPUT", "extractArchiveEntryToFile: entryPath is required", 400);
+  }
+  const cap = Math.floor(maxBytes ?? DEFAULT_MAX_ENTRY_BYTES);
+  if (!Number.isFinite(cap) || cap <= 0) {
+    throw new AppError("INVALID_INPUT", `extractArchiveEntryToFile: maxBytes must be positive (got ${maxBytes})`, 400);
+  }
+  const container = detectContainer(file);
+  const deadline = deadlineOf(opts, `extractArchiveEntryToFile ${file}:${entryPath}`);
+  try {
+    deadline?.check();
+    if (container === "zip") return await extractZipEntryToFile(file, entryPath.replace(/\\/g, "/"), destPath, cap, deadline);
+    if (container === "rar") return await extractRarEntryToFile(file, entryPath, destPath, cap, { deadline });
+    if (container === "7z") return await extractSevenZipEntryToFile(file, container, entryPath, destPath, cap, deadline);
     throw new AppError("NOT_AN_ARCHIVE", `unsupported container for ${file}: ${container ?? "unknown"}`, 400);
   } finally {
     deadline?.dispose();

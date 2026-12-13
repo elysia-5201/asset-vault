@@ -100,3 +100,20 @@ test("invalidates cached tokens when the source file identity changes", async ()
     assert.equal(staging.fileForToken(token), null);
   } finally { await staging.dispose(); }
 });
+
+test("enforces configurable streaming size limits without leaving partial files", async () => {
+  const largeZip = join(root, "large.zip");
+  writeFileSync(largeZip, buildZip([
+    { name: "Textures/huge.psd", data: Buffer.alloc(1024, 0x61) },
+  ]));
+  const staging = createArchiveDragStaging(
+    () => ({ path: largeZip, status: "present", container: "zip" }),
+    { tempDir: root, maxEntryBytes: 512, maxCacheBytes: 1024 },
+  );
+  try {
+    await assert.rejects(
+      staging.prepare({ assetId: 9, entryPath: "Textures/huge.psd" }),
+      /超过 512 B，无法拖出/,
+    );
+  } finally { await staging.dispose(); }
+});

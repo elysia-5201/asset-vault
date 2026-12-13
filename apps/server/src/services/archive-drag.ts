@@ -1,21 +1,29 @@
 import { randomBytes } from "node:crypto";
 import { lstatSync, statSync } from "node:fs";
-import { copyFile, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, extname, join } from "node:path";
 import type { AssetRow } from "../../../../packages/core/src/contracts";
-import { readArchiveEntry, safeEntryPath } from "../../../../packages/core/src/archive/list";
+import { extractArchiveEntryToFile, safeEntryPath } from "../../../../packages/core/src/archive/list";
 
 const ARCHIVES = new Set(["zip", "7z", "rar"]);
 const LOOSE_IMPORT_EXT = new Set([".png", ".jpg", ".jpeg", ".tga", ".tif", ".tiff", ".bmp", ".psd", ".psb", ".fbx"]);
 const MIB = 1024 * 1024;
-const MAX_LOOSE_DRAG_BYTES = 512 * MIB;
-const MAX_ENTRY_BYTES = 128 * MIB;
-const MAX_CACHE_BYTES = 512 * MIB;
+const GIB = 1024 * MIB;
+const DEFAULT_MAX_LOOSE_DRAG_BYTES = 4 * GIB;
+const DEFAULT_MAX_ENTRY_BYTES = 4 * GIB;
+const DEFAULT_MAX_CACHE_BYTES = 4 * GIB;
+const EXTRACT_TIMEOUT_MS = 180_000;
 const MAX_FILES = 24;
 const MAX_PENDING = 4;
 const TTL_MS = 15 * 60_000;
 const LEASE_MS = 2 * 60_000;
+
+function formatLimitLabel(bytes: number): string {
+  if (bytes >= GIB && bytes % GIB === 0) return `${bytes / GIB} GiB`;
+  if (bytes >= MIB && bytes % MIB === 0) return `${bytes / MIB} MiB`;
+  return `${bytes} B`;
+}
 
 type AssetRef = Pick<AssetRow, "path" | "status" | "container">;
 type DragRef = { assetId: number; entryPath: string; nested?: string };
@@ -54,11 +62,13 @@ function isFile(path: string): boolean {
 
 function sameSource(a: Source, b: Source): boolean { return a.path === b.path && a.signature === b.signature; }
 
-async function extract(path: string, entry: string): Promise<Buffer> {
-  try { return await readArchiveEntry(path, entry, MAX_ENTRY_BYTES, { timeoutMs: 30_000 }); }
-  catch (error) {
+async function extractToFile(path: string, entry: string, destPath: string, maxBytes: number): Promise<number> {
+  try {
+    const { bytes } = await extractArchiveEntryToFile(path, entry, destPath, maxBytes, { timeoutMs: EXTRACT_TIMEOUT_MS });
+    return bytes;
+  } catch (error) {
     const code = (error as { code?: string } | null)?.code;
-    if (code === "BYTES") throw new Error("文件或内部压缩包超过 128 MiB，无法拖出");
+    if (code === "BYTES") throw new Error(`文件或内部压缩包超过 ${formatLimitLabel(maxBytes)}，无法拖出`);
     if (code === "TIMEOUT") throw new Error("解压超时，请重试");
     if (code === "ARCHIVE_PASSWORD") throw new Error("压缩包已加密，无法拖出");
     if (code === "NOT_FOUND") throw new Error("包内文件已不存在，请刷新目录后重试");
@@ -66,7 +76,17 @@ async function extract(path: string, entry: string): Promise<Buffer> {
   }
 }
 
-export function createArchiveDragStaging(getAsset: (id: number) => AssetRef | null, options: { tempDir?: string } = {}) {
+export interface ArchiveDragStagingOptions {
+  tempDir?: string;
+  maxEntryBytes?: number;
+  maxCacheBytes?: number;
+  maxLooseBytes?: number;
+}
+
+export function createArchiveDragStaging(getAsset: (id: number) => AssetRef | null, options: ArchiveDragStagingOptions = {}) {
+  const maxEntryBytes = options.maxEntryBytes ?? DEFAULT_MAX_ENTRY_BYTES;
+  const maxCacheBytes = Math.max(maxEntryBytes, options.maxCacheBytes ?? DEFAULT_MAX_CACHE_BYTES);
+  const maxLooseBytes = options.maxLooseBytes ?? DEFAULT_MAX_LOOSE_DRAG_BYTES;
   let root: string | undefined;
   let stopped = false;
   let queue = Promise.resolve();
@@ -80,7 +100,7 @@ export function createArchiveDragStaging(getAsset: (id: number) => AssetRef | nu
       const link = lstatSync(asset.path, { throwIfNoEntry: false });
       const st = statSync(asset.path, { throwIfNoEntry: false });
       if (!link?.isFile() || link.isSymbolicLink() || !st?.isFile()) throw new Error("Loose source must be a plain file");
-      if (st.size > MAX_LOOSE_DRAG_BYTES) throw new Error("Loose file exceeds the 1 GiB drag limit");
+      if (st.size > maxLooseBytes) throw new Error(`文件超过 ${formatLimitLabel(maxLooseBytes)}，无法拖出`);
       return { path: asset.path, signature: [st.dev, st.ino, st.size, st.mtimeMs, st.ctimeMs].join(":") };
     }
     if (asset?.status !== "present") throw new Error("源文件不存在或已离线");
@@ -102,12 +122,12 @@ export function createArchiveDragStaging(getAsset: (id: number) => AssetRef | nu
     }
     let used = [...files.values()].reduce((sum, file) => sum + file.bytes, 0);
     for (const [key, file] of [...files].sort((a, b) => a[1].touched - b[1].touched)) {
-      if (used + bytes <= MAX_CACHE_BYTES && files.size < MAX_FILES) break;
+      if (used + bytes <= maxCacheBytes && files.size < MAX_FILES) break;
       if (file.leasedUntil > Date.now()) continue;
       await discard(key, file);
       used -= file.bytes;
     }
-    if (used + bytes > MAX_CACHE_BYTES || files.size >= MAX_FILES) throw new Error("临时文件正被使用，请稍后再拖");
+    if (used + bytes > maxCacheBytes || files.size >= MAX_FILES) throw new Error("临时文件正被使用，请稍后再拖");
   }
 
   async function stage(ref: DragRef, source: Source, key: string, leaf: string) {
@@ -132,16 +152,15 @@ export function createArchiveDragStaging(getAsset: (id: number) => AssetRef | nu
         const ext = extname(ref.nested).slice(1).toLowerCase();
         if (!ARCHIVES.has(ext)) throw new Error("仅支持 ZIP、7z 或 RAR 内部压缩包");
         input = join(dir, ".nested-" + randomBytes(8).toString("hex") + "." + ext);
-        await writeFile(input, await extract(source.path, ref.nested), { flag: "wx" });
+        await extractToFile(source.path, ref.nested, input, maxEntryBytes);
       }
-      const data = await extract(input, ref.entryPath);
-      if (ref.nested) await rm(input);
-      await makeRoom(data.byteLength);
       const file = join(dir, leaf);
-      await writeFile(file, data, { flag: "wx" });
+      const bytes = await extractToFile(input, ref.entryPath, file, maxEntryBytes);
+      if (ref.nested) await rm(input, { force: true });
+      await makeRoom(bytes);
       if (!sameSource(source, currentSource(ref.assetId))) throw new Error("源压缩包已更改，请重试");
       const token = randomBytes(24).toString("base64url");
-      files.set(key, { token, dir, file, bytes: data.byteLength, assetId: ref.assetId, source, touched: Date.now(), leasedUntil: 0 });
+      files.set(key, { token, dir, file, bytes, assetId: ref.assetId, source, touched: Date.now(), leasedUntil: 0 });
       return token;
     } catch (error) {
       await rm(dir, { recursive: true, force: true }).catch(() => {});
