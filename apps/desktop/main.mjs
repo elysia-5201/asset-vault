@@ -10,10 +10,13 @@ const PROTOCOL = "booth-library-manager";
 const SERVER_ONLY = process.argv.includes("--server-only");
 const BOOT_SPLASH_URL = "data:text/html;charset=utf-8," + encodeURIComponent(
   "<!doctype html><meta charset=\"utf-8\"><title>AssetVault</title>"
-  + "<style>html,body{margin:0;height:100%;background:#0f1115;color:#e5e7eb;font:14px/1.6 system-ui,-apple-system,sans-serif;display:grid;place-items:center}"
-  + ".card{text-align:center}.dot{width:28px;height:28px;margin:0 auto 14px;border:3px solid rgba(255,255,255,.15);border-top-color:#60a5fa;border-radius:50%;animation:s .8s linear infinite}"
-  + "@keyframes s{to{transform:rotate(360deg)}}.sub{color:#9ca3af;font-size:12px;margin-top:4px}</style>"
-  + "<div class=\"card\"><div class=\"dot\"></div><div>正在启动 AssetVault 本地服务…</div><div class=\"sub\">首次冷启动可能需要数秒，请稍候</div></div>",
+  + "<style>html,body{margin:0;height:100%;background:#080a0f;background-image:radial-gradient(ellipse 75% 45% at 50% -10%,rgba(94,158,255,.16),transparent 70%);color:#edf2fa;font:13.5px/1.6 'Segoe UI Variable',system-ui,-apple-system,sans-serif;display:grid;place-items:center}"
+  + ".card{text-align:center;padding:28px 34px;border-radius:16px;background:rgba(19,24,35,.85);border:1px solid rgba(255,255,255,.09);box-shadow:0 24px 68px rgba(0,0,0,.6)}"
+  + ".logo{width:46px;height:46px;margin:0 auto 14px;border-radius:13px;background:linear-gradient(135deg,#5e9eff,#8c7aff);display:grid;place-items:center;box-shadow:0 8px 24px rgba(94,158,255,.35);animation:p 1.8s ease-in-out infinite}"
+  + "@keyframes p{0%,100%{transform:scale(1);opacity:1}50%{transform:scale(1.04);opacity:.9}}"
+  + ".title{font-weight:700;font-size:15px;letter-spacing:-.01em}.sub{color:#76859b;font-size:12px;margin-top:5px}</style>"
+  + "<div class=\"card\"><div class=\"logo\"><svg width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#fff\" stroke-width=\"2.1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M12 2 3 7l9 5 9-5-9-5Z\"/><path d=\"m3 12 9 5 9-5\"/><path d=\"m3 17 9 5 9-5\"/></svg></div>"
+  + "<div class=\"title\">AssetVault</div><div class=\"sub\">正在启动本地素材库服务…</div></div>",
 );
 const here = dirname(fileURLToPath(import.meta.url));
 const isPackaged = app.isPackaged;

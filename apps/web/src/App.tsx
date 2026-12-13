@@ -46,9 +46,15 @@ const BoothUpdateCenter = lazy(() => import("./components/BoothUpdateCenter").th
 const UndoHistoryPanel = lazy(() => import("./components/UndoHistoryPanel").then((module) => ({ default: module.UndoHistoryPanel })));
 const ImportHistoryPanel = lazy(() => import("./components/ImportHistoryPanel").then((module) => ({ default: module.ImportHistoryPanel })));
 const HOME_SEARCH_KEY = "av.homeSearch";
+const THEME_KEY = "av.theme";
+type ThemeMode = "dark" | "light";
 type HomeSearch = { text: string; filters: FilterState; selectedAvatarIds: number[]; avatarMatch: AvatarMatch; ownedOnly: boolean };
 type MaintenanceTab = "health" | "cleanup" | "safe-cleanup" | "duplicates" | "booth-updates" | "undo" | "migration";
 type UnityTab = "lookup" | "inventory" | "timeline" | "avatar-health" | "history";
+
+function readTheme(): ThemeMode {
+  try { return localStorage.getItem(THEME_KEY) === "light" ? "light" : "dark"; } catch { return "dark"; }
+}
 
 function readHomeSearch(): HomeSearch | null {
   try {
@@ -62,6 +68,11 @@ function readHomeSearch(): HomeSearch | null {
 
 export default function App() {
   useDialogKeyboard();
+  const [theme, setTheme] = useState<ThemeMode>(readTheme);
+  useEffect(() => {
+    if (typeof document !== "undefined") document.documentElement.dataset.theme = theme;
+    try { localStorage.setItem(THEME_KEY, theme); } catch { /* 忽略 */ }
+  }, [theme]);
   const [savedHome, setSavedHome] = useState<HomeSearch | null>(readHomeSearch);
   const [mode, setMode] = useState<ViewMode>(apiMode());
   const unity = useUnityLiveStatus(mode === "live");
@@ -747,7 +758,13 @@ export default function App() {
     <div className="app">
       <div className="col rail" inert={avatarHealthOpen}>
         <div className="brand">
-          <span className="logo">AV</span>
+          <span className="logo" aria-hidden="true">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M12 2 3 7l9 5 9-5-9-5Z" />
+              <path d="m3 12 9 5 9-5" />
+              <path d="m3 17 9 5 9-5" />
+            </svg>
+          </span>
           <span style={{ minWidth: 0 }}>
             <div className="t">AssetVault</div>
             <div className="s" title={mode === "live" && typeof location !== "undefined" ? "后端 " + location.host : undefined}>
@@ -758,7 +775,6 @@ export default function App() {
           </span>
           <span className="spacer" />
           {mode === "mock" && <span className="mode-pill mock">MOCK</span>}
-
         </div>
         <AvatarRail
           avatars={avatars} loading={avatarsLoading} selected={effAvatarIds} onToggle={toggleAvatar}
@@ -786,15 +802,30 @@ export default function App() {
               className="btn tiny"
               title="Avatar 素材工作台：按 Avatar 看素材证据与打包策略，勾选进导入清单，生成导入计划并跟踪每单元状态"
               onClick={() => { setWorkbenchFocus(null); setWorkbenchOpen(true); }}
-            >素材工作台</button>
+            >
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <rect x="3" y="3" width="7" height="7" rx="1.5" /><rect x="14" y="3" width="7" height="7" rx="1.5" /><rect x="3" y="14" width="7" height="7" rx="1.5" /><rect x="14" y="14" width="7" height="7" rx="1.5" />
+              </svg>
+              素材工作台
+            </button>
             <button
               className="btn tiny"
               title="扫描素材库目录变更并预览后入库"
               onClick={() => openScanPanel()}
-            >扫描库</button>
+            >
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M3 7V5a2 2 0 0 1 2-2h2" /><path d="M17 3h2a2 2 0 0 1 2 2v2" /><path d="M21 17v2a2 2 0 0 1-2 2h-2" /><path d="M7 21H5a2 2 0 0 1-2-2v-2" /><line x1="7" y1="12" x2="17" y2="12" />
+              </svg>
+              扫描库
+            </button>
             <details className="more-tools" ref={moreToolsRef} open={moreToolsOpen} onKeyDown={navigateTools}
               onToggle={(e) => setMoreToolsOpen(e.currentTarget.open)}>
-              <summary className="btn tiny" aria-haspopup="menu" aria-expanded={moreToolsOpen} title="工具与设置">更多工具 ▾</summary>
+              <summary className="btn tiny" aria-haspopup="menu" aria-expanded={moreToolsOpen} title="工具与设置">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="1.5" /><circle cx="19" cy="12" r="1.5" /><circle cx="5" cy="12" r="1.5" />
+                </svg>
+                更多工具
+              </summary>
               <div className="more-menu" role="menu">
                 <div role="group" aria-label="工具中心">
                   <div className="more-menu-label" aria-hidden="true">工具中心</div>
@@ -815,6 +846,23 @@ export default function App() {
             </details>
           </div>
           <button
+            type="button"
+            className="btn ghost icon-btn"
+            aria-label={theme === "dark" ? "切换到浅色主题" : "切换到深色主题"}
+            title={theme === "dark" ? "切换到浅色主题（Paper Studio）" : "切换到深色主题（Obsidian Studio）"}
+            onClick={() => setTheme((current) => (current === "dark" ? "light" : "dark"))}
+          >
+            {theme === "dark" ? (
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="4" /><path d="M12 2v2" /><path d="M12 20v2" /><path d="m4.93 4.93 1.41 1.41" /><path d="m17.66 17.66 1.41 1.41" /><path d="M2 12h2" /><path d="M20 12h2" /><path d="m6.34 17.66-1.41 1.41" /><path d="m19.07 4.93-1.41 1.41" />
+              </svg>
+            ) : (
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+              </svg>
+            )}
+          </button>
+          <button
             ref={sideToggleRef}
             type="button"
             className={"btn side-toggle" + (sideOpen ? " on" : "")}
@@ -823,8 +871,10 @@ export default function App() {
             onClick={() => setSideOpen((v) => !v)}
             title="打开/收起导入与作业侧栏（不丢当前筛选与头像选择）"
           >
-            导入 / 作业 <span className="badge muted" title="进行中的作业数">{inFlight}</span>
-            <span className="hint">{inFlight ? "进行中" : "空闲"}</span>
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="7 10 12 15 17 10" /><line x1="12" y1="15" x2="12" y2="3" />
+            </svg>
+            导入 / 作业 <span className={"badge " + (inFlight ? "busy" : "muted")} title="进行中的作业数">{inFlight}</span>
           </button>
         </div>
         <SearchBar

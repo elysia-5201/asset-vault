@@ -75,7 +75,12 @@ export function SearchBar(props: {
     <div className="toolbar">
       <div className="sb-row-main">
         <div className="search-wrap">
-          <span className="ico" aria-hidden="true">⌕</span>
+          <span className="ico" aria-hidden="true">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <circle cx="11" cy="11" r="7" />
+              <path d="m20 20-3.5-3.5" />
+            </svg>
+          </span>
           <input
             ref={search}
             type="search"
@@ -101,6 +106,7 @@ export function SearchBar(props: {
               } else if (e.key === "Escape") { e.preventDefault(); setSuggestions([]); setActiveSuggestion(-1); }
             }}
           />
+          {!props.text && <kbd className="search-kbd" aria-hidden="true">Ctrl K</kbd>}
           {!!visibleSuggestions.length && <div className="search-suggestions" id="asset-search-suggestions" role="listbox" aria-label="搜索补全">
             {visibleSuggestions.map((option, index) => <button id={"asset-search-option-" + index} type="button" role="option"
               aria-selected={index === activeSuggestion} key={option.query} onMouseDown={(e) => e.preventDefault()}
@@ -124,7 +130,10 @@ export function SearchBar(props: {
           title={advOpen ? "收起高级筛选" : "展开高级筛选"}
           onClick={() => setAdvOpen((v) => !v)}
         >
-          筛选{advCount > 0 ? " (" + advCount + ")" : ""} {advOpen ? "▴" : "▾"}
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <line x1="4" y1="6" x2="20" y2="6" /><line x1="7" y1="12" x2="17" y2="12" /><line x1="10" y1="18" x2="14" y2="18" />
+          </svg>
+          筛选{advCount > 0 ? " (" + advCount + ")" : ""}
         </button>
       </div>
 
