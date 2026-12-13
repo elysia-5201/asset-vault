@@ -1780,6 +1780,20 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
     } catch (e) { return fail(reply, e); }
   });
 
+  /**
+   * GET /api/import-runs：只读执行历史列表。
+   * 形状 { runs, total, limit, offset }，runs 与 GET /api/import-runs/:id 的 run 同形状（不含 items）。
+   */
+  app.get("/api/import-runs", async (req, reply) => {
+    try {
+      const q = (req.query ?? {}) as any;
+      const limit = Math.min(100, Math.max(1, Math.floor(toInt(q.limit, 20))));
+      const rawOffset = toInt(q.offset, 0);
+      const offset = Number.isSafeInteger(rawOffset) && rawOffset > 0 ? rawOffset : 0;
+      return { runs: repo.listImportRuns({ limit, offset }), total: repo.countImportRuns(), limit, offset };
+    } catch (e) { return fail(reply, e); }
+  });
+
   app.get("/api/import-runs/:id", async (req, reply) => {
     try {
       const view = getRunView(repo, toInt((req.params as any).id, 0));

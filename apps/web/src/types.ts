@@ -897,6 +897,14 @@ export interface ImportRun {
   consoleErrors: string[] | null;
 }
 
+/** GET /api/import-runs 分页响应（只读列表；total 缺失保持 null，不猜总数）。 */
+export interface ImportRunPage {
+  runs: ImportRun[];
+  total: number | null;
+  limit: number;
+  offset: number;
+}
+
 // ---------------- staging（unity-staging 缓存） ----------------
 export interface StagingUsage {
   bytes: number;

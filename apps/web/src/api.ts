@@ -23,7 +23,7 @@ import type {
   DuplicateLevel, DuplicateMatch, HealthResponse,
   ItemCardWeb, ItemDetailWeb, ItemDuplicatesResponse, ItemQuery, ItemsResponse, ItemRelatedResponse, ItemUsageResponse, JobIdResponse, JobsResponse, JobActionResponse,
   PipelineEvent, PipelineOverview, PipelineStage, PipelineTask,
-  ImportExecuteAck, ImportPlan, ImportPlanUnit, ImportPrecheck, ImportRun, ImportRunUnit, PlanLatestRun, PlanRisk, RunCounts, StagingCleanupResult, StagingUsage, VerificationStats,
+  ImportExecuteAck, ImportPlan, ImportPlanUnit, ImportPrecheck, ImportRun, ImportRunPage, ImportRunUnit, PlanLatestRun, PlanRisk, RunCounts, StagingCleanupResult, StagingUsage, VerificationStats,
   WorkbenchAvatar, WorkbenchAvatarCounts, WorkbenchItem, WorkbenchItemQuery, WorkbenchItemsResponse,
   ProjectUsageResponse, ReclassifyResponse, RecomputeResponse, RelatedLevel, RelatedMatch, ScanUsageResponse,
   RootsResponse, ScanDryRunResponse, ScanPlanItem, ScanPreview, ScanPreviewCounts, ScanPreviewItem, SettingsResponse, StatsResponse, TagListRow, TagsResponse, UnityPackageResponse, WatchEntry,
@@ -1924,6 +1924,20 @@ export function analyzeWorkbenchItem(itemId: number, refresh = false): Promise<{
 /** GET /api/import-runs/:id —— 执行进度（每单元 state 原样透传）。 */
 export async function getImportRun(id: number): Promise<ImportRun> {
   return runOf(await request<unknown>("GET", "/import-runs/" + id));
+}
+/**
+ * GET /api/import-runs —— 只读执行历史列表（服务器分页；limit 默认 20、上限 100）。
+ * 后端没给 total 时保持 null（未知），不拿本页条数冒充总数。
+ */
+export async function listImportRuns(q: { limit?: number; offset?: number } = {}): Promise<ImportRunPage> {
+  const raw = await request<unknown>("GET", "/import-runs" + queryString({ limit: q.limit, offset: q.offset }));
+  const r = rec(raw);
+  return {
+    runs: pickArray<unknown>(raw, "runs").map(runOf),
+    total: numOrNull(r.total),
+    limit: numOr(r.limit, q.limit ?? 20),
+    offset: numOr(r.offset, q.offset ?? 0),
+  };
 }
 
 export function downloadImportRunReport(id: number): void {

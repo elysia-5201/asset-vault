@@ -36,7 +36,7 @@ function BoundedText(props: { text: string; className?: string }) {
  * - 迟到响应保护：列表与详情各带请求序号，先选 A 后选 B 时 A 的迟到结果直接丢弃。
  * - 非模态右侧浮层：浏览区不被替换；Esc 只关本层，关闭后焦点回入口。
  */
-export function ImportHistoryPanel(props: { onClose: () => void }) {
+export function ImportHistoryPanel(props: { onClose: () => void; embedded?: boolean }) {
   const [runs, setRuns] = useState<ImportRun[]>([]);
   const [total, setTotal] = useState<number | null>(null);
   const [offset, setOffset] = useState(0);
@@ -64,6 +64,7 @@ export function ImportHistoryPanel(props: { onClose: () => void }) {
    * 把用户在分页/刷新等控件上的焦点抢回「关闭」，此时按 Enter/空格会误关面板。
    */
   useEffect(() => {
+    if (props.embedded) return;
     pushEscLayer(ESC_LAYER);
     closeRef.current?.focus();
     const onKey = (e: KeyboardEvent) => {
@@ -74,7 +75,7 @@ export function ImportHistoryPanel(props: { onClose: () => void }) {
     };
     document.addEventListener("keydown", onKey);
     return () => { document.removeEventListener("keydown", onKey); dropEscLayer(ESC_LAYER); };
-  }, []);
+  }, [props.embedded]);
 
   const load = useCallback(() => {
     const seq = ++listSeq.current;
@@ -143,14 +144,16 @@ export function ImportHistoryPanel(props: { onClose: () => void }) {
   const rangeText = loading ? loadingText(offset) : page.text;
 
   return (
-    <aside className="history-panel" role="region" aria-label="导入历史（只读）" data-testid="import-history">
+    <aside className={"history-panel" + (props.embedded ? " history-panel-embedded" : "")} role="region" aria-label="导入历史（只读）" data-testid="import-history">
       <div className="drawer-head">
         <h3>导入历史</h3>
         <Badge tone="muted">{total === null ? "总数未提供" : "共 " + total + " 条"}</Badge>
         <span className="spacer" />
         {/* 刷新保持可点（幂等，序号保护）：置 disabled 会让正在键盘聚焦的按钮丢焦点。 */}
         <button className="btn tiny" onClick={refresh} title="重新查询（回到第一页）">刷新</button>
-        <button className="btn tiny" ref={closeRef} onClick={props.onClose} title="关闭（Esc）" aria-label="关闭导入历史">关闭</button>
+        {!props.embedded && (
+          <button className="btn tiny" ref={closeRef} onClick={props.onClose} title="关闭（Esc）" aria-label="关闭导入历史">关闭</button>
+        )}
       </div>
 
       <div className="history-body">

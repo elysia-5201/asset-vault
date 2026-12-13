@@ -392,7 +392,7 @@ export function RunCard(props: { run: ImportRun; onUpdate?: (run: ImportRun) => 
           <RunUnitLocations key={run.id} runId={run.id} unit={u} retryFolderName={run.retryFolderName} onUpdate={props.onUpdate} />
         </div>
       ))}
-      {!run.units.length && <div className="hint">这个 run 还没有单元</div>}
+      {!run.units.length && <div className="hint">逐单元明细未提供（上面的计数来自 summary 聚合）</div>}
     </div>
   );
 }

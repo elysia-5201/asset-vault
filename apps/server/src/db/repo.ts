@@ -2731,6 +2731,23 @@ export class Repo {
   }
   getImportRun(id: number): any { return this.stmt("SELECT * FROM import_runs WHERE id=?").get(id) ?? null; }
   latestImportRun(planId: number): any { return this.stmt("SELECT * FROM import_runs WHERE plan_id=? ORDER BY id DESC LIMIT 1").get(planId) ?? null; }
+  /**
+   * 只读执行历史列表：started_at DESC, id DESC（同一时刻用 id 兜底，稳定分页）。
+   * 只读单表、不 JOIN、不读 import_run_items（列表不展示逐单元详情）；limit/offset 由路由按契约 clamp 后传入。
+   */
+  listImportRuns(q: { limit: number; offset: number }): any[] {
+    const limit = Number.isFinite(q.limit) ? Math.min(100, Math.max(1, Math.floor(q.limit))) : 20;
+    const offset = Number.isSafeInteger(q.offset) && q.offset > 0 ? q.offset : 0;
+    return this.stmt(
+      "SELECT id, plan_id, project_id, project_path, status, started_at, finished_at, console_errors, " +
+      "summary_json, verification_scope, checked_count, expected_count " +
+      "FROM import_runs ORDER BY started_at DESC, id DESC LIMIT ? OFFSET ?"
+    ).all(limit, offset) as any[];
+  }
+  /** 执行历史总数（与 listImportRuns 同一张表、同一口径，不分页）。 */
+  countImportRuns(): number {
+    return Number((this.stmt("SELECT COUNT(*) AS v FROM import_runs").get() as any)?.v) || 0;
+  }
   /** 同一计划是否已有在跑的 import job（plan+kind 防重复；ux_jobs_inflight 只按 item+kind）。 */
   findInflightImportJob(planId: number): any {
     return this.stmt("SELECT * FROM jobs WHERE kind='import' AND json_extract(payload,'$.planId')=? AND state IN (" + ACTIVE_JOB_STATES_SQL + ") ORDER BY id DESC LIMIT 1").get(planId) ?? null;

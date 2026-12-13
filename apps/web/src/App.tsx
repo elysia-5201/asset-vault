@@ -44,10 +44,11 @@ const LibraryHealthPanel = lazy(() => import("./components/LibraryHealthPanel").
 const LibraryMigrationPanel = lazy(() => import("./components/LibraryMigrationPanel").then((module) => ({ default: module.LibraryMigrationPanel })));
 const BoothUpdateCenter = lazy(() => import("./components/BoothUpdateCenter").then((module) => ({ default: module.BoothUpdateCenter })));
 const UndoHistoryPanel = lazy(() => import("./components/UndoHistoryPanel").then((module) => ({ default: module.UndoHistoryPanel })));
+const ImportHistoryPanel = lazy(() => import("./components/ImportHistoryPanel").then((module) => ({ default: module.ImportHistoryPanel })));
 const HOME_SEARCH_KEY = "av.homeSearch";
 type HomeSearch = { text: string; filters: FilterState; selectedAvatarIds: number[]; avatarMatch: AvatarMatch; ownedOnly: boolean };
 type MaintenanceTab = "health" | "cleanup" | "safe-cleanup" | "duplicates" | "booth-updates" | "undo" | "migration";
-type UnityTab = "lookup" | "inventory" | "timeline" | "avatar-health";
+type UnityTab = "lookup" | "inventory" | "timeline" | "avatar-health" | "history";
 
 function readHomeSearch(): HomeSearch | null {
   try {
@@ -728,7 +729,16 @@ export default function App() {
     { id: "inventory", label: "工程素材清单", hint: "核对目标 Unity 工程内已安装与引用的素材" },
     { id: "timeline", label: "工程时间机器", hint: "为 Unity 工程创建快照、对比变化并预览恢复" },
     { id: "avatar-health", label: "Avatar 诊断", hint: "检测 Avatar 性能与健康状态" },
+    { id: "history", label: "导入历史", hint: "只读查看过往 Unity 导入执行记录与校验结果" },
   ], []);
+
+  const selectedItemIdx = useMemo(
+    () => (selectedItemId === null ? -1 : items.findIndex((item) => item.id === selectedItemId)),
+    [items, selectedItemId],
+  );
+  const prevItemId = selectedItemIdx > 0 ? items[selectedItemIdx - 1]!.id : null;
+  const nextItemId = selectedItemIdx >= 0 && selectedItemIdx < items.length - 1 ? items[selectedItemIdx + 1]!.id : null;
+  const selectedItemPosition = selectedItemIdx >= 0 ? { index: selectedItemIdx + 1, total: items.length } : null;
 
   const counts = health?.counts;
   const inFlight = jobs.filter((j) => ["queued", "resolving", "fetching", "materializing", "indexing", "matching", "releasing", "releasing_done"].includes(j.state)).length;
@@ -1084,6 +1094,9 @@ export default function App() {
             {unityTab === "avatar-health" && (
               <AvatarHealthPanel onClose={closeUnityHub} />
             )}
+            {unityTab === "history" && (
+              <ImportHistoryPanel embedded onClose={closeUnityHub} />
+            )}
           </Suspense>
         </ToolHub>
       )}
@@ -1138,6 +1151,9 @@ export default function App() {
             galleryRevision={detailGalleryJobId}
             onChanged={loadItems} onToast={toast} importedIds={importedIds} onMarkImported={markImported}
             onOpenItem={setSelectedItemId}
+            prevItemId={prevItemId}
+            nextItemId={nextItemId}
+            itemPosition={selectedItemPosition}
             onOpenWorkbench={(focus) => { setWorkbenchFocus(focus); setWorkbenchOpen(true); }}
             selectedAvatarId={effAvatarIds.length === 1 ? effAvatarIds[0] : null}
             onAvatarRegistered={() => { loadAvatars(); }}
