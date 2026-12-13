@@ -82,3 +82,55 @@ export function conflictHint(state: LoadoutState, evidence: LoadoutItem["evidenc
   const supported = state === "imported" ? evidence.registered : state === "verified" ? evidence.verified : true;
   return supported ? "" : "清单声明与工程证据不一致（不会自动改写）";
 }
+
+function splitPackageSegments(label: string): string[] {
+  return label
+    .split(/\s*›\s*|[:/\\]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+/** 从冗长的 "外层.zip › 文件夹/内层.zip:子目录/目标.unitypackage" 中提取可读短名。 */
+export function shortPackageLabel(label: string): string {
+  const segs = splitPackageSegments(label);
+  return segs.at(-1) ?? label;
+}
+
+export interface FormattedPackageOption {
+  unitId: number;
+  name: string;
+  subpath: string;
+  fullLabel: string;
+}
+
+/**
+ * 为同一素材下的多个候选素材包生成清晰展示项：
+ * - name：叶子包名（如真正的 .unitypackage 文件名）
+ * - subpath：剥离全部候选项的公共冗余前缀后，仅保留真正区分不同包的路径段
+ */
+export function formatPackageOptions<T extends { unitId: number; label: string }>(
+  options: readonly T[],
+): Array<T & FormattedPackageOption> {
+  const parsed = options.map((opt) => {
+    const segs = splitPackageSegments(opt.label);
+    const name = segs.at(-1) ?? opt.label;
+    const dirs = segs.slice(0, -1);
+    return { opt, name, dirs };
+  });
+  let common = 0;
+  if (parsed.length >= 2) {
+    const minLen = Math.min(...parsed.map((p) => p.dirs.length));
+    while (common < minLen && parsed.every((p) => p.dirs[common] === parsed[0]!.dirs[common])) {
+      common++;
+    }
+  }
+  return parsed.map(({ opt, name, dirs }) => {
+    const uniqueDirs = parsed.length >= 2 ? dirs.slice(common) : dirs.slice(-2);
+    return {
+      ...opt,
+      name,
+      subpath: uniqueDirs.join(" / "),
+      fullLabel: opt.label,
+    };
+  });
+}

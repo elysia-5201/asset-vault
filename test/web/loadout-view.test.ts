@@ -14,8 +14,8 @@ import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import type { Loadout, LoadoutDetail, LoadoutItem } from "../../apps/web/src/types";
 import {
-  conflictHint, countsCaption, evidenceLabel, evidenceMark, listTotalCaption,
-  reorderPayload, stateLabel, visibleReorderIds,
+  conflictHint, countsCaption, evidenceLabel, evidenceMark, formatPackageOptions, listTotalCaption,
+  reorderPayload, shortPackageLabel, stateLabel, visibleReorderIds,
 } from "../../apps/web/src/loadout-view";
 import {
   ApiError, addLoadoutItems, createLoadout, deleteLoadout, getLoadout, listAvatarLoadouts,
@@ -222,6 +222,22 @@ test("409 清单/清单项 CAS 冲突把 details.code 原样带出", async () =>
       return true;
     });
   } finally { stub.restore(); }
+});
+
+test("formatPackageOptions 剥离公共冗余前缀并提取叶子包名", () => {
+  const opts = [
+    { unitId: 1, label: "【11種】套装.zip › 【11種】套装/AWM_Salt_Ver1.4.zip:Salt/AngelicMaid.unitypackage" },
+    { unitId: 2, label: "【11種】套装.zip › 【11種】套装/CSS_Salt_Ver1.8.zip:Salt/Cappuccino.unitypackage" },
+    { unitId: 3, label: "【11種】套装.zip › 【11種】套装/SUKUMIZU_V3.zip:SUKUMIZU_V3.unitypackage" },
+  ];
+  const formatted = formatPackageOptions(opts);
+  assert.equal(formatted[0]?.name, "AngelicMaid.unitypackage");
+  assert.equal(formatted[0]?.subpath, "AWM_Salt_Ver1.4.zip / Salt");
+  assert.equal(formatted[1]?.name, "Cappuccino.unitypackage");
+  assert.equal(formatted[1]?.subpath, "CSS_Salt_Ver1.8.zip / Salt");
+  assert.equal(formatted[2]?.name, "SUKUMIZU_V3.unitypackage");
+  assert.equal(formatted[2]?.subpath, "SUKUMIZU_V3.zip");
+  assert.equal(shortPackageLabel(opts[0]!.label), "AngelicMaid.unitypackage");
 });
 
 // ---------------- 源码接线静态门（AST；不是 DOM 执行） ----------------

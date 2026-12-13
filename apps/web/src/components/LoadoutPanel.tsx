@@ -11,20 +11,20 @@
  * - 改名/改状态/改备注都用详情里的数值 version 做 CAS；缺 version 就拒绝提交，不拿 0/undefined 兜底。
  * - 父挂载（AvatarRail 入口、ItemDetail 按钮）归 P1-T5/task34；本组件只提供可接 props，不假称已主 UI 可用。
  */
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   ApiError, cloneLoadout, collectLoadout, createLoadout, deleteLoadout, describeError, getLoadout, getLoadoutCheck, getProjectUsage, listAvatarLoadouts,
   mediaUrl, patchLoadout, patchLoadoutItem, removeLoadoutItem, reorderLoadoutItems, scanProjectUsage, type ProjectRow,
 } from "../api";
 import type { Loadout, LoadoutDetail, LoadoutItem, LoadoutState } from "../types";
 import {
-  conflictHint, countsCaption, evidenceLabel, evidenceMark, listTotalCaption,
-  reorderPayload, stateLabel, visibleReorderIds,
+  conflictHint, countsCaption, evidenceLabel, evidenceMark, formatPackageOptions, listTotalCaption,
+  reorderPayload, shortPackageLabel, stateLabel, visibleReorderIds,
 } from "../loadout-view";
 import { Badge, Section, Spinner } from "./ui";
 import { LoadoutMaterialPicker } from "./LoadoutMaterialPicker";
 import type { LoadoutWorkbenchScope } from "../loadout-workbench";
-import type { LoadoutCheck, LoadoutCheckState, LoadoutCompatibility, LoadoutImportState } from "@core/loadout-outfit";
+import type { LoadoutCheck, LoadoutCheckState, LoadoutCompatibility, LoadoutImportState, LoadoutPackageOption } from "@core/loadout-outfit";
 import "./outfit.css";
 
 const STATES: LoadoutState[] = ["planned", "imported", "verified"];
@@ -38,6 +38,162 @@ const IMPORT_LABEL: Record<LoadoutImportState, string> = {
   pending: "待导入", importing: "导入中", verified: "Unity 已验证", partial_success: "部分验证", failed: "导入失败",
   unknown: "结果待核对", cancelled: "已取消",
 };
+
+/**
+ * 自定义右对齐素材包选择器：
+ * 替代原生 <select>，避免超长嵌套包名撑爆窗口飞出屏幕外；
+ * 自动剥离公共前缀、两行清晰展示（叶子包名 + 差异子路径），选项多时支持即时搜索。
+ */
+function LoadoutPackagePicker(props: {
+  itemTitle: string;
+  options: LoadoutPackageOption[];
+  selectedUnitId: number | null;
+  pinnedLabel: string | null;
+  disabled: boolean;
+  onSelect: (unitId: number | null) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const [pos, setPos] = useState<CSSProperties | null>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
+
+  const formatted = useMemo(() => formatPackageOptions(props.options), [props.options]);
+  const selected = formatted.find((o) => o.unitId === props.selectedUnitId) ?? null;
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return formatted;
+    return formatted.filter((o) => o.name.toLowerCase().includes(q) || o.subpath.toLowerCase().includes(q) || o.fullLabel.toLowerCase().includes(q));
+  }, [formatted, query]);
+
+  const computePos = useCallback(() => {
+    const rect = triggerRef.current?.getBoundingClientRect();
+    if (!rect || typeof window === "undefined") return;
+    const width = Math.min(440, Math.max(260, window.innerWidth - 24));
+    const left = Math.max(12, Math.min(rect.right - width, window.innerWidth - width - 12));
+    const spaceBelow = window.innerHeight - rect.bottom - 14;
+    const openUp = spaceBelow < 240 && rect.top > spaceBelow;
+    const maxHeight = Math.max(150, Math.min(340, openUp ? rect.top - 16 : spaceBelow));
+    setPos(openUp
+      ? { left, bottom: window.innerHeight - rect.top + 6, width, maxHeight }
+      : { left, top: rect.bottom + 6, width, maxHeight });
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    computePos();
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (triggerRef.current?.contains(target) || popoverRef.current?.contains(target)) return;
+      setOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        setOpen(false);
+        triggerRef.current?.focus();
+      }
+    };
+    const onScrollOrResize = (e: Event) => {
+      if (e.type === "scroll" && popoverRef.current?.contains(e.target as Node | null)) return;
+      computePos();
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("resize", onScrollOrResize);
+    window.addEventListener("scroll", onScrollOrResize, true);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("resize", onScrollOrResize);
+      window.removeEventListener("scroll", onScrollOrResize, true);
+    };
+  }, [open, computePos]);
+
+  const triggerText = selected
+    ? selected.name
+    : props.pinnedLabel
+      ? shortPackageLabel(props.pinnedLabel)
+      : `选择素材包 (${props.options.length})`;
+
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        className={`btn tiny outfit-pkg-trigger${selected ? " pinned" : ""}`}
+        aria-label={`为 ${props.itemTitle} 选包`}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        disabled={props.disabled}
+        title={selected?.fullLabel ?? props.pinnedLabel ?? `有 ${props.options.length} 个候选素材包`}
+        onClick={() => { setQuery(""); setOpen((v) => !v); }}
+      >
+        <span className="outfit-pkg-trigger-label">{triggerText}</span>
+        <span className="outfit-pkg-caret" aria-hidden="true">▾</span>
+      </button>
+      {open && pos && (
+        <div
+          ref={popoverRef}
+          className="outfit-pkg-popover"
+          style={pos}
+          role="dialog"
+          aria-label={`选择 ${props.itemTitle} 的素材包`}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="outfit-pkg-pop-head">
+            <span className="hint">候选素材包（{formatted.length}）</span>
+            {props.pinnedLabel && (
+              <button
+                type="button"
+                className="btn tiny ghost"
+                onClick={() => { setOpen(false); props.onSelect(null); }}
+              >
+                解除锁定
+              </button>
+            )}
+          </div>
+          {formatted.length >= 5 && (
+            <div className="outfit-pkg-search">
+              <input
+                type="search"
+                autoFocus
+                placeholder="筛选包名或子目录…"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+              />
+            </div>
+          )}
+          <div className="outfit-pkg-list" role="listbox">
+            {filtered.map((opt) => {
+              const active = opt.unitId === props.selectedUnitId;
+              return (
+                <button
+                  key={opt.unitId}
+                  type="button"
+                  role="option"
+                  aria-selected={active}
+                  className={`outfit-pkg-opt${active ? " on" : ""}`}
+                  title={opt.fullLabel}
+                  onClick={() => { setOpen(false); props.onSelect(opt.unitId); }}
+                >
+                  <span className="outfit-pkg-opt-top">
+                    <span className="outfit-pkg-name">{opt.name}</span>
+                    {active && <span className="outfit-pkg-check">✓</span>}
+                  </span>
+                  {opt.subpath && <span className="outfit-pkg-path">{opt.subpath}</span>}
+                </button>
+              );
+            })}
+            {filtered.length === 0 && <div className="hint" style={{ padding: "12px", textAlign: "center" }}>没有匹配的素材包</div>}
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
 type ProjectUsage = { id: number; refs: Map<number, number> } | { id: number; error: string };
 
 export interface LoadoutPanelProps {
@@ -643,7 +799,7 @@ export function LoadoutPanel(props: LoadoutPanelProps) {
                 const noteDirty = draftNote.trim() !== savedNote;
                 const checkTone = row?.state === "ready" ? "ok" : row?.state === "missing" ? "bad" : "warn";
                 const subParts: string[] = [];
-                if (row?.pin) subParts.push(row.pin.label + (row.pin.versionKey ? ` · ${row.pin.versionKey}` : ""));
+                if (row?.pin) subParts.push(shortPackageLabel(row.pin.label) + (row.pin.versionKey ? ` · ${row.pin.versionKey}` : ""));
                 else if (row?.evidence) subParts.push(row.evidence);
                 return (
                   <div
@@ -712,20 +868,17 @@ export function LoadoutPanel(props: LoadoutPanelProps) {
 
                       <div className="outfit-row-controls">
                         {row && row.options.length > 0 && (
-                          <select
-                            className="outfit-pkg-select"
-                            aria-label={`为 ${it.item.title} 选包`}
-                            value={row.unitId ?? ""}
+                          <LoadoutPackagePicker
+                            itemTitle={it.item.title}
+                            options={row.options}
+                            selectedUnitId={row.unitId}
+                            pinnedLabel={row.pin?.label ?? null}
                             disabled={busy !== "" || row.compatibility === "incompatible"}
-                            onChange={(e) => {
-                              const unitId = e.target.value ? Number(e.target.value) : null;
+                            onSelect={(unitId) => {
                               run(`package:${it.itemId}`, patchLoadoutItem(detail.loadout.id, it.itemId, { packageUnitId: unitId, expectedVersion: it.version }),
                                 unitId ? "已锁定素材包" : "已解除包锁定");
                             }}
-                          >
-                            <option value="">{row.pin ? "解除锁定" : "选择素材包…"}</option>
-                            {row.options.map((option) => <option key={option.unitId} value={option.unitId}>{option.label}</option>)}
-                          </select>
+                          />
                         )}
                         {row?.unitId && detail.loadout.avatarVersion && row.compatibility === "needs_confirmation" && (
                           <button
