@@ -7,6 +7,7 @@ import {
   registerTimelineProject, startProjectTimelineJob,
   type ProjectSnapshot, type ProjectTimelineDiff, type ProjectTimelineJob, type ProjectTimelineFilePreview,
 } from "../project-timeline-api";
+import { buildSplitRows, computeTextDiff, type DiffLine } from "../text-diff";
 import "./project-timeline.css";
 
 export function ProjectTimeline({ projects, onClose, onRegisterCurrentProject, onProjectsChanged }: {
@@ -250,11 +251,25 @@ function DiffView({ projectId, jobId, diff, restoreMode, onRestore }: { projectI
   </section>;
 }
 
+function DiffCodeText({ line }: { line: DiffLine }) {
+  if (!line.spans) return <>{line.text || "\u00A0"}</>;
+  return (
+    <>
+      {line.spans.map((sp, i) => sp.changed
+        ? <mark key={i} className={`gd-mark gd-mark-${line.kind}`}>{sp.text}</mark>
+        : <span key={i}>{sp.text}</span>)}
+    </>
+  );
+}
+
 function TimelineTextPreview({ projectId, jobId, path }: { projectId: number; jobId: string; path: string }) {
   const [open, setOpen] = useState(false);
   const [preview, setPreview] = useState<ProjectTimelineFilePreview | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const [viewMode, setViewMode] = useState<"unified" | "split">("unified");
+  const [showFull, setShowFull] = useState(false);
+
   useEffect(() => {
     if (!open || preview) return;
     const controller = new AbortController();
@@ -265,9 +280,137 @@ function TimelineTextPreview({ projectId, jobId, path }: { projectId: number; jo
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
   }, [open, preview, projectId, jobId, path]);
-  return <div className="timeline-text-preview"><button type="button" className="btn tiny" aria-expanded={open} onClick={() => setOpen((value) => !value)}>{open ? "收起内容" : "查看内容"}</button>
-    {open && <div className="timeline-text-preview-body">{loading ? <span>正在读取文本内容…</span> : error ? <span className="err" role="alert">{error}</span> : preview?.unavailable ? <span>{preview.unavailable}</span> : preview ? <div className="timeline-text-columns"><div><strong>起点版本</strong><pre>{preview.before ?? "（文件不存在）"}</pre></div><div><strong>终点版本</strong><pre>{preview.after ?? "（文件不存在）"}</pre></div></div> : <span>没有可显示的文本内容。</span>}</div>}
-  </div>;
+
+  const diff = useMemo(
+    () => (preview && !preview.unavailable ? computeTextDiff(preview.before, preview.after, 3) : null),
+    [preview],
+  );
+  const hasChanges = !!diff && (diff.added > 0 || diff.removed > 0);
+  const compactPossible = !!diff && hasChanges && diff.unchanged > 12;
+  const displayHunks = useMemo(() => {
+    if (!diff) return [];
+    if (!compactPossible || showFull) {
+      return [{ header: "", lines: diff.lines, skippedBefore: 0 }];
+    }
+    return diff.hunks;
+  }, [diff, compactPossible, showFull]);
+
+  return (
+    <div className="timeline-text-preview">
+      <button type="button" className="btn tiny" aria-expanded={open} onClick={() => setOpen((value) => !value)}>
+        {open ? "收起内容" : "查看内容"}
+      </button>
+      {open && (
+        <div className="timeline-text-preview-body">
+          {loading ? (
+            <span>正在读取文本内容…</span>
+          ) : error ? (
+            <span className="err" role="alert">{error}</span>
+          ) : preview?.unavailable ? (
+            <span>{preview.unavailable}</span>
+          ) : diff ? (
+            <div className="gd-wrap">
+              <div className="gd-bar">
+                <div className="gd-stats">
+                  <span className="gd-stat-add">+{diff.added}</span>
+                  <span className="gd-stat-del">−{diff.removed}</span>
+                  <span className="hint">
+                    {!hasChanges
+                      ? "文本内容完全一致"
+                      : `${diff.hunks.length} 处改动${diff.truncatedDiff ? "（差异较大，按块对比）" : ""}`}
+                  </span>
+                </div>
+                <div className="gd-controls">
+                  {compactPossible && (
+                    <button type="button" className="btn tiny ghost" onClick={() => setShowFull((v) => !v)}>
+                      {showFull ? "仅看差异" : `显示全文 (${diff.lines.length} 行)`}
+                    </button>
+                  )}
+                  <div className="seg" role="group" aria-label="对比视图">
+                    <button type="button" className={viewMode === "unified" ? "on" : ""} onClick={() => setViewMode("unified")}>Git 统一</button>
+                    <button type="button" className={viewMode === "split" ? "on" : ""} onClick={() => setViewMode("split")}>左右分栏</button>
+                  </div>
+                </div>
+              </div>
+
+              {viewMode === "unified" ? (
+                <div className="gd-scroll">
+                  <table className="gd-table gd-unified">
+                    <tbody>
+                      {displayHunks.map((hunk, hi) => (
+                        <FragmentHunkUnified key={hi} header={hunk.header} lines={hunk.lines} />
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <div className="gd-scroll">
+                  <table className="gd-table gd-split">
+                    <thead>
+                      <tr>
+                        <th colSpan={3}>起点版本{preview?.before == null ? "（不存在）" : ""}</th>
+                        <th colSpan={3}>终点版本{preview?.after == null ? "（不存在）" : ""}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {displayHunks.map((hunk, hi) => (
+                        <FragmentHunkSplit key={hi} header={hunk.header} lines={hunk.lines} />
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          ) : (
+            <span>没有可显示的文本内容。</span>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function FragmentHunkUnified({ header, lines }: { header: string; lines: DiffLine[] }) {
+  return (
+    <>
+      {header && (
+        <tr className="gd-hunk-row">
+          <td colSpan={4}>{header}</td>
+        </tr>
+      )}
+      {lines.map((line, i) => (
+        <tr key={i} className={`gd-row gd-${line.kind}`}>
+          <td className="gd-ln">{line.oldLine ?? ""}</td>
+          <td className="gd-ln">{line.newLine ?? ""}</td>
+          <td className="gd-sign">{line.kind === "add" ? "+" : line.kind === "del" ? "−" : " "}</td>
+          <td className="gd-code"><DiffCodeText line={line} /></td>
+        </tr>
+      ))}
+    </>
+  );
+}
+
+function FragmentHunkSplit({ header, lines }: { header: string; lines: DiffLine[] }) {
+  const rows = useMemo(() => buildSplitRows(lines), [lines]);
+  return (
+    <>
+      {header && (
+        <tr className="gd-hunk-row">
+          <td colSpan={6}>{header}</td>
+        </tr>
+      )}
+      {rows.map((r, i) => (
+        <tr key={i} className="gd-split-row">
+          <td className={`gd-ln gd-${r.left?.kind ?? "empty"}`}>{r.left?.oldLine ?? ""}</td>
+          <td className={`gd-sign gd-${r.left?.kind ?? "empty"}`}>{r.left?.kind === "del" ? "−" : " "}</td>
+          <td className={`gd-code gd-split-left gd-${r.left?.kind ?? "empty"}`}>{r.left ? <DiffCodeText line={r.left} /> : "\u00A0"}</td>
+          <td className={`gd-ln gd-${r.right?.kind ?? "empty"}`}>{r.right?.newLine ?? ""}</td>
+          <td className={`gd-sign gd-${r.right?.kind ?? "empty"}`}>{r.right?.kind === "add" ? "+" : " "}</td>
+          <td className={`gd-code gd-${r.right?.kind ?? "empty"}`}>{r.right ? <DiffCodeText line={r.right} /> : "\u00A0"}</td>
+        </tr>
+      ))}
+    </>
+  );
 }
 
 function phaseText(phase?: string, state?: string): string {
