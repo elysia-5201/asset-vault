@@ -71,6 +71,7 @@ export function LoadoutPanel(props: LoadoutPanelProps) {
   const [renaming, setRenaming] = useState("");
   const [confirmDelete, setConfirmDelete] = useState<number | null>(null);
   const [noteDraft, setNoteDraft] = useState<Record<number, string>>({});
+  const [expandedRows, setExpandedRows] = useState<Record<number, boolean>>({});
   const [dragId, setDragId] = useState<number | null>(null);
   const [pickingFor, setPickingFor] = useState<number | null>(null);
   const [workbenchSelection, setWorkbenchSelection] = useState<number[]>([]);
@@ -196,6 +197,7 @@ export function LoadoutPanel(props: LoadoutPanelProps) {
     setRenaming("");
     setConfirmDelete(null);
     setNoteDraft({});
+    setExpandedRows({});
   }, [selectedId]);
   useEffect(() => { setAvatarVersionDraft(detail?.loadout.avatarVersion ?? ""); }, [selectedId, detail?.loadout.avatarVersion]);
   useEffect(() => {
@@ -379,7 +381,6 @@ export function LoadoutPanel(props: LoadoutPanelProps) {
   const selectedCover = coverOptions.find((it) => it.item.coverImageId === detail?.loadout.coverImageId);
   const fallbackCover = coverOptions[0];
   const checkedItems = check ? new Map(check.items.map((row) => [row.itemId, row])) : null;
-  const availableById = new Map(availableItems.map((item) => [item.itemId, item]));
   const readyItems = availableItems.filter((item) => {
     const checked = checkedItems?.get(item.itemId);
     return checked?.state === "ready" && checked.compatibility !== "incompatible";
@@ -407,20 +408,25 @@ export function LoadoutPanel(props: LoadoutPanelProps) {
   const toggleWorkbenchItem = (itemId: number) => {
     setWorkbenchSelection((ids) => ids.includes(itemId) ? ids.filter((id) => id !== itemId) : [...ids, itemId]);
   };
+  const toggleRowExpanded = (itemId: number) => {
+    setExpandedRows((prev) => ({ ...prev, [itemId]: !prev[itemId] }));
+  };
+  const needsCollect = !!check && check.importReady < check.total;
   return (
     <Section
       title={<>搭配清单 {loadouts.length > 0 && <Badge tone="muted">{loadouts.length}</Badge>}</>}
-      right={<button className="btn tiny" onClick={() => { loadList(); loadDetail(); refreshCheck(); if (project) reloadUsage(); }}
-        disabled={loading || detailLoading || busy !== "" || scanning}>{loading || detailLoading ? "…" : "刷新"}</button>}
+      right={
+        <div className="outfit-head-actions">
+          <form className="outfit-create-form" onSubmit={(e) => { e.preventDefault(); if (!loading && busy === "" && newName.trim()) create(); }}>
+            <input type="text" value={newName} aria-label="新清单名称" placeholder="输入新清单名…" maxLength={80} onChange={(e) => setNewName(e.target.value)} />
+            <button className="btn tiny" disabled={loading || busy !== "" || !newName.trim()}>{busy === "create" ? <Spinner /> : "新建"}</button>
+          </form>
+          <button className="btn tiny ghost" onClick={() => { loadList(); loadDetail(); refreshCheck(); if (project) reloadUsage(); }}
+            disabled={loading || detailLoading || busy !== "" || scanning}>{loading || detailLoading ? "…" : "刷新"}</button>
+        </div>
+      }
     >
-      {error && <div className="hint" style={{ color: "var(--bad)" }}>{error}</div>}
-
-      <div className="row wrap" style={{ gap: "6px" }}>
-        <form className="row" onSubmit={(e) => { e.preventDefault(); if (!loading && busy === "" && newName.trim()) create(); }}>
-          <input type="text" value={newName} aria-label="新清单名称" placeholder="新清单名称" maxLength={80} onChange={(e) => setNewName(e.target.value)} />
-          <button className="btn" disabled={loading || busy !== "" || !newName.trim()}>{busy === "create" ? <Spinner /> : "新建清单"}</button>
-        </form>
-      </div>
+      {error && <div className="err-text" role="alert">{error}</div>}
 
       {loadouts.length > 0 && <div className="outfit-card-grid" aria-label="搭配方案">
         {loadouts.map((l) => {
@@ -433,242 +439,389 @@ export function LoadoutPanel(props: LoadoutPanelProps) {
               <span className="outfit-cover">{image ? <img src={image} alt="" loading="lazy" /> : <span className="outfit-cover-fallback">{l.name.slice(0, 2)}</span>}</span>
               <span className="outfit-card-content">
                 <b className="outfit-card-name" title={l.name}>{l.name}</b>
-                <span className="outfit-card-meta">{l.itemCount} 件素材{l.avatarVersion ? ` · Avatar ${l.avatarVersion}` : ""}</span>
-                {isSelected && <span className="outfit-categories">{Object.entries(categoryCounts).map(([name, count]) => `${name} ×${count}`).join(" · ")}</span>}
+                <span className="outfit-card-meta">{l.itemCount} 件{l.avatarVersion ? ` · ${l.avatarVersion}` : ""}</span>
+                {isSelected && Object.keys(categoryCounts).length > 0 && (
+                  <span className="outfit-categories">{Object.entries(categoryCounts).map(([name, count]) => `${name} ${count}`).join(" · ")}</span>
+                )}
               </span>
             </button>
             <div className="outfit-card-actions">
-              {isSelected && check && <span className="hint">本地素材 {check.localReady}/{check.total}</span>}
+              {isSelected && check && <span className="hint">本地 {check.localReady}/{check.total}</span>}
               <span className="spacer" />
-              <button className="btn tiny" disabled={busy !== ""} onClick={() => cloneCard(l)} title={`复制搭配 ${l.name}`}>复制搭配</button>
+              <button className="btn tiny ghost" disabled={busy !== ""} onClick={() => cloneCard(l)} title={`复制搭配 ${l.name}`}>复制</button>
             </div>
           </article>;
         })}
       </div>}
 
       {!loading && !error && loadouts.length === 0 && (
-        <div className="hint">新建清单后即可在这里挑选素材。</div>
+        <div className="empty" style={{ padding: "24px 12px" }}>在右上角输入名称新建清单，即可开始搭配。</div>
       )}
 
-      {selected && <div className="row wrap">
-        <b>{selected.name}</b>
-        <span className="hint">{selected.itemCount} 件素材</span>
-        <span className="spacer" />
-        <button className="btn primary" disabled={!detail || busy !== ""} aria-expanded={pickingFor === selected.id}
-          onClick={() => setPickingFor(pickingFor === selected.id ? null : selected.id)}>
-          {pickingFor === selected.id ? "收起素材选择" : "添加素材"}
-        </button>
-      </div>}
-
-      {selected && detail && pickingFor === selected.id && (
-        <LoadoutMaterialPicker
-          key={selected.id}
-          avatarId={props.avatarId}
-          loadoutId={selected.id}
-          existingItems={detail.items}
-          disabled={busy !== "" || detailLoading}
-          onSaving={(saving) => setBusy(saving ? "add" : "")}
-          onAdded={(count, existing) => {
-            toast("ok", `已加入 ${count} 项${existing ? `，${existing} 项已在清单中` : ""}`);
-            loadList(); loadDetail(); refreshCheck(); props.onChanged?.();
-          }}
-        />
-      )}
-
-      {detail && (
-        <>
-          <div className="hint" style={{ marginTop: "4px" }}>
-            {countsCaption({ stateCounts: detail.stateCounts, trashedCount: detail.trashedCount })}
-          </div>
-          <div className="hint">
-            {listTotalCaption(detail.total, { state: null, includeTrashed })}
-            {detail.trashedCount > 0 && !includeTrashed ? " · 回收站条目默认隐藏" : ""}
-          </div>
-          <div className="outfit-toolbar">
-            <div className="outfit-cover-control"><span className="hint">封面</span>
-              <select aria-label="搭配封面" value={detail.loadout.coverImageId ?? ""} disabled={busy !== ""}
-                onChange={(e) => saveOutfitMetadata({ coverImageId: e.target.value ? Number(e.target.value) : null })}>
-                <option value="">自动使用素材封面</option>
-                {coverOptions.map((it) => <option key={it.item.coverImageId} value={it.item.coverImageId!}>{it.item.title}</option>)}
-              </select>
-            </div>
-            <div className="outfit-version"><label htmlFor="outfit-avatar-version" className="hint">目标 Avatar 版本</label>
-              <input id="outfit-avatar-version" value={avatarVersionDraft} maxLength={80} placeholder="例如 v2.0" onChange={(e) => setAvatarVersionDraft(e.target.value)} />
-              <button className="btn tiny" disabled={busy !== "" || avatarVersionDraft.trim() === (detail.loadout.avatarVersion ?? "")} onClick={() => saveOutfitMetadata({ avatarVersion: avatarVersionDraft.trim() || null })}>保存版本</button>
-            </div>
-            <span className="spacer" />
-            <button className="btn" disabled={checking || detailLoading || busy !== ""} onClick={refreshCheck}>{checking ? "检查中…" : "重新检查"}</button>
-            <button className="btn primary" disabled={detailLoading || busy !== "" || !availableItems.length || detailVersion === undefined}
-              onClick={() => void collect()}>{busy === "collect" ? <Spinner /> : "检查并收集"}</button>
-          </div>
-          {checkError && <div className="err-text" role="alert">{checkError}</div>}
-          {check && <div className={`outfit-check ${check.importReady ? "ready" : "blocked"}`}>
-            <div className="outfit-summary" role="status">
-              <Badge tone={check.localReady === check.total && check.total ? "ok" : "muted"}>本地素材 {check.localReady}/{check.total}</Badge>
-              <Badge tone={check.importReady === check.total && check.total ? "ok" : "muted"}>可导入 {check.importReady}/{check.total}</Badge>
-              <Badge tone={!!project && check.verified === check.total && check.total ? "ok" : "muted"}>
-                {project ? `Unity 已验证 ${check.verified}/${check.total} · ${project.name}` : "选择 Unity 工程查看验证结果"}
-              </Badge>
-            </div>
-            {check.items.map((row) => {
-              const it = availableById.get(row.itemId);
-              if (!it) return null;
-              return <div className="outfit-check-item" key={row.itemId}>
-                <span><b>{it.item.title}</b><span className="hint"> · {CHECK_LABEL[row.state]} · {COMPAT_LABEL[row.compatibility]}
-                  {row.importState && row.importState !== "pending" ? ` · ${IMPORT_LABEL[row.importState]}` : ""}</span>
-                  {row.pin && <span className="hint outfit-pin" title={row.pin.label}>
-                    {row.pin.label}{row.pin.versionKey ? ` · 素材包 ${row.pin.versionKey}` : ""}
-                  </span>}
-                  {row.evidence && <span className="hint outfit-pin">{row.evidence}</span>}</span>
-                <span className="outfit-package-choices">{row.options.length > 0 && <select aria-label={`为 ${it.item.title} 选包`} value={row.unitId ?? ""} disabled={busy !== "" || row.compatibility === "incompatible"}
-                  onChange={(e) => {
-                    const unitId = e.target.value ? Number(e.target.value) : null;
-                    run(`package:${it.itemId}`, patchLoadoutItem(detail.loadout.id, it.itemId, { packageUnitId: unitId, expectedVersion: it.version }),
-                      unitId ? "已锁定素材包" : "已解除包锁定");
-                  }}><option value="">{row.pin ? "解除锁定" : "选择素材包"}</option>{row.options.map((option) => <option key={option.unitId} value={option.unitId}>{option.label}</option>)}</select>}
-                  {row.unitId && detail.loadout.avatarVersion && row.compatibility === "needs_confirmation" && <button className="btn tiny"
-                    disabled={busy !== ""} onClick={() => run(`compat:${it.itemId}`, patchLoadoutItem(detail.loadout.id, it.itemId, {
-                      packageUnitId: row.unitId, expectedVersion: it.version, confirmAvatarVersion: true,
-                    }), "已记录对此 Avatar 版本的适配确认")}>确认适配此版本</button>}
-                  {(row.state === "missing" || row.state === "unindexed") && props.onOpenItem && <button className="btn tiny" disabled={busy !== ""}
-                    onClick={() => props.onOpenItem?.(it.itemId)}>打开素材</button>}
-                  {row.state === "missing" && it.item.sourceSite === "booth" && it.item.sourceUrl && <a className="btn tiny" href={it.item.sourceUrl} target="_blank" rel="noreferrer">打开 BOOTH</a>}
-                </span>
-              </div>;
-            })}
-          </div>}
-          {selected && (
-            <details className="loadout-settings">
-              <summary>清单设置</summary>
-              <form className="row wrap" onSubmit={(e) => { e.preventDefault(); if (busy === "") clone(); }}>
-                <input type="text" value={cloneName} aria-label="副本名称" placeholder={`${selected.name} 副本`} maxLength={80} onChange={(e) => setCloneName(e.target.value)} />
-                <button className="btn tiny" disabled={busy !== ""}>{busy === "clone" ? <Spinner /> : "另存为副本"}</button>
-              </form>
-              <div className="row wrap">
-                <input type="text" value={renaming} aria-label="修改清单名称" placeholder="改名…" maxLength={80} onChange={(e) => setRenaming(e.target.value)} />
-                <button className="btn tiny" disabled={busy !== "" || !renaming.trim()} onClick={rename}>改名</button>
-                <label className="chk">
-                  <input type="checkbox" checked={includeTrashed} onChange={(e) => setIncludeTrashed(e.target.checked)} disabled={busy !== ""} />
-                  显示回收站
-                </label>
-                <span className="spacer" />
-                {confirmDelete === selected.id
-                  ? <><button className="btn tiny" onClick={() => setConfirmDelete(null)}>取消</button><button className="btn tiny danger" disabled={busy !== ""} onClick={() => removeLoadout(selected)}>确认删除清单（保留素材）</button></>
-                  : <button className="btn tiny danger" disabled={busy !== ""} onClick={() => setConfirmDelete(selected.id)}>删除清单</button>}
+      {selected && detail && (
+        <div className="outfit-workspace">
+          {/* 统一顶栏：标题 + 核心状态 + 主动作 */}
+          <div className="outfit-bar">
+            <div className="outfit-bar-main">
+              <div className="outfit-bar-title">
+                <b>{selected.name}</b>
+                {detail.loadout.avatarVersion && <Badge tone="muted">{detail.loadout.avatarVersion}</Badge>}
+                {check && (
+                  <div className="outfit-pills" role="status">
+                    <Badge tone={check.localReady === check.total && check.total ? "ok" : "warn"}>本地 {check.localReady}/{check.total}</Badge>
+                    <Badge tone={check.importReady === check.total && check.total ? "ok" : "muted"}>可导入 {check.importReady}/{check.total}</Badge>
+                    {project && <Badge tone={check.verified === check.total && check.total ? "ok" : "muted"}>已验证 {check.verified}/{check.total}</Badge>}
+                  </div>
+                )}
               </div>
-            </details>
-          )}
-
-          {detail.items.length === 0 && pickingFor !== selectedId && <div className="hint">点击「添加素材」开始搭配。</div>}
-
-          {props.projects && (
-            <div className="loadout-project">
-              <div className="row wrap">
-                <label htmlFor="loadout-project">Unity 工程</label>
-                <select id="loadout-project" value={projectId ?? ""} title={project?.path} disabled={scanning || registering}
-                  onChange={(e) => selectProject(e.target.value ? Number(e.target.value) : null)}>
-                  <option value="">选择工程</option>
-                  {props.projects.map((p) => <option key={p.id} value={p.id} title={p.path}>{p.name}</option>)}
-                </select>
-                {project && <button className="btn" disabled={scanning || registering || !project.path.trim()} onClick={() => void scan()}>
-                  {scanning ? "扫描引用中…" : "扫描工程引用"}
-                </button>}
-                {props.onRegisterCurrentProject && <button className="btn ghost" disabled={registering || scanning}
-                  onClick={() => void register()}>{registering ? "正在登记…" : "登记当前 Unity 工程"}</button>}
+              <div className="outfit-bar-btns">
+                <button className="btn tiny" disabled={!detail || busy !== ""} aria-expanded={pickingFor === selected.id}
+                  onClick={() => setPickingFor(pickingFor === selected.id ? null : selected.id)}>
+                  {pickingFor === selected.id ? "收起选材" : "＋ 添加素材"}
+                </button>
+                <button className="btn tiny ghost" disabled={checking || detailLoading || busy !== ""} onClick={refreshCheck} title="重新检查本地文件与素材包状态">
+                  {checking ? "检查中…" : "重新检查"}
+                </button>
+                <button
+                  className={`btn tiny${needsCollect ? " primary" : ""}`}
+                  disabled={detailLoading || busy !== "" || !availableItems.length || detailVersion === undefined}
+                  onClick={() => void collect()}
+                  title="自动识别并锁定每个素材的可用包"
+                >
+                  {busy === "collect" ? <Spinner /> : "检查并收集"}
+                </button>
+                {props.onOpenWorkbench && readyItems.length > 0 && (
+                  <button className="btn tiny primary" disabled={!canSend} onClick={() => sendToWorkbench(readyItems)}>
+                    {check && readyItems.length === check.total ? "导入整套到 Unity" : `导入可用 (${readyItems.length})`}
+                  </button>
+                )}
               </div>
-              {project && <div className="hint loadout-project-path">{project.path || "此工程缺少路径，请登记当前 Unity 工程。"}</div>}
-              {project && !currentUsage && <div className="hint" role="status">正在读取工程引用…</div>}
-              {currentUsage && "error" in currentUsage && (
-                <div className="row wrap">
-                  <span className="err-text" role="alert">{currentUsage.error}</span>
-                  <button className="btn tiny" disabled={scanning} onClick={reloadUsage}>重试</button>
+            </div>
+
+            {/* 第二行：Unity 工程 + 勾选批操作（单行紧凑） */}
+            <div className="outfit-bar-sub">
+              {props.projects && (
+                <div className="outfit-proj-inline">
+                  <label htmlFor="loadout-project" className="hint">Unity 工程</label>
+                  <select id="loadout-project" value={projectId ?? ""} title={project?.path} disabled={scanning || registering}
+                    onChange={(e) => selectProject(e.target.value ? Number(e.target.value) : null)}>
+                    <option value="">未关联工程</option>
+                    {props.projects.map((p) => <option key={p.id} value={p.id} title={p.path}>{p.name}</option>)}
+                  </select>
+                  {project && (
+                    <button className="btn tiny" disabled={scanning || registering || !project.path.trim()} onClick={() => void scan()}>
+                      {scanning ? "扫描中…" : "扫描引用"}
+                    </button>
+                  )}
+                  {props.onRegisterCurrentProject && (
+                    <button className="btn tiny ghost" disabled={registering || scanning} onClick={() => void register()}>
+                      {registering ? "登记中…" : "登记当前工程"}
+                    </button>
+                  )}
+                  {projectRefs && (
+                    <span className="hint" role="status">
+                      已引用 {availableItems.length - unconfirmedItems.length} · 未确认 {unconfirmedItems.length}
+                    </span>
+                  )}
                 </div>
               )}
-              {projectRefs && <div className="row wrap loadout-project-counts" role="status">
-                <Badge tone="ok">已有引用 {availableItems.length - unconfirmedItems.length}</Badge>
-                <Badge tone="muted">未确认 {unconfirmedItems.length}</Badge>
-                {unconfirmedItems.length > 0 && <span className="hint">未确认的素材可能已在工程中，可扫描工程引用后核对。</span>}
-              </div>}
-              {scanNotice && <div className="hint loadout-project-notice">{scanNotice}</div>}
-            </div>
-          )}
 
-          {props.onOpenWorkbench && availableItems.length > 0 && (
-            <div className="row wrap loadout-import">
-              <button className="btn" disabled={detailLoading || busy !== ""} onClick={() => {
-                setWorkbenchSelection(selectedItems.length === availableItems.length ? [] : availableItems.map((item) => item.itemId));
-              }}>{selectedItems.length === availableItems.length ? "取消全选" : "全选可见素材"}</button>
-              <span className="hint" role="status">已选 {selectedItems.length} 项</span>
               <span className="spacer" />
-              {projectRefs && unconfirmedItems.length > 0 && <button className="btn" disabled={!canSend}
-                onClick={() => sendToWorkbench(unconfirmedItems)}>仅送未确认项（{unconfirmedItems.length}）</button>}
-              {retryItems.length > 0 && <button className="btn" disabled={!canSend} onClick={() => sendToWorkbench(retryItems)}>仅重试失败或部分完成的素材（{retryItems.length}）</button>}
-              {readyItems.length > 0 && <button className="btn primary" disabled={!canSend}
-                onClick={() => sendToWorkbench(readyItems)}>{check && readyItems.length === check.total ? "导入整套到 Unity" : `导入可用素材（${readyItems.length}）`}</button>}
-              <button className="btn" disabled={!canSend || !selectedItems.length}
-                onClick={() => sendToWorkbench(selectedItems)}>查看已选素材</button>
-            </div>
-          )}
 
-          {detail.items.map((it) => {
-            const hint = conflictHint(it.state, it.evidence);
-            const trashed = it.item.status === "trashed";
-            const files = projectRefs?.get(it.itemId);
-            return (
-              <div
-                key={it.itemId}
-                className="outfit-item-card"
-                draggable={!detailLoading && busy === ""}
-                onDragStart={() => setDragId(it.itemId)}
-                onDragOver={(e) => e.preventDefault()}
-                onDrop={() => dropOn(it.itemId)}
-                style={{ opacity: trashed ? 0.75 : 1 }}
-              >
-                <div className="row wrap" style={{ gap: "6px" }}>
-                  <span className="hint" title="拖拽排序（只提交当前可见行）">⋮⋮</span>
-                  {props.onOpenWorkbench && <input type="checkbox" aria-label={"导入 " + it.item.title}
-                    checked={!trashed && workbenchSelection.includes(it.itemId)} disabled={trashed || detailLoading || busy !== ""}
-                    onChange={() => toggleWorkbenchItem(it.itemId)} />}
-                  {it.item.coverUrl && <img className="outfit-item-thumb" src={it.item.coverUrl} alt="" loading="lazy" />}
-                  <b className="outfit-item-title">{it.item.title}</b>
-                  {it.item.category?.categoryName && <Badge tone="muted">{it.item.category.categoryName}</Badge>}
-                  <Badge tone={it.state === "verified" ? "ok" : it.state === "imported" ? "warn" : "muted"}>{stateLabel(it.state)}</Badge>
-                  {trashed && <Badge tone="bad">回收站</Badge>}
-                  {projectRefs && !trashed && <Badge tone={files ? "ok" : "muted"}>
-                    {files ? `已有引用 · ${files} 个文件` : "引用未确认"}
-                  </Badge>}
-                  <span className="hint">#{it.itemId} · v{it.version}</span>
-                  <span className="spacer" />
-                  <select value={it.state} disabled={busy !== ""} onChange={(e) => setState(it, e.target.value as LoadoutState)} title="清单状态（手动声明）">
-                    {STATES.map((s) => <option key={s} value={s}>{stateLabel(s)}</option>)}
-                  </select>
-                  <button className="btn tiny danger" disabled={busy !== ""} onClick={() => removeItem(it)}>移出</button>
+              {props.onOpenWorkbench && availableItems.length > 0 && (
+                <div className="outfit-sel-inline">
+                  <label className="chk">
+                    <input
+                      type="checkbox"
+                      checked={selectedItems.length === availableItems.length && availableItems.length > 0}
+                      disabled={detailLoading || busy !== ""}
+                      onChange={() => setWorkbenchSelection(selectedItems.length === availableItems.length ? [] : availableItems.map((item) => item.itemId))}
+                    />
+                    <span>全选 ({selectedItems.length}/{availableItems.length})</span>
+                  </label>
+                  {projectRefs && unconfirmedItems.length > 0 && (
+                    <button className="btn tiny" disabled={!canSend} onClick={() => sendToWorkbench(unconfirmedItems)}>送未确认 ({unconfirmedItems.length})</button>
+                  )}
+                  {retryItems.length > 0 && (
+                    <button className="btn tiny" disabled={!canSend} onClick={() => sendToWorkbench(retryItems)}>重试失败 ({retryItems.length})</button>
+                  )}
+                  {selectedItems.length > 0 && (
+                    <button className="btn tiny" disabled={!canSend} onClick={() => sendToWorkbench(selectedItems)}>工作台查看 ({selectedItems.length})</button>
+                  )}
                 </div>
-                {!!it.assetMetadata?.total && <details className="hint" style={{ marginTop: "3px" }}>
-                  <summary>资源元数据（{it.assetMetadata.total}）{it.assetMetadata.truncated ? "，仅显示前 40 项" : ""}</summary>
-                  {it.assetMetadata.assets.map((asset) => <div key={asset.assetId} className="mono" style={{ wordBreak: "break-all" }}>
-                    #{asset.assetId} · {asset.status} · {asset.size} bytes · {asset.versionKey ?? "版本未知"} · {asset.path}
-                  </div>)}
-                </details>}
-                {!project && <>
-                  <div className="hint" style={{ marginTop: "2px" }}>
-                    全部工程的证据 · {evidenceLabel("registered")} {evidenceMark(it.evidence.registered)} · {evidenceLabel("referenced")} {evidenceMark(it.evidence.referenced)} · {evidenceLabel("verified")} {evidenceMark(it.evidence.verified)}
-                  </div>
-                  {hint && <div className="hint" style={{ color: "var(--warn)" }}>{hint}</div>}
-                </>}
-                <div className="row wrap" style={{ gap: "6px", marginTop: "3px" }}>
-                  <input
-                    type="text"
-                    value={noteDraft[it.itemId] ?? it.note ?? ""}
-                    placeholder="备注（本清单内独立）"
-                    onChange={(e) => setNoteDraft((s) => ({ ...s, [it.itemId]: e.target.value }))}
-                  />
-                  <button className="btn tiny" disabled={busy !== ""} onClick={() => saveNote(it)}>保存备注</button>
+              )}
+            </div>
+
+            {checkError && <div className="err-text" role="alert">{checkError}</div>}
+            {project && !currentUsage && <div className="hint" role="status">正在读取工程引用…</div>}
+            {currentUsage && "error" in currentUsage && (
+              <div className="row wrap" style={{ gap: "6px" }}>
+                <span className="err-text" role="alert">{currentUsage.error}</span>
+                <button className="btn tiny" disabled={scanning} onClick={reloadUsage}>重试</button>
+              </div>
+            )}
+            {scanNotice && <div className="hint">{scanNotice}</div>}
+
+            {/* 低频设置全部收进单一折叠区 */}
+            <details className="loadout-settings">
+              <summary>
+                <span>清单设置</span>
+                <span className="hint" style={{ marginLeft: "8px", fontWeight: 400 }}>
+                  {countsCaption({ stateCounts: detail.stateCounts, trashedCount: detail.trashedCount })}
+                  {" · "}{listTotalCaption(detail.total, { state: null, includeTrashed })}
+                  {detail.trashedCount > 0 && !includeTrashed ? "（回收站已隐藏）" : ""}
+                </span>
+              </summary>
+              <div className="outfit-settings-grid">
+                <div className="outfit-setting-row">
+                  <span className="hint">搭配封面</span>
+                  <select aria-label="搭配封面" value={detail.loadout.coverImageId ?? ""} disabled={busy !== ""}
+                    onChange={(e) => saveOutfitMetadata({ coverImageId: e.target.value ? Number(e.target.value) : null })}>
+                    <option value="">自动使用素材封面</option>
+                    {coverOptions.map((it) => <option key={it.item.coverImageId} value={it.item.coverImageId!}>{it.item.title}</option>)}
+                  </select>
+                </div>
+                <div className="outfit-setting-row">
+                  <label htmlFor="outfit-avatar-version" className="hint">Avatar 版本</label>
+                  <input id="outfit-avatar-version" value={avatarVersionDraft} maxLength={80} placeholder="例如 v2.0" onChange={(e) => setAvatarVersionDraft(e.target.value)} />
+                  <button className="btn tiny" disabled={busy !== "" || avatarVersionDraft.trim() === (detail.loadout.avatarVersion ?? "")} onClick={() => saveOutfitMetadata({ avatarVersion: avatarVersionDraft.trim() || null })}>保存</button>
+                </div>
+                <div className="outfit-setting-row">
+                  <span className="hint">重命名</span>
+                  <input type="text" value={renaming} aria-label="修改清单名称" placeholder={selected.name} maxLength={80} onChange={(e) => setRenaming(e.target.value)} />
+                  <button className="btn tiny" disabled={busy !== "" || !renaming.trim()} onClick={rename}>改名</button>
+                </div>
+                <form className="outfit-setting-row" onSubmit={(e) => { e.preventDefault(); if (busy === "") clone(); }}>
+                  <span className="hint">另存副本</span>
+                  <input type="text" value={cloneName} aria-label="副本名称" placeholder={`${selected.name} 副本`} maxLength={80} onChange={(e) => setCloneName(e.target.value)} />
+                  <button className="btn tiny" disabled={busy !== ""}>{busy === "clone" ? <Spinner /> : "复制"}</button>
+                </form>
+                <div className="outfit-setting-foot">
+                  <label className="chk">
+                    <input type="checkbox" checked={includeTrashed} onChange={(e) => setIncludeTrashed(e.target.checked)} disabled={busy !== ""} />
+                    显示回收站
+                  </label>
+                  <span className="spacer" />
+                  {confirmDelete === selected.id
+                    ? <><button className="btn tiny" onClick={() => setConfirmDelete(null)}>取消</button><button className="btn tiny danger" disabled={busy !== ""} onClick={() => removeLoadout(selected)}>确认删除清单（只删清单，不删素材）</button></>
+                    : <button className="btn tiny danger" disabled={busy !== ""} onClick={() => setConfirmDelete(selected.id)}>删除清单</button>}
                 </div>
               </div>
-            );
-          })}
-        </>
+            </details>
+          </div>
+
+          {pickingFor === selected.id && (
+            <LoadoutMaterialPicker
+              key={selected.id}
+              avatarId={props.avatarId}
+              loadoutId={selected.id}
+              existingItems={detail.items}
+              disabled={busy !== "" || detailLoading}
+              onSaving={(saving) => setBusy(saving ? "add" : "")}
+              onAdded={(count, existing) => {
+                toast("ok", `已加入 ${count} 项${existing ? `，${existing} 项已在清单中` : ""}`);
+                loadList(); loadDetail(); refreshCheck(); props.onChanged?.();
+              }}
+            />
+          )}
+
+          {detail.items.length === 0 && pickingFor !== selectedId && (
+            <div className="empty" style={{ padding: "24px 12px" }}>点击右上角「＋ 添加素材」开始搭配。</div>
+          )}
+
+          {/* 合并后的统一素材清单：每件素材仅出现一次 */}
+          {detail.items.length > 0 && (
+            <div className="outfit-list" role="list" aria-label="搭配素材列表">
+              {detail.items.map((it) => {
+                const row = checkedItems?.get(it.itemId);
+                const hint = conflictHint(it.state, it.evidence);
+                const trashed = it.item.status === "trashed";
+                const files = projectRefs?.get(it.itemId);
+                const expanded = !!expandedRows[it.itemId];
+                const savedNote = it.note?.trim() || "";
+                const draftNote = noteDraft[it.itemId] ?? it.note ?? "";
+                const noteDirty = draftNote.trim() !== savedNote;
+                const checkTone = row?.state === "ready" ? "ok" : row?.state === "missing" ? "bad" : "warn";
+                const subParts: string[] = [];
+                if (row?.pin) subParts.push(row.pin.label + (row.pin.versionKey ? ` · ${row.pin.versionKey}` : ""));
+                else if (row?.evidence) subParts.push(row.evidence);
+                return (
+                  <div
+                    key={it.itemId}
+                    role="listitem"
+                    className={`outfit-row${expanded ? " expanded" : ""}${trashed ? " trashed" : ""}`}
+                    draggable={!detailLoading && busy === ""}
+                    onDragStart={() => setDragId(it.itemId)}
+                    onDragOver={(e) => e.preventDefault()}
+                    onDrop={() => dropOn(it.itemId)}
+                  >
+                    <div className="outfit-row-main">
+                      <span className="outfit-drag-handle" title="拖拽调整顺序">⋮⋮</span>
+                      {props.onOpenWorkbench && (
+                        <input
+                          type="checkbox"
+                          aria-label={"导入 " + it.item.title}
+                          checked={!trashed && workbenchSelection.includes(it.itemId)}
+                          disabled={trashed || detailLoading || busy !== ""}
+                          onChange={() => toggleWorkbenchItem(it.itemId)}
+                        />
+                      )}
+                      <button
+                        type="button"
+                        className="outfit-thumb-btn"
+                        disabled={!props.onOpenItem}
+                        onClick={() => props.onOpenItem?.(it.itemId)}
+                        title={props.onOpenItem ? "打开素材详情" : it.item.title}
+                      >
+                        {it.item.coverUrl
+                          ? <img className="outfit-item-thumb" src={it.item.coverUrl} alt="" loading="lazy" />
+                          : <span className="outfit-item-thumb placeholder">无图</span>}
+                      </button>
+
+                      <div className="outfit-row-info">
+                        <div className="outfit-row-title-line">
+                          {props.onOpenItem
+                            ? <button type="button" className="outfit-title-link" onClick={() => props.onOpenItem?.(it.itemId)} title={it.item.title}>{it.item.title}</button>
+                            : <b className="outfit-item-title" title={it.item.title}>{it.item.title}</b>}
+                          {it.item.category?.categoryName && <Badge tone="muted">{it.item.category.categoryName}</Badge>}
+                          {row && (
+                            <Badge tone={checkTone} title={`${CHECK_LABEL[row.state]} · ${COMPAT_LABEL[row.compatibility]}`}>
+                              {CHECK_LABEL[row.state]}
+                            </Badge>
+                          )}
+                          {row && row.compatibility === "incompatible" && <Badge tone="bad">不适配</Badge>}
+                          {row?.importState && row.importState !== "pending" && (
+                            <Badge tone={row.importState === "verified" ? "ok" : row.importState === "failed" ? "bad" : "warn"}>
+                              {IMPORT_LABEL[row.importState]}
+                            </Badge>
+                          )}
+                          {trashed && <Badge tone="bad">回收站</Badge>}
+                          {projectRefs && !trashed && (
+                            <Badge tone={files ? "ok" : "muted"}>{files ? `已引用 ${files}` : "未确认"}</Badge>
+                          )}
+                        </div>
+
+                        {(subParts.length > 0 || savedNote || hint) && (
+                          <div className="outfit-row-sub">
+                            {subParts.length > 0 && <span className="outfit-sub-pin" title={subParts.join(" · ")}>{subParts.join(" · ")}</span>}
+                            {savedNote && <span className="outfit-sub-note" title={savedNote}>备注：{savedNote}</span>}
+                            {hint && <span className="outfit-sub-warn" title={hint}>⚠ {hint}</span>}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="outfit-row-controls">
+                        {row && row.options.length > 0 && (
+                          <select
+                            className="outfit-pkg-select"
+                            aria-label={`为 ${it.item.title} 选包`}
+                            value={row.unitId ?? ""}
+                            disabled={busy !== "" || row.compatibility === "incompatible"}
+                            onChange={(e) => {
+                              const unitId = e.target.value ? Number(e.target.value) : null;
+                              run(`package:${it.itemId}`, patchLoadoutItem(detail.loadout.id, it.itemId, { packageUnitId: unitId, expectedVersion: it.version }),
+                                unitId ? "已锁定素材包" : "已解除包锁定");
+                            }}
+                          >
+                            <option value="">{row.pin ? "解除锁定" : "选择素材包…"}</option>
+                            {row.options.map((option) => <option key={option.unitId} value={option.unitId}>{option.label}</option>)}
+                          </select>
+                        )}
+                        {row?.unitId && detail.loadout.avatarVersion && row.compatibility === "needs_confirmation" && (
+                          <button
+                            type="button"
+                            className="btn tiny"
+                            disabled={busy !== ""}
+                            onClick={() => run(`compat:${it.itemId}`, patchLoadoutItem(detail.loadout.id, it.itemId, {
+                              packageUnitId: row.unitId, expectedVersion: it.version, confirmAvatarVersion: true,
+                            }), "已记录对此 Avatar 版本的适配确认")}
+                          >
+                            确认适配
+                          </button>
+                        )}
+                        {(row?.state === "missing" || row?.state === "unindexed") && props.onOpenItem && (
+                          <button type="button" className="btn tiny" disabled={busy !== ""} onClick={() => props.onOpenItem?.(it.itemId)}>打开素材</button>
+                        )}
+                        {row?.state === "missing" && it.item.sourceSite === "booth" && it.item.sourceUrl && (
+                          <a className="btn tiny" href={it.item.sourceUrl} target="_blank" rel="noreferrer">BOOTH</a>
+                        )}
+                        <select
+                          className={`outfit-state-select state-${it.state}`}
+                          aria-label={`${it.item.title} 状态`}
+                          value={it.state}
+                          disabled={busy !== ""}
+                          onChange={(e) => setState(it, e.target.value as LoadoutState)}
+                          title="清单状态（手动声明）"
+                        >
+                          {STATES.map((s) => <option key={s} value={s}>{stateLabel(s)}</option>)}
+                        </select>
+                        <button
+                          type="button"
+                          className={`btn tiny ghost outfit-expand-btn${expanded ? " on" : ""}`}
+                          aria-expanded={expanded}
+                          onClick={() => toggleRowExpanded(it.itemId)}
+                          title="展开备注、工程证据与文件明细"
+                        >
+                          {savedNote ? "备注" : "更多"} {expanded ? "▴" : "▾"}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn tiny ghost outfit-remove-btn"
+                          disabled={busy !== ""}
+                          onClick={() => removeItem(it)}
+                          title="从本清单移出（不删原素材）"
+                        >
+                          移出
+                        </button>
+                      </div>
+                    </div>
+
+                    {expanded && (
+                      <div className="outfit-row-drawer">
+                        <div className="outfit-note-row">
+                          <input
+                            type="text"
+                            value={draftNote}
+                            placeholder="本清单独立备注（如：换色方案、权重修改说明…）"
+                            onChange={(e) => setNoteDraft((s) => ({ ...s, [it.itemId]: e.target.value }))}
+                            onKeyDown={(e) => { if (e.key === "Enter" && busy === "" && noteDirty) { e.preventDefault(); saveNote(it); } }}
+                          />
+                          <button className={`btn tiny${noteDirty ? " primary" : ""}`} disabled={busy !== "" || !noteDirty} onClick={() => saveNote(it)}>
+                            保存备注
+                          </button>
+                        </div>
+
+                        <div className="outfit-meta-strip">
+                          <span className="hint mono">#{it.itemId} · v{it.version}</span>
+                          {row && <span className="hint">{COMPAT_LABEL[row.compatibility]}</span>}
+                          {!project && (
+                            <span className="hint">
+                              工程证据：{evidenceLabel("registered")} {evidenceMark(it.evidence.registered)} · {evidenceLabel("referenced")} {evidenceMark(it.evidence.referenced)} · {evidenceLabel("verified")} {evidenceMark(it.evidence.verified)}
+                            </span>
+                          )}
+                          {hint && <span className="hint" style={{ color: "var(--warn)" }}>{hint}</span>}
+                        </div>
+
+                        {!!it.assetMetadata?.total && (
+                          <details className="outfit-meta-files">
+                            <summary className="hint">资源文件（{it.assetMetadata.total}）{it.assetMetadata.truncated ? "，仅显示前 40 项" : ""}</summary>
+                            <div className="outfit-meta-file-list">
+                              {it.assetMetadata.assets.map((asset) => (
+                                <div key={asset.assetId} className="mono hint" style={{ wordBreak: "break-all" }}>
+                                  #{asset.assetId} · {asset.status} · {asset.size} B · {asset.versionKey ?? "版本未知"} · {asset.path}
+                                </div>
+                              ))}
+                            </div>
+                          </details>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
       )}
     </Section>
   );
