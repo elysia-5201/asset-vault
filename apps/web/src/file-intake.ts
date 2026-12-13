@@ -30,6 +30,16 @@ export interface ArchiveDragEntry {
   nested?: string;
 }
 
+export interface ArchiveExtractOpenRequest {
+  assetId: number;
+  entryPrefix?: string;
+  nested?: string;
+}
+
+export type ArchiveExtractOpenResult =
+  | { ok: true; dir: string; files: number; bytes: number; reused: boolean }
+  | { ok: false; error: string; dir?: string };
+
 declare global {
   interface Window {
     /** 浏览器和旧桌面版可能没有这些桌面接口。 */
@@ -42,6 +52,7 @@ declare global {
       exportCatalog?(format: "json" | "csv", includeLocalPaths: boolean): Promise<boolean>;
       prepareArchiveDrag?(entry: ArchiveDragEntry): Promise<{ token: string } | { error: string }>;
       startArchiveDrag?(token: string): Promise<{ ok: true } | { ok: false; error: string; retry?: boolean }>;
+      extractArchiveAndOpen?(req: ArchiveExtractOpenRequest): Promise<ArchiveExtractOpenResult>;
     };
   }
 }

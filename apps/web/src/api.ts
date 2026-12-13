@@ -802,6 +802,12 @@ export async function getUnityPackage(id: number): Promise<UnityPackageResponse>
 export async function reindexAsset(id: number): Promise<JobIdResponse> {
   return jobIdResponse(await request<unknown>("POST", "/assets/" + id + "/reindex"));
 }
+export async function extractAssetTemp(
+  id: number,
+  opts: { entryPrefix?: string; nested?: string } = {},
+): Promise<{ ok: true; dir: string; files: number; bytes: number; reused: boolean }> {
+  return await request("POST", "/assets/" + id + "/extract-temp", opts);
+}
 
 export interface EntryPreview { contentType: string; url: string | null; text: string | null; bytes?: number }
 

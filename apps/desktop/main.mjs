@@ -76,7 +76,11 @@ if (!isFirstInstance) {
           seedFile: join(appRoot, "config", "avatars.seed.json"),
           schemaFile: join(here, "build", "schema.sql"),
         });
-        return { ...h, archiveDrag: SERVER_ONLY ? null : mod.createArchiveDragStaging((id) => h.repo.getAsset(id)) };
+        return {
+          ...h,
+          archiveDrag: SERVER_ONLY ? null : mod.createArchiveDragStaging((id) => h.repo.getAsset(id)),
+          archiveExtract: SERVER_ONLY ? null : mod.createArchiveTempExtractor((id) => h.repo.getAsset(id)),
+        };
       } catch (e) { lastErr = e; logLine("port " + port + " failed: " + String((e && e.message) || e)); }
     }
     throw lastErr ?? new Error("no free port");
@@ -142,6 +146,17 @@ if (!isFirstInstance) {
       if (!response.ok) throw new Error(`目录导出失败（HTTP ${response.status}）`);
       await writeFile(result.filePath, Buffer.from(await response.arrayBuffer()));
       return true;
+    });
+    ipcMain.handle("archive-extract:open", async (event, req) => {
+      if (!isAppFrame(event)) return { ok: false, error: "此页面不能解压打开包内目录" };
+      try {
+        const res = await handle.archiveExtract.extract(req);
+        const openErr = await shell.openPath(res.dir);
+        if (openErr) return { ok: false, error: "已解压但无法打开资源管理器：" + openErr, dir: res.dir };
+        return { ok: true, ...res };
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : "解压失败" };
+      }
     });
     ipcMain.handle("archive-drag:prepare", async (event, entry) => {
       if (!isAppFrame(event)) return { error: "此页面不能拖出包内文件" };

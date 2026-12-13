@@ -618,6 +618,15 @@ button.card-title:hover { color: var(--accent); }
 .tree-node.file .nm { cursor: pointer; }
 .tree-node.file .nm.archive-drag-file { cursor: grab; user-select: none; }
 .tree-node.file .nm.archive-drag-file:active { cursor: grabbing; }
+.tree-act {
+  margin-left: auto; flex: none; padding: 1px 7px; border-radius: 5px;
+  font-family: var(--sans); font-size: 11px; line-height: 1.5; cursor: pointer;
+  border: 1px solid var(--line); background: var(--surface-pill); color: var(--fg-dim);
+  opacity: 0; transition: opacity .12s ease, border-color .12s ease, background .12s ease, color .12s ease;
+}
+.tree-node:hover .tree-act, .tree-act:focus-visible, .tree-act.busy { opacity: 1; }
+.tree-act:hover:not(:disabled) { border-color: var(--accent); background: var(--accent-soft); color: var(--fg); }
+.tree-act:disabled { opacity: 0.55; cursor: wait; }
 .archive-drag-hint { margin-bottom: 4px; }
 .import-confirm-backdrop { z-index: 45; align-items: center; }
 .import-confirm { width: min(650px, 100%); max-height: 100%; }

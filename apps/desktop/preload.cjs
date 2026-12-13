@@ -12,6 +12,7 @@ contextBridge.exposeInMainWorld("assetVaultDesktop", {
   },
   prepareArchiveDrag: (entry) => ipcRenderer.invoke("archive-drag:prepare", entry),
   startArchiveDrag: (token) => ipcRenderer.invoke("archive-drag:start", token),
+  extractArchiveAndOpen: (req) => ipcRenderer.invoke("archive-extract:open", req),
   chooseImportFolder: (defaultPath) => ipcRenderer.invoke("import-folder:choose", defaultPath),
   chooseMissingAssetFile: () => ipcRenderer.invoke("missing-asset:choose-file"),
   chooseLocalFiles: (options) => ipcRenderer.invoke("local-files:choose", options),

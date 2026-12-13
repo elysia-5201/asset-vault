@@ -31,14 +31,15 @@
  *   - sha256 流式恒定内存（648MB / 3.7s / 峰值 +0MB）
  */
 import { spawn } from "node:child_process";
-import { accessSync, chmodSync, closeSync, constants as fsConstants, copyFileSync, createWriteStream, existsSync, mkdtempSync, openSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, closeSync, constants as fsConstants, copyFileSync, createWriteStream, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { createRequire } from "node:module";
 import { AppError, type AppErrorCode, type ArchiveEntry, type ArchiveListing, type ContainerKind } from "../contracts";
 import { CancelledError, TimeoutError, deadlineOf, isCancelledError, isTimeoutError, type AbortOptions, type Deadline } from "../abort";
 import { LimitError, normalizeLimit, type ListingLimit } from "../limits";
-import { extractRarEntryToFile, listRar, readRarEntry } from "./rar";
+import { extractRarEntryToFile, extractRarToDir, listRar, readRarEntry } from "./rar";
+import { safeEntryPath } from "./safepath";
 import { listFromScan, nameScore, readZipCentralDirectorySize, readZipEntryFromCentralDirectory, scanZipCentralDirectory } from "./zip-cd";
 
 const require_ = createRequire(import.meta.url);
@@ -1132,6 +1133,372 @@ export async function extractArchiveEntryToFile(
     if (container === "zip") return await extractZipEntryToFile(file, entryPath.replace(/\\/g, "/"), destPath, cap, deadline);
     if (container === "rar") return await extractRarEntryToFile(file, entryPath, destPath, cap, { deadline });
     if (container === "7z") return await extractSevenZipEntryToFile(file, container, entryPath, destPath, cap, deadline);
+    throw new AppError("NOT_AN_ARCHIVE", `unsupported container for ${file}: ${container ?? "unknown"}`, 400);
+  } finally {
+    deadline?.dispose();
+  }
+}
+
+export interface ExtractToDirOptions extends AbortOptions {
+  /** 仅解压指定相对目录前缀（如 "Textures" 或 "Textures/"）；留空解压整包。 */
+  entryPrefix?: string;
+  /** 是否剥离 entryPrefix 前缀（默认 true，直接把子目录内容解到 destDir 根下）。 */
+  stripPrefix?: boolean;
+  /** 解压总字节上限（默认 4 GiB）。 */
+  maxTotalBytes?: number;
+  /** 最大解压文件数（默认 5000）。 */
+  maxFiles?: number;
+}
+
+export interface ExtractToDirResult {
+  files: number;
+  bytes: number;
+}
+
+const DEFAULT_EXTRACT_DIR_MAX_BYTES = 4 * 1024 * 1024 * 1024;
+const DEFAULT_EXTRACT_DIR_MAX_FILES = 5000;
+const WIN_RESERVED_NAME = /^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)/iu;
+
+function sanitizeDiskSegment(seg: string): string {
+  let s = seg.replace(/[<>:"/\\|?*\u0000-\u001F]/g, "_").replace(/[. ]+$/g, "_");
+  if (!s || s === "." || s === "..") s = "_";
+  if (WIN_RESERVED_NAME.test(s)) s = "_" + s;
+  if (s.length > 200) {
+    const extIdx = s.lastIndexOf(".");
+    const ext = extIdx > 0 && s.length - extIdx <= 20 ? s.slice(extIdx) : "";
+    s = s.slice(0, 200 - ext.length) + ext;
+  }
+  return s;
+}
+
+function resolveSafeDestPath(destDir: string, relPath: string): string | null {
+  const safe = safeEntryPath(relPath);
+  if (!safe.ok) return null;
+  const segs = safe.path.split("/").filter((s) => s.length > 0 && s !== ".").map(sanitizeDiskSegment);
+  if (!segs.length) return null;
+  const base = resolve(destDir);
+  const out = resolve(base, ...segs);
+  const rel = relative(base, out);
+  if (!rel || rel.startsWith("..") || isAbsolute(rel)) return null;
+  return out;
+}
+
+function uniqueDestPath(dest: string): string {
+  if (!existsSync(dest)) return dest;
+  const dir = dirname(dest);
+  const name = dest.slice(dir.length + 1);
+  const dot = name.lastIndexOf(".");
+  const stem = dot > 0 ? name.slice(0, dot) : name;
+  const ext = dot > 0 ? name.slice(dot) : "";
+  for (let i = 2; i < 10000; i++) {
+    const cand = join(dir, `${stem} (${i})${ext}`);
+    if (!existsSync(cand)) return cand;
+  }
+  return join(dir, `${stem}-${Date.now()}${ext}`);
+}
+
+function matchPrefix(normPath: string, prefix: string | null, stripPrefix: boolean): string | null {
+  if (!prefix) return normPath;
+  if (normPath === prefix) return normPath.split("/").at(-1)!;
+  if (normPath.startsWith(prefix + "/")) return stripPrefix ? normPath.slice(prefix.length + 1) : normPath;
+  return null;
+}
+
+function streamReadableToFile(
+  readable: NodeJS.ReadableStream,
+  destPath: string,
+  remainingBytes: number,
+  deadline: Deadline | null,
+  label: string,
+): Promise<number> {
+  return new Promise<number>((resolveBytes, reject) => {
+    const ws = createWriteStream(destPath, { flags: "wx" });
+    let written = 0;
+    let done = false;
+    let offStop: (() => void) | null = null;
+    const cleanup = () => { if (offStop) { offStop(); offStop = null; } };
+    const fail = (err: unknown) => {
+      if (done) return;
+      done = true;
+      cleanup();
+      try { (readable as { destroy?: () => void }).destroy?.(); } catch { /* ignore */ }
+      try { ws.destroy(); } catch { /* ignore */ }
+      reject(err);
+    };
+    if (deadline) {
+      offStop = deadline.onStop(() => fail(deadline.errorNow() ?? new TimeoutError(label)));
+    }
+    readable.on("data", (chunk: Buffer) => {
+      if (done) return;
+      written += chunk.length;
+      if (written > remainingBytes) {
+        fail(new LimitError("BYTES", `total extracted size exceeded limit while reading ${label}`));
+        return;
+      }
+      if (!ws.write(chunk)) {
+        readable.pause();
+        ws.once("drain", () => { if (!done) readable.resume(); });
+      }
+    });
+    readable.on("error", fail);
+    ws.on("error", fail);
+    readable.on("end", () => { if (!done) ws.end(); });
+    ws.on("finish", () => {
+      if (done) return;
+      done = true;
+      cleanup();
+      resolveBytes(written);
+    });
+  });
+}
+
+async function extractZipToDir(
+  file: string,
+  destDir: string,
+  prefix: string | null,
+  stripPrefix: boolean,
+  maxTotalBytes: number,
+  maxFiles: number,
+  deadline: Deadline | null,
+): Promise<ExtractToDirResult> {
+  mkdirSync(destDir, { recursive: true });
+  let zip: any;
+  try {
+    deadline?.check();
+    const opened = await openZipDecoded(file, deadline);
+    zip = opened.zip;
+    const rawEntries = (await zip.entries()) as Record<string, ZipEntryLike>;
+    const selected: { entryName: string; relPath: string; size: number }[] = [];
+    let declaredTotal = 0;
+    for (const e of Object.values(rawEntries)) {
+      deadline?.check();
+      if (e.isDirectory) continue;
+      if (e.encrypted) {
+        throw new AppError("ARCHIVE_PASSWORD", `zip entry is encrypted: ${e.name}`, 400);
+      }
+      const safe = safeEntryPath(String(e.name ?? ""));
+      if (!safe.ok) continue;
+      const rel = matchPrefix(safe.path, prefix, stripPrefix);
+      if (!rel) continue;
+      if (selected.length >= maxFiles) {
+        throw new LimitError("ENTRIES", `too many files to extract (> ${maxFiles})`);
+      }
+      const sz = Number(e.size ?? 0);
+      if (Number.isFinite(sz) && sz > 0) declaredTotal += sz;
+      if (declaredTotal > maxTotalBytes) {
+        throw new LimitError("BYTES", `total extracted size exceeds ${maxTotalBytes} bytes`);
+      }
+      selected.push({ entryName: e.name, relPath: rel, size: sz });
+    }
+    if (!selected.length) {
+      throw new AppError("NOT_FOUND", prefix ? `no files found under ${prefix}` : `archive has no extractable files: ${file}`, 404);
+    }
+    let files = 0;
+    let totalBytes = 0;
+    for (const item of selected) {
+      deadline?.check();
+      const dest = resolveSafeDestPath(destDir, item.relPath);
+      if (!dest) continue;
+      mkdirSync(dirname(dest), { recursive: true });
+      const finalDest = uniqueDestPath(dest);
+      const readable = await zip.stream(item.entryName);
+      const written = await streamReadableToFile(
+        readable,
+        finalDest,
+        maxTotalBytes - totalBytes,
+        deadline,
+        `${file}:${item.entryName}`,
+      );
+      totalBytes += written;
+      files++;
+    }
+    return { files, bytes: totalBytes };
+  } catch (err) {
+    const limit = limitFromStop(err);
+    if (limit) throw limit.code === "CANCELLED" ? new CancelledError(limit.message) : new TimeoutError(limit.message);
+    if (isMaliciousEntryError(err)) {
+      const scan = scanZipCentralDirectory(file, { deadline, limits: { maxEntries: Math.max(maxFiles * 2, 20000), metadataOnly: true } });
+      if (scan.passwordProtected) throw new AppError("ARCHIVE_PASSWORD", `zip archive is encrypted: ${file}`, 400);
+      const listed = listFromScan(scan, Math.max(maxFiles * 2, 20000)).entries;
+      const selected: { entryPath: string; relPath: string }[] = [];
+      let declaredTotal = 0;
+      for (const e of listed) {
+        deadline?.check();
+        if (e.isDir) continue;
+        const safe = safeEntryPath(e.path);
+        if (!safe.ok) continue;
+        const rel = matchPrefix(safe.path, prefix, stripPrefix);
+        if (!rel) continue;
+        if (selected.length >= maxFiles) throw new LimitError("ENTRIES", `too many files to extract (> ${maxFiles})`);
+        declaredTotal += Number(e.size ?? 0);
+        if (declaredTotal > maxTotalBytes) throw new LimitError("BYTES", `total extracted size exceeds ${maxTotalBytes} bytes`);
+        selected.push({ entryPath: safe.path, relPath: rel });
+      }
+      if (!selected.length) {
+        throw new AppError("NOT_FOUND", prefix ? `no files found under ${prefix}` : `archive has no extractable files: ${file}`, 404);
+      }
+      let files = 0;
+      let totalBytes = 0;
+      for (const item of selected) {
+        deadline?.check();
+        const dest = resolveSafeDestPath(destDir, item.relPath);
+        if (!dest) continue;
+        const data = readZipEntryFromCentralDirectory(file, item.entryPath, maxTotalBytes - totalBytes, { deadline });
+        mkdirSync(dirname(dest), { recursive: true });
+        writeFileSync(uniqueDestPath(dest), data, { flag: "wx" });
+        totalBytes += data.length;
+        files++;
+      }
+      return { files, bytes: totalBytes };
+    }
+    if (err instanceof AppError) throw err;
+    throw translateArchiveError(err, file, "zip");
+  } finally {
+    try { if (zip) await zip.close(); } catch { /* ignore */ }
+  }
+}
+
+async function extractSevenZipToDir(
+  file: string,
+  destDir: string,
+  prefix: string | null,
+  stripPrefix: boolean,
+  maxTotalBytes: number,
+  maxFiles: number,
+  deadline: Deadline | null,
+): Promise<ExtractToDirResult> {
+  mkdirSync(destDir, { recursive: true });
+  deadline?.check();
+  const listRes = await run7za(["l", "-slt", "-ba", "-bd", "-p", "--", file], { deadline });
+  const listStopped = stopError(listRes, `7za list ${file}`);
+  if (listStopped) throw listStopped;
+  if (listRes.code !== 0) {
+    const translated = sevenZipFailureToError(listRes, file, "list");
+    if (!translated) throw new AppError("ARCHIVE_PASSWORD", `7z archive is encrypted: ${file}`, 400);
+    throw translated;
+  }
+  const parsed = parse7zaList(listRes.stdout);
+  if (parsed.encrypted) throw new AppError("ARCHIVE_PASSWORD", `7z archive is encrypted: ${file}`, 400);
+
+  const selected: { rawPath: string; normPath: string; relPath: string }[] = [];
+  let declaredTotal = 0;
+  for (const e of parsed.entries) {
+    deadline?.check();
+    if (e.isDir) continue;
+    if (e.encrypted) throw new AppError("ARCHIVE_PASSWORD", `7z entry is encrypted: ${e.path}`, 400);
+    const safe = safeEntryPath(e.path);
+    if (!safe.ok) continue;
+    const rel = matchPrefix(safe.path, prefix, stripPrefix);
+    if (!rel) continue;
+    if (selected.length >= maxFiles) throw new LimitError("ENTRIES", `too many files to extract (> ${maxFiles})`);
+    if (Number.isFinite(e.size) && e.size > 0) declaredTotal += e.size;
+    if (declaredTotal > maxTotalBytes) throw new LimitError("BYTES", `total extracted size exceeds ${maxTotalBytes} bytes`);
+    selected.push({ rawPath: e.path, normPath: safe.path, relPath: rel });
+  }
+  if (!selected.length) {
+    throw new AppError("NOT_FOUND", prefix ? `no files found under ${prefix}` : `archive has no extractable files: ${file}`, 404);
+  }
+
+  const staging = mkdtempSync(join(destDir, ".av-7z-"));
+  const listFile = join(staging, ".av-list.txt");
+  const outRoot = join(staging, "out");
+  mkdirSync(outRoot, { recursive: true });
+  try {
+    const args = ["x", "-y", "-bd", "-p", `-o${outRoot}`];
+    if (prefix) {
+      writeFileSync(listFile, selected.map((s) => s.rawPath).join("\n"), "utf8");
+      args.push("-scsUTF-8", "--", file, `@${listFile}`);
+    } else {
+      args.push("--", file);
+    }
+    const res = await run7za(args, { deadline });
+    const stopped = stopError(res, `7za extract ${file}`);
+    if (stopped) throw stopped;
+    if (res.code !== 0) {
+      const translated = sevenZipFailureToError(res, file, "extract");
+      if (!translated) throw new AppError("ARCHIVE_PASSWORD", `7z archive is encrypted: ${file}`, 400);
+      throw translated;
+    }
+
+    let files = 0;
+    let totalBytes = 0;
+    const walk = (dir: string, relPrefix: string) => {
+      for (const dirent of readdirSync(dir, { withFileTypes: true })) {
+        deadline?.check();
+        const full = join(dir, dirent.name);
+        const st = lstatSync(full);
+        if (st.isSymbolicLink()) continue; // 拒绝符号链接
+        const childRel = relPrefix ? `${relPrefix}/${dirent.name}` : dirent.name;
+        if (st.isDirectory()) {
+          walk(full, childRel);
+        } else if (st.isFile()) {
+          const matchedRel = matchPrefix(childRel, prefix, stripPrefix);
+          if (!matchedRel) continue;
+          totalBytes += st.size;
+          if (totalBytes > maxTotalBytes) {
+            throw new LimitError("BYTES", `total extracted size exceeds ${maxTotalBytes} bytes`);
+          }
+          if (files >= maxFiles) {
+            throw new LimitError("ENTRIES", `too many files to extract (> ${maxFiles})`);
+          }
+          const dest = resolveSafeDestPath(destDir, matchedRel);
+          if (!dest) continue;
+          mkdirSync(dirname(dest), { recursive: true });
+          const finalDest = uniqueDestPath(dest);
+          try { renameSync(full, finalDest); }
+          catch { copyFileSync(full, finalDest); }
+          files++;
+        }
+      }
+    };
+    walk(outRoot, "");
+    if (files === 0) {
+      throw new AppError("NOT_FOUND", prefix ? `no files extracted under ${prefix}` : `no files extracted from ${file}`, 404);
+    }
+    return { files, bytes: totalBytes };
+  } finally {
+    try { rmSync(staging, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+}
+
+/**
+ * extractArchiveToDir：将 zip/7z/rar 的整包或指定子目录安全解压到 destDir。
+ * 支持路径穿越过滤、Windows 非法字符清洗、符号链接拒绝、单次流式/批处理解压与体积/数量上限控制。
+ */
+export async function extractArchiveToDir(
+  file: string,
+  destDir: string,
+  opts: ExtractToDirOptions = {},
+): Promise<ExtractToDirResult> {
+  assertReadableFile(file);
+  const maxTotalBytes = Math.floor(opts.maxTotalBytes ?? DEFAULT_EXTRACT_DIR_MAX_BYTES);
+  const maxFiles = Math.floor(opts.maxFiles ?? DEFAULT_EXTRACT_DIR_MAX_FILES);
+  if (!Number.isFinite(maxTotalBytes) || maxTotalBytes <= 0) {
+    throw new AppError("INVALID_INPUT", `extractArchiveToDir: maxTotalBytes must be positive`, 400);
+  }
+  if (!Number.isFinite(maxFiles) || maxFiles <= 0) {
+    throw new AppError("INVALID_INPUT", `extractArchiveToDir: maxFiles must be positive`, 400);
+  }
+  let prefix: string | null = null;
+  if (typeof opts.entryPrefix === "string" && opts.entryPrefix.trim() !== "") {
+    const safe = safeEntryPath(opts.entryPrefix.trim());
+    if (!safe.ok) throw new AppError("INVALID_INPUT", `invalid entryPrefix: ${safe.reason}`, 400);
+    prefix = safe.path;
+  }
+  const stripPrefix = opts.stripPrefix !== false;
+  const container = detectContainer(file);
+  const deadline = deadlineOf(opts, `extractArchiveToDir ${file}`);
+  try {
+    deadline?.check();
+    if (container === "zip") {
+      return await extractZipToDir(file, destDir, prefix, stripPrefix, maxTotalBytes, maxFiles, deadline);
+    }
+    if (container === "7z") {
+      return await extractSevenZipToDir(file, destDir, prefix, stripPrefix, maxTotalBytes, maxFiles, deadline);
+    }
+    if (container === "rar") {
+      return await extractRarToDir(file, destDir, { deadline, entryPrefix: prefix, stripPrefix, maxTotalBytes, maxFiles });
+    }
     throw new AppError("NOT_AN_ARCHIVE", `unsupported container for ${file}: ${container ?? "unknown"}`, 400);
   } finally {
     deadline?.dispose();

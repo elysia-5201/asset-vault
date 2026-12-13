@@ -47,7 +47,7 @@ test("preload：只暴露固定的桌面操作", () => {
   assert.equal(calls.length, 1, "exposeInMainWorld 必须恰好调用一次");
   assert.equal(calls[0]?.key, "assetVaultDesktop");
   const api = calls[0]?.api ?? {};
-  assert.deepEqual(Object.keys(api), ["getPathForFile", "prepareArchiveDrag", "startArchiveDrag", "chooseImportFolder", "chooseMissingAssetFile", "chooseLocalFiles", "revealLibraryFile", "exportCatalog"]);
+  assert.deepEqual(Object.keys(api), ["getPathForFile", "prepareArchiveDrag", "startArchiveDrag", "extractArchiveAndOpen", "chooseImportFolder", "chooseMissingAssetFile", "chooseLocalFiles", "revealLibraryFile", "exportCatalog"]);
   assert.equal(typeof api.getPathForFile, "function");
   assert.equal(typeof api.chooseMissingAssetFile, "function");
   assert.equal(typeof api.chooseLocalFiles, "function");
@@ -66,6 +66,14 @@ test("preload：chooseLocalFiles 转发到 local-files:choose 通道", async () 
   const { chooseLocalFiles } = calls[0]!.api as { chooseLocalFiles: (opts?: { kind?: string }) => Promise<unknown> };
   await chooseLocalFiles({ kind: "images" });
   assert.deepEqual(invoked, [["local-files:choose", { kind: "images" }]]);
+});
+
+test("preload：extractArchiveAndOpen 转发到 archive-extract:open 通道", async () => {
+  const { calls, invoked } = loadPreload({ getPathForFile: () => "" });
+  const { extractArchiveAndOpen } = calls[0]!.api as { extractArchiveAndOpen: (req: unknown) => Promise<unknown> };
+  const req = { assetId: 7, entryPrefix: "Textures/PSD" };
+  await extractArchiveAndOpen(req);
+  assert.deepEqual(invoked, [["archive-extract:open", req]]);
 });
 
 test("preload：把包内引用和令牌发往固定的拖出通道", async () => {

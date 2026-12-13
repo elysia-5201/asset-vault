@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type HTMLAttributes } from "react";
 import type { ArchiveEntry, AssetRow, UnityPackageAsset } from "@core/contracts";
-import { getAsset, getAssetTree, getUnityPackage, readEntry, reindexAsset, describeError, type EntryPreview } from "../api";
+import { extractAssetTemp, getAsset, getAssetTree, getUnityPackage, readEntry, reindexAsset, describeError, type EntryPreview } from "../api";
 import { useArchiveFileDrag } from "../archive-file-drag";
 import { buildTree, extOf, filterTree, formatBytes, isImageish, isTextish, type TreeNode } from "../util";
 import { Badge, Collapsible, EvidenceLine, Section } from "./ui";
@@ -22,6 +22,9 @@ function TreeNodeView(props: {
   visibleCounts: ReadonlyMap<string, number>; showMore: (p: string) => void;
   canNest: boolean; nestedOpen: Set<string>; nested: Record<string, ArchiveEntry[]>; nestedBusy: string | null; onNested: (p: string) => void;
   dragFile?: (path: string, nested?: string) => HTMLAttributes<HTMLSpanElement> | undefined;
+  extractingKey?: string | null;
+  onExtractDir?: (path: string, label: string) => void;
+  onExtractNested?: (path: string, label: string) => void;
 }) {
   const { node } = props;
   const open = node.isDir ? props.expanded.has(node.path) || !!props.needle.trim() : false;
@@ -32,6 +35,8 @@ function TreeNodeView(props: {
   const remaining = (node.isDir ? node.children.length : kids.length) - visible;
   const fileDrag = node.isDir ? undefined : props.dragFile?.(node.path);
   const pad = (d: number) => ({ paddingLeft: 4 + d * 12 });
+  const dirBusy = props.extractingKey === "dir:" + node.path;
+  const nestedExtractBusy = props.extractingKey === "nested:" + node.path;
   return (
     <>
       <div className={"tree-node " + (node.isDir ? "dir" : "file")} style={pad(props.depth)}>
@@ -41,6 +46,28 @@ function TreeNodeView(props: {
             ? <span className="nm" {...fileDrag} onClick={() => props.onNested(node.path)} title={fileDrag ? "点开目录，或拖出整个内层压缩包" : "点开看这个内层压缩包的目录"}>{nOpen ? "▾" : "▸"} 📦 {node.name}</span>
             : <span className="nm" {...fileDrag} onClick={() => props.onFile(node.path)} title={fileDrag ? "单击预览，拖动到 Unity 的 Project 面板" : "读取包内文件预览"}>📄 {node.name}</span>}
         <span className="sz">{node.isDir ? node.fileCount + " 项 · " + formatBytes(node.totalSize) : formatBytes(node.size)}</span>
+        {node.isDir && props.onExtractDir && (
+          <button
+            type="button"
+            className={"tree-act" + (dirBusy ? " busy" : "")}
+            disabled={props.extractingKey !== null && props.extractingKey !== undefined}
+            onClick={(e) => { e.stopPropagation(); props.onExtractDir?.(node.path, node.name); }}
+            title={`将「${node.name}」解压到临时目录并打开`}
+          >
+            {dirBusy ? "解压中…" : "解压打开"}
+          </button>
+        )}
+        {nestable && props.onExtractNested && (
+          <button
+            type="button"
+            className={"tree-act" + (nestedExtractBusy ? " busy" : "")}
+            disabled={props.extractingKey !== null && props.extractingKey !== undefined}
+            onClick={(e) => { e.stopPropagation(); props.onExtractNested?.(node.path, node.name); }}
+            title={`将内层压缩包「${node.name}」解压到临时目录并打开`}
+          >
+            {nestedExtractBusy ? "解压中…" : "解压打开"}
+          </button>
+        )}
       </div>
       {open && node.children.slice(0, visible).map((c) => <TreeNodeView key={c.path} {...props} node={c} depth={props.depth + 1} />)}
       {nestable && nOpen && (
@@ -99,8 +126,11 @@ export function ArchiveView(props: { asset: AssetRow; onToast: (kind: "ok" | "ba
   const [nestedBusy, setNestedBusy] = useState<string | null>(null);
   const [preview, setPreview] = useState<{ path: string; data: EntryPreview } | null>(null);
   const [assetAvatars, setAssetAvatars] = useState<{ avatar_id: number; entry_prefix: string | null; confidence: number; evidence: string | null }[]>([]);
+  const [extractingKey, setExtractingKey] = useState<string | null>(null);
   const looseDragAllowed = asset.container === "file" && /\.(png|jpe?g|tga|tiff?|bmp|psd|psb|fbx)$/i.test(asset.path);
   const archiveDragAllowed = /^(zip|7z|rar)$/.test(asset.container ?? "") && !meta.passwordProtected;
+  const canExtractArchive = asset.status === "present" && archiveDragAllowed;
+  const hasDesktopExtractOpen = typeof window !== "undefined" && typeof window.assetVaultDesktop?.extractArchiveAndOpen === "function";
   const dragFile = useArchiveFileDrag(asset.id, asset.status === "present" && (archiveDragAllowed || looseDragAllowed), props.onToast);
   const looseFileName = asset.path.split(/[\\/]/).filter(Boolean).pop() ?? "";
   const looseDragProps = looseDragAllowed ? dragFile?.(looseFileName) : undefined;
@@ -227,10 +257,53 @@ export function ArchiveView(props: { asset: AssetRow; onToast: (kind: "ok" | "ba
     reindexAsset(asset.id).then((r) => props.onToast("ok", "已起 reindex 作业 #" + r.jobId)).catch((e) => props.onToast("bad", describeError(e)));
   };
 
+  const extractAndOpen = useCallback(async (opts: { key: string; label: string; entryPrefix?: string; nested?: string }) => {
+    if (extractingKey !== null) return;
+    setExtractingKey(opts.key);
+    try {
+      const bridge = typeof window !== "undefined" ? window.assetVaultDesktop?.extractArchiveAndOpen : undefined;
+      if (bridge) {
+        const res = await bridge({ assetId: asset.id, entryPrefix: opts.entryPrefix, nested: opts.nested });
+        if (!res.ok) {
+          props.onToast("bad", res.error || "解压失败");
+          return;
+        }
+        props.onToast(
+          "ok",
+          res.reused
+            ? `已重新打开「${opts.label}」临时目录（${res.files} 个文件 · ${formatBytes(res.bytes)}）`
+            : `已解压「${opts.label}」并打开文件夹（${res.files} 个文件 · ${formatBytes(res.bytes)}）`,
+        );
+      } else {
+        const res = await extractAssetTemp(asset.id, { entryPrefix: opts.entryPrefix, nested: opts.nested });
+        props.onToast("ok", `已解压「${opts.label}」（${res.files} 个文件 · ${formatBytes(res.bytes)}）到：${res.dir}`);
+      }
+    } catch (e) {
+      props.onToast("bad", "解压失败：" + describeError(e));
+    } finally {
+      if (mountedRef.current) setExtractingKey(null);
+    }
+  }, [asset.id, extractingKey, props]);
+
   return (
     <Section
       title={<>资产 #{asset.id} · {asset.container} · {formatBytes(asset.size)}</>}
-      right={<button className="btn tiny" onClick={doReindex} title="POST /assets/:id/reindex">重解析</button>}
+      right={
+        <div className="row" style={{ gap: "6px" }}>
+          {canExtractArchive && (
+            <button
+              type="button"
+              className="btn tiny"
+              disabled={extractingKey !== null}
+              onClick={() => void extractAndOpen({ key: "__root__", label: "整包" })}
+              title={hasDesktopExtractOpen ? "将整个压缩包解压到临时目录并自动打开资源管理器（原压缩包不动）" : "将整个压缩包解压到临时目录"}
+            >
+              {extractingKey === "__root__" ? "解压中…" : (hasDesktopExtractOpen ? "解压整包并打开" : "解压整包")}
+            </button>
+          )}
+          <button className="btn tiny" onClick={doReindex} title="POST /assets/:id/reindex">重解析</button>
+        </div>
+      }
     >
       <div className="row wrap" style={{ marginBottom: "6px" }}>
         <Badge tone={asset.status === "present" ? "ok" : "warn"}>{asset.status}</Badge>
@@ -296,6 +369,9 @@ export function ArchiveView(props: { asset: AssetRow; onToast: (kind: "ok" | "ba
                   key={n.path} node={n} depth={0} expanded={expanded} toggle={toggle} onFile={openFile} needle={needle}
                   visibleCounts={visibleCounts} showMore={showMore}
                   canNest nestedOpen={nestedOpen} nested={nested} nestedBusy={nestedBusy} onNested={openNested} dragFile={dragFile}
+                  extractingKey={extractingKey}
+                  onExtractDir={canExtractArchive && !isUp ? (p, name) => void extractAndOpen({ key: "dir:" + p, label: name, entryPrefix: p }) : undefined}
+                  onExtractNested={canExtractArchive && !isUp ? (p, name) => void extractAndOpen({ key: "nested:" + p, label: name, nested: p }) : undefined}
                 />
               ))}{tree.length > visibleRoots && <button className="btn tiny" onClick={() => showMore(ROOT_ENTRIES)}>再显示 {Math.min(INITIAL_CHILDREN, tree.length - visibleRoots)} 项</button>}</div>
             : <div className="hint">无条目</div>}

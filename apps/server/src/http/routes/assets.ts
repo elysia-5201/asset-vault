@@ -10,6 +10,7 @@ import { indexAsset } from "../../services/indexing";
 import { matchItem } from "../../services/match";
 import type { MediaStore } from "../../services/media";
 import { baseName, listUnityPackageCandidates, stageUnityPackage, type UnityPackageCandidate } from "../../services/unity";
+import { createArchiveTempExtractor } from "../../services/archive-extract";
 import { toInt } from "../../util";
 import { fail } from "../routes";
 
@@ -35,6 +36,7 @@ export interface AssetRouteDeps {
 
 export function registerAssetRoutes(app: FastifyInstance, deps: AssetRouteDeps): void {
   const { repo, media, dataDir } = deps;
+  const archiveExtractor = createArchiveTempExtractor((id) => repo.getActiveAsset(id));
 
   /**
    * 包内路径映射只保存在内存。预览按需解出对应包，读完释放磁盘临时文件。
@@ -261,6 +263,26 @@ export function registerAssetRoutes(app: FastifyInstance, deps: AssetRouteDeps):
       const buf = await readArchiveEntry(a.path, p, 16 * 1024 * 1024);
       return reply.header("content-type", ct).send(buf);
     } catch (e) { return fail(reply, e); }
+  });
+
+  app.post("/api/assets/:id/extract-temp", async (req, reply) => {
+    try {
+      const id = toInt((req.params as any).id, 0);
+      const a = repo.getActiveAsset(id);
+      if (!a) return reply.status(404).send({ error: { code: "NOT_FOUND", message: "资产不存在" } });
+      const b = (req.body ?? {}) as { entryPrefix?: unknown; nested?: unknown };
+      const result = await archiveExtractor.extract({
+        assetId: id,
+        entryPrefix: b.entryPrefix,
+        nested: b.nested,
+      });
+      return { ok: true, ...result };
+    } catch (e) {
+      if (e instanceof Error && !(e instanceof AppError)) {
+        return reply.status(400).send({ error: { code: "INVALID_INPUT", message: e.message } });
+      }
+      return fail(reply, e);
+    }
   });
 
   app.post("/api/assets/:id/reindex", async (req, reply) => {

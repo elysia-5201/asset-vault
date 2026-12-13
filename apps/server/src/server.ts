@@ -31,6 +31,7 @@ import { assertLocalListenHost } from "./listen-host";
 import { startSearchIndexWorker } from "./services/search-index";
 import { SearchReader } from "./services/search-reader";
 export { createArchiveDragStaging } from "./services/archive-drag";
+export { createArchiveTempExtractor } from "./services/archive-extract";
 export { runSearchIndexWorker } from "./services/search-index";
 export { runSearchReadWorker } from "./services/search-reader";
 
