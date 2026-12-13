@@ -110,6 +110,18 @@ if (!isFirstInstance) {
       });
       return result.canceled ? null : result.filePaths[0] ?? null;
     });
+    ipcMain.handle("local-files:choose", async (event, options) => {
+      if (!isAppFrame(event)) return [];
+      const isImages = options?.kind === "images";
+      const result = await dialog.showOpenDialog(win, {
+        title: isImages ? "选择本地图片" : "选择本地文件",
+        properties: isImages ? ["openFile", "multiSelections"] : ["openFile"],
+        filters: isImages
+          ? [{ name: "图片文件", extensions: ["png", "jpg", "jpeg", "webp", "gif", "bmp", "avif"] }, { name: "所有文件", extensions: ["*"] }]
+          : undefined,
+      });
+      return result.canceled ? [] : result.filePaths;
+    });
     ipcMain.handle("catalog:export", async (event, format, includeLocalPaths) => {
       if (!isAppFrame(event) || (format !== "json" && format !== "csv") || typeof includeLocalPaths !== "boolean") {
         throw new Error("无效的目录导出请求");

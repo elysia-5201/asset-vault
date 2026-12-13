@@ -23,6 +23,16 @@ import { BoothCorrectionSection } from "./BoothCorrectionSection";
 import { CategoryEditor } from "./CategoryEditor";
 import { UnityDependencyPanel } from "./UnityDependencyPanel";
 import { Badge, Collapsible, EvidenceLine, MATCH_LABEL, Section, SITE_LABEL, STATUS_LABEL, Spinner } from "./ui";
+import { dropEscLayer, isTopEscLayer, pushEscLayer } from "../ui-state";
+
+const ITEM_DETAIL_ESC_LAYER = "item-detail";
+
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+}
 
 export interface ProjectLite { id: number; name: string; path: string }
 
@@ -158,6 +168,10 @@ export function ItemDetail(props: {
   onMarkImported: (itemId: number, projectId: number) => void;
   /** 打开另一个条目的详情（「疑似重复」里点「打开 #id」用）。 */
   onOpenItem: (itemId: number) => void;
+  /** 当前列表前后条目 id 与位置（用于 ←/→ 快捷翻条）。 */
+  prevItemId?: number | null;
+  nextItemId?: number | null;
+  itemPosition?: { index: number; total: number } | null;
   /** 打开工作台并定位到本条素材。 */
   onOpenWorkbench?: (focus: WorkbenchFocus) => void;
   /**
@@ -393,18 +407,117 @@ export function ItemDetail(props: {
       .finally(() => setBusy(false));
   };
 
-  const saveNotes = () => {
-    if (!detail) return;
+  const savedNotes = detail?.notes ?? "";
+  const notes = notesDraft ?? savedNotes;
+  const notesDirty = detail !== null && notesDraft !== null && notesDraft !== savedNotes;
+
+  const saveNotes = useCallback(() => {
+    if (!detail || notesSaving) return;
+    const textToSave = notesDraft ?? detail.notes ?? "";
     setNotesSaving(true);
-    patchItem(itemId, { notes })
+    patchItem(itemId, { notes: textToSave })
       .then(() => {
-        setDetail((current) => current ? { ...current, notes, item: { ...current.item, notes } } : current);
-        setNotesDraft((current) => current === notes ? null : current);
+        setDetail((current) => current ? { ...current, notes: textToSave, item: { ...current.item, notes: textToSave } } : current);
+        setNotesDraft((current) => current === textToSave ? null : current);
         props.onToast("ok", "备注已保存");
         props.onChanged();
       })
       .catch((e) => props.onToast("bad", describeError(e)))
       .finally(() => setNotesSaving(false));
+  }, [detail, itemId, notesDraft, notesSaving, props.onChanged, props.onToast]);
+
+  const confirmLeaveNotes = useCallback(() => {
+    if (!notesDirty) return true;
+    return window.confirm("备注有未保存的改动，确定放弃并离开吗？");
+  }, [notesDirty]);
+
+  const requestClose = useCallback(() => {
+    if (!confirmLeaveNotes()) return;
+    props.onClose();
+  }, [confirmLeaveNotes, props.onClose]);
+
+  const requestOpenItem = useCallback((targetId: number) => {
+    if (!confirmLeaveNotes()) return;
+    props.onOpenItem(targetId);
+  }, [confirmLeaveNotes, props.onOpenItem]);
+
+  const keyboardRef = useRef({
+    requestClose,
+    requestOpenItem,
+    saveNotes,
+    notesDirty,
+    prevItemId: props.prevItemId ?? null,
+    nextItemId: props.nextItemId ?? null,
+  });
+  keyboardRef.current = {
+    requestClose,
+    requestOpenItem,
+    saveNotes,
+    notesDirty,
+    prevItemId: props.prevItemId ?? null,
+    nextItemId: props.nextItemId ?? null,
+  };
+
+  useEffect(() => {
+    if (props.hidden || mergePreview) return;
+    pushEscLayer(ITEM_DETAIL_ESC_LAYER);
+    const onKeyDown = (e: KeyboardEvent) => {
+      const state = keyboardRef.current;
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "s") {
+        if (!state.notesDirty) return;
+        e.preventDefault();
+        state.saveNotes();
+        return;
+      }
+      if (e.key === "Escape") {
+        if (!isTopEscLayer(ITEM_DETAIL_ESC_LAYER)) return;
+        if (isEditableElement(e.target)) {
+          (e.target as HTMLElement).blur();
+          e.stopImmediatePropagation();
+          return;
+        }
+        e.stopImmediatePropagation();
+        state.requestClose();
+        return;
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+      if (isEditableElement(e.target)) return;
+      if (e.key === "ArrowLeft" && state.prevItemId != null) {
+        e.preventDefault();
+        state.requestOpenItem(state.prevItemId);
+      } else if (e.key === "ArrowRight" && state.nextItemId != null) {
+        e.preventDefault();
+        state.requestOpenItem(state.nextItemId);
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      dropEscLayer(ITEM_DETAIL_ESC_LAYER);
+    };
+  }, [props.hidden, mergePreview]);
+
+  const chooseLocalImages = async () => {
+    const picked = await window.assetVaultDesktop?.chooseLocalFiles?.({ kind: "images" });
+    if (!picked?.length) return;
+    setImgPaths((prev) => {
+      const existing = prev.split(/[\r\n]+/).map((s) => s.trim()).filter(Boolean);
+      const merged = [...existing];
+      for (const file of picked) {
+        if (!merged.includes(file)) merged.push(file);
+      }
+      return merged.join("\n");
+    });
+  };
+
+  const chooseAssetFile = async () => {
+    const picked = await window.assetVaultDesktop?.chooseLocalFiles?.({ kind: "any" });
+    if (picked?.[0]) setAssetPath(picked[0]);
+  };
+
+  const chooseAssetFolder = async () => {
+    const picked = await window.assetVaultDesktop?.chooseImportFolder?.(assetPath.trim() || undefined);
+    if (picked) setAssetPath(picked);
   };
 
   /** 追加：优先 POST /items/:id/tags；删除：PATCH 全量替换（api.md v1.1）。都失败才本地生效。 */
@@ -494,9 +607,9 @@ export function ItemDetail(props: {
   const backdropProps = { className: "backdrop item-detail-backdrop", hidden: props.hidden };
   if (loading) return <div {...backdropProps}><div className="drawer"><div className="empty"><Spinner /> 载入条目 #{itemId}…</div></div></div>;
   if (!detail) return (
-    <div {...backdropProps} onClick={props.onClose}>
+    <div {...backdropProps} onClick={requestClose}>
       <div className="drawer" onClick={(e) => e.stopPropagation()}>
-        <div className="drawer-head"><h3>条目 #{itemId}</h3><button className="btn" data-dialog-close onClick={props.onClose}>关闭</button></div>
+        <div className="drawer-head"><h3>条目 #{itemId}</h3><button className="btn" data-dialog-close onClick={requestClose}>关闭</button></div>
         <div className="pane-body"><div className="err">{err || "无数据"}</div></div>
       </div>
     </div>
@@ -516,21 +629,48 @@ export function ItemDetail(props: {
     : url;
   const category = [detail.category?.categoryName, detail.category?.subCategoryName].filter(Boolean).join(" › ");
   const sourceName = [SITE_LABEL[it.source_site], it.source_item_id].filter(Boolean).join(" ");
-  const notes = notesDraft ?? detail.notes ?? "";
   const visibleFiles = 4;
   const availableFiles = detail.assets.filter((asset) => asset.status === "present");
   const missingFiles = detail.assets.filter((asset) => asset.status === "missing");
   const unavailable = fileScan?.files.filter((file) => file.state === "unavailable") ?? [];
+  const canPickLocalFiles = typeof window !== "undefined" && typeof window.assetVaultDesktop?.chooseLocalFiles === "function";
+  const canPickLocalFolder = typeof window !== "undefined" && typeof window.assetVaultDesktop?.chooseImportFolder === "function";
+  const hasNav = props.prevItemId != null || props.nextItemId != null || props.itemPosition != null;
 
   return (
-    <div {...backdropProps} onClick={props.onClose}>
+    <div {...backdropProps} onClick={requestClose}>
       <div className="drawer" role="dialog" aria-labelledby="item-detail-title" onClick={(e) => e.stopPropagation()}>
         <div className="drawer-head item-detail-head">
           <h3 id="item-detail-title" title={detail.title}>{detail.title}</h3>
           <Badge tone={detail.status === "inbox" ? "warn" : "muted"}>{STATUS_LABEL[detail.status]}</Badge>
           {imported && <Badge tone="ok">已导入</Badge>}
           {busy && <Spinner />}
-          <button className="btn" data-dialog-close onClick={props.onClose}>关闭</button>
+          {hasNav && (
+            <div className="detail-nav" role="group" aria-label="条目切换">
+              <button
+                type="button"
+                className="btn tiny"
+                disabled={props.prevItemId == null}
+                title="上一条（←）"
+                aria-label="上一条"
+                onClick={() => props.prevItemId != null && requestOpenItem(props.prevItemId)}
+              >‹</button>
+              {props.itemPosition && (
+                <span className="detail-nav-pos" title="使用键盘 ← / → 快速切换，Esc 关闭">
+                  {props.itemPosition.index}/{props.itemPosition.total}
+                </span>
+              )}
+              <button
+                type="button"
+                className="btn tiny"
+                disabled={props.nextItemId == null}
+                title="下一条（→）"
+                aria-label="下一条"
+                onClick={() => props.nextItemId != null && requestOpenItem(props.nextItemId)}
+              >›</button>
+            </div>
+          )}
+          <button className="btn" data-dialog-close title="关闭（Esc）" onClick={requestClose}>关闭</button>
         </div>
         <div className="item-detail-body">
           {err && <div className="err" role="status">刷新失败：{err}</div>}
@@ -715,12 +855,15 @@ export function ItemDetail(props: {
                     <div className="hr" />
                     <label className="hint">加图片 URL（新导入的第一张会设为封面）</label>
                     <div className="row">
-                      <input type="url" placeholder="https://booth.pximg.net/…" value={imgUrl} onChange={(e) => setImgUrl(e.target.value)} />
+                      <input type="url" placeholder="https://booth.pximg.net/…" value={imgUrl} onChange={(e) => setImgUrl(e.target.value)} style={{ flex: 1, minWidth: 0 }} />
                       <button className="btn" disabled={!imgUrl.trim()} onClick={() => { guard(addImages(itemId, { url: imgUrl.trim(), origin: "user", role: "user" }), "已添加 URL 图片"); setImgUrl(""); }}>加图</button>
                     </div>
                     <label className="hint" style={{ display: "block", marginTop: "6px" }}>加本地图片路径（每行一个）</label>
                     <textarea rows={2} placeholder="%LIBRARY%/素材库/1/extra.png" value={imgPaths} onChange={(e) => setImgPaths(e.target.value)} />
-                    <div className="row">
+                    <div className="row wrap">
+                      {canPickLocalFiles && (
+                        <button type="button" className="btn tiny" onClick={() => void chooseLocalImages()}>选择图片…</button>
+                      )}
                       <span className="spacer" />
                       <button className="btn" disabled={!imgPaths.trim()} onClick={() => { guard(addImages(itemId, { paths: imgPaths.split(/[\r\n]+/).map((s) => s.trim()).filter(Boolean), origin: "user", role: "user" }), "已添加本地图片"); setImgPaths(""); }}>添加</button>
                     </div>
@@ -781,15 +924,15 @@ export function ItemDetail(props: {
                       onToast={props.onToast}
                       onRegistered={() => { load(); props.onChanged(); props.onAvatarRegistered?.(); }}
                     />
-                    <div className="row" style={{ marginTop: "7px" }}>
-                      <select value={compatPick} onChange={(e) => setCompatPick(e.target.value ? Number(e.target.value) : "")}>
+                    <div className="row wrap" style={{ marginTop: "7px" }}>
+                      <select aria-label="选择适配模型" value={compatPick} onChange={(e) => setCompatPick(e.target.value ? Number(e.target.value) : "")} style={{ flex: 1, minWidth: "130px" }}>
                         <option value="">选择头像…</option>
                         {props.avatars.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
                       </select>
-                      <select value={compatMatch} onChange={(e) => setCompatMatch(e.target.value as AvatarMatch)} style={{ width: "90px" }}>
-                        <option value="any">any</option>
-                        <option value="all">all</option>
-                        <option value="exclude">exclude</option>
+                      <select aria-label="适配方式" value={compatMatch} onChange={(e) => setCompatMatch(e.target.value as AvatarMatch)} style={{ width: "110px" }}>
+                        <option value="any">{MATCH_LABEL.any}（适配）</option>
+                        <option value="all">{MATCH_LABEL.all}（必备）</option>
+                        <option value="exclude">{MATCH_LABEL.exclude}</option>
                       </select>
                       <button
                         className="btn"
@@ -829,9 +972,31 @@ export function ItemDetail(props: {
                   {/* 物品分类编辑区（docs/categories.md §7）。注意：下面「元数据」里的「分类」是 BOOTH 来源分类，两者不是一回事。 */}
                   <CategoryEditor detail={detail} onToast={props.onToast} onBusy={setBusy} onSaved={() => { load(); props.onChanged(); }} />
                 </DetailDisclosure>
-                <DetailDisclosure label="备注">
-                  <Section title="备注" right={<button className="btn tiny" disabled={notesSaving} onClick={saveNotes}>保存</button>}>
-                    <textarea rows={4} value={notes} onChange={(e) => setNotesDraft(e.target.value)} placeholder="填写备注…" aria-label="备注" />
+                <DetailDisclosure label="备注" meta={notesDirty ? "未保存" : undefined}>
+                  <Section
+                    title={<>备注 {notesDirty && <Badge tone="warn">未保存</Badge>}</>}
+                    right={
+                      <button
+                        className={"btn tiny" + (notesDirty ? " primary" : "")}
+                        disabled={notesSaving || !notesDirty}
+                        title="保存备注（Ctrl+S）"
+                        onClick={saveNotes}
+                      >{notesSaving ? "保存中…" : "保存"}</button>
+                    }
+                  >
+                    <textarea
+                      rows={4}
+                      value={notes}
+                      onChange={(e) => setNotesDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "s") {
+                          e.preventDefault();
+                          if (notesDirty) saveNotes();
+                        }
+                      }}
+                      placeholder="填写备注…（支持 Ctrl+S 保存）"
+                      aria-label="备注"
+                    />
                   </Section>
                 </DetailDisclosure>
                 <DetailDisclosure label="套装与合并">
@@ -928,9 +1093,14 @@ export function ItemDetail(props: {
                   <VersionLinksSection itemId={itemId} onToast={props.onToast} onChanged={() => { load(); props.onChanged(); }} />
                 </DetailDisclosure>
                 <DetailDisclosure label="挂接文件">
-                  <div className="row">
-                    <input type="text" aria-label="本地文件或目录路径" placeholder="本地文件或目录路径" value={assetPath} onChange={(e) => setAssetPath(e.target.value)} />
-                    <button className="btn" disabled={!assetPath.trim()} onClick={() => { guard(addAsset(itemId, assetPath.trim()), "已挂接资产"); setAssetPath(""); }}>挂接</button>
+                  <div className="col" style={{ gap: "6px" }}>
+                    <input type="text" aria-label="本地文件或目录路径" placeholder="输入或选择本地文件/目录路径" value={assetPath} onChange={(e) => setAssetPath(e.target.value)} style={{ width: "100%" }} />
+                    <div className="row wrap">
+                      {canPickLocalFiles && <button type="button" className="btn tiny" onClick={() => void chooseAssetFile()}>选择文件…</button>}
+                      {canPickLocalFolder && <button type="button" className="btn tiny" onClick={() => void chooseAssetFolder()}>选择目录…</button>}
+                      <span className="spacer" />
+                      <button className="btn" disabled={!assetPath.trim()} onClick={() => { guard(addAsset(itemId, assetPath.trim()), "已挂接资产"); setAssetPath(""); }}>挂接</button>
+                    </div>
                   </div>
                 </DetailDisclosure>
                 <DetailDisclosure label="来源与条目操作">
@@ -980,13 +1150,13 @@ export function ItemDetail(props: {
                   </Section>
                   {!boothUrlFromItem && (
                     <Section title="关联 BOOTH 商品">
-                      <div className="row">
+                      <div className="row wrap">
                         <input
                           type="url"
                           placeholder="https://booth.pm/zh-cn/items/6747912"
                           value={boothUrl}
                           onChange={(e) => setBoothUrl(e.target.value)}
-                          style={{ flex: 1 }}
+                          style={{ flex: 1, minWidth: "180px" }}
                         />
                         <button
                           className="btn tiny"
@@ -1045,7 +1215,7 @@ export function ItemDetail(props: {
                         <span className="spacer" />
                         <button className="btn tiny" onClick={() => toggleDup(m.otherAssetId)}>{open ? "▾ 收起差异" : "▸ 看差异"}</button>
                         <button className="btn tiny" disabled={busy} title={"把 #" + m.otherItemId + " 合并到本条（对方进回收站，可恢复）"} onClick={() => doMergeDuplicate(m)}>合并到本条</button>
-                        <button className="btn tiny" title={"打开 #" + m.otherItemId + " 的详情"} onClick={() => props.onOpenItem(m.otherItemId)}>打开 #{m.otherItemId}</button>
+                        <button className="btn tiny" title={"打开 #" + m.otherItemId + " 的详情"} onClick={() => requestOpenItem(m.otherItemId)}>打开 #{m.otherItemId}</button>
                       </div>
                       <div className="hint">{m.reason}{m.otherVersionKey ? " · 版本 " + m.otherVersionKey : ""}</div>
                       <div className="hint mono dup-path" title={m.otherPath}>{shortenPath(m.otherPath)}</div>

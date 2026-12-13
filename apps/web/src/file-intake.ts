@@ -37,6 +37,7 @@ declare global {
       getPathForFile(file: File): string | null;
       chooseImportFolder?(defaultPath?: string): Promise<string | null>;
       chooseMissingAssetFile?(): Promise<string | null>;
+      chooseLocalFiles?(options?: { kind?: "images" | "any" }): Promise<string[]>;
       revealLibraryFile?(assetId: number): Promise<boolean>;
       exportCatalog?(format: "json" | "csv", includeLocalPaths: boolean): Promise<boolean>;
       prepareArchiveDrag?(entry: ArchiveDragEntry): Promise<{ token: string } | { error: string }>;
