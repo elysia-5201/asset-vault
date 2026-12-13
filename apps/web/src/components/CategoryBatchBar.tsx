@@ -6,6 +6,7 @@ import { useEffect, useMemo, useState } from "react";
 import type { CategoryNode } from "@core/contracts";
 import { batchSetItemCategory, batchSetItemTags, categoryApiMessage, listTags } from "../api";
 import type { TagListRow } from "../types";
+import type { ToastAction } from "./ui";
 import { UndoBar } from "./UndoBar";
 
 export function CategoryBatchBar(props: {
@@ -18,7 +19,8 @@ export function CategoryBatchBar(props: {
   catErr?: string;
   onClearSelection: () => void;
   onExitSelectMode: () => void;
-  onToast: (kind: "ok" | "bad" | "info", text: string) => void;
+  onToast: (kind: "ok" | "bad" | "info", text: string, action?: ToastAction) => void;
+  onUndoLatest?: () => void;
   /** 结果中未成功的条目可留在选择中重试。 */
   onDone: (failedIds: number[]) => void;
 }) {
@@ -67,8 +69,11 @@ export function CategoryBatchBar(props: {
         setHistoryVersion((v) => v + 1);
         setFailed(r.failed);
         setNote("请求 " + r.requested + " 条 · 成功 " + r.updated + " 条 · 失败 " + r.failed.length + " 条");
-        props.onToast(r.failed.length ? "bad" : "ok",
-          name + "：成功 " + r.updated + " / " + r.requested + (r.failed.length ? "，失败 " + r.failed.length + " 条（见下方明细）" : ""));
+        props.onToast(
+          r.failed.length ? "bad" : "ok",
+          name + "：成功 " + r.updated + " / " + r.requested + (r.failed.length ? "，失败 " + r.failed.length + " 条（见下方明细）" : ""),
+          r.updated > 0 && props.onUndoLatest ? { label: "撤销", onClick: props.onUndoLatest } : undefined,
+        );
         props.onDone(r.failed.map((f) => f.itemId));
       })
       .catch((e) => props.onToast("bad", categoryApiMessage(e, "批量分类")))
@@ -83,7 +88,11 @@ export function CategoryBatchBar(props: {
     try {
       const r = await batchSetItemTags({ itemIds: targets, tagId: tag.id, mode });
       setHistoryVersion((v) => v + 1);
-      props.onToast(r.failed.length ? "bad" : "ok", `${mode === "add" ? "添加" : "移除"}标签：成功 ${r.updated}/${r.requested}${r.failed.length ? `，失败 ${r.failed.length} 项` : ""}`);
+      props.onToast(
+        r.failed.length ? "bad" : "ok",
+        `${mode === "add" ? "添加" : "移除"}标签：成功 ${r.updated}/${r.requested}${r.failed.length ? `，失败 ${r.failed.length} 项` : ""}`,
+        r.updated > 0 && props.onUndoLatest ? { label: "撤销", onClick: props.onUndoLatest } : undefined,
+      );
       props.onDone(r.failed.map((f) => f.itemId));
     } catch (e) { props.onToast("bad", categoryApiMessage(e, "批量标签操作")); }
     finally { setTagBusy(false); }

@@ -6,7 +6,7 @@ import { CategoryBars } from "./CategoryBars";
 import { CONTAINERS, CONTAINER_LABEL, SITES, SITE_LABEL, STATUSES, STATUS_LABEL, useDebounced } from "./ui";
 import { getSearchSuggestions } from "../api";
 import {
-  activeConditions, activeFilterCount, clearFilters, hasAnyCondition,
+  activeConditions, activeFilterCount, clearFilters, hasAnyCondition, removeCondition,
   type CategoryLike, type FilterState,
 } from "../ui-state";
 
@@ -116,6 +116,16 @@ export function SearchBar(props: {
             <option value="size">体积</option>
           </select>
         </label>
+        <button
+          type="button"
+          className={"btn tiny sb-adv" + (advCount > 0 || advOpen ? " on" : "")}
+          aria-expanded={advOpen}
+          aria-controls="sb-advanced"
+          title={advOpen ? "收起高级筛选" : "展开高级筛选"}
+          onClick={() => setAdvOpen((v) => !v)}
+        >
+          筛选{advCount > 0 ? " (" + advCount + ")" : ""} {advOpen ? "▴" : "▾"}
+        </button>
       </div>
 
       {(props.atAvatars.length > 0 || props.unresolved.length > 0) && (
@@ -143,41 +153,40 @@ export function SearchBar(props: {
         limit={8}
       />
 
-      <div className="sb-cond-row">
-        <button
-          type="button"
-          className={"btn tiny sb-adv" + (advCount > 0 ? " on" : "")}
-          aria-expanded={advOpen}
-          aria-controls="sb-advanced"
-          title={advOpen ? "收起高级筛选" : "展开高级筛选"}
-          onClick={() => setAdvOpen((v) => !v)}
-        >
-          高级筛选{advCount > 0 ? " (" + advCount + ")" : ""} {advOpen ? "▴" : "▾"}
-        </button>
-        <span className="sb-cond-label">条件：</span>
-        <div className="sb-cond-chips" aria-live="polite">
-          {active.length === 0
-            ? <span className="hint">默认（全部素材）</span>
-            : active.map((c) => <span className="cond-chip" key={c.key}>{c.label}</span>)}
+      {(active.length > 0 || anyCondition) && (
+        <div className="sb-cond-row">
+          <div className="sb-cond-chips" aria-live="polite">
+            {active.map((c) => (
+              <span className="cond-chip" key={c.key}>
+                <span>{c.label}</span>
+                <button
+                  type="button"
+                  onClick={() => props.onFilters(removeCondition(f, c.key))}
+                  title={"移除 " + c.label}
+                  aria-label={"移除 " + c.label}
+                >×</button>
+              </span>
+            ))}
+          </div>
+          <span className="spacer" />
+          {active.length > 0 && (
+            <button
+              type="button"
+              className="btn tiny"
+              title="只清空筛选条件；搜索词与头像选择保留"
+              onClick={() => props.onFilters(clearFilters(f))}
+            >清空筛选</button>
+          )}
+          {anyCondition && (
+            <button
+              type="button"
+              className="btn tiny danger"
+              title="清空搜索词、头像选择和全部筛选条件"
+              onClick={props.onClearAll}
+            >清空全部</button>
+          )}
         </div>
-        <span className="spacer" />
-        {active.length > 0 && (
-          <button
-            type="button"
-            className="btn tiny"
-            title="只清空筛选条件；搜索词与头像选择保留"
-            onClick={() => props.onFilters(clearFilters(f))}
-          ><span className="sb-clear-full">清空筛选（保留搜索/头像）</span><span className="sb-clear-short">清空筛选</span></button>
-        )}
-        {anyCondition && (
-          <button
-            type="button"
-            className="btn tiny danger"
-            title="清空搜索词、头像选择和全部筛选条件"
-            onClick={props.onClearAll}
-          ><span className="sb-clear-full">清空全部（含搜索/头像）</span><span className="sb-clear-short">清空全部</span></button>
-        )}
-      </div>
+      )}
 
       {advOpen && (
         <div className="filters" id="sb-advanced">
@@ -237,11 +246,8 @@ export function SearchBar(props: {
         <span className="hint">
           {props.loading ? <><span className="spin" /> 查询中…</> : <>命中 <b style={{ color: "var(--fg)" }}>{props.total}</b> 条</>}
         </span>
-        {props.homeSearchActions}
         <span className="spacer" />
-        <span className="hint" title="分类 chip 上的计数口径">
-          {props.countsScope === "filtered" ? "分类计数 = 当前筛选" : "分类计数 = 全局"}
-        </span>
+        {props.homeSearchActions}
       </div>
     </div>
   );

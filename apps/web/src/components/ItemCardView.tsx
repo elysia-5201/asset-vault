@@ -37,6 +37,10 @@ export const ItemCardView = memo(function ItemCardView(props: {
   selectMode?: boolean;
   selected?: boolean;
   onToggleSelect?: (id: number) => void;
+  /** 悬停快捷操作 */
+  onOpenWorkbench?: (item: ItemCardWeb) => void;
+  onAcceptSuggestion?: (item: ItemCardWeb) => void;
+  onRevealFile?: (item: ItemCardWeb) => void;
   /** 标签名 → 颜色（GET /api/tags 的 color）；缺省时用中性灰点 */
   tagColors?: Record<string, string>;
 }) {
@@ -96,7 +100,6 @@ export const ItemCardView = memo(function ItemCardView(props: {
     ? (cat.subCategoryId && cat.subCategoryName ? cat.categoryName + " › " + cat.subCategoryName : (cat.categoryName ?? cat.categoryId))
     : null;
   const facetKeys = item.tags.map(splitFacetKey);
-  const contents = facetKeys.flatMap((tag) => tag?.namespace === CONTENTS ? [tag.name] : []);
   const composition = facetKeys.flatMap((tag) => tag?.namespace === COMPOSITION ? [tag.name] : []);
   const tags = item.tags.filter((_, index) => facetKeys[index]?.namespace !== CONTENTS && facetKeys[index]?.namespace !== COMPOSITION);
 
@@ -122,8 +125,9 @@ export const ItemCardView = memo(function ItemCardView(props: {
           </label>
         )}
         <div className="corner">
-          <Badge tone={item.status === "inbox" ? "warn" : item.status === "trashed" ? "bad" : "muted"}>{STATUS_LABEL[item.status]}</Badge>
-          {item.status === "inbox" && <Badge tone="busy">inbox</Badge>}
+          {item.status !== "active" && (
+            <Badge tone={item.status === "inbox" ? "warn" : item.status === "trashed" ? "bad" : "muted"}>{STATUS_LABEL[item.status]}</Badge>
+          )}
           {props.imported && <Badge tone="ok" title="本地登记：已导入 Unity 工程">已导入</Badge>}
           {item.adult === 1 && <Badge tone="bad">R18</Badge>}
         </div>
@@ -135,6 +139,26 @@ export const ItemCardView = memo(function ItemCardView(props: {
               {active.gallery.urls.map((_, index) => <i key={index} className={index === active.index ? "on" : ""} />)}
             </div>}
           </>
+        )}
+        {!props.selectMode && (props.onOpenWorkbench || (props.onRevealFile && item.assetCount > 0)) && (
+          <div className="card-quick-actions" onClick={(e) => e.stopPropagation()}>
+            {props.onOpenWorkbench && (
+              <button
+                type="button"
+                className="btn tiny"
+                title="在素材工作台打开此条目的导入清单"
+                onClick={(e) => { e.stopPropagation(); props.onOpenWorkbench?.(item); }}
+              >工作台</button>
+            )}
+            {props.onRevealFile && item.assetCount > 0 && (
+              <button
+                type="button"
+                className="btn tiny"
+                title="在系统资源管理器中定位源文件"
+                onClick={(e) => { e.stopPropagation(); props.onRevealFile?.(item); }}
+              >打开目录</button>
+            )}
+          </div>
         )}
       </div>
       <div className="card-body">
@@ -166,31 +190,40 @@ export const ItemCardView = memo(function ItemCardView(props: {
             : <Badge tone="muted" title="尚未归属任何物品分类（与 BOOTH 来源分类无关）">未分类</Badge>}
           {item.suggestion && !props.selectMode && (
             <button
+              type="button"
               className="badge warn badge-btn"
-              title={"有待确认的自动分类建议：" + (item.suggestion.subCategoryName ?? item.suggestion.categoryName) + "（点开详情可采纳/忽略）"}
-              onClick={(e) => { e.stopPropagation(); props.onOpen(item.id); }}
+              title={props.onAcceptSuggestion
+                ? "点击一键采纳自动分类建议：" + (item.suggestion.subCategoryName ?? item.suggestion.categoryName)
+                : "有待确认的自动分类建议：" + (item.suggestion.subCategoryName ?? item.suggestion.categoryName) + "（点开详情可采纳/忽略）"}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (props.onAcceptSuggestion) props.onAcceptSuggestion(item);
+                else props.onOpen(item.id);
+              }}
             >
-              建议 {item.suggestion.subCategoryName ?? item.suggestion.categoryName}
+              ✓ 建议 {item.suggestion.subCategoryName ?? item.suggestion.categoryName}
             </button>
           )}
           {composition.includes("合集") && <Badge tone="ok">{composition.includes("套装") ? "多套合集" : "合集"}</Badge>}
           {composition.includes("套装") && !composition.includes("合集") && <Badge tone="ok">套装</Badge>}
-          {contents.length > 0 && <Badge tone="muted" title={"包含 " + contents.join("、")}>含{contents.slice(0, 3).join("、")}{contents.length > 3 ? "等" : ""}</Badge>}
-          {tags.slice(0, 3).map((t) => (
+          {item.avatars.slice(0, 2).map((a) => <Badge key={a.id} tone="violet" title={a.evidence ?? "无证据字段"}>@{a.name}</Badge>)}
+          {item.avatars.length > 2 && (
+            <Badge tone="muted" title={"还有 " + (item.avatars.length - 2) + " 个模型：" + item.avatars.slice(2).map((a) => "@" + a.name).join("、")}>
+              +{item.avatars.length - 2}
+            </Badge>
+          )}
+          {item.avatars.length === 0 && item.compatDeclaredCount !== null && <Badge tone="busy" title="商品声明适配数">{item.compatDeclaredCount} 体対応</Badge>}
+          {tags.slice(0, 2).map((t) => (
             <span className="card-tag" key={"tag-" + t} title={"标签：" + t}>
               <span className="tag-dot" style={{ background: props.tagColors?.[t] ?? "var(--fg-mute)" }} />
               {t}
             </span>
           ))}
-          {tags.length > 3 && (
-            <span className="card-tag more" title={"还有 " + (tags.length - 3) + " 个标签：" + tags.slice(3).join("、")}>
-              {"+" + (tags.length - 3)}
+          {tags.length > 2 && (
+            <span className="card-tag more" title={"还有 " + (tags.length - 2) + " 个标签：" + tags.slice(2).join("、")}>
+              {"+" + (tags.length - 2)}
             </span>
           )}
-          {item.avatars.slice(0, 3).map((a) => <Badge key={a.id} tone="violet" title={a.evidence ?? "无证据字段"}>@{a.name}</Badge>)}
-          {item.avatars.length > 3 && <Badge tone="muted">+{item.avatars.length - 3}</Badge>}
-          {(item.collections ?? []).slice(0, 1).map((c) => <Badge key={c.id} tone="ok" title="套装/合集">{c.name}</Badge>)}
-          {item.compatDeclaredCount !== null && <Badge tone="busy" title="商品声明适配数">{item.compatDeclaredCount} 体対応</Badge>}
         </div>
         <div className="row">
           <span className="hint">{formatDate(item.updatedAt)}</span>

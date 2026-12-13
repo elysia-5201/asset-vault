@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  EMPTY_FILTERS, activeConditions, activeFilterCount, clearFilters,
+  EMPTY_FILTERS, activeConditions, activeFilterCount, clearFilters, removeCondition,
   hasAnyCondition, commonCategories, pushEscLayer, dropEscLayer, isTopEscLayer, resetEscLayers, type FilterState,
 } from "../apps/web/src/ui-state";
 
@@ -40,6 +40,22 @@ test("清空筛选只重置筛选项，保留排序，不碰搜索与头像", ()
   assert.equal(f.status, "active");
   assert.equal(hasAnyCondition(cleared, "水手服", 0), true);
   assert.equal(hasAnyCondition(cleared, "", 2), true);
+});
+
+test("removeCondition 按条件键精准移除单项筛选，保留其余条件与排序", () => {
+  const f: FilterState = {
+    ...EMPTY_FILTERS, site: "booth", status: "inbox", imported: "yes",
+    catTop: "clothing", catSub: "clothing.suit", favoriteOnly: true, sort: "size",
+  };
+  const noCat = removeCondition(f, "category");
+  assert.equal(noCat.catTop, "");
+  assert.equal(noCat.catSub, "");
+  assert.equal(noCat.site, "booth");
+  assert.equal(noCat.sort, "size");
+  const noSite = removeCondition(noCat, "site");
+  assert.equal(noSite.site, "");
+  assert.equal(noSite.status, "inbox");
+  assert.equal(removeCondition(noSite, "favoriteOnly").favoriteOnly, false);
 });
 
 test("常用分类：默认取前 8 个，选中项即使不在前 8 也保留且不重复", () => {

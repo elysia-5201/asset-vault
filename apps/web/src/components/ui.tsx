@@ -97,14 +97,26 @@ export function EvidenceLine(props: { name: string; source?: string | null; evid
   );
 }
 
-export interface Toast { id: number; kind: "ok" | "bad" | "info"; text: string }
+export interface ToastAction { label: string; onClick: () => void | Promise<void> }
+export interface Toast { id: number; kind: "ok" | "bad" | "info"; text: string; action?: ToastAction }
 
 export function ToastHost(props: { toasts: Toast[]; onClose: (id: number) => void }) {
   return (
     <div className="toast-wrap">
       {props.toasts.map((t) => (
         <div key={t.id} className={"toast " + (t.kind === "info" ? "" : t.kind)} onClick={() => props.onClose(t.id)} title="点击关闭">
-          {t.text}
+          <span className="toast-text">{t.text}</span>
+          {t.action && (
+            <button
+              type="button"
+              className="btn tiny toast-action"
+              onClick={(event) => {
+                event.stopPropagation();
+                props.onClose(t.id);
+                void t.action?.onClick();
+              }}
+            >{t.action.label}</button>
+          )}
         </div>
       ))}
     </div>

@@ -494,11 +494,13 @@ export function ImportPanel(props: {
         </Section>
 
         <Section title="下载 BOOTH 文件">
-          <div className="row">
-            <input type="url" placeholder="https://booth.pm/downloadables/…" value={dlUrl} onChange={(e) => setDlUrl(e.target.value)} />
-            <input type="text" placeholder="商品号（可选）" value={dlItemId} onChange={(e) => setDlItemId(e.target.value)} style={{ width: "110px" }} />
-            <button className="btn" disabled={!dlUrl.trim() || dlBusy} onClick={doStageDownload}>{dlBusy ? <Spinner /> : "下载并预检"}</button>
-            {dlBusy && <button className="btn danger" onClick={cancelDownload}>取消</button>}
+          <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+            <input type="url" aria-label="BOOTH 下载链接" placeholder="https://booth.pm/downloadables/…" value={dlUrl} onChange={(e) => setDlUrl(e.target.value)} />
+            <div className="row">
+              <input type="text" aria-label="BOOTH 商品号（可选）" placeholder="商品号（可选）" value={dlItemId} onChange={(e) => setDlItemId(e.target.value)} style={{ flex: 1 }} />
+              <button className="btn" disabled={!dlUrl.trim() || dlBusy} onClick={doStageDownload}>{dlBusy ? <Spinner /> : "下载并预检"}</button>
+              {dlBusy && <button className="btn danger" onClick={cancelDownload}>取消</button>}
+            </div>
           </div>
           <div className="hint" style={{ marginTop: "4px" }}>下载后可检查文件并选择是否入库。</div>
           {staged && (

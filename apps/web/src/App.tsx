@@ -1,40 +1,28 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import type { AvatarMatch, CategoryNode, JobRow, LibraryRootRow, TagRow, UnitySelectionSource } from "@core/contracts";
 import {
-  apiMode, categoryApiMessage, checkAppUpdate, describeError, getCategories, getCategoryCounts, getHealth,
-  listAvatars, listItems, listJobs, listProjects, listRoots, listTags, locateItemInUnity,
-  onModeChange, patchItem, recordImport, registerProject, retryConnect, unityStatus, jobAction as apiJobAction,
+  acceptCategorySuggestion, apiMode, categoryApiMessage, checkAppUpdate, describeError, getCategories, getCategoryCounts, getHealth,
+  getItem, listAvatars, listItems, listJobs, listProjects, listRoots, listTags, listUndoOperations, locateItemInUnity,
+  onModeChange, patchItem, recordImport, registerProject, retryConnect, setItemCategory, undoOperation, unityStatus, jobAction as apiJobAction,
   type ProjectRow,
 } from "./api";
 import type { AvatarCard, CategoryCounts, CategoryStats, HealthResponse, ItemCardWeb, ItemsResponse, UpdateCheckResponse, ViewMode } from "./types";
 import { formatBytes, formatDate, parseAtQuery, resolveAvatarNames } from "./util";
 import { AvatarRail } from "./components/AvatarRail";
-import { CategoryManager } from "./components/CategoryManager";
 import { SearchBar } from "./components/SearchBar";
 import { SearchTools } from "./components/SearchTools";
 import { VirtualSearchResults } from "./components/VirtualSearchResults";
 import { EMPTY_FILTERS, clearFilters, pushEscLayer, dropEscLayer, isTopEscLayer, type FilterState } from "./ui-state";
 import { ItemCardView } from "./components/ItemCardView";
-import { UnitySelectionLookup } from "./components/UnitySelectionLookup";
-import { ProjectInventoryPanel } from "./components/ProjectInventoryPanel";
-import { ProjectTimeline } from "./components/ProjectTimeline";
-import { AvatarHealthPanel } from "./components/AvatarHealthPanel";
-import { LibraryHealthPanel } from "./components/LibraryHealthPanel";
-import { LibraryMigrationPanel } from "./components/LibraryMigrationPanel";
-import { BoothUpdateCenter } from "./components/BoothUpdateCenter";
-import { UndoHistoryPanel } from "./components/UndoHistoryPanel";
 import { isOwnershipGalleryJob, JobsPanel } from "./components/JobsPanel";
 import { ImportPanel } from "./components/ImportPanel";
 import { GlobalDrop } from "./global-drop";
 import type { ExternalBatch } from "./file-intake";
-import { DuplicatesPanel } from "./components/DuplicatesPanel";
 import type { WorkbenchFocus } from "./workbench-focus";
 import type { LoadoutWorkbenchScope } from "./loadout-workbench";
-import { ScanPreviewPanel } from "./components/ScanPreviewPanel";
-import { LoadoutPanel } from "./components/LoadoutPanel";
-import { CleanupPanel } from "./components/CleanupPanel";
 import { CategoryBatchBar } from "./components/CategoryBatchBar";
-import { Spinner, ToastHost, useDebounced, type Toast } from "./components/ui";
+import { ToolHub, type ToolHubTab } from "./components/ToolHub";
+import { Spinner, ToastHost, useDebounced, type Toast, type ToastAction } from "./components/ui";
 import { useDialogKeyboard } from "./use-dialog-keyboard";
 import { useUnityLiveStatus } from "./use-unity-live-status";
 
@@ -43,8 +31,23 @@ const ItemDetail = lazy(() => import("./components/ItemDetail").then((module) =>
 const AvatarWorkbench = lazy(() => import("./components/AvatarWorkbench").then((module) => ({ default: module.AvatarWorkbench })));
 const SettingsPanel = lazy(() => import("./components/SettingsPanel").then((module) => ({ default: module.SettingsPanel })));
 const SafeCleanupPanel = lazy(() => import("./components/SafeCleanupPanel").then((module) => ({ default: module.SafeCleanupPanel })));
+const CategoryManager = lazy(() => import("./components/CategoryManager").then((module) => ({ default: module.CategoryManager })));
+const ScanPreviewPanel = lazy(() => import("./components/ScanPreviewPanel").then((module) => ({ default: module.ScanPreviewPanel })));
+const DuplicatesPanel = lazy(() => import("./components/DuplicatesPanel").then((module) => ({ default: module.DuplicatesPanel })));
+const CleanupPanel = lazy(() => import("./components/CleanupPanel").then((module) => ({ default: module.CleanupPanel })));
+const LoadoutPanel = lazy(() => import("./components/LoadoutPanel").then((module) => ({ default: module.LoadoutPanel })));
+const UnitySelectionLookup = lazy(() => import("./components/UnitySelectionLookup").then((module) => ({ default: module.UnitySelectionLookup })));
+const ProjectInventoryPanel = lazy(() => import("./components/ProjectInventoryPanel").then((module) => ({ default: module.ProjectInventoryPanel })));
+const ProjectTimeline = lazy(() => import("./components/ProjectTimeline").then((module) => ({ default: module.ProjectTimeline })));
+const AvatarHealthPanel = lazy(() => import("./components/AvatarHealthPanel").then((module) => ({ default: module.AvatarHealthPanel })));
+const LibraryHealthPanel = lazy(() => import("./components/LibraryHealthPanel").then((module) => ({ default: module.LibraryHealthPanel })));
+const LibraryMigrationPanel = lazy(() => import("./components/LibraryMigrationPanel").then((module) => ({ default: module.LibraryMigrationPanel })));
+const BoothUpdateCenter = lazy(() => import("./components/BoothUpdateCenter").then((module) => ({ default: module.BoothUpdateCenter })));
+const UndoHistoryPanel = lazy(() => import("./components/UndoHistoryPanel").then((module) => ({ default: module.UndoHistoryPanel })));
 const HOME_SEARCH_KEY = "av.homeSearch";
 type HomeSearch = { text: string; filters: FilterState; selectedAvatarIds: number[]; avatarMatch: AvatarMatch; ownedOnly: boolean };
+type MaintenanceTab = "health" | "cleanup" | "safe-cleanup" | "duplicates" | "booth-updates" | "undo" | "migration";
+type UnityTab = "lookup" | "inventory" | "timeline" | "avatar-health";
 
 function readHomeSearch(): HomeSearch | null {
   try {
@@ -65,10 +68,11 @@ export default function App() {
   const unityPhase = currentEditor?.isCompiling ? "编译中" : currentEditor?.isPlaying ? "运行中" : "";
   const [toasts, setToasts] = useState<Toast[]>([]);
   const toastSeq = useRef(1);
-  const toast = useCallback((kind: "ok" | "bad" | "info", text: string) => {
+  const toast = useCallback((kind: "ok" | "bad" | "info", text: string, action?: ToastAction) => {
     const id = toastSeq.current++;
-    setToasts((t) => [...t.slice(-4), { id, kind, text }]);
-    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), kind === "bad" ? 9000 : 4500);
+    setToasts((t) => [...t.slice(-4), { id, kind, text, action }]);
+    const ttl = kind === "bad" ? 9000 : action ? 7500 : 4500;
+    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), ttl);
   }, []);
 
   // 全局拖入/粘贴批次（N2）：带单调 id 的队列。ImportPanel 按 id 消费，App 按 id CAS 移除，
@@ -108,22 +112,18 @@ export default function App() {
   const [selectMode, setSelectMode] = useState(false);
   const [batchSelection, setBatchSelection] = useState<{ scope: string; ids: number[] }>({ scope: "", ids: [] });
   const [selectedItemId, setSelectedItemId] = useState<number | null>(null);
-  const [unityLookupOpen, setUnityLookupOpen] = useState(false);
-  const [inventoryOpen, setInventoryOpen] = useState(false);
-  const [projectTimelineOpen, setProjectTimelineOpen] = useState(false);
-  const [avatarHealthOpen, setAvatarHealthOpen] = useState(false);
-  const closeInventory = useCallback(() => setInventoryOpen(false), []);
-  const [libraryHealthOpen, setLibraryHealthOpen] = useState(false);
-  const closeLibraryHealth = useCallback(() => setLibraryHealthOpen(false), []);
-  const [safeCleanupOpen, setSafeCleanupOpen] = useState(false);
-  const closeSafeCleanup = useCallback(() => setSafeCleanupOpen(false), []);
-  const [libraryMigrationOpen, setLibraryMigrationOpen] = useState(false);
-  const [boothUpdatesOpen, setBoothUpdatesOpen] = useState(false);
-  const [undoHistoryOpen, setUndoHistoryOpen] = useState(false);
-  const closeUndoHistory = useCallback(() => setUndoHistoryOpen(false), []);
+  /** 统一工具中心（库维护中心 / Unity 工具箱）：同抽屉内 Tab 切换，避免 10+ 独立弹窗割裂。 */
+  const [maintenanceTab, setMaintenanceTab] = useState<MaintenanceTab | null>(null);
+  const [unityTab, setUnityTab] = useState<UnityTab | null>(null);
+  const closeMaintenanceHub = useCallback(() => setMaintenanceTab(null), []);
+  const closeUnityHub = useCallback(() => {
+    setUnityTab(null);
+    moreToolsRef.current?.querySelector("summary")?.focus();
+  }, []);
+  const avatarHealthOpen = unityTab === "avatar-health";
   const [unitySource, setUnitySource] = useState<UnitySelectionSource | null>(null);
   const openUnitySource = useCallback((source: UnitySelectionSource) => {
-    setUnityLookupOpen(false); setUnitySource(source); setSelectedItemId(source.itemId);
+    setUnityTab(null); setUnitySource(source); setSelectedItemId(source.itemId);
   }, []);
 
   useEffect(() => {
@@ -138,8 +138,6 @@ export default function App() {
   }, []);
   const [importedIds, setImportedIds] = useState<number[]>([]);
   const [sideTab, setSideTab] = useState<"import" | "jobs">("import");
-  /** 库级「查重」面板开关。 */
-  const [dupPanel, setDupPanel] = useState(false);
   /** 扫描变更中心（M1）：先预览、确认后再写库。 */
   const [previewPanel, setPreviewPanel] = useState(false);
   const [scanRootId, setScanRootId] = useState<number>();
@@ -151,15 +149,11 @@ export default function App() {
   const [workbenchLoadout, setWorkbenchLoadout] = useState<LoadoutWorkbenchScope | null>(null);
   /** 设置面板：库根 / 收件箱监听 / 下载与集成。 */
   const [settingsPanel, setSettingsPanel] = useState(false);
-  /** 整理待办面板（cleanup-todos §7.1：更多工具 → 整理待办）。 */
-  const [cleanupOpen, setCleanupOpen] = useState(false);
-  const [cleanupItemOpen, setCleanupItemOpen] = useState(false);
   const [cleanupRefreshKey, setCleanupRefreshKey] = useState(0);
   const closeItemDetail = () => {
     setSelectedItemId(null);
     setUnitySource(null);
-    if (cleanupItemOpen) {
-      setCleanupItemOpen(false);
+    if (maintenanceTab === "cleanup") {
       setCleanupRefreshKey((key) => key + 1);
     }
   };
@@ -194,10 +188,6 @@ export default function App() {
     }
     buttons[next]?.focus();
   };
-  const closeUnityLookup = useCallback(() => {
-    setUnityLookupOpen(false);
-    moreToolsRef.current?.querySelector("summary")?.focus();
-  }, []);
   /** 中栏顶条实测高度：侧栏从这里向下展开，不写死像素。 */
   const mainHeadRef = useRef<HTMLDivElement | null>(null);
   const [sideTop, setSideTop] = useState(47);
@@ -562,6 +552,67 @@ export default function App() {
       .catch((e) => toast("bad", describeError(e)));
   }, [loadItems, toast]);
 
+  const undoLatest = useCallback(async () => {
+    try {
+      const { operations } = await listUndoOperations();
+      const latest = operations.find((op) => op.status === "available");
+      if (!latest) { toast("info", "当前没有可撤销的操作"); return; }
+      await undoOperation(latest.id);
+      refreshCategoryResults.current.loadItems();
+      refreshCategoryResults.current.loadCounts();
+      loadCategories();
+      loadMeta();
+      toast("ok", "已撤销：" + latest.label);
+    } catch (e) { toast("bad", describeError(e)); }
+  }, [loadCategories, loadMeta, toast]);
+
+  const openCardWorkbench = useCallback((item: ItemCardWeb) => {
+    setWorkbenchLoadout(null);
+    setWorkbenchFocus({ itemId: item.id, title: item.title, assetIds: [], units: [] });
+    setWorkbenchOpen(true);
+  }, []);
+
+  const acceptCardSuggestion = useCallback((item: ItemCardWeb) => {
+    const sug = item.suggestion;
+    if (!sug) return;
+    const prevCatId = item.category?.categoryId ?? null;
+    const prevSubId = item.category?.subCategoryId ?? null;
+    const label = sug.subCategoryName ?? sug.categoryName ?? sug.categoryId;
+    acceptCategorySuggestion(item.id)
+      .then(() => {
+        refreshCategoryResults.current.loadItems();
+        refreshCategoryResults.current.loadCounts();
+        loadCategories();
+        toast("ok", "已采纳分类：" + label, {
+          label: "撤销",
+          onClick: async () => {
+            try {
+              await setItemCategory(item.id, { categoryId: prevCatId, subCategoryId: prevSubId });
+              refreshCategoryResults.current.loadItems();
+              refreshCategoryResults.current.loadCounts();
+              loadCategories();
+              toast("ok", "已恢复原分类");
+            } catch (err) { toast("bad", categoryApiMessage(err, "撤销分类")); }
+          },
+        });
+      })
+      .catch((e) => toast("bad", categoryApiMessage(e, "采纳分类建议")));
+  }, [loadCategories, toast]);
+
+  const canRevealFile = typeof window !== "undefined" && typeof window.assetVaultDesktop?.revealLibraryFile === "function";
+  const revealCardFile = useCallback((item: ItemCardWeb) => {
+    const reveal = typeof window !== "undefined" ? window.assetVaultDesktop?.revealLibraryFile : undefined;
+    if (!reveal) return;
+    getItem(item.id)
+      .then(async (detail) => {
+        const asset = detail.assets.find((a) => a.status === "present") ?? detail.assets[0];
+        if (!asset) { toast("bad", "该条目没有可定位的本地文件"); return; }
+        const ok = await reveal(asset.id);
+        if (!ok) toast("bad", "文件不存在或已移动，请先检查缺失文件");
+      })
+      .catch((e) => toast("bad", describeError(e)));
+  }, [toast]);
+
   const doJobAction = async (id: number, action: "pause" | "resume" | "cancel" | "retry" | "abandon"): Promise<string> => {
     const r = await apiJobAction(id, action);
     const job: Partial<JobRow> = r.job ?? {};
@@ -633,26 +684,13 @@ export default function App() {
    * 因此登记后按 Esc 等价于无操作；模态关闭即出栈，原来的 Esc 层级照常工作
    * （关掉详情后按 Esc 仍会关侧栏/分类弹层并把焦点还给对应入口）。
    */
-  const modalOpen = selectedItemId !== null || workbenchOpen || managerOpen || dupPanel
-    || previewPanel || settingsPanel || cleanupOpen || loadoutOpen || libraryHealthOpen || undoHistoryOpen
-    || unityLookupOpen || inventoryOpen || projectTimelineOpen || avatarHealthOpen || libraryMigrationOpen || boothUpdatesOpen || safeCleanupOpen || !!updateInfo;
+  const modalOpen = selectedItemId !== null || workbenchOpen || managerOpen || maintenanceTab !== null || unityTab !== null
+    || previewPanel || settingsPanel || loadoutOpen || !!updateInfo;
   useEffect(() => {
     if (!modalOpen) return;
     pushEscLayer("foreground-modal");
     return () => { dropEscLayer("foreground-modal"); };
   }, [modalOpen]);
-  useEffect(() => {
-    if (!modalOpen) return;
-    const onEscape = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || !isTopEscLayer("foreground-modal")) return;
-      if (boothUpdatesOpen) setBoothUpdatesOpen(false);
-      else if (libraryMigrationOpen) setLibraryMigrationOpen(false);
-      else return;
-      event.stopImmediatePropagation();
-    };
-    document.addEventListener("keydown", onEscape);
-    return () => document.removeEventListener("keydown", onEscape);
-  }, [modalOpen, boothUpdatesOpen, libraryMigrationOpen]);
   // 「清空全部」：搜索词 + 头像选择 + 全部筛选条件一起清；与只清筛选的按钮语义分开。
   const clearAll = useCallback(() => {
     setFilters(clearFilters(filters));
@@ -676,6 +714,22 @@ export default function App() {
     setLoadoutOpen(true);
   }, [effAvatarIds]);
 
+  const maintenanceTabs: ToolHubTab<MaintenanceTab>[] = useMemo(() => [
+    { id: "health", label: "素材库体检", hint: "检查缺失文件、归属与健康状态" },
+    { id: "cleanup", label: "整理待办", hint: "待补封面、来源、模型归属或缺失文件" },
+    { id: "safe-cleanup", label: "安全清理", hint: "核对无依赖重复包与未登记文件", disabled: mode === "mock" },
+    { id: "duplicates", label: "库级查重", hint: "查找重复压缩包与相似图片" },
+    { id: "booth-updates", label: "BOOTH 更新", hint: "查看已检测到的 BOOTH 商品变更" },
+    { id: "undo", label: "撤销记录", hint: "回滚近期扫描、分类或清理操作" },
+    { id: "migration", label: "迁移素材库", hint: "批量替换素材根目录路径" },
+  ], [mode]);
+  const unityTabs: ToolHubTab<UnityTab>[] = useMemo(() => [
+    { id: "lookup", label: "查选中项", hint: "反查 Unity 当前选中物体对应的库内素材" },
+    { id: "inventory", label: "工程素材清单", hint: "核对目标 Unity 工程内已安装与引用的素材" },
+    { id: "timeline", label: "工程时间机器", hint: "为 Unity 工程创建快照、对比变化并预览恢复" },
+    { id: "avatar-health", label: "Avatar 诊断", hint: "检测 Avatar 性能与健康状态" },
+  ], []);
+
   const counts = health?.counts;
   const inFlight = jobs.filter((j) => ["queued", "resolving", "fetching", "materializing", "indexing", "matching", "releasing", "releasing_done"].includes(j.state)).length;
 
@@ -686,13 +740,14 @@ export default function App() {
           <span className="logo">AV</span>
           <span style={{ minWidth: 0 }}>
             <div className="t">AssetVault</div>
-            <div className="s">
-              {mode === "live" ? "后端 " + (typeof location !== "undefined" ? location.host : "") : "内置 mock 数据 · 正在重连"}
-              {counts && typeof counts.items === "number" ? " · " + counts.items + " 条目 / " + counts.assets + " 资产" : ""}
+            <div className="s" title={mode === "live" && typeof location !== "undefined" ? "后端 " + location.host : undefined}>
+              {mode === "live"
+                ? (counts && typeof counts.items === "number" ? counts.items + " 条目 · " + counts.assets + " 资产" : "已连接本地库")
+                : "离线演示模式 · 正在重连"}
             </div>
           </span>
           <span className="spacer" />
-          <span className={"mode-pill " + mode}>{mode === "live" ? "LIVE" : "MOCK"}</span>
+          {mode === "mock" && <span className="mode-pill mock">MOCK</span>}
 
         </div>
         <AvatarRail
@@ -722,31 +777,21 @@ export default function App() {
               title="Avatar 素材工作台：按 Avatar 看素材证据与打包策略，勾选进导入清单，生成导入计划并跟踪每单元状态"
               onClick={() => { setWorkbenchFocus(null); setWorkbenchOpen(true); }}
             >素材工作台</button>
+            <button
+              className="btn tiny"
+              title="扫描素材库目录变更并预览后入库"
+              onClick={() => openScanPanel()}
+            >扫描库</button>
             <details className="more-tools" ref={moreToolsRef} open={moreToolsOpen} onKeyDown={navigateTools}
               onToggle={(e) => setMoreToolsOpen(e.currentTarget.open)}>
               <summary className="btn tiny" aria-haspopup="menu" aria-expanded={moreToolsOpen} title="工具与设置">更多工具 ▾</summary>
               <div className="more-menu" role="menu">
-                <div role="group" aria-label="库维护">
-                  <div className="more-menu-label" aria-hidden="true">库维护</div>
-                  <button role="menuitem" onClick={() => { closeMoreTools(); setLibraryHealthOpen(true); }}>素材库体检</button>
-                  <button role="menuitem" onClick={() => { closeMoreTools(); setLibraryMigrationOpen(true); }}>迁移素材库</button>
-                  <button role="menuitem" onClick={() => { closeMoreTools(); setBoothUpdatesOpen(true); }}>BOOTH 更新中心</button>
-                  <button role="menuitem" onClick={() => { closeMoreTools(); setUndoHistoryOpen(true); }}>撤销记录</button>
-                  <button role="menuitem" onClick={() => { closeMoreTools(); openScanPanel(); }}>扫描库</button>
-                  <button role="menuitem" onClick={() => { closeMoreTools(); setDupPanel(true); }}>库级查重</button>
-                </div>
-                <div role="group" aria-label="Unity">
-                  <div className="more-menu-label" aria-hidden="true">Unity</div>
-                  <button role="menuitem" onClick={() => { closeMoreTools(); setUnityLookupOpen(true); }}>查选中项</button>
-                  <button role="menuitem" onClick={() => { closeMoreTools(); setInventoryOpen(true); }}>工程素材清单</button>
-                  <button role="menuitem" onClick={() => { closeMoreTools(); setProjectTimelineOpen(true); }}>Unity 工程时间机器</button>
-                  <button role="menuitem" onClick={() => { closeMoreTools(); setAvatarHealthOpen(true); }}>Avatar 健康与性能诊断</button>
-                </div>
-                <div role="group" aria-label="素材整理">
-                  <div className="more-menu-label" aria-hidden="true">素材整理</div>
-                  <button role="menuitem" onClick={() => { closeMoreTools(); setCleanupOpen(true); }}>整理待办</button>
-                  <button role="menuitem" disabled={mode === "mock"} onClick={() => { closeMoreTools(); setSafeCleanupOpen(true); }}>安全清理</button>
-                  <button role="menuitem" onClick={() => { closeMoreTools(); setManagerOpen(true); }}>分类与标签</button>
+                <div role="group" aria-label="工具中心">
+                  <div className="more-menu-label" aria-hidden="true">工具中心</div>
+                  <button role="menuitem" onClick={() => { closeMoreTools(); setMaintenanceTab("health"); }}>库维护中心</button>
+                  <button role="menuitem" onClick={() => { closeMoreTools(); setUnityTab("inventory"); }}>Unity 工具箱</button>
+                  <button role="menuitem" onClick={() => { closeMoreTools(); clearBatchSelection(); setSelectMode(true); }}>批量分类与标签</button>
+                  <button role="menuitem" onClick={() => { closeMoreTools(); setManagerOpen(true); }}>分类与标签管理</button>
                 </div>
                 <div role="group" aria-label="应用">
                   <div className="more-menu-label" aria-hidden="true">应用</div>
@@ -759,7 +804,6 @@ export default function App() {
               </div>
             </details>
           </div>
-          {!selectMode && <button className="btn tiny" onClick={() => { clearBatchSelection(); setSelectMode(true); }}>批量分类</button>}
           <button
             ref={sideToggleRef}
             type="button"
@@ -798,6 +842,7 @@ export default function App() {
             onClearSelection={clearBatchSelection}
             onExitSelectMode={() => { setSelectMode(false); clearBatchSelection(); }}
             onToast={toast}
+            onUndoLatest={undoLatest}
             onDone={(failedIds) => {
               refreshCategoryResults.current.loadItems();
               refreshCategoryResults.current.loadCounts();
@@ -822,6 +867,9 @@ export default function App() {
                 key={it.id} item={it} onOpen={setSelectedItemId} onToggleFavorite={toggleFavorite}
                 imported={importedIds.includes(it.id) || filters.imported === "yes"}
                 selectMode={selectMode} selected={selectedIds.includes(it.id)} onToggleSelect={toggleSelect}
+                onOpenWorkbench={openCardWorkbench}
+                onAcceptSuggestion={acceptCardSuggestion}
+                onRevealFile={canRevealFile ? revealCardFile : undefined}
                 tagColors={tagColors} searchText={searchText}
               />
             )} />}
@@ -919,12 +967,14 @@ export default function App() {
       )}
 
       {managerOpen && (
-        <CategoryManager
-          categories={categories} catStats={catStats} catErr={catErr} tags={tags}
-          onClose={() => setManagerOpen(false)}
-          onToast={toast}
-          onChanged={() => { loadCategories(); loadItems(); loadCounts(); loadMeta(); }}
-        />
+        <Suspense fallback={<div className="pane-body"><Spinner /></div>}>
+          <CategoryManager
+            categories={categories} catStats={catStats} catErr={catErr} tags={tags}
+            onClose={() => setManagerOpen(false)}
+            onToast={toast}
+            onChanged={() => { loadCategories(); loadItems(); loadCounts(); loadMeta(); }}
+          />
+        </Suspense>
       )}
 
       {/* 查重面板先渲染：点条目打开详情时，详情（后渲染、同 z-index）盖在它上面，关掉详情即回到面板 */}
@@ -935,26 +985,107 @@ export default function App() {
         </Suspense>
       )}
       {previewPanel && (
-        <ScanPreviewPanel roots={roots} initialRootId={scanRootId} onJobsChanged={loadJobs} onClose={() => setPreviewPanel(false)} onToast={toast} onChanged={refreshAfterScan} />
+        <Suspense fallback={<div className="pane-body"><Spinner /></div>}>
+          <ScanPreviewPanel roots={roots} initialRootId={scanRootId} onJobsChanged={loadJobs} onClose={() => setPreviewPanel(false)} onToast={toast} onChanged={refreshAfterScan} />
+        </Suspense>
       )}
-      {dupPanel && (
-        <DuplicatesPanel onClose={() => setDupPanel(false)} onOpenItem={setSelectedItemId} onToast={toast} />
-      )}
-      {cleanupOpen && (
-        <div className="backdrop" hidden={cleanupItemOpen} onClick={() => setCleanupOpen(false)}>
-          <div className="drawer" role="dialog" aria-label="整理待办" onClick={(e) => e.stopPropagation()}>
-            <div className="drawer-head">
-              <h3>整理待办</h3>
-              <span className="spacer" />
-              <button className="btn" data-dialog-close onClick={() => setCleanupOpen(false)}>关闭</button>
-            </div>
-            <div className="drawer-body" style={{ gridTemplateColumns: "1fr" }}>
-              <div className="left" style={{ borderRight: "none" }}>
-                <CleanupPanel refreshKey={cleanupRefreshKey} onOpenItem={(id) => { setCleanupItemOpen(true); setSelectedItemId(id); }} onToast={toast} />
+      {maintenanceTab !== null && (
+        <ToolHub
+          id="maintenance"
+          title="库维护中心"
+          tabs={maintenanceTabs}
+          activeTab={maintenanceTab}
+          onSelectTab={setMaintenanceTab}
+          onClose={closeMaintenanceHub}
+          hidden={selectedItemId !== null || workbenchOpen}
+        >
+          <Suspense fallback={<div className="pane-body"><Spinner /></div>}>
+            {maintenanceTab === "health" && (
+              <LibraryHealthPanel
+                onClose={closeMaintenanceHub}
+                onChanged={refreshAfterOwnership}
+                onOpenScan={() => { closeMaintenanceHub(); openScanPanel(); }}
+                onOpenItem={(id) => { setUnitySource(null); setSelectedItemId(id); }}
+              />
+            )}
+            {maintenanceTab === "cleanup" && (
+              <div className="hub-raw-scroll">
+                <CleanupPanel
+                  refreshKey={cleanupRefreshKey}
+                  onOpenItem={(id) => { setUnitySource(null); setSelectedItemId(id); }}
+                  onToast={toast}
+                />
               </div>
-            </div>
-          </div>
-        </div>
+            )}
+            {maintenanceTab === "safe-cleanup" && (
+              <SafeCleanupPanel
+                roots={roots}
+                onClose={closeMaintenanceHub}
+                onChanged={() => {
+                  refreshAfterScan();
+                  toast("ok", "清理操作已记录", { label: "撤销", onClick: undoLatest });
+                }}
+                onOpenItem={(id) => { setUnitySource(null); setSelectedItemId(id); }}
+              />
+            )}
+            {maintenanceTab === "duplicates" && (
+              <DuplicatesPanel
+                onClose={closeMaintenanceHub}
+                onOpenItem={(id) => { setUnitySource(null); setSelectedItemId(id); }}
+                onToast={toast}
+              />
+            )}
+            {maintenanceTab === "booth-updates" && (
+              <BoothUpdateCenter
+                onClose={closeMaintenanceHub}
+                onOpenItem={(id) => { setUnitySource(null); setSelectedItemId(id); }}
+              />
+            )}
+            {maintenanceTab === "undo" && (
+              <UndoHistoryPanel onClose={closeMaintenanceHub} onChanged={refreshAfterScan} onToast={toast} />
+            )}
+            {maintenanceTab === "migration" && (
+              <LibraryMigrationPanel onClose={closeMaintenanceHub} onChanged={refreshAfterScan} />
+            )}
+          </Suspense>
+        </ToolHub>
+      )}
+      {unityTab !== null && (
+        <ToolHub
+          id="unity"
+          title="Unity 工具箱"
+          tabs={unityTabs}
+          activeTab={unityTab}
+          onSelectTab={setUnityTab}
+          onClose={closeUnityHub}
+          hidden={selectedItemId !== null || workbenchOpen}
+        >
+          <Suspense fallback={<div className="pane-body"><Spinner /></div>}>
+            {unityTab === "lookup" && (
+              <UnitySelectionLookup onClose={closeUnityHub} onChoose={openUnitySource} />
+            )}
+            {unityTab === "inventory" && (
+              <ProjectInventoryPanel
+                unity={unity}
+                onClose={closeUnityHub}
+                hidden={false}
+                onRecover={(focus) => { setWorkbenchFocus(focus); setWorkbenchOpen(true); }}
+                onOpenItem={(id) => { setUnitySource(null); setSelectedItemId(id); }}
+              />
+            )}
+            {unityTab === "timeline" && (
+              <ProjectTimeline
+                projects={projects}
+                onClose={closeUnityHub}
+                onRegisterCurrentProject={registerCurrentProject}
+                onProjectsChanged={loadProjects}
+              />
+            )}
+            {unityTab === "avatar-health" && (
+              <AvatarHealthPanel onClose={closeUnityHub} />
+            )}
+          </Suspense>
+        </ToolHub>
       )}
       {loadoutOpen && (
         <div className="backdrop" style={workbenchOpen ? { display: "none" } : undefined} onClick={() => setLoadoutOpen(false)}>
@@ -977,17 +1108,19 @@ export default function App() {
                 {loadoutAvatarId === null ? (
                   <div className="hint">{avatarsLoading ? "正在读取模型…" : avatars.length ? "选择模型后即可查看搭配或新建清单。" : "还没有模型。"}</div>
                 ) : (
-                  <LoadoutPanel
-                    key={loadoutAvatarId}
-                    avatarId={loadoutAvatarId}
-                    active={!workbenchOpen}
-                    projects={projects}
-                    onRegisterCurrentProject={registerCurrentProject}
-                    onToast={toast}
-                    onChanged={() => { loadAvatars(); loadItems(); }}
-                    onOpenItem={(id) => { setLoadoutOpen(false); setUnitySource(null); setSelectedItemId(id); }}
-                    onOpenWorkbench={(scope) => { setWorkbenchLoadout(scope); setWorkbenchOpen(true); }}
-                  />
+                  <Suspense fallback={<div className="pane-body"><Spinner /></div>}>
+                    <LoadoutPanel
+                      key={loadoutAvatarId}
+                      avatarId={loadoutAvatarId}
+                      active={!workbenchOpen}
+                      projects={projects}
+                      onRegisterCurrentProject={registerCurrentProject}
+                      onToast={toast}
+                      onChanged={() => { loadAvatars(); loadItems(); }}
+                      onOpenItem={(id) => { setLoadoutOpen(false); setUnitySource(null); setSelectedItemId(id); }}
+                      onOpenWorkbench={(scope) => { setWorkbenchLoadout(scope); setWorkbenchOpen(true); }}
+                    />
+                  </Suspense>
                 )}
               </div>
             </div>
@@ -1012,32 +1145,6 @@ export default function App() {
           />
         </Suspense>
       )}
-
-      {/* 保留来源窗口的状态，工作台打开时只显示工作台的遮罩。 */}
-      {unityLookupOpen && <UnitySelectionLookup onClose={closeUnityLookup} onChoose={openUnitySource} />}
-      {inventoryOpen && <ProjectInventoryPanel unity={unity} onClose={closeInventory} hidden={workbenchOpen}
-        onRecover={(focus) => { setWorkbenchFocus(focus); setWorkbenchOpen(true); }} onOpenItem={(id) => {
-        closeInventory(); setUnitySource(null); setSelectedItemId(id);
-      }} />}
-
-      {projectTimelineOpen && <ProjectTimeline projects={projects} onClose={() => setProjectTimelineOpen(false)}
-        onRegisterCurrentProject={registerCurrentProject} onProjectsChanged={loadProjects} />}
-      {avatarHealthOpen && <AvatarHealthPanel onClose={() => setAvatarHealthOpen(false)} />}
-      {libraryHealthOpen && <LibraryHealthPanel onClose={closeLibraryHealth} onChanged={refreshAfterOwnership} onOpenScan={() => { closeLibraryHealth(); openScanPanel(); }} onOpenItem={(id) => {
-        closeLibraryHealth(); setUnitySource(null); setSelectedItemId(id);
-      }} />}
-      {safeCleanupOpen && (
-        <Suspense fallback={<div className="pane-body"><Spinner /></div>}>
-          <SafeCleanupPanel roots={roots} onClose={closeSafeCleanup} onChanged={refreshAfterScan}
-            onOpenItem={(id) => { closeSafeCleanup(); setUnitySource(null); setSelectedItemId(id); }} />
-        </Suspense>
-      )}
-
-      {libraryMigrationOpen && <LibraryMigrationPanel onClose={() => setLibraryMigrationOpen(false)} onChanged={refreshAfterScan} />}
-      {boothUpdatesOpen && <BoothUpdateCenter onClose={() => setBoothUpdatesOpen(false)} onOpenItem={(id) => {
-        setBoothUpdatesOpen(false); setUnitySource(null); setSelectedItemId(id);
-      }} />}
-      {undoHistoryOpen && <UndoHistoryPanel onClose={closeUndoHistory} onChanged={refreshAfterScan} onToast={toast} />}
 
       {workbenchOpen && (
         <Suspense fallback={<div className="pane-body"><Spinner /></div>}>

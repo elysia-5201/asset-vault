@@ -80,6 +80,22 @@ export function activeConditions(f: FilterState, cats: CategoryLike[]): ActiveCo
   return out;
 }
 
+/** 移除单个已选筛选条件（与 activeConditions 的 key 一一对应）。 */
+export function removeCondition(f: FilterState, key: string): FilterState {
+  switch (key) {
+    case "site": return { ...f, site: "" };
+    case "status": return { ...f, status: "" };
+    case "container": return { ...f, container: "" };
+    case "imported": return { ...f, imported: "any" };
+    case "pendingCategory": return { ...f, pendingCategory: false };
+    case "favoriteOnly": return { ...f, favoriteOnly: false };
+    case "composition": return { ...f, composition: undefined };
+    case "component": return { ...f, component: undefined };
+    case "category": return { ...f, catTop: "", catSub: "" };
+    default: return f;
+  }
+}
+
 /** 清空筛选条件：保留排序偏好；搜索词与头像选择在 App 状态里，二者不受影响。 */
 export function clearFilters(f: FilterState): FilterState {
   return { ...EMPTY_FILTERS, sort: f.sort };

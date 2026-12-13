@@ -4,6 +4,11 @@ import { addAlias, describeError, listAvatarAliases, removeAlias } from "../api"
 import type { AvatarAliasRow, AvatarCard } from "../types";
 
 const byAvatarName = new Intl.Collator("en", { sensitivity: "base", numeric: true });
+const AVATAR_SORT_KEY = "av.avatarRailSort";
+type AvatarSort = "name" | "count";
+function readAvatarSort(): AvatarSort {
+  try { return localStorage.getItem(AVATAR_SORT_KEY) === "count" ? "count" : "name"; } catch { return "name"; }
+}
 
 function isUrlLike(s: string | null): boolean {
   return !!s && /^(https?:|data:|blob:|\/)/i.test(s);
@@ -25,8 +30,18 @@ export function AvatarRail(props: {
   onAliasesChanged?: () => void;
 }) {
   const sel = new Set(props.selected);
+  const [filter, setFilter] = useState("");
+  const [sortBy, setSortBy] = useState<AvatarSort>(readAvatarSort);
+  const updateSort = (next: AvatarSort) => {
+    setSortBy(next);
+    try { localStorage.setItem(AVATAR_SORT_KEY, next); } catch { /* ignore */ }
+  };
+  const needle = filter.trim().toLowerCase();
   const shown = (props.ownedOnly ? props.avatars.filter((a) => a.owned) : [...props.avatars])
-    .sort((a, b) => byAvatarName.compare(a.name, b.name));
+    .filter((a) => !needle || a.name.toLowerCase().includes(needle) || a.aliases.some((al) => al.toLowerCase().includes(needle)))
+    .sort((a, b) => sortBy === "count"
+      ? (b.itemCount - a.itemCount) || byAvatarName.compare(a.name, b.name)
+      : byAvatarName.compare(a.name, b.name));
   const [aliasAvatarId, setAliasAvatarId] = useState<number | null>(null);
   const [aliasRows, setAliasRows] = useState<AvatarAliasRow[]>([]);
   const [aliasText, setAliasText] = useState("");
@@ -76,24 +91,41 @@ export function AvatarRail(props: {
           title="打开搭配清单并选择模型"
         >搭配</button>
       </div>
-      <div className="pane-body" style={{ display: "flex", flexDirection: "column", gap: "8px", borderBottom: "1px solid var(--line)" }}>
-        <label className="chk" title="只看已拥有（owned=1）的头像">
-          <input type="checkbox" checked={props.ownedOnly} onChange={(e) => props.onOwnedOnly(e.target.checked)} />
-          只看已拥有
-        </label>
+      <div className="pane-body avatar-rail-controls">
+        <div className="avatar-search-wrap">
+          <input
+            type="search"
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+            placeholder="筛选头像或别名…"
+            aria-label="筛选头像或别名"
+          />
+          {filter && (
+            <button type="button" className="avatar-search-clear" onClick={() => setFilter("")} aria-label="清空头像筛选" title="清空">×</button>
+          )}
+        </div>
+        <div className="row">
+          <label className="chk" title="只看已拥有（owned=1）的头像">
+            <input type="checkbox" checked={props.ownedOnly} onChange={(e) => props.onOwnedOnly(e.target.checked)} />
+            只看已拥有
+          </label>
+          <span className="spacer" />
+          <div className="seg" title="头像列表排序">
+            <button type="button" className={sortBy === "name" ? "on" : ""} aria-pressed={sortBy === "name"} onClick={() => updateSort("name")}>名称</button>
+            <button type="button" className={sortBy === "count" ? "on" : ""} aria-pressed={sortBy === "count"} onClick={() => updateSort("count")}>数量</button>
+          </div>
+        </div>
         <div className="row" title="多选头像时的语义：任一 / 全部">
           <span className="hint">匹配</span>
           <div className="seg">
-            <button className={props.match === "any" ? "on" : ""} aria-pressed={props.match === "any"} onClick={() => props.onMatch("any")}>任一</button>
-            <button className={props.match === "all" ? "on" : ""} aria-pressed={props.match === "all"} onClick={() => props.onMatch("all")}>全部</button>
+            <button type="button" className={props.match === "any" ? "on" : ""} aria-pressed={props.match === "any"} onClick={() => props.onMatch("any")}>任一</button>
+            <button type="button" className={props.match === "all" ? "on" : ""} aria-pressed={props.match === "all"} onClick={() => props.onMatch("all")}>全部</button>
           </div>
           <span className="spacer" />
           <span className="hint">已选 {props.selected.length}</span>
-        </div>
-        <div className="row">
-          <span className="hint">命中条目 <b style={{ color: "var(--fg)" }}>{props.hits}</b></span>
-          <span className="spacer" />
-          <button className="btn tiny ghost" disabled={!props.selected.length} onClick={props.onClear}>清空</button>
+          {props.selected.length > 0 && (
+            <button type="button" className="btn tiny ghost" onClick={props.onClear}>清空</button>
+          )}
         </div>
       </div>
       <div className="col-scroll">
