@@ -31,17 +31,17 @@ import { tmpdir, cpus } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { spawnSync } from "node:child_process";
-import { openDatabase } from "../apps/server/src/db/migrate.ts";
-import { Repo } from "../apps/server/src/db/repo.ts";
-import { MediaStore } from "../apps/server/src/services/media.ts";
-import { DerivedCache, cacheKey } from "../apps/server/src/services/pipeline/cache.ts";
-import { IndexPipeline } from "../apps/server/src/services/pipeline/pipeline.ts";
-import { DEFAULT_LIMITS, resolveLimits } from "../apps/server/src/services/pipeline/limits.ts";
-import { walkCandidates, planFromFiles, registerAssets } from "../apps/server/src/services/scan.ts";
-import { indexAsset } from "../apps/server/src/services/indexing.ts";
-import { probeImage, makeThumbnail } from "../packages/core/src/images.ts";
-import { matchItem } from "../apps/server/src/services/match.ts";
-import { applyCategoryEvidence } from "../apps/server/src/services/categories.ts";
+import { openDatabase } from "../../apps/server/src/db/migrate.ts";
+import { Repo } from "../../apps/server/src/db/repo.ts";
+import { MediaStore } from "../../apps/server/src/services/media.ts";
+import { DerivedCache, cacheKey } from "../../apps/server/src/services/pipeline/cache.ts";
+import { IndexPipeline } from "../../apps/server/src/services/pipeline/pipeline.ts";
+import { DEFAULT_LIMITS, resolveLimits } from "../../apps/server/src/services/pipeline/limits.ts";
+import { walkCandidates, planFromFiles, registerAssets } from "../../apps/server/src/services/scan.ts";
+import { indexAsset } from "../../apps/server/src/services/indexing.ts";
+import { probeImage, makeThumbnail } from "../../packages/core/src/images.ts";
+import { matchItem } from "../../apps/server/src/services/match.ts";
+import { applyCategoryEvidence } from "../../apps/server/src/services/categories.ts";
 
 const args = Object.fromEntries(process.argv.slice(2).filter((a) => a.startsWith("--")).map((a) => {
   const [k, v] = a.slice(2).split("="); return [k, v === undefined ? true : v];

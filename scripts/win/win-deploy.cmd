@@ -58,7 +58,7 @@ echo dst=%AV_DST% >>"%LOG%"
 
 rem ---------- 1. fetch helper scripts into TEMP ----------
 echo [1/5] fetch helper scripts >>"%LOG%"
-robocopy "%AV_SRC%\scripts" "%TEMP%\av-deploy" win-preflight.ps1 win-backup.ps1 /R:1 /W:1 /NFL /NDL /NJH /NJS /NP >>"%LOG%" 2>&1
+robocopy "%AV_SRC%\scripts\win" "%TEMP%\av-deploy" win-preflight.ps1 win-backup.ps1 /R:1 /W:1 /NFL /NDL /NJH /NJS /NP >>"%LOG%" 2>&1
 echo helper_scripts_rc=!ERRORLEVEL! >>"%LOG%"
 
 rem ---------- 2. source version ----------

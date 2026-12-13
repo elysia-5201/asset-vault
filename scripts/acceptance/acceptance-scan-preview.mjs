@@ -9,7 +9,7 @@ import { mkdirSync, rmSync, writeFileSync, appendFileSync, readdirSync } from "n
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createRequire } from "node:module";
-import { startAssetVault } from "../apps/server/src/server.ts";
+import { startAssetVault } from "../../apps/server/src/server.ts";
 
 const require = createRequire(import.meta.url);
 const z7 = require("7zip-bin").path7za;

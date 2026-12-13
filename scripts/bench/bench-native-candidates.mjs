@@ -3,10 +3,10 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
-import { planFromFiles, walkCandidates } from "../apps/server/src/services/scan.ts";
-import { listArchive } from "../packages/core/src/archive/list.ts";
-import { sha256FileChunked } from "../packages/core/src/hash.ts";
-import { buildZip } from "../packages/core/test/content/fixtures.ts";
+import { planFromFiles, walkCandidates } from "../../apps/server/src/services/scan.ts";
+import { listArchive } from "../../packages/core/src/archive/list.ts";
+import { sha256FileChunked } from "../../packages/core/src/hash.ts";
+import { buildZip } from "../../packages/core/test/content/fixtures.ts";
 
 // Run with node --import tsx scripts/bench-native-candidates.mjs.
 // Each stage is measured independently, with the OS file cache warmed.

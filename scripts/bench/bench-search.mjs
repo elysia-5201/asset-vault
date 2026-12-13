@@ -4,10 +4,10 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { setTimeout as wait } from "node:timers/promises";
 import Database from "better-sqlite3";
-import { Repo } from "../apps/server/src/db/repo.ts";
-import { openDatabase } from "../apps/server/src/db/migrate.ts";
-import { drainSearchIndex, enqueueSearchBackfill, searchIndexStatus, startSearchIndexWorker } from "../apps/server/src/services/search-index.ts";
-import { runCachedSearchRead } from "../apps/server/src/services/search-reader.ts";
+import { Repo } from "../../apps/server/src/db/repo.ts";
+import { openDatabase } from "../../apps/server/src/db/migrate.ts";
+import { drainSearchIndex, enqueueSearchBackfill, searchIndexStatus, startSearchIndexWorker } from "../../apps/server/src/services/search-index.ts";
+import { runCachedSearchRead } from "../../apps/server/src/services/search-reader.ts";
 
 const [output = ".worktrees", sizes = "10000,50000,100000"] = process.argv.slice(2);
 const directory = mkdtempSync(join(resolve(output), "search-bench-"));

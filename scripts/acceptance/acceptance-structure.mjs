@@ -20,17 +20,17 @@ import { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSy
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { listArchive, readArchiveEntry, detectContainer } from "../packages/core/src/archive/list.ts";
-import { listUnityPackage } from "../packages/core/src/unitypackage.ts";
-import { sha256File } from "../packages/core/src/hash.ts";
-import { isSubPath, normalizePath } from "../packages/core/src/pathnorm.ts";
-import { generateFixtures } from "../test/fixtures/structure/generate.mjs";
-import { openTempDb, addAsset, addAvatar, addItem, addRoot } from "../test/schema/_db";
-import { Repo } from "../apps/server/src/db/repo";
-import { analyzeItemStructure, createImportPlan, precheckImportPlan, executeImportPlan, getPlanView } from "../apps/server/src/services/structure";
+import { listArchive, readArchiveEntry, detectContainer } from "../../packages/core/src/archive/list.ts";
+import { listUnityPackage } from "../../packages/core/src/unitypackage.ts";
+import { sha256File } from "../../packages/core/src/hash.ts";
+import { isSubPath, normalizePath } from "../../packages/core/src/pathnorm.ts";
+import { generateFixtures } from "../../test/fixtures/structure/generate.mjs";
+import { openTempDb, addAsset, addAvatar, addItem, addRoot } from "../../test/schema/_db";
+import { Repo } from "../../apps/server/src/db/repo";
+import { analyzeItemStructure, createImportPlan, precheckImportPlan, executeImportPlan, getPlanView } from "../../apps/server/src/services/structure";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const REPO = resolve(HERE, "..");
+const REPO = resolve(HERE, "../..");
 const args = {};
 {
   const argv = process.argv.slice(2);

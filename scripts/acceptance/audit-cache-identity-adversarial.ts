@@ -19,14 +19,14 @@ import { cpSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, unlink
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openTempDb, addItem, addRoot } from "../test/schema/_db";
-import { Repo } from "../apps/server/src/db/repo";
-import { DerivedCache, cacheKey } from "../apps/server/src/services/pipeline/cache";
-import { contentIdentity, contentSample, stageArchive, type LiveStat, type StageCtx } from "../apps/server/src/services/pipeline/stages";
-import { DEFAULT_LIMITS, type PipelineLimits } from "../apps/server/src/services/pipeline/limits";
-import { ARCHIVE_PARSER_VERSION, listArchive } from "../packages/core/src/archive/list";
-import { buildZip } from "../packages/core/test/content/fixtures";
-import type { AssetRow } from "../packages/core/src/contracts";
+import { openTempDb, addItem, addRoot } from "../../test/schema/_db";
+import { Repo } from "../../apps/server/src/db/repo";
+import { DerivedCache, cacheKey } from "../../apps/server/src/services/pipeline/cache";
+import { contentIdentity, contentSample, stageArchive, type LiveStat, type StageCtx } from "../../apps/server/src/services/pipeline/stages";
+import { DEFAULT_LIMITS, type PipelineLimits } from "../../apps/server/src/services/pipeline/limits";
+import { ARCHIVE_PARSER_VERSION, listArchive } from "../../packages/core/src/archive/list";
+import { buildZip } from "../../packages/core/test/content/fixtures";
+import type { AssetRow } from "../../packages/core/src/contracts";
 
 interface Row { id: string; scenario: string; expected: "HIT" | "MISS"; observed: "HIT" | "MISS"; verdict: "SAFE" | "VULN"; detail: string }
 

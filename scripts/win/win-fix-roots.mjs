@@ -1,7 +1,7 @@
 // 迁移收尾：把库里指向已消失路径的 root 清掉，并把资产挂到一个真实存在的目录根上。
 import Database from "better-sqlite3";
 import { existsSync, statSync } from "node:fs";
-import { normalizePath } from "../packages/core/src/pathnorm.ts";
+import { normalizePath } from "../../packages/core/src/pathnorm.ts";
 
 const DB = process.env.ASSETVAULT_DB ?? "%APP_DIR%\\data\\vault.db";
 const db = new Database(DB);

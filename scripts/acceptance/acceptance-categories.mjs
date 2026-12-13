@@ -10,7 +10,7 @@
 import { copyFileSync, existsSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { startAssetVault } from "../apps/server/src/server.ts";
+import { startAssetVault } from "../../apps/server/src/server.ts";
 
 const DIR = join(tmpdir(), "assetvault-accept-categories-" + Date.now());
 const PORT = Number(process.env.PORT ?? 7423);

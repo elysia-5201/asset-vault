@@ -1,7 +1,7 @@
 // 把库里存着的 WSL/Linux 路径改写成 Windows 路径（迁移到 Windows 原生运行时用）。
 // 用法（在 <drive>:\tool\asset-vault 下）： node scripts/win-migrate-paths.mjs [--dry]
 import Database from "better-sqlite3";
-import { normalizePath } from "../packages/core/src/pathnorm.ts";
+import { normalizePath } from "../../packages/core/src/pathnorm.ts";
 
 const dry = process.argv.includes("--dry");
 const DB = process.env.ASSETVAULT_DB ?? "%APP_DIR%\\data\\vault.db";

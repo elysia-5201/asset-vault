@@ -11,15 +11,15 @@
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildZip } from "../packages/core/test/content/fixtures.ts";
-import { openDatabase, SCHEMA_VERSION } from "../apps/server/src/db/migrate.ts";
-import { Repo } from "../apps/server/src/db/repo.ts";
-import { MediaStore } from "../apps/server/src/services/media.ts";
-import { DerivedCache, cacheKey } from "../apps/server/src/services/pipeline/cache.ts";
-import { IndexPipeline } from "../apps/server/src/services/pipeline/pipeline.ts";
-import { DEFAULT_LIMITS, resolveLimits, limitsHash } from "../apps/server/src/services/pipeline/limits.ts";
-import { acquirePipelineLock } from "../apps/server/src/services/pipeline/lock.ts";
-import { planFromFiles, registerAssets, walkCandidates } from "../apps/server/src/services/scan.ts";
+import { buildZip } from "../../packages/core/test/content/fixtures.ts";
+import { openDatabase, SCHEMA_VERSION } from "../../apps/server/src/db/migrate.ts";
+import { Repo } from "../../apps/server/src/db/repo.ts";
+import { MediaStore } from "../../apps/server/src/services/media.ts";
+import { DerivedCache, cacheKey } from "../../apps/server/src/services/pipeline/cache.ts";
+import { IndexPipeline } from "../../apps/server/src/services/pipeline/pipeline.ts";
+import { DEFAULT_LIMITS, resolveLimits, limitsHash } from "../../apps/server/src/services/pipeline/limits.ts";
+import { acquirePipelineLock } from "../../apps/server/src/services/pipeline/lock.ts";
+import { planFromFiles, registerAssets, walkCandidates } from "../../apps/server/src/services/scan.ts";
 
 const KEEP = process.argv.includes("--keep");
 const TMP = mkdtempSync(join(tmpdir(), "av-accept-pipeline-"));

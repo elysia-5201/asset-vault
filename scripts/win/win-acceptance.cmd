@@ -15,7 +15,7 @@ rem Evidence: %APPDIR%\logs\v061\accept-<name>.log
 rem =====================================================================
 set "WHAT=%~1"
 if not defined WHAT set "WHAT=all"
-set "APPDIR=%~dp0.."
+set "APPDIR=%~dp0..\.."
 if defined AV_APPDIR set "APPDIR=%AV_APPDIR%"
 cd /d "%APPDIR%"
 set "EV=%APPDIR%\logs\v061"
