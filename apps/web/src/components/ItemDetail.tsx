@@ -23,6 +23,7 @@ import { BoothCorrectionSection } from "./BoothCorrectionSection";
 import { CategoryEditor } from "./CategoryEditor";
 import { UnityDependencyPanel } from "./UnityDependencyPanel";
 import { Badge, Collapsible, EvidenceLine, MATCH_LABEL, Section, SITE_LABEL, STATUS_LABEL, Spinner } from "./ui";
+import { ImageLightbox, type LightboxSlide } from "./ImageLightbox";
 import { dropEscLayer, isTopEscLayer, pushEscLayer } from "../ui-state";
 
 const ITEM_DETAIL_ESC_LAYER = "item-detail";
@@ -207,6 +208,7 @@ export function ItemDetail(props: {
   const [imageRevision, setImageRevision] = useState(0);
   const [boothHint, setBoothHint] = useState("");
   const [mergePreview, setMergePreview] = useState<{ sourceId: number; targetId: number } | null>(null);
+  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const [localTags, setLocalTags] = useState<string[] | null>(null);
   const [localTagNote, setLocalTagNote] = useState(false);
   const [order, setOrder] = useState<number[] | null>(null);
@@ -459,7 +461,7 @@ export function ItemDetail(props: {
   };
 
   useEffect(() => {
-    if (props.hidden || mergePreview) return;
+    if (props.hidden || mergePreview || lightboxIndex !== null) return;
     pushEscLayer(ITEM_DETAIL_ESC_LAYER);
     const onKeyDown = (e: KeyboardEvent) => {
       const state = keyboardRef.current;
@@ -495,7 +497,7 @@ export function ItemDetail(props: {
       document.removeEventListener("keydown", onKeyDown);
       dropEscLayer(ITEM_DETAIL_ESC_LAYER);
     };
-  }, [props.hidden, mergePreview]);
+  }, [props.hidden, mergePreview, lightboxIndex]);
 
   const chooseLocalImages = async () => {
     const picked = await window.assetVaultDesktop?.chooseLocalFiles?.({ kind: "images" });
@@ -637,6 +639,17 @@ export function ItemDetail(props: {
   const canPickLocalFolder = typeof window !== "undefined" && typeof window.assetVaultDesktop?.chooseImportFolder === "function";
   const hasNav = props.prevItemId != null || props.nextItemId != null || props.itemPosition != null;
 
+  const coverIndex = Math.max(0, images.findIndex((image) => image.id === detail.coverImageId));
+  const lightboxSlides: LightboxSlide[] = images.length
+    ? images.map((im, i) => ({
+        id: im.id,
+        src: refreshedImageUrl(mediaUrl(im.id, 1600)),
+        thumbSrc: refreshedImageUrl(im.thumbUrl ?? mediaUrl(im.id, 240)),
+        label: `${detail.title} · 第 ${i + 1} 张`,
+        meta: [im.width && im.height ? `${im.width} × ${im.height}` : "", im.role].filter(Boolean).join(" · "),
+      }))
+    : (coverUrl ? [{ id: "cover", src: refreshedImageUrl(coverUrl), label: detail.title }] : []);
+
   return (
     <div {...backdropProps} onClick={requestClose}>
       <div className="drawer" role="dialog" aria-labelledby="item-detail-title" onClick={(e) => e.stopPropagation()}>
@@ -675,9 +688,19 @@ export function ItemDetail(props: {
         <div className="item-detail-body">
           {err && <div className="err" role="status">刷新失败：{err}</div>}
           <div className="item-detail-overview">
-            <div className="item-detail-cover">
-              {coverUrl ? <img src={refreshedImageUrl(coverUrl)} alt="素材封面" /> : <span>暂无封面</span>}
-            </div>
+            {coverUrl ? (
+              <button
+                type="button"
+                className="item-detail-cover item-detail-cover-btn"
+                title="点击查看大图画廊（支持缩放与 ← / → 切换）"
+                onClick={() => setLightboxIndex(images.length ? coverIndex : 0)}
+              >
+                <img src={refreshedImageUrl(coverUrl)} alt="素材封面" />
+                <span className="cover-zoom-pill" aria-hidden="true">查看大图</span>
+              </button>
+            ) : (
+              <div className="item-detail-cover"><span>暂无封面</span></div>
+            )}
             <dl className="item-detail-facts">
               <div>
                 <dt>来源</dt>
@@ -837,7 +860,14 @@ export function ItemDetail(props: {
                     <div className="img-grid">
                       {images.map((im, i) => (
                         <div className={"img-cell" + (detail.coverImageId === im.id ? " cover" : "")} key={im.id}>
-                          <img src={refreshedImageUrl(im.thumbUrl ?? mediaUrl(im.id, 240))} alt={im.role} loading="lazy" />
+                          <img
+                            src={refreshedImageUrl(im.thumbUrl ?? mediaUrl(im.id, 240))}
+                            alt={im.role}
+                            loading="lazy"
+                            style={{ cursor: "zoom-in" }}
+                            title="点击查看大图"
+                            onClick={() => setLightboxIndex(i)}
+                          />
                           <div className="tags">
                             {detail.coverImageId === im.id && <Badge tone="ok">封面</Badge>}
                             <Badge tone="muted">{im.role}</Badge>
@@ -1242,6 +1272,14 @@ export function ItemDetail(props: {
             targetId={mergePreview.targetId}
             onClose={() => setMergePreview(null)}
             onConfirm={(sourceId, targetId) => { setMergePreview(null); guard(mergeItems(sourceId, targetId), "已合并 #" + sourceId + " → #" + targetId); }}
+          />
+        )}
+        {lightboxIndex !== null && lightboxSlides.length > 0 && (
+          <ImageLightbox
+            title={detail.title}
+            slides={lightboxSlides}
+            initialIndex={lightboxIndex}
+            onClose={() => setLightboxIndex(null)}
           />
         )}
       </div>

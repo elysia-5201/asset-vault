@@ -2,7 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type
 import type { AvatarMatch, CategoryNode, JobRow, LibraryRootRow, TagRow, UnitySelectionSource } from "@core/contracts";
 import {
   acceptCategorySuggestion, apiMode, categoryApiMessage, checkAppUpdate, describeError, getCategories, getCategoryCounts, getHealth,
-  getItem, listAvatars, listItems, listJobs, listProjects, listRoots, listTags, listUndoOperations, locateItemInUnity,
+  getItem, listAvatars, listItems, listJobs, listProjects, listRoots, listTags, listUndoOperations, locateItemInUnity, mediaUrl,
   onModeChange, patchItem, recordImport, registerProject, retryConnect, setItemCategory, undoOperation, unityStatus, jobAction as apiJobAction,
   type ProjectRow,
 } from "./api";
@@ -22,6 +22,7 @@ import type { WorkbenchFocus } from "./workbench-focus";
 import type { LoadoutWorkbenchScope } from "./loadout-workbench";
 import { CategoryBatchBar } from "./components/CategoryBatchBar";
 import { ToolHub, type ToolHubTab } from "./components/ToolHub";
+import type { LightboxSlide } from "./components/ImageLightbox";
 import { Spinner, ToastHost, useDebounced, type Toast, type ToastAction } from "./components/ui";
 import { useDialogKeyboard } from "./use-dialog-keyboard";
 import { useUnityLiveStatus } from "./use-unity-live-status";
@@ -46,6 +47,7 @@ const BoothUpdateCenter = lazy(() => import("./components/BoothUpdateCenter").th
 const UndoHistoryPanel = lazy(() => import("./components/UndoHistoryPanel").then((module) => ({ default: module.UndoHistoryPanel })));
 const ImportHistoryPanel = lazy(() => import("./components/ImportHistoryPanel").then((module) => ({ default: module.ImportHistoryPanel })));
 const SearchIndexPanel = lazy(() => import("./components/SearchIndexPanel").then((module) => ({ default: module.SearchIndexPanel })));
+const ImageLightbox = lazy(() => import("./components/ImageLightbox").then((module) => ({ default: module.ImageLightbox })));
 const HOME_SEARCH_KEY = "av.homeSearch";
 const THEME_KEY = "av.theme";
 type ThemeMode = "dark" | "light";
@@ -174,6 +176,8 @@ export default function App() {
   /** 搭配清单面板（avatar-loadouts §7.2：头像轨「搭配」入口，按选中模型打开）。 */
   const [loadoutOpen, setLoadoutOpen] = useState(false);
   const [loadoutAvatarId, setLoadoutAvatarId] = useState<number | null>(null);
+  const [cardLightbox, setCardLightbox] = useState<{ title: string; slides: LightboxSlide[]; loadingMore: boolean } | null>(null);
+  const cardLightboxSeq = useRef(0);
   /** 右侧导入/作业侧栏：默认收起，按需打开；打开/关闭不丢筛选与头像选择。 */
   const [sideOpen, setSideOpen] = useState(false);
   const sideToggleRef = useRef<HTMLButtonElement | null>(null);
@@ -728,6 +732,37 @@ export default function App() {
     setLoadoutOpen(true);
   }, [effAvatarIds]);
 
+  const openCardLightbox = useCallback((item: ItemCardWeb) => {
+    const seq = ++cardLightboxSeq.current;
+    const coverSrc = item.coverImageId ? mediaUrl(item.coverImageId, 1600) : (item.coverUrl ?? null);
+    const initialSlides: LightboxSlide[] = coverSrc
+      ? [{ id: item.coverImageId ?? "cover", src: coverSrc, thumbSrc: item.coverUrl ?? coverSrc, label: item.title }]
+      : [];
+    setCardLightbox({ title: item.title, slides: initialSlides, loadingMore: item.imageCount > 1 || !coverSrc });
+    if (item.imageCount <= 1 && coverSrc) return;
+    getItem(item.id)
+      .then((detail) => {
+        if (cardLightboxSeq.current !== seq) return;
+        const sorted = [...detail.images].sort((a, b) => a.position - b.position);
+        const coverIdx = Math.max(0, sorted.findIndex((im) => im.id === (detail.coverImageId ?? item.coverImageId)));
+        const ordered = [...sorted.slice(coverIdx), ...sorted.slice(0, coverIdx)];
+        const slides: LightboxSlide[] = ordered.length
+          ? ordered.map((im, i) => ({
+              id: im.id,
+              src: mediaUrl(im.id, 1600),
+              thumbSrc: im.thumbUrl ?? mediaUrl(im.id, 240),
+              label: `${detail.title} · 第 ${i + 1} 张`,
+              meta: [im.width && im.height ? `${im.width} × ${im.height}` : "", im.role].filter(Boolean).join(" · "),
+            }))
+          : initialSlides;
+        setCardLightbox((cur) => (cur ? { ...cur, title: detail.title, slides, loadingMore: false } : null));
+      })
+      .catch(() => {
+        if (cardLightboxSeq.current !== seq) return;
+        setCardLightbox((cur) => (cur ? { ...cur, loadingMore: false } : null));
+      });
+  }, []);
+
   const maintenanceTabs: ToolHubTab<MaintenanceTab>[] = useMemo(() => [
     { id: "health", label: "素材库体检", hint: "检查缺失文件、归属与健康状态" },
     { id: "cleanup", label: "整理待办", hint: "待补封面、来源、模型归属或缺失文件" },
@@ -834,7 +869,7 @@ export default function App() {
                   <div className="more-menu-label" aria-hidden="true">工具中心</div>
                   <button role="menuitem" onClick={() => { closeMoreTools(); setMaintenanceTab("health"); }}>库维护中心</button>
                   <button role="menuitem" onClick={() => { closeMoreTools(); setUnityTab("inventory"); }}>Unity 工具箱</button>
-                  <button role="menuitem" onClick={() => { closeMoreTools(); clearBatchSelection(); setSelectMode(true); }}>批量分类与标签</button>
+                  <button role="menuitem" onClick={() => { closeMoreTools(); clearBatchSelection(); setSelectMode(true); }}>批量整理（分类 / 标签 / 搭配）</button>
                   <button role="menuitem" onClick={() => { closeMoreTools(); setManagerOpen(true); }}>分类与标签管理</button>
                 </div>
                 <div role="group" aria-label="应用">
@@ -939,11 +974,14 @@ export default function App() {
             selectedIds={selectedIds}
             uncategorizedIds={uncategorizedSelected}
             categories={categories}
+            avatars={avatars}
+            selectedAvatarId={effAvatarIds.length === 1 ? effAvatarIds[0] : null}
             catErr={catErr}
             onClearSelection={clearBatchSelection}
             onExitSelectMode={() => { setSelectMode(false); clearBatchSelection(); }}
             onToast={toast}
             onUndoLatest={undoLatest}
+            onOpenLoadout={(avatarId) => { setLoadoutAvatarId(avatarId); setLoadoutOpen(true); }}
             onDone={(failedIds) => {
               refreshCategoryResults.current.loadItems();
               refreshCategoryResults.current.loadCounts();
@@ -968,6 +1006,7 @@ export default function App() {
                 key={it.id} item={it} onOpen={setSelectedItemId} onToggleFavorite={toggleFavorite}
                 imported={importedIds.includes(it.id) || filters.imported === "yes"}
                 selectMode={selectMode} selected={selectedIds.includes(it.id)} onToggleSelect={toggleSelect}
+                onPreviewImages={openCardLightbox}
                 onOpenWorkbench={openCardWorkbench}
                 onAcceptSuggestion={acceptCardSuggestion}
                 onRevealFile={canRevealFile ? revealCardFile : undefined}
@@ -1267,6 +1306,17 @@ export default function App() {
             initialAvatarId={effAvatarIds.length === 1 ? effAvatarIds[0] : null}
             onClose={() => { setWorkbenchOpen(false); setWorkbenchFocus(null); setWorkbenchLoadout(null); }}
             onToast={toast}
+          />
+        </Suspense>
+      )}
+
+      {cardLightbox && (
+        <Suspense fallback={null}>
+          <ImageLightbox
+            title={cardLightbox.title}
+            slides={cardLightbox.slides}
+            loadingMore={cardLightbox.loadingMore}
+            onClose={() => { cardLightboxSeq.current++; setCardLightbox(null); }}
           />
         </Suspense>
       )}

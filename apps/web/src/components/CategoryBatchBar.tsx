@@ -4,10 +4,12 @@
  */
 import { useEffect, useMemo, useState } from "react";
 import type { CategoryNode } from "@core/contracts";
-import { batchSetItemCategory, batchSetItemTags, categoryApiMessage, listTags } from "../api";
-import type { TagListRow } from "../types";
+import { addLoadoutItems, batchSetItemCategory, batchSetItemTags, categoryApiMessage, createLoadout, describeError, listAvatarLoadouts, listTags } from "../api";
+import type { AvatarCard, Loadout, TagListRow } from "../types";
 import type { ToastAction } from "./ui";
 import { UndoBar } from "./UndoBar";
+
+const NEW_LOADOUT_VALUE = "__new__";
 
 export function CategoryBatchBar(props: {
   /** 当前选中的条目 id（选择模式） */
@@ -15,12 +17,17 @@ export function CategoryBatchBar(props: {
   /** 选中条目里「未分类」的那些（cat_id IS NULL） */
   uncategorizedIds: number[];
   categories: CategoryNode[];
+  /** 可选目标模型列表，用于批量加入搭配清单 */
+  avatars?: AvatarCard[];
+  /** 左栏单选模型时默认预选 */
+  selectedAvatarId?: number | null;
   /** 后端未提供分类接口时的显式提示（空 = 正常） */
   catErr?: string;
   onClearSelection: () => void;
   onExitSelectMode: () => void;
   onToast: (kind: "ok" | "bad" | "info", text: string, action?: ToastAction) => void;
   onUndoLatest?: () => void;
+  onOpenLoadout?: (avatarId: number) => void;
   /** 结果中未成功的条目可留在选择中重试。 */
   onDone: (failedIds: number[]) => void;
 }) {
@@ -33,9 +40,50 @@ export function CategoryBatchBar(props: {
   const [tags, setTags] = useState<TagListRow[]>([]);
   const [tagId, setTagId] = useState("");
   const [tagBusy, setTagBusy] = useState(false);
+  const [loadoutAvatarId, setLoadoutAvatarId] = useState(() => (props.selectedAvatarId ? String(props.selectedAvatarId) : ""));
+  const [avatarTouched, setAvatarTouched] = useState(false);
+  const [loadouts, setLoadouts] = useState<Loadout[]>([]);
+  const [loadoutsLoading, setLoadoutsLoading] = useState(false);
+  const [loadoutId, setLoadoutId] = useState("");
+  const [newLoadoutName, setNewLoadoutName] = useState("");
+  const [loadoutBusy, setLoadoutBusy] = useState(false);
   const [historyVersion, setHistoryVersion] = useState(0);
 
   useEffect(() => { let active = true; listTags().then((r) => { if (active) setTags(r.tags); }).catch(() => { if (active) setTags([]); }); return () => { active = false; }; }, []);
+
+  useEffect(() => {
+    if (avatarTouched) return;
+    setLoadoutAvatarId(props.selectedAvatarId ? String(props.selectedAvatarId) : "");
+  }, [props.selectedAvatarId, avatarTouched]);
+
+  useEffect(() => {
+    const avatarId = Number(loadoutAvatarId);
+    if (!Number.isInteger(avatarId) || avatarId <= 0) {
+      setLoadouts([]);
+      setLoadoutId("");
+      setLoadoutsLoading(false);
+      return;
+    }
+    let active = true;
+    setLoadoutsLoading(true);
+    listAvatarLoadouts(avatarId)
+      .then((r) => {
+        if (!active) return;
+        setLoadouts(r.loadouts);
+        setLoadoutId((prev) => {
+          if (prev === NEW_LOADOUT_VALUE) return prev;
+          if (prev && r.loadouts.some((l) => String(l.id) === prev)) return prev;
+          return r.loadouts.length ? String(r.loadouts[0]!.id) : NEW_LOADOUT_VALUE;
+        });
+      })
+      .catch(() => {
+        if (!active) return;
+        setLoadouts([]);
+        setLoadoutId(NEW_LOADOUT_VALUE);
+      })
+      .finally(() => { if (active) setLoadoutsLoading(false); });
+    return () => { active = false; };
+  }, [loadoutAvatarId]);
 
   const tops = useMemo(() => props.categories.filter((t) => t.enabled).sort((a, b) => a.sort - b.sort), [props.categories]);
   const subs = useMemo(() => {
@@ -98,15 +146,61 @@ export function CategoryBatchBar(props: {
     finally { setTagBusy(false); }
   };
 
+  const runLoadout = async () => {
+    const avatarId = Number(loadoutAvatarId);
+    if (loadoutBusy || !targets.length || !Number.isInteger(avatarId) || avatarId <= 0) return;
+    const creating = loadoutId === NEW_LOADOUT_VALUE;
+    const trimmedName = newLoadoutName.trim();
+    const existing = creating ? null : loadouts.find((l) => String(l.id) === loadoutId);
+    if (creating ? !trimmedName : !existing) return;
+    const targetLabel = creating ? `新搭配清单「${trimmedName}」` : `搭配清单「${existing!.name}」`;
+    if (!window.confirm(`将 ${targets.length} 条素材加入${targetLabel}？`)) return;
+    setLoadoutBusy(true);
+    try {
+      let targetId: number;
+      let targetName: string;
+      if (creating) {
+        const created = await createLoadout(avatarId, { name: trimmedName });
+        targetId = created.loadout.id;
+        targetName = created.loadout.name;
+        setNewLoadoutName("");
+        setLoadoutId(String(targetId));
+      } else {
+        targetId = existing!.id;
+        targetName = existing!.name;
+      }
+      const res = await addLoadoutItems(targetId, { itemIds: targets });
+      const refreshed = await listAvatarLoadouts(avatarId).catch(() => null);
+      if (refreshed) setLoadouts(refreshed.loadouts);
+      const parts = [
+        res.added > 0 ? `新增 ${res.added}` : "",
+        res.revived > 0 ? `恢复 ${res.revived}` : "",
+        res.existing > 0 ? `已在清单 ${res.existing}` : "",
+      ].filter(Boolean).join("，") || `共处理 ${targets.length} 条`;
+      props.onToast(
+        "ok",
+        `已加入「${targetName}」：${parts}`,
+        props.onOpenLoadout ? { label: "查看清单", onClick: () => props.onOpenLoadout?.(avatarId) } : undefined,
+      );
+      props.onDone([]);
+    } catch (e) {
+      props.onToast("bad", "批量加入搭配清单失败：" + describeError(e));
+    } finally {
+      setLoadoutBusy(false);
+    }
+  };
+
+  const anyBusy = busy || tagBusy || loadoutBusy;
+
   return (
     <div className="batch-bar">
       <UndoBar onToast={props.onToast} refreshKey={historyVersion} />
       <div className="row wrap" style={{ gap: "6px", alignItems: "center" }}>
-        <b>批量分类</b>
+        <b>批量整理</b>
         <span className="hint">已选 {props.selectedIds.length} 条{props.uncategorizedIds.length ? "（其中未分类 " + props.uncategorizedIds.length + " 条）" : ""}</span>
         <span className="spacer" />
-        <button className="btn tiny" onClick={props.onClearSelection} disabled={busy || !props.selectedIds.length}>清空选择</button>
-        <button className="btn tiny" onClick={props.onExitSelectMode} disabled={busy}>退出批量分类</button>
+        <button className="btn tiny" onClick={props.onClearSelection} disabled={anyBusy || !props.selectedIds.length}>清空选择</button>
+        <button className="btn tiny" onClick={props.onExitSelectMode} disabled={anyBusy}>退出批量整理</button>
       </div>
 
       {props.catErr && <div className="err" style={{ marginTop: "5px" }}>{props.catErr}</div>}
@@ -154,6 +248,64 @@ export function CategoryBatchBar(props: {
         <button className="btn tiny" disabled={tagBusy || !targets.length || !tagId} onClick={() => void runTag("remove")}>移除</button>
         {tagBusy && <span className="spin" />}
       </div>
+
+      {props.avatars && props.avatars.length > 0 && (
+        <div className="row wrap batch-loadout" style={{ gap: "6px", alignItems: "center", marginTop: "8px" }}>
+          <b>批量搭配</b>
+          <select
+            aria-label="选择目标模型"
+            value={loadoutAvatarId}
+            disabled={loadoutBusy}
+            onChange={(e) => { setAvatarTouched(true); setLoadoutAvatarId(e.target.value); }}
+          >
+            <option value="">选择模型…</option>
+            {props.avatars.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+          </select>
+          <select
+            aria-label="选择搭配清单"
+            value={loadoutId}
+            disabled={loadoutBusy || !loadoutAvatarId || loadoutsLoading}
+            onChange={(e) => setLoadoutId(e.target.value)}
+          >
+            {!loadoutAvatarId && <option value="">请先选模型</option>}
+            {loadoutAvatarId && loadoutsLoading && <option value="">读取清单中…</option>}
+            {loadoutAvatarId && !loadoutsLoading && (
+              <>
+                {loadouts.map((l) => (
+                  <option key={l.id} value={l.id}>{l.name}（{l.itemCount} 项）</option>
+                ))}
+                <option value={NEW_LOADOUT_VALUE}>＋ 新建搭配清单…</option>
+              </>
+            )}
+          </select>
+          {loadoutAvatarId && loadoutId === NEW_LOADOUT_VALUE && (
+            <input
+              className="batch-loadout-input"
+              aria-label="新搭配清单名称"
+              placeholder="输入新清单名…"
+              value={newLoadoutName}
+              disabled={loadoutBusy}
+              onChange={(e) => setNewLoadoutName(e.target.value)}
+              onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); void runLoadout(); } }}
+            />
+          )}
+          <button
+            type="button"
+            className="btn tiny primary"
+            disabled={
+              loadoutBusy
+              || !targets.length
+              || !loadoutAvatarId
+              || loadoutsLoading
+              || (loadoutId === NEW_LOADOUT_VALUE ? !newLoadoutName.trim() : !loadoutId)
+            }
+            onClick={() => void runLoadout()}
+          >
+            加入清单
+          </button>
+          {loadoutBusy && <span className="spin" />}
+        </div>
+      )}
 
       {note && <div className="hint" style={{ marginTop: "5px" }}>{note}</div>}
       {failed && failed.length > 0 && (

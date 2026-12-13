@@ -38,6 +38,7 @@ export const ItemCardView = memo(function ItemCardView(props: {
   selected?: boolean;
   onToggleSelect?: (id: number) => void;
   /** 悬停快捷操作 */
+  onPreviewImages?: (item: ItemCardWeb) => void;
   onOpenWorkbench?: (item: ItemCardWeb) => void;
   onAcceptSuggestion?: (item: ItemCardWeb) => void;
   onRevealFile?: (item: ItemCardWeb) => void;
@@ -140,8 +141,16 @@ export const ItemCardView = memo(function ItemCardView(props: {
             </div>}
           </>
         )}
-        {!props.selectMode && (props.onOpenWorkbench || (props.onRevealFile && item.assetCount > 0)) && (
+        {!props.selectMode && ((props.onPreviewImages && (item.imageCount > 0 || !!current)) || props.onOpenWorkbench || (props.onRevealFile && item.assetCount > 0)) && (
           <div className="card-quick-actions" onClick={(e) => e.stopPropagation()}>
+            {props.onPreviewImages && (item.imageCount > 0 || !!current) && (
+              <button
+                type="button"
+                className="btn tiny"
+                title="查看大图画廊"
+                onClick={(e) => { e.stopPropagation(); props.onPreviewImages?.(item); }}
+              >看图</button>
+            )}
             {props.onOpenWorkbench && (
               <button
                 type="button"
