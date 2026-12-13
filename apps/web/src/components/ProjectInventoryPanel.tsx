@@ -200,7 +200,7 @@ function InventoryProject({ path, onOpenItem }: { path: string; onOpenItem: (id:
       {error && <div className="err" role="alert">{error}</div>}
       {loading && <div className="hint" role="status"><Spinner /> 正在读取素材记录…</div>}
       {!visible.length && !loading && !error && <div className="hint">{needle ? "没有匹配的素材。" : "这个工程暂无导入或扫描记录。可在素材卡片的「工程使用记录」扫描工程引用。"}</div>}
-      {visible.map((item) => <button className="btn project-inventory-item" key={item.itemId} aria-pressed={selected?.itemId === item.itemId}
+      {visible.map((item) => <button className="btn project-inventory-item" key={item.itemId} title={item.title} aria-pressed={selected?.itemId === item.itemId}
         onClick={() => setSelectedId(item.itemId)}>
         <b>{item.title}</b>
         <span className="row wrap">
@@ -219,14 +219,16 @@ function InventoryProject({ path, onOpenItem }: { path: string; onOpenItem: (id:
         {!sync?.active && <div className="hint">开始同步后可浏览带 Unity GUID 的工程文件。</div>}
         {sync?.active && sync.state !== "indexing" && !sync.files.length && <div className="hint">没有匹配的工程文件。</div>}
         {sync?.files.map((file) => <div className="project-inventory-file" key={file.path}>
-          <span className="mono">{file.path}</span>
-          {file.ambiguous ? <Badge tone="warn">重复 GUID</Badge> : <div className="row wrap">
-            <button className="btn tiny" disabled={!!syncLocating} onClick={() => void locateSynced(file.guid)}>
-              {syncLocating === file.guid ? "正在定位…" : "在 Unity 定位"}
-            </button>
-            <button className="btn tiny" aria-expanded={dependencyPath === file.path}
-              onClick={() => setDependencyPath((value) => value === file.path ? "" : file.path)}>查看依赖</button>
-          </div>}
+          <div className="project-inventory-file-row">
+            <span className="mono project-inventory-file-path" title={file.path}>{file.path}</span>
+            {file.ambiguous ? <Badge tone="warn">重复 GUID</Badge> : <div className="row project-inventory-file-actions">
+              <button className="btn tiny" disabled={!!syncLocating} onClick={() => void locateSynced(file.guid)}>
+                {syncLocating === file.guid ? "正在定位…" : "在 Unity 定位"}
+              </button>
+              <button className="btn tiny" aria-expanded={dependencyPath === file.path}
+                onClick={() => setDependencyPath((value) => value === file.path ? "" : file.path)}>查看依赖</button>
+            </div>}
+          </div>
           {dependencyPath === file.path && !file.ambiguous && <UnityDependencyPanel projectPath={path} assetPath={file.path} />}
         </div>)}
         {sync && sync.total > sync.pageSize && <div className="row wrap">
@@ -302,18 +304,24 @@ function InventoryLocations({ path, itemId, revision }: { path: string; itemId: 
       const current = locations.get(file.guid);
       const assetPath = current && current.state !== "missing" ? current.path : file.path;
       return <div className="project-inventory-file" key={file.guid}>
-        <div className="row wrap">
-          {current?.state === "unchanged" && <Badge tone="ok">仍在原位</Badge>}
-          {current?.state === "moved" && <Badge tone="violet">已移动</Badge>}
-          {current?.state === "missing" && <Badge tone="warn">工程中已找不到</Badge>}
-          <span className="mono">{current && current.state !== "missing" ? current.path : file.path}</span>
+        <div className="project-inventory-file-row">
+          <div className="project-inventory-file-main">
+            <div className="row wrap" style={{ gap: "6px" }}>
+              {current?.state === "unchanged" && <Badge tone="ok">仍在原位</Badge>}
+              {current?.state === "moved" && <Badge tone="violet">已移动</Badge>}
+              {current?.state === "missing" && <Badge tone="warn">工程中已找不到</Badge>}
+              <span className="mono project-inventory-file-path" title={assetPath}>{assetPath}</span>
+            </div>
+            {current?.state === "moved" && <span className="hint mono">记录路径 · {file.path}</span>}
+          </div>
+          {current?.state !== "missing" && <div className="row project-inventory-file-actions">
+            <button className="btn tiny" disabled={disabled} onClick={() => void locate(file)}>
+              {locating === file.guid ? "定位中…" : "在 Unity 定位"}
+            </button>
+            <button className="btn tiny" aria-expanded={dependencyPath === assetPath}
+              onClick={() => setDependencyPath((value) => value === assetPath ? "" : assetPath)}>查看依赖</button>
+          </div>}
         </div>
-        {current?.state === "moved" && <span className="hint mono">记录路径 · {file.path}</span>}
-        {current?.state !== "missing" && <button className="btn tiny" disabled={disabled} onClick={() => void locate(file)}>
-          {locating === file.guid ? "定位中…" : "在 Unity 定位"}
-        </button>}
-        {current?.state !== "missing" && <button className="btn tiny" aria-expanded={dependencyPath === assetPath}
-          onClick={() => setDependencyPath((value) => value === assetPath ? "" : assetPath)}>查看依赖</button>}
         {dependencyPath === assetPath && current?.state !== "missing" && <UnityDependencyPanel projectPath={path} assetPath={assetPath} />}
       </div>;
     })}
