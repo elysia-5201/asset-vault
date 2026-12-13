@@ -8,6 +8,13 @@ import { writeFile } from "node:fs/promises";
 
 const PROTOCOL = "booth-library-manager";
 const SERVER_ONLY = process.argv.includes("--server-only");
+const BOOT_SPLASH_URL = "data:text/html;charset=utf-8," + encodeURIComponent(
+  "<!doctype html><meta charset=\"utf-8\"><title>AssetVault</title>"
+  + "<style>html,body{margin:0;height:100%;background:#0f1115;color:#e5e7eb;font:14px/1.6 system-ui,-apple-system,sans-serif;display:grid;place-items:center}"
+  + ".card{text-align:center}.dot{width:28px;height:28px;margin:0 auto 14px;border:3px solid rgba(255,255,255,.15);border-top-color:#60a5fa;border-radius:50%;animation:s .8s linear infinite}"
+  + "@keyframes s{to{transform:rotate(360deg)}}.sub{color:#9ca3af;font-size:12px;margin-top:4px}</style>"
+  + "<div class=\"card\"><div class=\"dot\"></div><div>正在启动 AssetVault 本地服务…</div><div class=\"sub\">首次冷启动可能需要数秒，请稍候</div></div>",
+);
 const here = dirname(fileURLToPath(import.meta.url));
 const isPackaged = app.isPackaged;
 
@@ -202,13 +209,22 @@ if (!isFirstInstance) {
     if (u) void handleProtocolImport(u);
   }).catch((e) => { logLine("server startup failed: " + String((e && e.stack) || e)); if (!SERVER_ONLY) dialog.showErrorBox("AssetVault 启动失败", String((e && e.message) || e)); app.quit(); });
 
-  // ③ 等 GUI ready 再建窗口（这台机器冷启动约 20-50s，属正常）
+  // ③ 等 GUI ready 立即显示启动窗口，待本地服务就绪后自动切入主界面（避免冷启动长时间无反馈）
   if (!SERVER_ONLY) {
     const readyTimeout = setTimeout(() => logLine("WARN: app ready not reached in 20s (window not shown yet; server keeps running)"), 20000);
     app.whenReady().then(() => {
       clearTimeout(readyTimeout);
       logLine("app ready");
-      serverPromise.then(() => { try { if (!win) { createWindow(handle.url); buildMenu(); } } catch (e) { logLine("window failed: " + String((e && e.message) || e)); } });
+      if (!win) {
+        try { createWindow(handle ? handle.url : BOOT_SPLASH_URL); } catch (e) { logLine("window failed: " + String((e && e.message) || e)); }
+      }
+      serverPromise.then(() => {
+        try {
+          if (!win) createWindow(handle.url);
+          else if (win.webContents.getURL() !== handle.url) void win.loadURL(handle.url);
+          buildMenu();
+        } catch (e) { logLine("window failed: " + String((e && e.message) || e)); }
+      });
     }).catch((e) => logLine("whenReady rejected: " + String((e && e.stack) || e)));
   }
 

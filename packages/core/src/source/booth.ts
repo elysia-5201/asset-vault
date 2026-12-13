@@ -282,7 +282,7 @@ export class BoothClient {
   private readonly lastStart = new Map<string, number>();
   private dispatcherPromise: Promise<unknown> | null = null;
 
-  constructor(opts: BoothFetchOptions = {}) {
+  constructor(opts: BoothClientOptions = {}) {
     const o = (opts ?? {}) as BoothClientOptions;
     this.userAgent = o.userAgent && o.userAgent !== "" ? o.userAgent : DEFAULT_UA;
     this.timeoutMs = clampNum(o.timeoutMs, DEFAULT_TIMEOUT_MS, 1, 600000);

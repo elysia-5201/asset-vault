@@ -92,7 +92,7 @@ test("sha256FileChunked: 预取消 signal → code=CANCELLED/409；不存在 →
     writeFileSync(f, Buffer.alloc(2048, 7));
     const ac = new AbortController();
     ac.abort();
-    await assert.rejects(() => sha256FileChunked(f, { signal: ac.signal }), (err: any) => err instanceof AppError && err.code === "CANCELLED" && err.status === 409);
+    await assert.rejects(() => sha256FileChunked(f, { signal: ac.signal }), (err: any) => err instanceof AppError && String(err.code) === "CANCELLED" && err.status === 409);
     await assert.rejects(() => sha256FileChunked(join(dir, "missing.bin")), (err: any) => err instanceof AppError && err.code === "NOT_FOUND");
     await assert.rejects(() => sha256FileChunked(f, { chunkSize: 1 }), (err: any) => err instanceof AppError && err.code === "INVALID_INPUT");
   } finally { cleanup(dir); }
@@ -102,7 +102,7 @@ test("sha256FileChunked: 31MB 文件上 timeoutMs=1 → code=TIMEOUT/408（可�
   if (!has(SAMPLES.unitypackage)) return t.skip("sample unitypackage missing");
   await assert.rejects(
     () => sha256FileChunked(SAMPLES.unitypackage, { timeoutMs: 1 }),
-    (err: any) => err instanceof AppError && err.code === "TIMEOUT" && err.status === 408,
+    (err: any) => err instanceof AppError && String(err.code) === "TIMEOUT" && err.status === 408,
   );
 });
 
@@ -190,8 +190,8 @@ test("readArchiveEntry: 预取消 → CANCELLED/409；超上限 → BYTES；坏�
     writeFileSync(f, makeLimitZip());
     const ac = new AbortController();
     ac.abort();
-    await assert.rejects(() => readArchiveEntry(f, "a.txt", 1024, { signal: ac.signal }), (err: any) => err instanceof AppError && err.code === "CANCELLED" && err.status === 409);
-    await assert.rejects(() => readArchiveEntry(f, "b.bin", 100), (err: any) => err instanceof AppError && err.code === "BYTES");
+    await assert.rejects(() => readArchiveEntry(f, "a.txt", 1024, { signal: ac.signal }), (err: any) => err instanceof AppError && String(err.code) === "CANCELLED" && err.status === 409);
+    await assert.rejects(() => readArchiveEntry(f, "b.bin", 100), (err: any) => err instanceof AppError && String(err.code) === "BYTES");
     await assert.rejects(() => readArchiveEntry(f, "a.txt", 0), (err: any) => err instanceof AppError && err.code === "INVALID_INPUT");
   } finally { cleanup(dir); }
 });
@@ -234,11 +234,11 @@ test("readUnityPackagePreview: maxBytes 上限 → BYTES；预取消 → CANCELL
 
   const full = await readUnityPackagePreview(SAMPLES.unitypackage, guid);
   assert.ok(full && full.length > 0);
-  await assert.rejects(() => readUnityPackagePreview(SAMPLES.unitypackage, guid, { maxBytes: 8 }), (err: any) => err instanceof AppError && err.code === "BYTES");
+  await assert.rejects(() => readUnityPackagePreview(SAMPLES.unitypackage, guid, { maxBytes: 8 }), (err: any) => err instanceof AppError && String(err.code) === "BYTES");
 
   const ac = new AbortController();
   ac.abort();
-  await assert.rejects(() => readUnityPackagePreview(SAMPLES.unitypackage, guid, { signal: ac.signal }), (err: any) => err instanceof AppError && err.code === "CANCELLED");
+  await assert.rejects(() => readUnityPackagePreview(SAMPLES.unitypackage, guid, { signal: ac.signal }), (err: any) => err instanceof AppError && String(err.code) === "CANCELLED");
 });
 
 // ---------------------------------------------------------------- images 上限
@@ -251,7 +251,7 @@ test("probeImage: maxPixels 命中 → LimitError PIXELS（不是静默放过）
   const png = await makePng(200, 100); // 20000 像素
   const ok = await probeImage(png, { maxPixels: 1_000_000 });
   assert.deepEqual(ok, { width: 200, height: 100, format: "png" });
-  await assert.rejects(() => probeImage(png, { maxPixels: 1000 }), (err: any) => err instanceof AppError && err.code === "PIXELS");
+  await assert.rejects(() => probeImage(png, { maxPixels: 1000 }), (err: any) => err instanceof AppError && String(err.code) === "PIXELS");
 });
 
 test("makeThumbnail: png 输出魔数 89504e47；limitInputPixels 太小 → PIXELS；quality 越界 → INVALID_INPUT", async () => {
@@ -261,7 +261,7 @@ test("makeThumbnail: png 输出魔数 89504e47；limitInputPixels 太小 → PIX
   assert.deepEqual(Array.from(out.data.subarray(0, 4)), [0x89, 0x50, 0x4e, 0x47]);
   assert.ok(out.width <= 32 && out.height <= 32 && out.width > 0);
 
-  await assert.rejects(() => makeThumbnail(png, { maxSize: 32, limitInputPixels: 100 }), (err: any) => err instanceof AppError && err.code === "PIXELS");
+  await assert.rejects(() => makeThumbnail(png, { maxSize: 32, limitInputPixels: 100 }), (err: any) => err instanceof AppError && String(err.code) === "PIXELS");
   await assert.rejects(() => makeThumbnail(png, { maxSize: 32, quality: 300 }), (err: any) => err instanceof AppError && err.code === "INVALID_INPUT");
 });
 
@@ -270,6 +270,6 @@ test("makeThumbnail: 预取消 signal → CANCELLED（sharp 不可中断时的 r
   ac.abort();
   await assert.rejects(
     () => makeThumbnail(PNG_1x1, { maxSize: 16, signal: ac.signal }),
-    (err: any) => err instanceof AppError && err.code === "CANCELLED",
+    (err: any) => err instanceof AppError && String(err.code) === "CANCELLED",
   );
 });

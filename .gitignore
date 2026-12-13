@@ -19,6 +19,7 @@ logs/
 *.log
 
 # 临时/杂物
+.worktrees/
 docs/verification/tmp/
 .DS_Store
 Thumbs.db

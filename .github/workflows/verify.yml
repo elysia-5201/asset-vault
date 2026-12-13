@@ -28,6 +28,7 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run typecheck
+      - run: node scripts/check-windows-scripts.mjs
       - run: npm test
       - run: npm run build:web
       - run: npm run desktop:bundle

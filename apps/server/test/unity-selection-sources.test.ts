@@ -41,7 +41,7 @@ test("locateItemInUnity uses only item's verified GUIDs and guards the active pr
 
 test("locateItemInUnity rejects trashed items and items without GUID evidence before calling Unity", async (t) => {
   let calls = 0;
-  const unity = { csharp: async () => { calls++; return "NOT_FOUND"; } } as UnityMcp;
+  const unity = { csharp: async () => { calls++; return "NOT_FOUND"; } } as unknown as UnityMcp;
   for (const status of ["trashed", "active"]) {
     const fixture = fixtureRepo(status, false);
     t.after(fixture.close);
@@ -52,7 +52,7 @@ test("locateItemInUnity rejects trashed items and items without GUID evidence be
 });
 
 test("locateItemInUnity rejects invalid Unity output paths", async (t) => {
-  const unity = { csharp: async () => "../Library/secret" } as UnityMcp;
+  const unity = { csharp: async () => "../Library/secret" } as unknown as UnityMcp;
   const fixture = fixtureRepo();
   t.after(fixture.close);
   await assert.rejects(() => locateItemInUnity(fixture.repo, unity, fixture.itemId, projectPath),

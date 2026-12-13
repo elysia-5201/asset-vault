@@ -1,6 +1,7 @@
 import chokidar, { type FSWatcher } from "chokidar";
 import { extname } from "node:path";
 import type { Repo } from "../db/repo";
+import { canonicalWatchPathSync } from "./fs-path";
 
 export interface WatchEntry { path: string; enabled: boolean }
 const KEY = "watch_paths";
@@ -26,7 +27,7 @@ export class InboxWatcher {
     for (const e of want) {
       if (this.watchers.has(e.path)) continue;
       try {
-        const w = chokidar.watch(e.path, { depth: 3, ignoreInitial: true, awaitWriteFinish: { stabilityThreshold: 3000, pollInterval: 500 }, usePolling: true });
+        const w = chokidar.watch(canonicalWatchPathSync(e.path), { depth: 3, ignoreInitial: true, awaitWriteFinish: { stabilityThreshold: 3000, pollInterval: 500 }, usePolling: true });
         w.on("add", (file) => this.onFile(file));
         w.on("error", (err) => this.log(`watch error ${e.path}: ${String(err)}`));
         this.watchers.set(e.path, w);

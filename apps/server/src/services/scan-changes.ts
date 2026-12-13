@@ -55,7 +55,7 @@ export class ScanChanges {
       this.roots.delete(key);
       if (!info) return null;
       try {
-        const watcher = watch(root, { recursive: true, persistent: false });
+        const watcher = watch(info.canonical, { recursive: true, persistent: false });
         const tracker: TrackedRoot = { watcher, identity: info.identity, paths: new Set(), baselineAt: 0, invalid: false };
         const invalidate = () => { tracker.invalid = true; watcher.close(); };
         watcher.on("error", invalidate);

@@ -20,6 +20,8 @@ const programFiles = [...desktopFiles, index];
 const assetName = /^[a-zA-Z0-9][a-zA-Z0-9_.-]*\.[a-zA-Z0-9]+$/;
 const shaPattern = /^[a-f\d]{64}$/;
 const backupDir = ".assetvault-code-backups";
+const defaultKeepBackups = 5;
+const backupName = /^release-[a-zA-Z0-9]{6}$/;
 
 function stat(path) {
   try { return lstatSync(path); } catch (error) {
@@ -166,7 +168,39 @@ function withUpdateLock(root, fn) {
   }
 }
 
-function apply(root, payload, expectedServer) {
+function parseKeepBackups(raw) {
+  if (raw === undefined) return defaultKeepBackups;
+  if (!/^\d+$/.test(raw) || Number(raw) < 1) throw new Error("--keep-backups must be a positive integer");
+  return Number(raw);
+}
+
+function pruneBackups(root, keep = defaultKeepBackups) {
+  installedApp(root);
+  const backups = join(root, backupDir);
+  if (!stat(backups)?.isDirectory()) return { kept: [], removed: [] };
+  const entries = readdirSync(backups)
+    .filter((name) => backupName.test(name))
+    .map((name) => {
+      const full = join(backups, name);
+      const infoStat = stat(full);
+      if (!infoStat?.isDirectory()) return null;
+      let ts = infoStat.mtimeMs;
+      try {
+        const receipt = loadJson(join(full, "receipt.json"));
+        const parsed = Date.parse(receipt?.createdAt ?? "");
+        if (Number.isFinite(parsed)) ts = parsed;
+      } catch {}
+      return { name, full, ts };
+    })
+    .filter(Boolean)
+    .sort((a, b) => b.ts - a.ts || b.name.localeCompare(a.name));
+  const kept = entries.slice(0, keep);
+  const removed = entries.slice(keep);
+  for (const item of removed) rmSync(item.full, { recursive: true, force: true, maxRetries: 3 });
+  return { kept: kept.map((x) => x.name), removed: removed.map((x) => x.name) };
+}
+
+function apply(root, payload, expectedServer, keepBackups = defaultKeepBackups) {
   const target = installedApp(root);
   const manifest = loadJson(join(payload, "portable-manifest.json"));
   if (manifest.format !== 1) throw new Error("Unknown portable payload format");
@@ -200,11 +234,12 @@ function apply(root, payload, expectedServer) {
       applyFiles(backup, target, before);
       throw error;
     }
-    return { backup, serverSha256: after[server] };
+    const pruned = pruneBackups(root, keepBackups).removed;
+    return { backup, serverSha256: after[server], pruned };
   });
 }
 
-async function update(root, expectedServer, label) {
+async function update(root, expectedServer, label, keepBackups = defaultKeepBackups) {
   const target = installedApp(root);
   closeCheck();
   if (!shaPattern.test(expectedServer ?? "") || hashAt(target, server) !== expectedServer) {
@@ -213,14 +248,14 @@ async function update(root, expectedServer, label) {
   const work = mkdtempSync(join(tmpdir(), "assetvault-portable-update-"));
   try {
     const built = await stage(work, label);
-    return { ...apply(root, built.stage, expectedServer), build: built.build };
+    return { ...apply(root, built.stage, expectedServer, keepBackups), build: built.build };
   } finally {
     rmSync(work, { recursive: true, force: true, maxRetries: 3 });
   }
 }
 
 function revert(root, id) {
-  if (!/^release-[a-zA-Z0-9]{6}$/.test(id)) throw new Error("Provide the backup folder name from apply");
+  if (!backupName.test(id)) throw new Error("Provide the backup folder name from apply");
   const target = installedApp(root);
   const backup = directory(join(directory(join(root, backupDir)), id));
   const receipt = loadJson(join(backup, "receipt.json"));
@@ -245,16 +280,18 @@ function revert(root, id) {
 
 const { positionals, values } = parseArgs({
   allowPositionals: true,
-  options: { label: { type: "string" }, "expect-server": { type: "string" } },
+  options: { label: { type: "string" }, "expect-server": { type: "string" }, "keep-backups": { type: "string" } },
 });
 const [command, first, second] = positionals;
+const keepBackups = parseKeepBackups(values["keep-backups"]);
 let result;
 if (command === "stage" && first && !second) result = await stage(resolve(first), values.label);
 else if (command === "inspect" && first && !second) {
   const app = installedApp(resolve(first));
   result = { serverSha256: hashAt(app, server), build: loadJson(safeFile(app, info)) };
-} else if (command === "apply" && first && second) result = apply(resolve(first), resolve(second), values["expect-server"]);
-else if (command === "update" && first && !second) result = await update(resolve(first), values["expect-server"], values.label);
+} else if (command === "apply" && first && second) result = apply(resolve(first), resolve(second), values["expect-server"], keepBackups);
+else if (command === "update" && first && !second) result = await update(resolve(first), values["expect-server"], values.label, keepBackups);
 else if (command === "revert" && first && second) result = revert(resolve(first), second);
-else throw new Error("Usage: portable-desktop.mjs stage OUT [--label NAME] | inspect INSTALL | apply INSTALL PAYLOAD --expect-server SHA256 | update INSTALL --expect-server SHA256 [--label NAME] | revert INSTALL BACKUP_NAME");
+else if (command === "prune-backups" && first && !second) result = pruneBackups(resolve(first), keepBackups);
+else throw new Error("Usage: portable-desktop.mjs stage OUT [--label NAME] | inspect INSTALL | apply INSTALL PAYLOAD --expect-server SHA256 [--keep-backups N] | update INSTALL --expect-server SHA256 [--label NAME] [--keep-backups N] | revert INSTALL BACKUP_NAME | prune-backups INSTALL [--keep-backups N]");
 console.log(JSON.stringify(result, null, 2));

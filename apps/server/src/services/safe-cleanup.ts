@@ -6,6 +6,7 @@ import { AppError, type AssetRow } from "../../../../packages/core/src/contracts
 import { sha256FileChunked } from "../../../../packages/core/src/hash";
 import { normalizePath } from "../../../../packages/core/src/pathnorm";
 import { now } from "../util";
+import { isSameRealDirectory } from "./fs-path";
 import { recordUndo } from "./undo";
 
 const MAX_ASSETS = 5000;
@@ -21,7 +22,9 @@ export async function previewOrphanFiles(repo: Repo, rootId: number) {
   const root = (repo.listRoots() as { id: number; path: string; enabled?: number }[]).find((r) => r.id === rootId);
   if (!root || root.enabled === 0) throw new AppError("INVALID_INPUT", "请选择已启用的素材库目录", 400);
   const canonicalRoot = await realpath(root.path).catch(() => null);
-  if (!canonicalRoot || relative(root.path, canonicalRoot) !== "") throw new AppError("CONFLICT", "素材库目录已变动或暂时无法访问", 409);
+  if (!canonicalRoot || !(await isSameRealDirectory(root.path, canonicalRoot))) {
+    throw new AppError("CONFLICT", "素材库目录已变动或暂时无法访问", 409);
+  }
   const files: { path: string; size: number }[] = [];
   const directories = [canonicalRoot];
   let scanned = 0;
@@ -52,10 +55,11 @@ export async function previewOrphanFiles(repo: Repo, rootId: number) {
         if (!before?.isFile() || before.isSymbolicLink()) { complete = false; continue; }
         const canonical = await realpath(path).catch(() => null);
         if (!canonical || relative(path, canonical) !== "" || !insideRoot(canonicalRoot, canonical)) { complete = false; continue; }
-        if (repo.getAssetByPathNorm(normalizePath(canonical))) continue;
+        const displayPath = join(root.path, relative(canonicalRoot, canonical));
+        if (repo.getAssetByPathNorm(normalizePath(canonical)) || (displayPath !== canonical && repo.getAssetByPathNorm(normalizePath(displayPath)))) continue;
         const after = await stat(canonical).catch(() => null);
         if (!after?.isFile() || before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ino !== after.ino || before.dev !== after.dev) { complete = false; continue; }
-        files.push({ path: canonical, size: after.size });
+        files.push({ path: displayPath, size: after.size });
       }
     } catch { complete = false; }
   }

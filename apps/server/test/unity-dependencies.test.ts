@@ -70,6 +70,6 @@ test("reverse dependency scan returns direct consumers and explicit candidate co
   assert.equal(result.nodes[0]?.kind, "material");
   assert.equal(result.nodes[0]?.direct, true);
   assert.equal(result.examinedAssets, 20);
-  const partial = { async csharp() { return "AV_REVERSE_DEPENDENCIES\nCOVERAGE|5000|9000|0\nTRUNCATED"; } } as UnityMcp;
+  const partial = { async csharp() { return "AV_REVERSE_DEPENDENCIES\nCOVERAGE|5000|9000|0\nTRUNCATED"; } } as unknown as UnityMcp;
   assert.equal((await readUnityDirectDependents(partial, "D:/Fixture", "Assets/Shaders/Toon.shader")).complete, false);
 });

@@ -5,6 +5,7 @@ import { AppError, type ProjectAssetSyncPage } from "../../../../packages/core/s
 import { basename, normalizePath } from "../../../../packages/core/src/pathnorm";
 import { isProjectAssetPath, parseMetaGuid } from "../../../../packages/core/src/unitymeta";
 import type { Repo } from "../db/repo";
+import { canonicalWatchPath } from "./fs-path";
 import { inventoryProjectPath } from "./project-inventory";
 import { toHostPath } from "./unity";
 
@@ -60,16 +61,16 @@ class ProjectAssetWatch {
   private lastSyncAt: string | null = null;
   private revision = 0;
 
-  constructor(private repo: Repo, readonly projectId: number, private projectPath: string) {
-    const root = join(projectPath, "Assets");
+  constructor(private repo: Repo, readonly projectId: number, private projectPath: string, watchProject = projectPath) {
+    const root = join(watchProject, "Assets");
     this.watcher = chokidar.watch(root, {
       followSymlinks: false,
       ignored: (path) => path !== root && normalizePath(path) !== normalizePath(root)
-        && !isProjectAssetPath(relative(projectPath, path).replace(META, "")),
+        && !isProjectAssetPath(relative(watchProject, path).replace(META, "")),
     });
     this.watcher.on("all", (event, path) => {
       if (this.stopped) return;
-      const rel = relative(this.projectPath, resolve(path)).replace(/\\/g, "/").replace(META, "");
+      const rel = relative(watchProject, resolve(path)).replace(/\\/g, "/").replace(META, "");
       if (event === "unlinkDir" && normalizePath(path) === normalizePath(root)) {
         this.limit("工程 Assets 目录已离线");
         return;
@@ -247,10 +248,11 @@ export class ProjectAssetSync {
     if (!assets?.isDirectory() || assets.isSymbolicLink() || !version?.isFile()) {
       throw new AppError("INVALID_INPUT", "找不到 Unity 工程的 Assets 或 ProjectVersion.txt", 400);
     }
+    const watchProject = await canonicalWatchPath(native);
     if (this.closed) throw new AppError("UPSTREAM_ERROR", "AssetVault 正在关闭", 503);
     if (this.watches.has(key)) return;
     const projectId = this.repo.ensureProject(basename(path) || path, path);
-    this.watches.set(key, new ProjectAssetWatch(this.repo, projectId, native));
+    this.watches.set(key, new ProjectAssetWatch(this.repo, projectId, native, watchProject));
   }
 
   async stop(path: string) {

@@ -32,7 +32,7 @@ let fetchCalls: string[] = [];
 let lastSignal: AbortSignal | null = null;
 let realFetch: typeof globalThis.fetch;
 
-type FetchImpl = (url: string, init: any) => Promise<Response>;
+type FetchImpl = (url: string, init: any) => Response | Promise<Response>;
 
 function mockFetch(impl: FetchImpl): void {
   globalThis.fetch = (async (input: any, init?: any) => {

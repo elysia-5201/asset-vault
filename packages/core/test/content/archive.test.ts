@@ -290,6 +290,6 @@ test("readArchiveEntry: 参数校验（空路径/超大上限）", async (t) => 
   // v0.6.0：超限码从 INVALID_INPUT 改为可判别的 "BYTES"（流水线按 code 决策，见 stages.ts 的 BYTES 分支）
   await assert.rejects(
     () => readArchiveEntry(SAMPLES.zipSmall, "KawaiiPosing_Ver.3.0.3/readme.txt", 16),
-    (err: any) => err instanceof AppError && err.code === "BYTES" && /too large/.test(err.message),
+    (err: any) => err instanceof AppError && String(err.code) === "BYTES" && /too large/.test(err.message),
   );
 });

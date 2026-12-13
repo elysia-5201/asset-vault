@@ -291,7 +291,7 @@ test("限速：不同域名各自排队（不互相等待）", async () => {
   const fetchImpl = async () => new Response(JSON.stringify({ name: "x", description: "", price: "", images: [], variations: [], tags: [] }), {
     status: 200, headers: { "content-type": "application/json" },
   });
-  const jpgFetch = async () => new Response(JPG, { status: 200, headers: { "content-type": "image/jpeg" } });
+  const jpgFetch = async () => new Response(new Uint8Array(JPG), { status: 200, headers: { "content-type": "image/jpeg" } });
   const client = new BoothClient({
     baseUrl: "https://booth.pm",
     fetchImpl: (async (url: string, init: unknown) => (String(url).includes("booth.pm") ? fetchImpl() : jpgFetch())) as never,

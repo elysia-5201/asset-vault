@@ -20,7 +20,7 @@ import { join, relative } from "node:path";
 const args = process.argv.slice(2);
 const rootArg = args.indexOf("--root");
 const root = rootArg >= 0 ? args[rootArg + 1] : process.cwd();
-const SKIP = new Set(["node_modules", ".git", "logs", "data", "data-dev", "dist-desktop", ".npm-cache"]);
+const SKIP = new Set(["node_modules", ".git", ".worktrees", "logs", "data", "data-dev", "dist-desktop", ".npm-cache"]);
 const problems = [];
 const checked = [];
 

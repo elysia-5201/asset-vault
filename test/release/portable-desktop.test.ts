@@ -102,11 +102,31 @@ test("portable update verifies its payload and restores the previous program and
     assert.equal(existsSync(join(app, newAsset)), false);
     assert.equal(readFileSync(join(install, "data/db-sentinel"), "utf8"), "user data");
 
-    const update = run(["update", install, "--expect-server", hash(oldFiles[server]), "--label", "fixture"]);
+    const update = run(["update", install, "--expect-server", hash(oldFiles[server]), "--label", "fixture", "--keep-backups", "1"]);
     assert.equal(update.status, 0, update.stderr);
+    assert.equal(readdirSync(join(install, ".assetvault-code-backups")).length, 1);
+    assert.equal(existsSync(backup), false, "older backup pruned when --keep-backups 1 is set");
     assert.equal(readdirSync(scratch).some((name) => name.startsWith("assetvault-portable-update-")), false);
     assert.equal(existsSync(join(app, oldAsset)), false);
     assert.equal(readFileSync(join(install, "data/db-sentinel"), "utf8"), "user data");
+
+    // Verify prune-backups retains the newest N releases and ignores non-release entries.
+    const backupsRoot = join(install, ".assetvault-code-backups");
+    for (const [id, iso] of [
+      ["release-AAA111", "2026-01-01T00:00:00.000Z"],
+      ["release-BBB222", "2026-01-02T00:00:00.000Z"],
+      ["release-CCC333", "2026-01-03T00:00:00.000Z"],
+    ]) {
+      put(backupsRoot, `${id}/receipt.json`, JSON.stringify({ format: 1, createdAt: iso }));
+    }
+    const prune = run(["prune-backups", install, "--keep-backups", "2"]);
+    assert.equal(prune.status, 0, prune.stderr);
+    const pruneOut = JSON.parse(prune.stdout);
+    assert.equal(pruneOut.kept.length, 2);
+    assert.equal(pruneOut.removed.includes("release-AAA111"), true);
+    assert.equal(pruneOut.removed.includes("release-BBB222"), true);
+    assert.equal(existsSync(join(backupsRoot, "release-AAA111")), false);
+    assert.equal(existsSync(join(backupsRoot, "release-CCC333")), true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
