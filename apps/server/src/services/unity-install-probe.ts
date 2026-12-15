@@ -11,8 +11,8 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { AppError } from "../../../../packages/core/src/contracts";
 import {
-  canonicalProjectPath, detectPackage, readManifest, samePath,
-  UNITY_MCP_PACKAGE_ID, UNITY_MCP_PACKAGE_VERSION,
+  buildUnityMcpPackageUrl, canonicalProjectPath, detectPackage, normalizeMcpVersion, readManifest, samePath,
+  UNITY_MCP_PACKAGE_ID, UNITY_MCP_PACKAGE_URL, UNITY_MCP_PACKAGE_VERSION,
 } from "./unity-install-core";
 import { getOperation, type UnityInstallDeps } from "./unity-install";
 import { unityEditorInfo, type UnityEditorInfo, type UnityMcp } from "./unity";
@@ -34,6 +34,9 @@ export interface UnityInstallStatus {
   unityVersion: string;
   packageId: string;
   targetVersion: string;
+  currentVersion: string | null;
+  currentSource: "git" | "local" | "registry" | "unknown" | null;
+  currentUrl: string | null;
   config: "applied" | "not_applied" | "conflict";
   upm: "resolved" | "pending" | "unknown";
   compile: "ok" | "errors" | "unknown";
@@ -193,10 +196,20 @@ function upmState(projectPath: string): "resolved" | "pending" | "unknown" {
 }
 
 /** 只读状态：manifest + packages-lock + 上次 probe JSON；不调用 Unity。 */
-export function statusInstall(deps: UnityInstallDeps, projectPath: string): UnityInstallStatus {
+export function statusInstall(
+  deps: UnityInstallDeps,
+  projectPath: string,
+  opts: { targetVersion?: string } = {},
+): UnityInstallStatus {
+  const targetVersion = opts.targetVersion?.trim()
+    ? (normalizeMcpVersion(opts.targetVersion) ?? UNITY_MCP_PACKAGE_VERSION)
+    : UNITY_MCP_PACKAGE_VERSION;
+  const targetUrl = targetVersion === UNITY_MCP_PACKAGE_VERSION
+    ? UNITY_MCP_PACKAGE_URL
+    : buildUnityMcpPackageUrl(targetVersion);
   const project = canonicalProjectPath(projectPath);
   const manifest = readManifest(project.manifestPath);
-  const pkg = detectPackage(manifest.json);
+  const pkg = detectPackage(manifest.json, targetUrl);
   const config: UnityInstallStatus["config"] =
     pkg.change === "none" ? "applied" : pkg.change === "conflict" ? "conflict" : "not_applied";
   const last = readProbe(deps, project.pathNorm);
@@ -205,7 +218,10 @@ export function statusInstall(deps: UnityInstallDeps, projectPath: string): Unit
     projectName: project.name,
     unityVersion: project.unityVersion,
     packageId: UNITY_MCP_PACKAGE_ID,
-    targetVersion: UNITY_MCP_PACKAGE_VERSION,
+    targetVersion,
+    currentVersion: pkg.current?.version ?? null,
+    currentSource: pkg.current?.source ?? null,
+    currentUrl: pkg.current?.value ?? null,
     config,
     upm: upmState(project.path),
     compile: last?.compile ?? "unknown",

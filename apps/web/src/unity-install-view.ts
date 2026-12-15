@@ -46,12 +46,33 @@ export function installApplyBody(previewId: string, confirmReplace: boolean): { 
   return { previewId, confirm: true, confirmReplace };
 }
 
-export function installPreviewRequest(projectPath: string): { projectPath: string } {
-  return { projectPath };
+export function installPreviewRequest(projectPath: string, targetVersion?: string): { projectPath: string; targetVersion?: string } {
+  const v = targetVersion?.trim();
+  return v ? { projectPath, targetVersion: v } : { projectPath };
 }
 
-export function installStatusRequest(projectPath: string): { projectPath: string } {
-  return { projectPath };
+export function installStatusRequest(projectPath: string, targetVersion?: string): { projectPath: string; targetVersion?: string } {
+  const v = targetVersion?.trim();
+  return v ? { projectPath, targetVersion: v } : { projectPath };
+}
+
+/** 比较两个 semver 版本号（>0 表示 a 更新，<0 表示 b 更新，0 表示相同）。 */
+export function compareMcpSemver(a: string | null | undefined, b: string | null | undefined): number {
+  const parse = (raw: string | null | undefined) => {
+    const m = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/.exec(String(raw ?? "").trim());
+    if (!m) return null;
+    return { nums: [Number(m[1]), Number(m[2]), Number(m[3])], pre: m[4] ?? "" };
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  if (!pa || !pb) return 0;
+  for (let i = 0; i < 3; i++) {
+    const d = pa.nums[i]! - pb.nums[i]!;
+    if (d !== 0) return d;
+  }
+  if (!pa.pre && pb.pre) return 1;
+  if (pa.pre && !pb.pre) return -1;
+  return pa.pre.localeCompare(pb.pre);
 }
 
 /** probe 只带 previewId 或 operationId（工程来自服务端已校验的预览/操作）。 */

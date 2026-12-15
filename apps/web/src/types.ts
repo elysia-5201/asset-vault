@@ -1171,6 +1171,20 @@ export interface UnityInstallOperation {
   error?: string;
 }
 
+/** GET /api/unity/install/latest：查询官方 CoplayDev/unity-mcp 最新版本。 */
+export interface UnityMcpLatestRelease {
+  repo: string;
+  bundledVersion: string;
+  latestVersion: string | null;
+  tagName: string | null;
+  publishedAt: string | null;
+  releaseUrl: string | null;
+  notes: string | null;
+  checkedAt: string;
+  source: "release" | "tag" | "fallback";
+  error?: string;
+}
+
 /** GET /api/unity/install/status：只读磁盘与上次探测结果。 */
 export interface UnityInstallStatus {
   projectPath: string;
@@ -1178,6 +1192,9 @@ export interface UnityInstallStatus {
   unityVersion: string;
   packageId: string;
   targetVersion: string;
+  currentVersion?: string | null;
+  currentSource?: "git" | "local" | "registry" | "unknown" | null;
+  currentUrl?: string | null;
   config: "applied" | "not_applied" | "conflict";
   upm: "resolved" | "pending" | "unknown";
   compile: "ok" | "errors" | "unknown";

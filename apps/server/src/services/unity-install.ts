@@ -15,8 +15,8 @@ import type { Repo } from "../db/repo";
 import type { UnityMcp } from "./unity";
 import {
   canonicalProjectPath, readManifest, detectPackage, buildManifestText, diffManifest,
-  checkPrerequisites, isSupportedUnityVersion,
-  UNITY_MCP_PACKAGE_ID, UNITY_MCP_PACKAGE_VERSION, UNITY_MCP_PACKAGE_URL, UNITY_INSTALL_TTL_MS,
+  checkPrerequisites, isSupportedUnityVersion, normalizeMcpVersion, buildUnityMcpPackageUrl, compareSemver,
+  UNITY_MCP_PACKAGE_ID, UNITY_MCP_GITHUB_REPO, UNITY_MCP_PACKAGE_VERSION, UNITY_MCP_PACKAGE_URL, UNITY_INSTALL_TTL_MS,
   type CanonicalProject, type PackageState, type UnityInstallChange, type UnityInstallPrerequisite,
 } from "./unity-install-core";
 
@@ -219,13 +219,13 @@ function stripLeadingBom(text: string): string {
   return text.startsWith("\uFEFF") ? text.slice(1) : text;
 }
 
-function deepEqualExceptTarget(beforeText: string, afterText: string, packageId: string): boolean {
+function deepEqualExceptTarget(beforeText: string, afterText: string, packageId: string, expectedUrl: string): boolean {
   try {
     const before = JSON.parse(stripLeadingBom(beforeText)) as Record<string, unknown>;
     const after = JSON.parse(stripLeadingBom(afterText)) as Record<string, unknown>;
     const beforeDeps = { ...((before.dependencies ?? {}) as Record<string, unknown>) };
     const afterDeps = { ...((after.dependencies ?? {}) as Record<string, unknown>) };
-    const targetOk = afterDeps[packageId] === UNITY_MCP_PACKAGE_URL;
+    const targetOk = afterDeps[packageId] === expectedUrl;
     delete beforeDeps[packageId];
     delete afterDeps[packageId];
     return targetOk && isDeepStrictEqual({ ...before, dependencies: beforeDeps }, { ...after, dependencies: afterDeps });
@@ -293,17 +293,155 @@ function updateBackupMeta(f: FsLike, backupDir: string, patch: Record<string, un
   writeJsonAtomic(f, file, { ...meta, ...patch });
 }
 
-export async function createPreview(deps: UnityInstallDeps, projectPath: string): Promise<UnityInstallPreview> {
+export interface UnityMcpLatestRelease {
+  repo: string;
+  bundledVersion: string;
+  latestVersion: string | null;
+  tagName: string | null;
+  publishedAt: string | null;
+  releaseUrl: string | null;
+  notes: string | null;
+  checkedAt: string;
+  source: "release" | "tag" | "fallback";
+  error?: string;
+}
+
+const LATEST_CACHE_TTL_MS = 5 * 60 * 1000;
+let cachedLatest: { value: UnityMcpLatestRelease; expiresAt: number } | null = null;
+
+/**
+ * 显式查询官方 CoplayDev/unity-mcp 最新版本（先查 GitHub latest release，无 release 时退回 tags）。
+ * 联网失败时优雅降级返回 bundledVersion，不抛 500。
+ */
+export async function checkLatestUnityMcpRelease(opts: {
+  refresh?: boolean;
+  token?: string;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+} = {}): Promise<UnityMcpLatestRelease> {
+  const now = Date.now();
+  if (!opts.refresh && !opts.fetchImpl && cachedLatest && cachedLatest.expiresAt > now) {
+    return cachedLatest.value;
+  }
+  const fetchFn = opts.fetchImpl ?? globalThis.fetch;
+  const checkedAt = new Date(now).toISOString();
+  const headers: Record<string, string> = {
+    accept: "application/vnd.github+json",
+    "user-agent": "AssetVault-UnityMCP-Check",
+  };
+  if (opts.token?.trim()) headers.authorization = `Bearer ${opts.token.trim()}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? 8000);
+  timer.unref?.();
+
+  try {
+    const relRes = await fetchFn(`https://api.github.com/repos/${UNITY_MCP_GITHUB_REPO}/releases/latest`, {
+      headers,
+      signal: controller.signal,
+    });
+    if (relRes.ok) {
+      const data = await relRes.json() as { tag_name?: unknown; published_at?: unknown; html_url?: unknown; body?: unknown };
+      const tagName = typeof data.tag_name === "string" ? data.tag_name.trim() : "";
+      const ver = normalizeMcpVersion(tagName);
+      if (ver) {
+        const result: UnityMcpLatestRelease = {
+          repo: UNITY_MCP_GITHUB_REPO,
+          bundledVersion: UNITY_MCP_PACKAGE_VERSION,
+          latestVersion: ver,
+          tagName,
+          publishedAt: typeof data.published_at === "string" ? data.published_at : null,
+          releaseUrl: typeof data.html_url === "string" ? data.html_url : `https://github.com/${UNITY_MCP_GITHUB_REPO}/releases/tag/${tagName}`,
+          notes: typeof data.body === "string" ? data.body.slice(0, 1200) : null,
+          checkedAt,
+          source: "release",
+        };
+        if (!opts.fetchImpl) cachedLatest = { value: result, expiresAt: now + LATEST_CACHE_TTL_MS };
+        return result;
+      }
+    }
+
+    const tagRes = await fetchFn(`https://api.github.com/repos/${UNITY_MCP_GITHUB_REPO}/tags?per_page=20`, {
+      headers,
+      signal: controller.signal,
+    });
+    if (tagRes.ok) {
+      const list = await tagRes.json() as Array<{ name?: unknown }>;
+      const valid = (Array.isArray(list) ? list : [])
+        .map((t) => ({ tag: typeof t?.name === "string" ? t.name.trim() : "", ver: normalizeMcpVersion(typeof t?.name === "string" ? t.name : "") }))
+        .filter((x): x is { tag: string; ver: string } => !!x.ver)
+        .sort((a, b) => compareSemver(b.ver, a.ver));
+      if (valid.length > 0) {
+        const best = valid[0]!;
+        const result: UnityMcpLatestRelease = {
+          repo: UNITY_MCP_GITHUB_REPO,
+          bundledVersion: UNITY_MCP_PACKAGE_VERSION,
+          latestVersion: best.ver,
+          tagName: best.tag,
+          publishedAt: null,
+          releaseUrl: `https://github.com/${UNITY_MCP_GITHUB_REPO}/releases/tag/${best.tag}`,
+          notes: null,
+          checkedAt,
+          source: "tag",
+        };
+        if (!opts.fetchImpl) cachedLatest = { value: result, expiresAt: now + LATEST_CACHE_TTL_MS };
+        return result;
+      }
+    }
+
+    return {
+      repo: UNITY_MCP_GITHUB_REPO,
+      bundledVersion: UNITY_MCP_PACKAGE_VERSION,
+      latestVersion: null,
+      tagName: null,
+      publishedAt: null,
+      releaseUrl: `https://github.com/${UNITY_MCP_GITHUB_REPO}/releases`,
+      notes: null,
+      checkedAt,
+      source: "fallback",
+      error: `GitHub 返回 HTTP ${relRes.status}，暂无法获取最新版本`,
+    };
+  } catch (e) {
+    return {
+      repo: UNITY_MCP_GITHUB_REPO,
+      bundledVersion: UNITY_MCP_PACKAGE_VERSION,
+      latestVersion: null,
+      tagName: null,
+      publishedAt: null,
+      releaseUrl: `https://github.com/${UNITY_MCP_GITHUB_REPO}/releases`,
+      notes: null,
+      checkedAt,
+      source: "fallback",
+      error: (e as Error)?.name === "AbortError" ? "检查 GitHub 最新版本超时" : "无法连接 GitHub 获取最新版本",
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function createPreview(
+  deps: UnityInstallDeps,
+  projectPath: string,
+  opts: { targetVersion?: string } = {},
+): Promise<UnityInstallPreview> {
   const f = fsOf(deps);
+  const targetVersion = opts.targetVersion !== undefined && opts.targetVersion.trim() !== ""
+    ? normalizeMcpVersion(opts.targetVersion)
+    : UNITY_MCP_PACKAGE_VERSION;
+  if (!targetVersion) {
+    throw err("INVALID_INPUT", "无效的目标版本号：" + String(opts.targetVersion), 400, "UNITY_INSTALL_INVALID_VERSION");
+  }
+  const targetUrl = targetVersion === UNITY_MCP_PACKAGE_VERSION
+    ? UNITY_MCP_PACKAGE_URL
+    : buildUnityMcpPackageUrl(targetVersion);
   const project = canonicalProjectPath(projectPath);
   if (!isSupportedUnityVersion(project.unityVersion)) {
     throw err("INVALID_INPUT", "需要 Unity >= 2021.3，当前 " + project.unityVersion, 422, "UNITY_INSTALL_VERSION_UNSUPPORTED");
   }
   const manifest = readManifest(project.manifestPath);
-  const pkg = detectPackage(manifest.json);
+  const pkg = detectPackage(manifest.json, targetUrl);
   let diff = "";
   if (pkg.change !== "conflict") {
-    const afterText = buildManifestText(manifest.text, UNITY_MCP_PACKAGE_ID, UNITY_MCP_PACKAGE_URL);
+    const afterText = buildManifestText(manifest.text, UNITY_MCP_PACKAGE_ID, targetUrl);
     diff = diffManifest(manifest.text, afterText);
   }
   const previewId = randomUUID();
@@ -327,7 +465,7 @@ export async function createPreview(deps: UnityInstallDeps, projectPath: string)
     previewId, expiresAt,
     project: { ...project, manifestHash: manifest.hash },
     package: {
-      id: UNITY_MCP_PACKAGE_ID, targetVersion: UNITY_MCP_PACKAGE_VERSION, targetUrl: UNITY_MCP_PACKAGE_URL,
+      id: UNITY_MCP_PACKAGE_ID, targetVersion, targetUrl,
       current: pkg.current, change: pkg.change,
     },
     diff,
@@ -386,13 +524,15 @@ export async function applyPreview(
     // 让并发第二 apply 能观察到本进程锁；无 I/O。
     await Promise.resolve();
     const operationId = randomUUID();
-    const afterText = buildManifestText(manifest.text, UNITY_MCP_PACKAGE_ID, UNITY_MCP_PACKAGE_URL);
+    const targetVersion = preview.package.targetVersion || UNITY_MCP_PACKAGE_VERSION;
+    const targetUrl = preview.package.targetUrl || UNITY_MCP_PACKAGE_URL;
+    const afterText = buildManifestText(manifest.text, UNITY_MCP_PACKAGE_ID, targetUrl);
     const plannedAfterHash = sha256(Buffer.from(afterText));
     const backupDir = join(deps.dataDir, "unity-install", "backups", operationId);
     const createdAt = now.toISOString();
     const op: UnityInstallOperation = {
       operationId, projectPath: project.path, projectPathNorm: project.pathNorm,
-      packageId: UNITY_MCP_PACKAGE_ID, targetVersion: UNITY_MCP_PACKAGE_VERSION, targetUrl: UNITY_MCP_PACKAGE_URL,
+      packageId: UNITY_MCP_PACKAGE_ID, targetVersion, targetUrl,
       status: "applying", createdAt, updatedAt: createdAt,
       beforeHash: manifest.hash, afterHash: null, plannedAfterHash, backupDir,
       steps: { config: "pending", upm: "pending", compile: "unknown", bridge: "unknown", tool: "unknown", server: "unknown" },
@@ -420,7 +560,7 @@ export async function applyPreview(
     }
     const afterBytes = f.readFileSync(project.manifestPath);
     const afterHash = sha256(afterBytes);
-    if (!deepEqualExceptTarget(manifest.text, afterBytes.toString("utf8"), UNITY_MCP_PACKAGE_ID)) {
+    if (!deepEqualExceptTarget(manifest.text, afterBytes.toString("utf8"), UNITY_MCP_PACKAGE_ID, targetUrl)) {
       restoreIfCurrent(f, project.manifestPath, afterHash, manifest.bytes);
       throw err("CONFLICT", "写后 manifest 除目标键外发生变化", 409, "UNITY_INSTALL_WRITE_UNSAFE", { operationId, backupDir, afterHash });
     }

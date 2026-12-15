@@ -9,7 +9,7 @@ import type { FastifyInstance } from "fastify";
 import { AppError } from "../../../../../packages/core/src/contracts";
 import type { Repo } from "../../db/repo";
 import {
-  applyPreview, cancelPreview, createPreview, getOperation, rollbackOperation,
+  applyPreview, cancelPreview, checkLatestUnityMcpRelease, createPreview, getOperation, rollbackOperation,
   type UnityInstallDeps,
 } from "../../services/unity-install";
 import { probeInstall, statusInstall } from "../../services/unity-install-probe";
@@ -95,13 +95,24 @@ export function registerUnityInstallRoutes(app: FastifyInstance, deps: UnityInst
     unityClient: deps.unityClient ?? (() => unityClientFor(deps.repo)),
   };
 
+  app.get("/api/unity/install/latest", async (req, reply) => {
+    try {
+      assertLoopback(req);
+      const q = (req.query ?? {}) as Record<string, unknown>;
+      const refresh = q.refresh === "1" || q.refresh === "true";
+      const token = deps.repo.getSetting("updateToken") || undefined;
+      return await checkLatestUnityMcpRelease({ refresh, token });
+    } catch (e) { return fail(reply, e); }
+  });
+
   app.post("/api/unity/install/preview", async (req, reply) => {
     try {
       assertLoopback(req);
       const b = (req.body ?? {}) as Record<string, unknown>;
       const projectPath = typeof b.projectPath === "string" ? b.projectPath : "";
       if (!projectPath) throw new AppError("INVALID_INPUT", "projectPath 必填", 400, { code: "UNITY_INSTALL_PROJECT_INVALID" });
-      return await createPreview(installDeps, projectPath);
+      const targetVersion = typeof b.targetVersion === "string" && b.targetVersion.trim() !== "" ? b.targetVersion.trim() : undefined;
+      return await createPreview(installDeps, projectPath, { targetVersion });
     } catch (e) { return fail(reply, e); }
   });
 
@@ -164,7 +175,8 @@ export function registerUnityInstallRoutes(app: FastifyInstance, deps: UnityInst
       const q = (req.query ?? {}) as Record<string, unknown>;
       const projectPath = typeof q.projectPath === "string" ? q.projectPath : "";
       if (!projectPath) throw new AppError("INVALID_INPUT", "projectPath 必填", 400, { code: "UNITY_INSTALL_PROJECT_INVALID" });
-      return statusInstall(installDeps, projectPath);
+      const targetVersion = typeof q.targetVersion === "string" && q.targetVersion.trim() !== "" ? q.targetVersion.trim() : undefined;
+      return statusInstall(installDeps, projectPath, { targetVersion });
     } catch (e) { return fail(reply, e); }
   });
 }

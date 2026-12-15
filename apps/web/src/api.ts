@@ -33,6 +33,7 @@ import type {
   CleanupFilter, CleanupFilterRow, CleanupIgnore, CleanupIgnoresResponse, CleanupRule,
   CleanupTodosResponse, LocalSourcePolicy,
   UnityInstallApplyResult, UnityInstallOperation, UnityInstallPreview, UnityInstallProbe, UnityInstallStatus,
+  UnityMcpLatestRelease,
 } from "./types";
 import {
   installApplyBody, installCancelRequest, installPreviewRequest, installProbeRequest,
@@ -2100,8 +2101,12 @@ export interface AvatarConflict {
 // 请求体由 unity-install-view 的 builder 统一构造，避免 UI/传输两处漂移。
 // 超时：preview/apply/probe 30000（要读工程/探测 Editor），status 10000（只读磁盘）。
 
-export function unityInstallPreview(projectPath: string): Promise<UnityInstallPreview> {
-  return request("POST", "/unity/install/preview", installPreviewRequest(projectPath), { timeoutMs: 30000 });
+export function unityInstallLatest(refresh = false): Promise<UnityMcpLatestRelease> {
+  return request("GET", "/unity/install/latest" + (refresh ? "?refresh=1" : ""), undefined, { timeoutMs: 12000 });
+}
+
+export function unityInstallPreview(projectPath: string, targetVersion?: string): Promise<UnityInstallPreview> {
+  return request("POST", "/unity/install/preview", installPreviewRequest(projectPath, targetVersion), { timeoutMs: 30000 });
 }
 
 export function unityInstallApply(previewId: string, confirmReplace = false): Promise<UnityInstallApplyResult> {
@@ -2123,8 +2128,8 @@ export function unityInstallCancelPreview(previewId: string): Promise<{ cancelle
   return request("POST", "/unity/install/previews/" + target.previewId + "/cancel");
 }
 
-export function unityInstallStatus(projectPath: string): Promise<UnityInstallStatus> {
-  return request("GET", "/unity/install/status" + queryString(installStatusRequest(projectPath)), undefined, { timeoutMs: 10000 });
+export function unityInstallStatus(projectPath: string, targetVersion?: string): Promise<UnityInstallStatus> {
+  return request("GET", "/unity/install/status" + queryString(installStatusRequest(projectPath, targetVersion)), undefined, { timeoutMs: 10000 });
 }
 
 export function unityInstallProbe(input: { previewId?: string; operationId?: string }): Promise<UnityInstallProbe> {

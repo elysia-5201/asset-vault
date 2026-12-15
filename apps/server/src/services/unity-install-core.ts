@@ -32,10 +32,50 @@ export interface PackageState {
 }
 
 export const UNITY_MCP_PACKAGE_ID = "com.coplaydev.unity-mcp";
+export const UNITY_MCP_GITHUB_REPO = "CoplayDev/unity-mcp";
 export const UNITY_MCP_PACKAGE_VERSION = "10.0.0";
 export const UNITY_MCP_PACKAGE_URL = "https://github.com/CoplayDev/unity-mcp.git?path=/MCPForUnity#v10.0.0";
 /** 预览 TTL：10 分钟（spec §7）。 */
 export const UNITY_INSTALL_TTL_MS = 10 * 60 * 1000;
+
+const SEMVER_RE = /^v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$/;
+
+/** 严格校验 MCP 目标版本号（只接受标准 semver，拒绝任意 URL 或非法字符）。 */
+export function normalizeMcpVersion(raw: string): string | null {
+  if (typeof raw !== "string") return null;
+  const m = SEMVER_RE.exec(raw.trim());
+  return m ? m[1] : null;
+}
+
+/** 构造官方 CoplayDev/unity-mcp 的 UPM git URL（仓库固定，不允许客户端指定外部 URL）。 */
+export function buildUnityMcpPackageUrl(version: string): string {
+  const normalized = normalizeMcpVersion(version);
+  if (!normalized) {
+    throw new AppError("INVALID_INPUT", "无效的 MCP 版本号：" + String(version), 400, { code: "UNITY_INSTALL_INVALID_VERSION" });
+  }
+  return `https://github.com/${UNITY_MCP_GITHUB_REPO}.git?path=/MCPForUnity#v${normalized}`;
+}
+
+/** 比较两个 semver 版本号（>0 表示 a 更新，<0 表示 b 更新，0 表示相同）。 */
+export function compareSemver(a: string, b: string): number {
+  const na = normalizeMcpVersion(a);
+  const nb = normalizeMcpVersion(b);
+  if (!na || !nb) return 0;
+  const parse = (v: string) => {
+    const [core, pre = ""] = v.split("+", 1)[0]!.split("-", 2);
+    const nums = core!.split(".").map((n) => Number(n));
+    return { nums, pre };
+  };
+  const pa = parse(na);
+  const pb = parse(nb);
+  for (let i = 0; i < 3; i++) {
+    const diff = (pa.nums[i] ?? 0) - (pb.nums[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  if (!pa.pre && pb.pre) return 1;
+  if (pa.pre && !pb.pre) return -1;
+  return pa.pre.localeCompare(pb.pre);
+}
 
 const projectInvalid = (message: string): AppError =>
   new AppError("INVALID_INPUT", message, 422, { code: "UNITY_INSTALL_PROJECT_INVALID" });
@@ -169,7 +209,7 @@ function versionOf(value: string): string | null {
  * - 同包在别的 key 也指向 unity-mcp → conflict（保守，不静默覆盖）；
  * - 其它值（不同版本/registry）→ replace。
  */
-export function detectPackage(manifest: Record<string, unknown>): PackageState {
+export function detectPackage(manifest: Record<string, unknown>, targetUrl: string = UNITY_MCP_PACKAGE_URL): PackageState {
   const deps = manifest?.dependencies;
   if (deps === undefined) return { current: null, change: "add" };
   if (!isPlainObject(deps)) return { current: null, change: "conflict" };
@@ -185,7 +225,7 @@ export function detectPackage(manifest: Record<string, unknown>): PackageState {
   if (value === undefined) return { current: null, change: "add" };
   if (typeof value !== "string" || current === null) return { current: null, change: "conflict" };
   if (current.source === "local") return { current, change: "conflict" };
-  if (value === UNITY_MCP_PACKAGE_URL) return { current, change: "none" };
+  if (value === targetUrl) return { current, change: "none" };
   return { current, change: "replace" };
 }
 

@@ -48,12 +48,13 @@ const UndoHistoryPanel = lazy(() => import("./components/UndoHistoryPanel").then
 const ImportHistoryPanel = lazy(() => import("./components/ImportHistoryPanel").then((module) => ({ default: module.ImportHistoryPanel })));
 const SearchIndexPanel = lazy(() => import("./components/SearchIndexPanel").then((module) => ({ default: module.SearchIndexPanel })));
 const ImageLightbox = lazy(() => import("./components/ImageLightbox").then((module) => ({ default: module.ImageLightbox })));
+const UnityMcpPanel = lazy(() => import("./components/UnityMcpPanel").then((module) => ({ default: module.UnityMcpPanel })));
 const HOME_SEARCH_KEY = "av.homeSearch";
 const THEME_KEY = "av.theme";
 type ThemeMode = "dark" | "light";
 type HomeSearch = { text: string; filters: FilterState; selectedAvatarIds: number[]; avatarMatch: AvatarMatch; ownedOnly: boolean };
 type MaintenanceTab = "health" | "cleanup" | "safe-cleanup" | "duplicates" | "booth-updates" | "search-index" | "undo" | "migration";
-type UnityTab = "lookup" | "inventory" | "timeline" | "avatar-health" | "history";
+type UnityTab = "mcp-install" | "lookup" | "inventory" | "timeline" | "avatar-health" | "history";
 
 function readTheme(): ThemeMode {
   try { return localStorage.getItem(THEME_KEY) === "light" ? "light" : "dark"; } catch { return "dark"; }
@@ -774,6 +775,7 @@ export default function App() {
     { id: "migration", label: "迁移素材库", hint: "批量替换素材根目录路径" },
   ], [mode]);
   const unityTabs: ToolHubTab<UnityTab>[] = useMemo(() => [
+    { id: "mcp-install", label: "MCP 安装与更新", hint: "为 Unity 工程一键安装、更新或回滚 Unity MCP 插件并验证连接" },
     { id: "lookup", label: "查选中项", hint: "反查 Unity 当前选中物体对应的库内素材" },
     { id: "inventory", label: "工程素材清单", hint: "核对目标 Unity 工程内已安装与引用的素材" },
     { id: "timeline", label: "工程时间机器", hint: "为 Unity 工程创建快照、对比变化并预览恢复" },
@@ -826,14 +828,19 @@ export default function App() {
       <div className="col" inert={avatarHealthOpen}>
         <div className="main-head" ref={mainHeadRef}>
           <h1>素材库</h1>
-          <span className={"badge unity-live-status " + (currentEditor ? "ok" : "muted")} role="status"
+          <button
+            type="button"
+            className={"badge badge-btn unity-live-status " + (currentEditor ? "ok" : "muted")}
+            role="status"
+            onClick={() => setUnityTab("mcp-install")}
             title={currentEditor
-              ? [currentEditor.projectPath, currentEditor.unityVersion, currentEditor.scenePath].filter(Boolean).join("\n")
-              : unity.status?.error || "打开 Unity 工程并连接 MCP for Unity"}>
+              ? [currentEditor.projectPath, currentEditor.unityVersion, currentEditor.scenePath, "点击管理 Unity MCP 安装与更新"].filter(Boolean).join("\n")
+              : (unity.status?.error ? unity.status.error + "\n" : "") + "点击打开 Unity MCP 安装与更新"}
+          >
             {currentEditor
               ? ["Unity", currentEditor.projectName || currentEditor.projectPath, unityPhase].filter(Boolean).join(" · ")
               : unity.checking ? "正在检测 Unity…" : "Unity 未连接"}
-          </span>
+          </button>
           <span className="spacer" />
           <div className="main-actions">
             <button
@@ -1204,6 +1211,14 @@ export default function App() {
           hidden={selectedItemId !== null || workbenchOpen}
         >
           <Suspense fallback={<div className="pane-body"><Spinner /></div>}>
+            {unityTab === "mcp-install" && (
+              <UnityMcpPanel
+                projects={projects}
+                unity={unity}
+                onClose={closeUnityHub}
+                onToast={toast}
+              />
+            )}
             {unityTab === "lookup" && (
               <UnitySelectionLookup onClose={closeUnityHub} onChoose={openUnitySource} />
             )}
