@@ -98,17 +98,38 @@ test("checkLatestUnityMcpRelease handles GitHub release, tags fallback, and offl
   assert.equal(fromRelease.source, "release");
   assert.equal(fromRelease.latestVersion, "10.4.2");
 
+  const fromWebRedirect = await checkLatestUnityMcpRelease({
+    refresh: true,
+    fetchImpl: (async (url) => {
+      if (String(url).includes("api.github.com")) return new Response("rate limit exceeded", { status: 403 });
+      return new Response(null, {
+        status: 302,
+        headers: { location: "https://github.com/CoplayDev/unity-mcp/releases/tag/v10.6.1" },
+      });
+    }) as typeof fetch,
+  });
+  assert.equal(fromWebRedirect.source, "release");
+  assert.equal(fromWebRedirect.latestVersion, "10.6.1");
+
   let call = 0;
   const fromTag = await checkLatestUnityMcpRelease({
     refresh: true,
-    fetchImpl: (async () => {
+    fetchImpl: (async (url) => {
       call++;
-      if (call === 1) return new Response("not found", { status: 404 });
+      if (String(url).includes("releases/latest")) return new Response("not found", { status: 404 });
       return new Response(JSON.stringify([{ name: "v9.9.0" }, { name: "v10.5.0" }, { name: "not-a-ver" }]), { status: 200 });
     }) as typeof fetch,
   });
   assert.equal(fromTag.source, "tag");
   assert.equal(fromTag.latestVersion, "10.5.0");
+
+  const fromGitTags = await checkLatestUnityMcpRelease({
+    refresh: true,
+    fetchImpl: (async () => new Response("rate limited", { status: 403 })) as typeof fetch,
+    gitTagsImpl: async () => ["v9.8.0", "v10.7.0", "draft"],
+  });
+  assert.equal(fromGitTags.source, "tag");
+  assert.equal(fromGitTags.latestVersion, "10.7.0");
 
   const offline = await checkLatestUnityMcpRelease({
     refresh: true,
