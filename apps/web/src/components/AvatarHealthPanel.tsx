@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  AVATAR_BUNDLE_LIMITS_MB, AVATAR_EXPRESSION_LIMITS, type AvatarHealthFinding, type AvatarHealthMetric,
+  AVATAR_BUNDLE_LIMITS_MB, AVATAR_EXPRESSION_LIMITS, evaluateAvatarMetric, summarizeAvatarHealth,
+  type AvatarHealthFinding, type AvatarHealthMetric, type AvatarHealthPreset,
   type AvatarHealthReport, type AvatarMetric, type AvatarPlatform, type AvatarRank,
 } from "@core/avatar-health";
 import { describeError } from "../api";
@@ -8,6 +9,11 @@ import { checkAvatarHealth, getAvatarLocalBuild, locateAvatarHealthFinding, star
 import { formatBytes } from "../util";
 import { Badge, Spinner } from "./ui";
 import "./avatar-health.css";
+
+const PRESET_KEY = "av.avatarHealthPreset";
+function readPreset(): AvatarHealthPreset {
+  try { return localStorage.getItem(PRESET_KEY) === "official" ? "official" : "practical"; } catch { return "practical"; }
+}
 
 const labels: Record<AvatarMetric, string> = {
   triangles: "模型三角面", materialSlots: "材质槽", materials: "独立材质", textureBytes: "纹理内存估算",
@@ -30,20 +36,25 @@ function rankTone(rank?: AvatarRank): "ok" | "warn" | "bad" | "muted" {
   return "ok";
 }
 
-function Metric({ metric }: { metric: AvatarHealthMetric }) {
+function Metric({ metric, platform, preset }: { metric: AvatarHealthMetric; platform: AvatarPlatform; preset: AvatarHealthPreset }) {
   const value = metric.key === "textureBytes" ? formatBytes(metric.value) : metric.value.toLocaleString();
+  const ev = evaluateAvatarMetric(metric, platform, preset);
+  const badgeTone = ev.tone === "info" ? "violet" : ev.tone;
   return <div className="ah-metric">
-    <span>{labels[metric.key]}</span>
+    <div className="ah-metric-top">
+      <span>{labels[metric.key]}</span>
+      {ev.label && <Badge tone={badgeTone}>{ev.label}</Badge>}
+    </div>
     <strong>{value}</strong>
     <div className="ah-metric-badges">
-      {metric.rank && <Badge tone={rankTone(metric.rank)}>{ranks[metric.rank]}</Badge>}
+      {ev.hint && <span className="hint">{ev.hint}</span>}
       {metric.runtimeLimit !== undefined && <Badge tone={metric.value > metric.runtimeLimit ? "warn" : "muted"}
         title="超限时，VRChat 移除移动端受限组件">
         运行上限 {metric.runtimeLimit}
       </Badge>}
     </div>
-    {!!metric.referenceLimit && <div className={"ah-meter " + rankTone(metric.rank)} aria-hidden="true">
-      <span style={{ width: Math.min(100, metric.value / metric.referenceLimit * 100) + "%" }} />
+    {ev.ratio > 0 && <div className={"ah-meter " + ev.tone} aria-hidden="true">
+      <span style={{ width: Math.min(100, Math.max(3, ev.ratio * 100)) + "%" }} />
     </div>}
   </div>;
 }
@@ -100,6 +111,7 @@ function UploadLimits({ report, disabled, onBuild }: { report: AvatarHealthRepor
 
 export function AvatarHealthPanel({ onClose }: { onClose: () => void }) {
   const [platform, setPlatform] = useState<AvatarPlatform>("pc");
+  const [preset, setPreset] = useState<AvatarHealthPreset>(readPreset);
   const [report, setReport] = useState<AvatarHealthReport | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -111,6 +123,9 @@ export function AvatarHealthPanel({ onClose }: { onClose: () => void }) {
   const reportId = report?.id;
   const operation = useRef<AbortController | null>(null);
   useEffect(() => () => operation.current?.abort(), []);
+  useEffect(() => {
+    try { localStorage.setItem(PRESET_KEY, preset); } catch { /* ignore */ }
+  }, [preset]);
 
   useEffect(() => {
     if (!reportId || !buildRunning) return;
@@ -202,6 +217,11 @@ export function AvatarHealthPanel({ onClose }: { onClose: () => void }) {
   const counts = { error: 0, warning: 0, info: 0 };
   for (const finding of report?.findings ?? []) counts[finding.severity] += finding.count;
   const visible = report?.findings.filter((finding) => filter === "all" || filter === finding.severity) ?? [];
+  const effectivePreset: AvatarHealthPreset = (report?.platform ?? platform) === "pc" ? preset : "official";
+  const summary = useMemo(
+    () => (report ? summarizeAvatarHealth(report, effectivePreset) : null),
+    [report, effectivePreset],
+  );
 
   return <div className="backdrop" onClick={onClose}>
     <section className="drawer avatar-health" role="dialog" aria-labelledby="avatar-health-title" onClick={(event) => event.stopPropagation()}>
@@ -216,7 +236,7 @@ export function AvatarHealthPanel({ onClose }: { onClose: () => void }) {
             <p>可选中 Avatar 或 Prefab。未选择时自动检查当前场景中唯一的 Avatar。</p>
           </div>
           <div className="row wrap">
-            <label className="ah-platform">对照平台
+            <label className="ah-platform">平台
               <select aria-label="对照平台" disabled={busy || !!locating || startingBuild || buildRunning} value={platform}
                 onChange={(event) => {
                   setPlatform(event.target.value === "mobile" ? "mobile" : "pc");
@@ -226,6 +246,12 @@ export function AvatarHealthPanel({ onClose }: { onClose: () => void }) {
                 <option value="mobile">Quest / 移动端</option>
               </select>
             </label>
+            {platform === "pc" && (
+              <div className="seg" role="group" aria-label="评估标准" title="PC 实战按真实 BOOTH 改模/穿搭区间评估，VRChat 官方按 SDK 严苛等级评估">
+                <button type="button" className={preset === "practical" ? "on" : ""} onClick={() => setPreset("practical")}>PC 实战</button>
+                <button type="button" className={preset === "official" ? "on" : ""} onClick={() => setPreset("official")}>VRChat 官方</button>
+              </div>
+            )}
             <button className="btn primary" disabled={busy || !!locating || startingBuild || buildRunning} onClick={() => void run()}>
               {busy ? <><Spinner /> 检查中</> : report ? "重新检查" : "开始检查"}
             </button>
@@ -233,39 +259,69 @@ export function AvatarHealthPanel({ onClose }: { onClose: () => void }) {
         </section>
         {error && <div className="err ah-feedback" role="alert">{error}</div>}
         {notice && <div className="hint" role="status">{notice}</div>}
-        {report && <>
-          <section className="ah-overview">
+        {report && summary && <>
+          <section className={`ah-overview ah-overview-${summary.tone}`}>
             <div>
-              <h4>{report.avatarName}</h4>
-              <p>{report.projectName} · {report.location}</p>
+              <div className="row wrap" style={{ gap: "8px" }}>
+                <h4>{report.avatarName}</h4>
+                <Badge tone={summary.tone}>{summary.headline}</Badge>
+              </div>
+              <p>{summary.subtext}</p>
+              <p className="hint">{report.projectName} · {report.location}</p>
             </div>
-            {report.sdkRank && <div className="ah-rank">
-              <span>SDK 预检查等级</span>
-              <Badge tone={rankTone(report.sdkRank)}>{ranks[report.sdkRank]}</Badge>
-            </div>}
+            <div className="ah-rank-col">
+              {report.sdkRank && <div className="ah-rank" title="VRChat 官方展示等级（PC 端超过 7 万面即显示为很差，不影响上传）">
+                <span className="hint">官方等级</span>
+                <Badge tone={effectivePreset === "practical" ? "muted" : rankTone(report.sdkRank)}>
+                  {ranks[report.sdkRank]}{effectivePreset === "practical" && (report.sdkRank === "poor" || report.sdkRank === "veryPoor") ? "（PC 常见）" : ""}
+                </Badge>
+              </div>}
+            </div>
           </section>
-          <UploadLimits report={report} disabled={busy || startingBuild || !!locating} onBuild={() => void buildLocally()} />
+
           <section className="ah-metrics" aria-label="性能指标">
             {primary.map((key) => {
               const metric = report.metrics.find((item) => item.key === key);
-              return metric ? <Metric key={key} metric={metric} /> : null;
+              return metric ? <Metric key={key} metric={metric} platform={report.platform} preset={effectivePreset} /> : null;
             })}
           </section>
           <details className="ah-extra">
-            <summary>更多性能指标</summary>
+            <summary>更多性能指标（网格、骨骼、碰撞器、Animator、粒子）</summary>
             <div className="ah-metrics">
-              {report.metrics.filter((metric) => !primary.includes(metric.key)).map((metric) => <Metric key={metric.key} metric={metric} />)}
+              {report.metrics.filter((metric) => !primary.includes(metric.key)).map((metric) => (
+                <Metric key={metric.key} metric={metric} platform={report.platform} preset={effectivePreset} />
+              ))}
             </div>
           </details>
+
+          <section className="ah-tips" aria-label="优先优化建议">
+            <h4>优先优化建议</h4>
+            <div className="ah-tips-list">
+              {summary.tips.map((tip) => (
+                <div className={`ah-tip ah-tip-${tip.tone}`} key={tip.id}>
+                  <div className="row wrap" style={{ gap: "6px" }}>
+                    <Badge tone={tip.tone}>{tip.tone === "bad" ? "优先处理" : tip.tone === "warn" ? "建议优化" : "状态良好"}</Badge>
+                    <b>{tip.title}</b>
+                  </div>
+                  <p>{tip.detail}</p>
+                </div>
+              ))}
+            </div>
+          </section>
+
+          <UploadLimits report={report} disabled={busy || startingBuild || !!locating} onBuild={() => void buildLocally()} />
+
           <p className="ah-scope">
-            等级参考所选平台的阈值。纹理内存按编辑器当前导入设置估算。
+            {effectivePreset === "practical"
+              ? "当前使用「PC 实战」参考线（12万/25万/45万面、80/180/350 MB 显存），随时可在顶部切换「VRChat 官方」查看官方严格门槛。"
+              : "当前使用 VRChat 官方性能等级门槛。"}
+            {" "}纹理内存按编辑器当前导入设置估算。
             {report.editorPlatform !== report.platform && " 编辑器的构建目标与对照平台不同。"}
-            {" "}可在 SDK Builder 复核构建后的结果，穿模需在 Unity 中变换姿势确认。
           </p>
           {report.limited && <p className="ah-feedback">部分复杂引用已达到检查上限，报告保留已核对的结果。</p>}
           <section className="ah-findings">
             <div className="row wrap">
-              <h4>检查结果</h4>
+              <h4>详细检查项</h4>
               <span className="spacer" />
               <div className="ah-filters" aria-label="结果筛选">
                 {(["all", "error", "warning", "info"] as const).map((item) => <button type="button" key={item}
