@@ -1,6 +1,6 @@
 mod avatar_health;
 mod cleanup;
-mod common;
+pub mod common;
 mod library_health;
 mod loadouts;
 mod unity;

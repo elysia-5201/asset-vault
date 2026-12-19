@@ -741,49 +741,166 @@ impl UnityMcpClient {
             .unwrap_or_default())
     }
 
+    fn is_session_lost(status: u16, msg: &str) -> bool {
+        if status == 404 {
+            return true;
+        }
+        let low = msg.to_ascii_lowercase();
+        low.contains("session") || low.contains("initialized")
+    }
+
+    pub async fn call_tool(
+        &mut self,
+        name: &str,
+        args: Value,
+    ) -> Result<(bool, String, Value), AppError> {
+        let mut retried = false;
+        loop {
+            let s = self.connect().await?;
+            let id = self.next_id;
+            self.next_id += 1;
+            let payload = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": name,
+                    "arguments": args,
+                }
+            });
+            let (status, json_body, _) = self
+                .post_json(&s.url, &payload, Some(&s.sid), self.timeout)
+                .await
+                .map_err(AppError::upstream)?;
+            if status == 404 && !retried {
+                retried = true;
+                self.session = None;
+                continue;
+            }
+            if status != 200 {
+                return Err(AppError::upstream(format!(
+                    "Unity MCP {name} HTTP {status}"
+                )));
+            }
+            let body = json_body.ok_or_else(|| AppError::upstream("Unity MCP 返回空响应"))?;
+            if let Some(msg) = body.pointer("/error/message").and_then(|v| v.as_str()) {
+                if Self::is_session_lost(status, msg) && !retried {
+                    retried = true;
+                    self.session = None;
+                    continue;
+                }
+                return Err(AppError::upstream(msg.to_string()));
+            }
+            let result = body.get("result").cloned().unwrap_or(Value::Null);
+            let is_error = result
+                .get("isError")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let structured = result
+                .get("structuredContent")
+                .cloned()
+                .unwrap_or(Value::Null);
+            let text = result
+                .get("content")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|c| c.get("text").and_then(|t| t.as_str()))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
+            return Ok((is_error, text, structured));
+        }
+    }
+
+    pub async fn clear_console(&mut self) -> bool {
+        self.call_tool("read_console", json!({ "action": "clear" }))
+            .await
+            .is_ok()
+    }
+
+    pub async fn session_healthy(&mut self) -> bool {
+        self.call_tool(
+            "read_console",
+            json!({ "action": "get", "types": [], "count": "1", "format": "plain" }),
+        )
+        .await
+        .is_ok()
+    }
+
+    pub async fn read_console_errors(&mut self, count: usize) -> Vec<String> {
+        let Ok((_, text, structured)) = self
+            .call_tool(
+                "read_console",
+                json!({
+                    "action": "get",
+                    "types": ["error"],
+                    "count": count.to_string(),
+                    "format": "plain"
+                }),
+            )
+            .await
+        else {
+            return Vec::new();
+        };
+        let clean_strs = |items: Vec<String>| -> Vec<String> {
+            items
+                .into_iter()
+                .map(|s| s.trim_end().to_string())
+                .filter(|s| !s.is_empty())
+                .take(count)
+                .collect()
+        };
+        if let Some(d) = structured.get("data") {
+            if let Some(arr) = d.as_array() {
+                let items = arr
+                    .iter()
+                    .map(|v| match v {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    })
+                    .collect();
+                return clean_strs(items);
+            }
+            if let Some(s) = d.as_str() {
+                return clean_strs(s.lines().map(|l| l.to_string()).collect());
+            }
+        }
+        let trimmed = text.trim();
+        if trimmed.starts_with('{') {
+            if let Ok(j) = serde_json::from_str::<Value>(trimmed) {
+                if let Some(d) = j.get("data") {
+                    if let Some(arr) = d.as_array() {
+                        let items = arr
+                            .iter()
+                            .map(|v| match v {
+                                Value::String(s) => s.clone(),
+                                other => other.to_string(),
+                            })
+                            .collect();
+                        return clean_strs(items);
+                    }
+                    if let Some(s) = d.as_str() {
+                        return clean_strs(s.lines().map(|l| l.to_string()).collect());
+                    }
+                }
+            }
+        }
+        clean_strs(trimmed.lines().map(|l| l.to_string()).collect())
+    }
+
     pub async fn csharp(&mut self, code: &str) -> Result<String, AppError> {
-        let s = self.connect().await?;
-        let id = self.next_id;
-        self.next_id += 1;
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "tools/call",
-            "params": {
-                "name": "execute_code",
-                "arguments": {
+        let (is_error, text, structured) = self
+            .call_tool(
+                "execute_code",
+                json!({
                     "action": "execute",
                     "code": code,
                     "safety_checks": true
-                }
-            }
-        });
-        let (status, json_body, _) = self
-            .post_json(&s.url, &payload, Some(&s.sid), self.timeout)
-            .await
-            .map_err(AppError::upstream)?;
-        if status != 200 {
-            return Err(AppError::upstream(format!(
-                "Unity MCP execute_code HTTP {status}"
-            )));
-        }
-        let body = json_body.ok_or_else(|| AppError::upstream("Unity MCP 返回空响应"))?;
-        if let Some(msg) = body.pointer("/error/message").and_then(|v| v.as_str()) {
-            return Err(AppError::upstream(msg.to_string()));
-        }
-        let result = body.get("result").cloned().unwrap_or(Value::Null);
-        let is_error = result.get("isError").and_then(|v| v.as_bool()).unwrap_or(false);
-        let structured = result.get("structuredContent").cloned().unwrap_or(Value::Null);
-        let text = result
-            .get("content")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|c| c.get("text").and_then(|t| t.as_str()))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })
-            .unwrap_or_default();
+                }),
+            )
+            .await?;
         if is_error || structured.get("success").and_then(|v| v.as_bool()) == Some(false) {
             let msg = structured
                 .get("message")
