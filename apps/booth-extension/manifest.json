@@ -3,12 +3,24 @@
   "name": "AssetVault BOOTH 状态提示",
   "version": "1.2.0",
   "description": "在 BOOTH 商品页显示 AssetVault 连接与入库状态，可打开本地条目或添加到收件箱。",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
   "host_permissions": [
     "http://127.0.0.1/*"
   ],
   "action": {
     "default_title": "AssetVault BOOTH 状态提示",
-    "default_popup": "popup.html"
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
   },
   "background": { "service_worker": "worker.js" },
   "content_scripts": [
