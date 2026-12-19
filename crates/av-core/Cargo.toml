@@ -1,0 +1,22 @@
+[package]
+name = "av-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+flate2.workspace = true
+zip.workspace = true
+tar.workspace = true
+image.workspace = true
+reqwest.workspace = true
+regex.workspace = true
+url.workspace = true
+once_cell.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+tokio.workspace = true
+tracing.workspace = true

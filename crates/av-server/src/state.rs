@@ -1,0 +1,81 @@
+use av_core::booth::BoothClient;
+use av_db::pool::DbPool;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+#[derive(Debug, Clone)]
+pub struct StagedToken {
+    pub path: PathBuf,
+    pub created_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConfirmationToken {
+    pub payload: Value,
+    pub expires_at: Instant,
+}
+
+#[derive(Clone)]
+pub struct AppState {
+    pub db: DbPool,
+    pub data_dir: PathBuf,
+    pub logs_dir: PathBuf,
+    pub web_dist_dir: PathBuf,
+    pub version: String,
+    pub port: u16,
+    pub url: String,
+    pub booth: BoothClient,
+    pub drag_tokens: Arc<Mutex<HashMap<String, StagedToken>>>,
+    pub confirm_tokens: Arc<Mutex<HashMap<String, ConfirmationToken>>>,
+    pub timeline_jobs: Arc<Mutex<HashMap<String, Value>>>,
+    pub avatar_health_reports: Arc<Mutex<HashMap<String, Value>>>,
+    pub pipeline_paused: Arc<std::sync::atomic::AtomicBool>,
+    pub search_paused: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl AppState {
+    pub fn new(
+        db: DbPool,
+        data_dir: PathBuf,
+        logs_dir: PathBuf,
+        web_dist_dir: PathBuf,
+        version: String,
+        port: u16,
+    ) -> Self {
+        Self {
+            db,
+            data_dir,
+            logs_dir,
+            web_dist_dir,
+            version,
+            port,
+            url: format!("http://127.0.0.1:{port}"),
+            booth: BoothClient::from_env(),
+            drag_tokens: Arc::new(Mutex::new(HashMap::new())),
+            confirm_tokens: Arc::new(Mutex::new(HashMap::new())),
+            timeline_jobs: Arc::new(Mutex::new(HashMap::new())),
+            avatar_health_reports: Arc::new(Mutex::new(HashMap::new())),
+            pipeline_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            search_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    pub fn media_dir(&self) -> PathBuf {
+        self.data_dir.join("media")
+    }
+
+    pub fn snapshots_dir(&self) -> PathBuf {
+        self.data_dir.join("project-snapshots")
+    }
+
+    pub fn backups_dir(&self) -> PathBuf {
+        self.data_dir.join("backups")
+    }
+
+    pub fn staging_dir(&self) -> PathBuf {
+        self.data_dir.join("unity-staging")
+    }
+}

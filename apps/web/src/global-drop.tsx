@@ -6,6 +6,7 @@
  */
 import { useEffect, useRef, useState } from "react";
 import { isArchiveDragActive } from "./archive-file-drag";
+import { isTauriRuntime, subscribeTauriFileDrop } from "./desktop-bridge";
 import { createFileIntake, isEditableTarget } from "./file-intake";
 
 export function GlobalDrop(props: {
@@ -33,6 +34,7 @@ export function GlobalDrop(props: {
     const onDrop = (e: DragEvent) => {
       setHot(false);
       if (isArchiveDragActive() && hasFiles(e)) { e.preventDefault(); return; }
+      if (isTauriRuntime() && hasFiles(e)) { e.preventDefault(); return; }
       const r = intake.handleDrop(e);
       if (r.paths.length) props.onPaths(r.paths);
       else if (r.reason === "no-path" && r.ignored > 0) props.onToast("info", "浏览器不暴露本地绝对路径，已忽略 " + r.ignored + " 个文件（请改用粘贴路径）");
@@ -43,12 +45,19 @@ export function GlobalDrop(props: {
       if (r.paths.length) props.onPaths(r.paths);
     };
 
+    const unsubTauri = subscribeTauriFileDrop({
+      isBlocked: () => isArchiveDragActive(),
+      onHot: setHot,
+      onPaths: props.onPaths,
+    });
+
     window.addEventListener("dragenter", onDragEnter);
     window.addEventListener("dragover", onDragOver);
     window.addEventListener("dragleave", onDragLeave);
     window.addEventListener("drop", onDrop);
     window.addEventListener("paste", onPaste);
     return () => {
+      unsubTauri();
       window.removeEventListener("dragenter", onDragEnter);
       window.removeEventListener("dragover", onDragOver);
       window.removeEventListener("dragleave", onDragLeave);
