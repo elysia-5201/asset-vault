@@ -84,14 +84,17 @@ const guidCache = new Map<string, Map<string, string>>();
  * unitypackage 资产直读 unitypackage_assets（没索引过就现解析一次并落库）；
  * zip/7z/rar 走 unity.ts 的候选列表 → 落地内层包 → core 解析。任何失败都吞掉（返回已拿到的部分）。
  */
-export async function guidIndexForAsset(repo: Repo, assetId: number): Promise<Map<string, string>> {
+interface GuidIndexResult { map: Map<string, string>; incomplete: boolean }
+
+async function guidIndexForAssetWithStatus(repo: Repo, assetId: number): Promise<GuidIndexResult> {
   const a = repo.getAsset(assetId);
-  if (!a) return new Map<string, string>();
+  if (!a) return { map: new Map<string, string>(), incomplete: false };
   const key = assetId + ":" + a.size + ":" + String(a.mtime ?? "");
   const hit = guidCache.get(key);
-  if (hit) return hit;
+  if (hit) return { map: hit, incomplete: false };
 
   const map = new Map<string, string>();
+  let incomplete = false;
   const add = (rows: any[]): void => {
     for (const r of rows) {
       const g = normGuid(r.guid);
@@ -103,6 +106,7 @@ export async function guidIndexForAsset(repo: Repo, assetId: number): Promise<Ma
       let rows = repo.getUnityPackageAssets(assetId) as any[];
       if (!rows.length) {
         const listing = await withTimeout(listUnityPackage(a.path, { maxAssets: MAX_PACKAGE_ASSETS }), PACKAGE_TIMEOUT_MS, a.path);
+        if (listing.truncated || listing.limited) incomplete = true;
         repo.replaceUnityPackageAssets(assetId, listing.assets);
         rows = repo.getUnityPackageAssets(assetId) as any[];
       }
@@ -110,29 +114,37 @@ export async function guidIndexForAsset(repo: Repo, assetId: number): Promise<Ma
     } else if (a.container === "zip" || a.container === "7z" || a.container === "rar") {
       const dir = mkdtempSync(join(tmpdir(), "av-refs-"));
       try {
-        const cands = (await listUnityPackageCandidates(repo, a.item_id))
-          .packages.filter((c) => c.assetId === assetId).slice(0, MAX_INNER_PACKAGES);
+        const scan = await listUnityPackageCandidates(repo, a.item_id);
+        if (scan.scanErrors > 0) incomplete = true;
+        const allCands = scan.packages.filter((c) => c.assetId === assetId);
+        if (allCands.length > MAX_INNER_PACKAGES) incomplete = true;
+        const cands = allCands.slice(0, MAX_INNER_PACKAGES);
         for (const c of cands) {
-          if (c.size > MAX_INNER_BYTES) continue; // 整包进内存，跳过而不是赌内存
+          if (c.size > MAX_INNER_BYTES) { incomplete = true; continue; } // 整包进内存，跳过而不是赌内存
           try {
             const staged = await stageUnityPackage(c, dir);
             const listing = await withTimeout(listUnityPackage(staged.path, { maxAssets: MAX_PACKAGE_ASSETS }), PACKAGE_TIMEOUT_MS, staged.path);
+            if (listing.truncated || listing.limited) incomplete = true;
             add(listing.assets.map((x: any) => ({ guid: x.guid, assetPath: x.assetPath })));
-          } catch { /* 单个内层包失败（网络盘/9p 偶发）不影响其他包 */ }
+          } catch { incomplete = true; /* 单个内层包失败（网络盘/9p 偶发）不影响其他包 */ }
         }
       } finally { try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ } }
     }
-  } catch { /* 解析失败 → 空索引（不缓存，下次还会再试） */ }
+  } catch { incomplete = true; /* 解析失败 → 标记不完整（不缓存，下次还会再试） */ }
 
-  // 空结果不缓存：偶发失败/还没索引的资产不该被永久钉死成"没有 guid"
-  if (map.size > 0) {
+  // 空结果或不完整结果不缓存：偶发失败/被跳过内层包的资产不该被永久钉死
+  if (!incomplete && map.size > 0) {
     guidCache.set(key, map);
     if (guidCache.size > GUID_CACHE_MAX) {
       const oldest = guidCache.keys().next().value;
       if (oldest !== undefined) guidCache.delete(oldest);
     }
   }
-  return map;
+  return { map, incomplete };
+}
+
+export async function guidIndexForAsset(repo: Repo, assetId: number): Promise<Map<string, string>> {
+  return (await guidIndexForAssetWithStatus(repo, assetId)).map;
 }
 
 // ---------------------------------------------------------------- 工程侧：扫 Assets/
@@ -244,22 +256,42 @@ export async function scanProjectUsage(repo: Repo, projectId: number, opts: Scan
 
   const hits: Array<{ itemId: number; assetId: number; guid: string; filePath: string }> = [];
   const matchedGuids = new Set<string>();
+  const incompleteAssetIds = new Set<number>();
   let remaining = false;
   for (const a of ordered) {
     if (Date.now() > deadline) { remaining = true; break; }
-    const index = await guidIndexForAsset(repo, Number(a.id));
+    const aid = Number(a.id);
+    const { map: index, incomplete } = await guidIndexForAssetWithStatus(repo, aid);
+    if (incomplete) incompleteAssetIds.add(aid);
     if (index.size === 0) continue;
     for (const g of index.keys()) {
       const inProject = guidMap.get(g);
       if (inProject === undefined) continue;
       matchedGuids.add(g);
-      hits.push({ itemId: Number(a.item_id), assetId: Number(a.id), guid: g, filePath: inProject });
+      hits.push({ itemId: Number(a.item_id), assetId: aid, guid: g, filePath: inProject });
     }
   }
 
   const scannedAt = now();
   const replace = db.transaction((rows: typeof hits) => {
-    if (!walk.truncated && !remaining) db.prepare("DELETE FROM project_refs WHERE project_id=?").run(projectId);
+    if (!walk.truncated && !remaining) {
+      if (incompleteAssetIds.size === 0) {
+        db.prepare("DELETE FROM project_refs WHERE project_id=?").run(projectId);
+      } else {
+        const delAsset = db.prepare("DELETE FROM project_refs WHERE project_id=? AND asset_id=?");
+        const activeIds = new Set<number>();
+        for (const a of ordered) {
+          const aid = Number(a.id);
+          activeIds.add(aid);
+          if (!incompleteAssetIds.has(aid)) delAsset.run(projectId, aid);
+        }
+        const existingAssetIds = db.prepare("SELECT DISTINCT asset_id FROM project_refs WHERE project_id=? AND asset_id IS NOT NULL").all(projectId) as Array<{ asset_id: number }>;
+        for (const row of existingAssetIds) {
+          const aid = Number(row.asset_id);
+          if (!activeIds.has(aid)) delAsset.run(projectId, aid);
+        }
+      }
+    }
     const ins = db.prepare("INSERT INTO project_refs(project_id, item_id, asset_id, guid, file_path, scanned_at) VALUES (?,?,?,?,?,?)"
       + " ON CONFLICT(project_id, item_id, guid) DO UPDATE SET file_path=excluded.file_path, scanned_at=excluded.scanned_at");
     for (const h of rows) ins.run(projectId, h.itemId, h.assetId, h.guid, h.filePath, scannedAt);

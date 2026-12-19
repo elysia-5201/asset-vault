@@ -14,6 +14,23 @@ export function registerBoothExtensionRoutes(app: FastifyInstance, repo: Repo): 
       && req.headers["x-assetvault-extension"] === PROTOCOL
       && (origin === undefined || EXTENSION_ORIGIN.test(origin));
   };
+
+  app.get("/api/booth-extension/ping", async (req, reply) => {
+    reply.header("Cache-Control", "no-store");
+    if (!authorize(req)) {
+      return reply.status(403).send({ error: { code: "FORBIDDEN", message: "此接口只支持本机 BOOTH 扩展查询" } });
+    }
+    const counts = repo.connection.prepare(
+      "SELECT COUNT(*) AS totalItems, SUM(CASE WHEN source_site = 'booth' THEN 1 ELSE 0 END) AS boothItems FROM items WHERE status <> 'trashed'",
+    ).get() as { totalItems?: number; boothItems?: number } | undefined;
+    return {
+      protocol: PROTOCOL,
+      ok: true,
+      totalItems: Number(counts?.totalItems ?? 0),
+      boothItems: Number(counts?.boothItems ?? 0),
+    };
+  });
+
   app.post("/api/booth-extension/status", { bodyLimit: 4096 }, async (req, reply) => {
     reply.header("Cache-Control", "no-store");
     // Extension workers have their own host permission. Leave browser pages under CORS.
@@ -46,8 +63,17 @@ export function registerBoothExtensionRoutes(app: FastifyInstance, repo: Repo): 
     const existing = repo.getItemBySource("booth", body.itemId);
     if (existing?.status === "trashed") return reply.status(409).send({ error: { code: "TRASHED", message: "该商品已在 AssetVault 回收站中，请先从回收站恢复" } });
     if (existing) return { created: false, alreadyInLibrary: true };
-    const item = repo.createItem({ title: body.title.trim(), source_site: "booth", source_item_id: body.itemId, source_url: sourceUrl, canonical_url: sourceUrl, status: "inbox" });
-    return reply.status(201).send({ created: true, itemId: item.id });
+    try {
+      const item = repo.createItem({ title: body.title.trim(), source_site: "booth", source_item_id: body.itemId, source_url: sourceUrl, canonical_url: sourceUrl, status: "inbox" });
+      return reply.status(201).send({ created: true, itemId: item.id });
+    } catch (e) {
+      if (String((e as { code?: string })?.code ?? "").startsWith("SQLITE_CONSTRAINT_UNIQUE")) {
+        const racer = repo.getItemBySource("booth", body.itemId);
+        if (racer?.status === "trashed") return reply.status(409).send({ error: { code: "TRASHED", message: "该商品已在 AssetVault 回收站中，请先从回收站恢复" } });
+        if (racer) return { created: false, alreadyInLibrary: true };
+      }
+      throw e;
+    }
   });
 
   app.post("/api/booth-extension/open", { bodyLimit: 1024 }, async (req, reply) => {

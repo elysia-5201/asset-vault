@@ -69,12 +69,12 @@ export function registerItemRoutes(app: FastifyInstance, deps: ItemRouteDeps): v
     } catch (e) { return fail(reply, e); }
   });
 
-  function updateItemWithTrashCheck(id: number, patch: Parameters<Repo["updateItem"]>[1]) {
+  function updateItemWithTrashCheck(id: number, patch: Parameters<Repo["updateItem"]>[1], opts?: { force?: boolean }) {
     if (patch.status !== "trashed") return repo.updateItem(id, patch);
     return repo.connection.transaction(() => {
       const item = repo.itemRow(id);
       if (!item) throw new AppError("NOT_FOUND", "条目不存在", 404);
-      if (item.status !== "trashed") {
+      if (item.status !== "trashed" && !opts?.force) {
         const usage = itemDependencyReport(repo, id);
         if (usage.projectRefs.length || usage.projectImports.length || usage.loadouts.length) {
           throw new AppError("CONFLICT", "此素材有工程或 Avatar 搭配记录，请先检查条目的「素材依赖」", 409, { code: "ITEM_HAS_DEPENDENCIES" });
@@ -83,6 +83,94 @@ export function registerItemRoutes(app: FastifyInstance, deps: ItemRouteDeps): v
       return repo.updateItem(id, patch);
     }).immediate();
   }
+
+  function purgeItemWithChecks(id: number, opts?: { force?: boolean; notTrashedMessage?: string }) {
+    return repo.connection.transaction(() => {
+      const row = repo.itemRow(id);
+      if (!row) throw new AppError("NOT_FOUND", "条目不存在", 404);
+      if (row.status !== "trashed" && !opts?.force) {
+        throw new AppError("CONFLICT", opts?.notTrashedMessage ?? "请先将素材移入回收站，再执行彻底删除", 409, { code: "NOT_TRASHED" });
+      }
+      if (!opts?.force) {
+        const usage = itemDependencyReport(repo, id);
+        if (usage.projectRefs.length || usage.projectImports.length || usage.loadouts.length) {
+          throw new AppError("CONFLICT", "此素材有工程或 Avatar 搭配记录，请先检查条目的「素材依赖」", 409, { code: "ITEM_HAS_DEPENDENCIES" });
+        }
+      }
+      return repo.purgeItem(id);
+    }).immediate();
+  }
+
+  function parseBatchItemIds(raw: unknown): number[] {
+    if (!Array.isArray(raw) || raw.length === 0 || raw.length > 500) {
+      throw new AppError("INVALID_INPUT", "itemIds 需为 1..500 个有效条目编号", 400);
+    }
+    const ids: number[] = [];
+    const seen = new Set<number>();
+    for (const v of raw) {
+      const n = Number(v);
+      if (!Number.isInteger(n) || n <= 0) throw new AppError("INVALID_INPUT", "itemIds 含无效条目编号", 400);
+      if (!seen.has(n)) { seen.add(n); ids.push(n); }
+    }
+    return ids;
+  }
+
+  app.post("/api/items/batch-delete", async (req, reply) => {
+    try {
+      const b = (req.body ?? {}) as { itemIds?: unknown; force?: unknown; permanent?: unknown };
+      const ids = parseBatchItemIds(b.itemIds);
+      const force = b.force === true;
+      const permanent = b.permanent === true;
+      let deleted = 0;
+      const failed: { itemId: number; reason: string; code?: string }[] = [];
+      for (const id of ids) {
+        try {
+          if (permanent) {
+            purgeItemWithChecks(id, { force, notTrashedMessage: "仅允许彻底删除回收站中的素材（或显式强制删除）" });
+          } else {
+            updateItemWithTrashCheck(id, { status: "trashed" }, { force });
+          }
+          deleted++;
+        } catch (e) {
+          const ae = e instanceof AppError ? e : null;
+          failed.push({
+            itemId: id,
+            reason: ae ? ae.message : String((e as Error)?.message ?? e),
+            ...(ae?.details?.code ? { code: String(ae.details.code) } : {}),
+          });
+        }
+      }
+      return { requested: ids.length, deleted, failed };
+    } catch (e) { return fail(reply, e); }
+  });
+
+  app.post("/api/items/batch-restore", async (req, reply) => {
+    try {
+      const b = (req.body ?? {}) as { itemIds?: unknown };
+      const ids = parseBatchItemIds(b.itemIds);
+      let restored = 0;
+      const failed: { itemId: number; reason: string; code?: string }[] = [];
+      for (const id of ids) {
+        try {
+          const row = repo.itemRow(id);
+          if (!row) throw new AppError("NOT_FOUND", "条目不存在", 404);
+          if (row.status !== "trashed") {
+            throw new AppError("CONFLICT", "仅允许恢复回收站中的素材", 409, { code: "NOT_TRASHED" });
+          }
+          repo.updateItem(id, { status: "active" });
+          restored++;
+        } catch (e) {
+          const ae = e instanceof AppError ? e : null;
+          failed.push({
+            itemId: id,
+            reason: ae ? ae.message : String((e as Error)?.message ?? e),
+            ...(ae?.details?.code ? { code: String(ae.details.code) } : {}),
+          });
+        }
+      }
+      return { requested: ids.length, restored, failed };
+    } catch (e) { return fail(reply, e); }
+  });
 
   app.patch("/api/items/:id", async (req, reply) => {
     try {
@@ -130,12 +218,29 @@ export function registerItemRoutes(app: FastifyInstance, deps: ItemRouteDeps): v
   });
 
   app.delete("/api/items/:id", async (req, reply) => {
-    try { return updateItemWithTrashCheck(toInt((req.params as any).id, 0), { status: "trashed" }); }
+    try {
+      const id = toInt((req.params as any).id, 0);
+      const q = (req.query ?? {}) as { force?: string; permanent?: string };
+      const force = q.force === "1" || q.force === "true";
+      const permanent = q.permanent === "1" || q.permanent === "true";
+      if (permanent) {
+        return purgeItemWithChecks(id, { force });
+      }
+      return updateItemWithTrashCheck(id, { status: "trashed" }, { force });
+    }
     catch (e) { return fail(reply, e); }
   });
 
   app.post("/api/items/:id/restore", async (req, reply) => {
-    try { return repo.updateItem(toInt((req.params as any).id, 0), { status: "active" }); }
+    try {
+      const id = toInt((req.params as any).id, 0);
+      const row = repo.itemRow(id);
+      if (!row) throw new AppError("NOT_FOUND", "条目不存在", 404);
+      if (row.status !== "trashed") {
+        throw new AppError("CONFLICT", "仅允许恢复回收站中的素材", 409, { code: "NOT_TRASHED" });
+      }
+      return repo.updateItem(id, { status: "active" });
+    }
     catch (e) { return fail(reply, e); }
   });
 

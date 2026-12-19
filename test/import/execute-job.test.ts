@@ -48,8 +48,8 @@ const fakeUnity = (opts: { fail?: boolean } = {}) => ({
   endpoint: "fake", serverName: "fake",
   async csharp(code: string) {
     if (opts.fail) throw Object.assign(new Error("connect refused"), { code: "UPSTREAM_ERROR" });
-    if (code.includes("Application.dataPath")) return project + "/Assets|" + project + "|2022.3|0|0|";
     if (code.includes("AssetDatabase.ImportPackage")) return "QUEUED|fake|1";
+    if (code.includes("Application.dataPath")) return project + "/Assets|" + project + "|2022.3|0|0|";
     return "";
   },
   async call() { return { isError: false, text: "", structured: { data: [] } }; },
@@ -440,8 +440,8 @@ describe("execute → job", () => {
     const gate = new Promise<void>((r) => { release = r; });
     const unity: any = fakeUnity();
     unity.csharp = async (code: string) => {
-      if (code.includes("Application.dataPath")) return project + "/Assets|" + project + "|2022.3|0|0|";
       if (code.includes("AssetDatabase.ImportPackage")) { await gate; return "QUEUED|fake|1"; }
+      if (code.includes("Application.dataPath")) return project + "/Assets|" + project + "|2022.3|0|0|";
       return "";
     };
     const exec = executeImportPlan({ repo, unity, stagingDir: join(dir, "stage"), waitMs: 0 }, plan.id);

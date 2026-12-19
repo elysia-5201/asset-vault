@@ -232,10 +232,10 @@ function verifySourceContents(): string[] {
   return [
     'if (!AssetDatabase.IsValidFolder(fromPath)) return "SOURCE_MISSING";',
     'if (System.IO.File.Exists(source + ".meta") && (System.IO.File.GetAttributes(source + ".meta") & System.IO.FileAttributes.ReparsePoint) != 0) return "UNEXPECTED_CONTENT";',
-    "var allowed = new System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal);",
+    "var allowed = new System.Collections.Generic.HashSet<string>(comparison == System.StringComparison.OrdinalIgnoreCase ? System.StringComparer.OrdinalIgnoreCase : System.StringComparer.Ordinal);",
     "foreach (var row in rows) {",
     "  var path = row.Split((char)9)[1];",
-    "  while (path != fromPath) {",
+    "  while (!System.String.Equals(path, fromPath, comparison)) {",
     '    allowed.Add(path); allowed.Add(path + ".meta");',
     '    path = path.Substring(0, path.LastIndexOf((char)47));',
     "  }",
@@ -253,7 +253,7 @@ function verifySourceContents(): string[] {
     "}",
     "foreach (var row in rows) {",
     "  var fields = row.Split((char)9);",
-    '  if (AssetDatabase.GUIDToAssetPath(fields[0]) != fields[1]) return "GUID_PATH_CHANGED";',
+    '  if (!System.String.Equals(AssetDatabase.GUIDToAssetPath(fields[0]), fields[1], comparison)) return "GUID_PATH_CHANGED";',
     "}",
   ];
 }

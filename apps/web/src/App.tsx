@@ -215,14 +215,15 @@ export default function App() {
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResponse | null>(null);
 
   useEffect(() => {
-    try { const raw = localStorage.getItem(IMPORTED_KEY); if (raw) setImportedIds(JSON.parse(raw) as number[]); } catch { /* 忽略 */ }
+    try {
+      const raw = localStorage.getItem(IMPORTED_KEY);
+      if (raw) {
+        const parsed: unknown = JSON.parse(raw);
+        if (Array.isArray(parsed)) setImportedIds(parsed.filter((id): id is number => typeof id === "number" && Number.isInteger(id) && id > 0));
+      }
+    } catch { /* 忽略 */ }
     return onModeChange((m) => { setMode(m); toast("info", m === "mock" ? "API 不可达，已切到内置 mock 数据（每 4 秒自动重连）" : "已连回后端，数据已刷新"); });
   }, [toast]);
-
-  const persistImported = useCallback((ids: number[]) => {
-    setImportedIds(ids);
-    try { localStorage.setItem(IMPORTED_KEY, JSON.stringify(ids)); } catch { /* 忽略 */ }
-  }, []);
 
   const loadAvatars = useCallback(() => {
     setAvatarsLoading(true);
@@ -559,8 +560,9 @@ export default function App() {
   const toggleAvatar = (id: number) => setSelectedAvatarIds((s) => (s.includes(id) ? s.filter((x) => x !== id) : [...s, id]));
 
   const removeAtName = (name: string) => {
-    const re = new RegExp("@(\"|')?" + name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(\"|')?", "i");
-    setText((t) => t.replace(re, "").replace(/\s+/g, " ").trim());
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const re = new RegExp("(^|\\s)@(?:\"" + escaped + "\"|'" + escaped + "'|" + escaped + ")(?=\\s|$)", "i");
+    setText((t) => t.replace(re, "$1").replace(/\s+/g, " ").trim());
     const hit = resolved.ids.find((id) => avatars.find((a) => a.id === id)?.name === name);
     if (hit) setSelectedAvatarIds((s) => s.filter((x) => x !== hit));
   };
@@ -647,7 +649,14 @@ export default function App() {
 
   const markImported = (itemId: number, projectId: number) => {
     recordImport(projectId, itemId)
-      .then(() => { persistImported([...new Set([...importedIds, itemId])]); toast("ok", "已登记导入：item #" + itemId + " → project #" + projectId); })
+      .then(() => {
+        setImportedIds((prev) => {
+          const next = prev.includes(itemId) ? prev : [...prev, itemId];
+          try { localStorage.setItem(IMPORTED_KEY, JSON.stringify(next)); } catch { /* 忽略 */ }
+          return next;
+        });
+        toast("ok", "已登记导入：item #" + itemId + " → project #" + projectId);
+      })
       .catch((e) => toast("bad", describeError(e)));
   };
 
@@ -681,6 +690,20 @@ export default function App() {
       document.removeEventListener("keydown", onKey);
     };
   }, [closeMoreTools, moreToolsOpen]);
+  const refreshAfterItemChange = useCallback(() => {
+    refreshCategoryResults.current.loadItems();
+    refreshCategoryResults.current.loadCounts();
+    loadCategories();
+    loadAvatars();
+    loadMeta();
+  }, [loadCategories, loadAvatars, loadMeta]);
+  const onGlobalDropPaths = useCallback((paths: string[]) => {
+    // F8/N2：追加带 id 的批次而不是替换（连续拖入不丢 A）；并切到「导入」tab + 打开侧栏。
+    const id = ++batchSeq.current;
+    setExternalBatches((prev) => [...prev, { id, paths }]);
+    setSideTab("import");
+    setSideOpen(true);
+  }, []);
   const closeSide = useCallback(() => { setSideOpen(false); sideToggleRef.current?.focus(); }, []);
   // Esc 收起侧栏并把焦点还给入口按钮（打开时不抢焦点，避免打断浏览）。
   useEffect(() => {
@@ -983,6 +1006,7 @@ export default function App() {
             categories={categories}
             avatars={avatars}
             selectedAvatarId={effAvatarIds.length === 1 ? effAvatarIds[0] : null}
+            isTrashView={filters.status === "trashed"}
             catErr={catErr}
             onClearSelection={clearBatchSelection}
             onExitSelectMode={() => { setSelectMode(false); clearBatchSelection(); }}
@@ -993,6 +1017,8 @@ export default function App() {
               refreshCategoryResults.current.loadItems();
               refreshCategoryResults.current.loadCounts();
               loadCategories();
+              loadMeta();
+              loadAvatars();
               setBatchSelection((before) => before.scope === batchScope
                 ? { scope: batchScope, ids: before.ids.filter((id) => failedIds.includes(id)) }
                 : before);
@@ -1056,7 +1082,7 @@ export default function App() {
         </div>
         {/* H2：两个面板都常驻，切 tab 只切 display——切到「作业」再回来，草稿/预检卡/勾选/在飞门都还在。 */}
         <div style={{ display: sideTab === "import" ? "flex" : "none", flexDirection: "column", flex: 1, minHeight: 0 }}>
-          <ImportPanel roots={roots} onToast={toast} onJobsChanged={loadJobs} onDataChanged={() => { loadItems(); loadMeta(); }} mode={mode} onOpenItem={setSelectedItemId} onOpenScan={() => openScanPanel()}
+          <ImportPanel roots={roots} onToast={toast} onJobsChanged={loadJobs} onDataChanged={() => { loadItems(); loadMeta(); loadAvatars(); loadCategories(); refreshCategoryResults.current.loadCounts(); }} mode={mode} onOpenItem={setSelectedItemId} onOpenScan={() => openScanPanel()}
             externalBatches={externalBatches} onExternalPathsConsumed={(id) => setExternalBatches((prev) => prev.filter((b) => b.id !== id))} />
         </div>
         <div style={{ display: sideTab === "jobs" ? "flex" : "none", flexDirection: "column", flex: 1, minHeight: 0 }}>
@@ -1066,13 +1092,7 @@ export default function App() {
 
       {/* App 级单例：任意页拖入/粘贴都走同一入口（G1 C4）。 */}
       <GlobalDrop
-        onPaths={(paths) => {
-          // F8/N2：追加带 id 的批次而不是替换（连续拖入不丢 A）；并切到「导入」tab + 打开侧栏。
-          const id = ++batchSeq.current;
-          setExternalBatches((prev) => [...prev, { id, paths }]);
-          setSideTab("import");
-          setSideOpen(true);
-        }}
+        onPaths={onGlobalDropPaths}
         onToast={toast}
       />
 
@@ -1297,7 +1317,7 @@ export default function App() {
             onLocateInUnity={locateItemInUnity}
             itemId={selectedItemId} avatars={avatars} projects={projects} onClose={closeItemDetail}
             galleryRevision={detailGalleryJobId}
-            onChanged={loadItems} onToast={toast} importedIds={importedIds} onMarkImported={markImported}
+            onChanged={refreshAfterItemChange} onToast={toast} importedIds={importedIds} onMarkImported={markImported}
             onOpenItem={setSelectedItemId}
             prevItemId={prevItemId}
             nextItemId={nextItemId}

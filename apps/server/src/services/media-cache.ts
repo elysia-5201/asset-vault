@@ -2,9 +2,10 @@
  * 托管缩略图缓存：预览（纯读）+ 显式确认清理。
  * 保守拒绝 root/祖先 symlink/reparse；引用按 item_images 实际路径（含 trashed/跨目录）。
  */
-import { lstatSync, readdirSync, unlinkSync } from "node:fs";
-import { join, resolve, dirname, win32, posix } from "node:path";
+import { lstatSync, readFileSync, readdirSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { join, resolve, dirname, extname, win32, posix } from "node:path";
 import { randomBytes } from "node:crypto";
+import { makeThumbnail } from "../../../../packages/core/src/images";
 import { withMediaRootLock } from "./media";
 
 export const MEDIA_CACHE_MIN_AGE_MS = 24 * 3600 * 1000;
@@ -23,8 +24,22 @@ export interface MediaCacheScan {
 }
 export interface MediaCachePreview extends MediaCacheScan { token: string; expiresAt: number }
 export interface MediaCacheCleanupResult { deleted: number; failed: number; skipped: number; bytesFreed: number }
+export interface MediaCompactResult {
+  scanned: number;
+  compressed: number;
+  emptyDirsRemoved: number;
+  bytesBefore: number;
+  bytesAfter: number;
+  bytesSaved: number;
+}
 
-type Db = { prepare: (sql: string) => { get: (...a: unknown[]) => unknown; all: (...a: unknown[]) => unknown[] } };
+type Db = {
+  prepare: (sql: string) => {
+    get: (...a: unknown[]) => unknown;
+    all: (...a: unknown[]) => unknown[];
+    run: (...a: unknown[]) => unknown;
+  };
+};
 const dbOf = (repo: unknown): Db => (repo as { db: Db }).db;
 
 const isNumericDir = (n: string): boolean => /^\d+$/.test(n);
@@ -126,19 +141,185 @@ export function cleanupMediaCache(mediaRoot: string, repo: unknown, opts: { toke
   tokens.delete(opts.token);
   if (rec.blockedReason) return Promise.resolve({ deleted: 0, failed: 0, skipped: rec.candidates.length, bytesFreed: 0 });
   return withMediaRootLock(rec.root, async () => {
+    const refs = loadRefKeys(repo, platform);
     let deleted = 0, failed = 0, skipped = 0, bytesFreed = 0;
     for (const c of rec.candidates) {
       try {
         const st = lstatSync(c.path);
         if (st.isSymbolicLink() || !st.isFile() || st.nlink > 1) { skipped++; continue; }
         if (st.mtimeMs !== c.mtimeMs || st.size !== c.size) { skipped++; continue; }
-        if (loadRefKeys(repo, platform).has(refKey(c.path, platform))) { skipped++; continue; }
+        if (refs.has(refKey(c.path, platform))) { skipped++; continue; }
         unlinkSync(c.path); deleted++; bytesFreed += c.size;
       } catch (e) {
         const code = (e as { code?: string })?.code;
         if (code === "ENOENT") skipped++; else failed++;
       }
     }
+    removeEmptyNumericDirs(rec.root);
     return { deleted, failed, skipped, bytesFreed };
+  });
+}
+
+function removeEmptyNumericDirs(root: string): number {
+  let removed = 0;
+  let dirs: string[] = [];
+  try { dirs = readdirSync(root); } catch { return 0; }
+  for (const d of dirs) {
+    if (!isNumericDir(d)) continue;
+    const dp = join(root, d);
+    try {
+      const st = lstatSync(dp);
+      if (st.isSymbolicLink() || !st.isDirectory()) continue;
+      if (readdirSync(dp).length === 0) {
+        rmdirSync(dp);
+        removed++;
+      }
+    } catch { /* best-effort */ }
+  }
+  return removed;
+}
+
+function hasLinkBetween(rootKey: string, filePath: string, platform: NodeJS.Platform): boolean {
+  let cur = dirname(resolve(filePath));
+  for (;;) {
+    let st;
+    try { st = lstatSync(cur); } catch { return true; }
+    if (st.isSymbolicLink() || !st.isDirectory()) return true;
+    if (refKey(cur, platform) === rootKey) return false;
+    const parent = dirname(cur);
+    if (parent === cur) return true;
+    cur = parent;
+  }
+}
+
+function atomicWriteSync(file: string, data: Buffer): void {
+  const tmp = `${file}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
+  try {
+    writeFileSync(tmp, data);
+    renameSync(tmp, file);
+  } catch (e) {
+    try { unlinkSync(tmp); } catch { /* ignore */ }
+    throw e;
+  }
+}
+
+export function compactMediaLibrary(
+  mediaRoot: string,
+  repo: unknown,
+  opts: { platform?: NodeJS.Platform; maxPixels?: number } = {},
+): Promise<MediaCompactResult> {
+  const root = resolve(mediaRoot);
+  const platform = opts.platform ?? process.platform;
+  return withMediaRootLock(root, async () => {
+    const blocked = linkBlockedReason(root);
+    if (blocked) throw new Error(blocked);
+
+    const db = dbOf(repo);
+    const rootKey = refKey(root, platform);
+    const rootPrefix = rootKey.endsWith("/") ? rootKey : rootKey + "/";
+    const allRefs = db.prepare("SELECT file_path, thumb_path FROM item_images").all() as { file_path: string | null; thumb_path: string | null }[];
+    const refCounts = new Map<string, number>();
+    const bumpRef = (p: string | null, delta: number): void => {
+      if (!p) return;
+      const k = refKey(p, platform);
+      const next = (refCounts.get(k) ?? 0) + delta;
+      if (next <= 0) refCounts.delete(k);
+      else refCounts.set(k, next);
+    };
+    for (const r of allRefs) {
+      bumpRef(r.file_path, 1);
+      bumpRef(r.thumb_path, 1);
+    }
+
+    const rows = db.prepare("SELECT id, item_id, file_path, bytes FROM item_images WHERE file_path IS NOT NULL").all() as {
+      id: number;
+      item_id: number;
+      file_path: string;
+      bytes: number | null;
+    }[];
+    const updateStmt = db.prepare("UPDATE item_images SET file_path = ?, bytes = ?, width = COALESCE(?, width), height = COALESCE(?, height) WHERE id = ?");
+
+    let scanned = 0;
+    let compressed = 0;
+    let bytesBefore = 0;
+    let bytesAfter = 0;
+
+    for (const row of rows) {
+      const filePath = row.file_path;
+      const fileKey = refKey(filePath, platform);
+      if (!fileKey.startsWith(rootPrefix)) continue;
+      const ext = extname(filePath).toLowerCase();
+      if (ext === ".gif") continue;
+      if (hasLinkBetween(rootKey, filePath, platform)) continue;
+
+      let st;
+      try { st = lstatSync(filePath); } catch { continue; }
+      if (st.isSymbolicLink() || !st.isFile() || st.nlink > 1) continue;
+
+      const origSize = st.size;
+      scanned++;
+      bytesBefore += origSize;
+
+      const shouldCompress =
+        ((ext === ".png" || ext === ".jpg" || ext === ".jpeg") && origSize > 128 * 1024) ||
+        (ext === ".webp" && origSize > 512 * 1024);
+      if (!shouldCompress) {
+        bytesAfter += origSize;
+        continue;
+      }
+
+      try {
+        const buf = readFileSync(filePath);
+        const converted = await makeThumbnail(buf, {
+          maxSize: 1920,
+          format: "webp",
+          quality: 85,
+          limitInputPixels: opts.maxPixels,
+        });
+        if (converted.data.length >= origSize * 0.85) {
+          bytesAfter += origSize;
+          continue;
+        }
+        const stem = filePath.slice(0, filePath.length - ext.length);
+        const newPath = ext === ".webp" ? filePath : `${stem}.webp`;
+        if (newPath !== filePath) {
+          try {
+            const nst = lstatSync(newPath);
+            if (nst.isSymbolicLink() || !nst.isFile() || nst.nlink > 1) {
+              bytesAfter += origSize;
+              continue;
+            }
+          } catch (e) {
+            if ((e as NodeJS.ErrnoException)?.code !== "ENOENT") {
+              bytesAfter += origSize;
+              continue;
+            }
+          }
+        }
+        atomicWriteSync(newPath, converted.data);
+        updateStmt.run(newPath, converted.data.length, converted.width, converted.height, row.id);
+        if (newPath !== filePath) {
+          bumpRef(filePath, -1);
+          bumpRef(newPath, 1);
+          if (!refCounts.has(fileKey)) {
+            try { unlinkSync(filePath); } catch { /* ignore */ }
+          }
+        }
+        compressed++;
+        bytesAfter += converted.data.length;
+      } catch {
+        bytesAfter += origSize;
+      }
+    }
+
+    const emptyDirsRemoved = removeEmptyNumericDirs(root);
+    return {
+      scanned,
+      compressed,
+      emptyDirsRemoved,
+      bytesBefore,
+      bytesAfter,
+      bytesSaved: Math.max(0, bytesBefore - bytesAfter),
+    };
   });
 }

@@ -193,14 +193,24 @@ export function ScanPreviewPanel(props: {
   });
 
   const changeFilter = (c: string) => run("筛选", async () => {
+    if (!sel) return;
+    const requestId = previewRequest.current;
     setFilter(c);
-    const page = await listScanPreviewItems(sel!.id, { limit: 100, change: c || undefined });
+    const page = await listScanPreviewItems(sel.id, { limit: 100, change: c || undefined });
+    if (requestId !== previewRequest.current) return;
     setItems(page.items); setCursor(page.nextCursor);
   });
 
   const loadMore = () => run("加载更多", async () => {
-    const page = await listScanPreviewItems(sel!.id, { limit: 100, cursor, change: filter || undefined });
-    setItems((xs) => [...xs, ...page.items]); setCursor(page.nextCursor);
+    if (!sel || cursor === null) return;
+    const requestId = previewRequest.current;
+    const page = await listScanPreviewItems(sel.id, { limit: 100, cursor, change: filter || undefined });
+    if (requestId !== previewRequest.current) return;
+    setItems((xs) => {
+      const seen = new Set(xs.map((x) => x.id));
+      return [...xs, ...page.items.filter((x) => !seen.has(x.id))];
+    });
+    setCursor(page.nextCursor);
   });
 
   const counts = sel?.counts ?? null;
@@ -209,7 +219,7 @@ export function ScanPreviewPanel(props: {
   const ownershipView = filter === "ownership" || filter === "ownership_review";
 
   return (
-    <div className="backdrop" onClick={props.onClose}>
+    <div className="backdrop" onClick={() => { if (!busy) props.onClose(); }}>
         <div className="drawer" role="dialog" aria-label="扫描库" onClick={(e) => e.stopPropagation()}>
         <div className="drawer-head">
           <h3>扫描库</h3>
@@ -292,7 +302,7 @@ export function ScanPreviewPanel(props: {
                 {sel.scan?.strategy === "quick" && counts?.total === 0 && <div className="notice">未发现需要应用的文件变化。</div>}
                 {sel.error && <div className="notice bad">{sel.error}</div>}
                 {sel.scan && sel.scan.missingProposed === false && (
-                  <div className="notice">本轮扫描不完整（{sel.scan.reasons?.join(" / ") || "存在读取错误"}）：**不提出缺失项**，请修好可读性后重新扫描。</div>
+                  <div className="notice">本轮扫描不完整（{sel.scan.reasons?.join(" / ") || "存在读取错误"}）：<b>不提出缺失项</b>，请修好可读性后重新扫描。</div>
                 )}
 
                 <div className="row wrap" style={{ gap: "6px" }}>

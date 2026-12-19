@@ -5,6 +5,7 @@
  * - 键盘：Tab + ←/→ 在同类 chip 间移动焦点并选中；弹层支持 Escape 关闭并回焦。
  */
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 import type { CategoryNode } from "@core/contracts";
 import { UNCATEGORIZED_ID, UNCATEGORIZED_LABEL } from "@core/categories/taxonomy";
@@ -49,8 +50,12 @@ export function CategoryBars(props: {
     if (!moreOpen) { setPanelPos(null); return; }
     const b = moreBtn.current?.getBoundingClientRect();
     if (!b) return;
-    const w = Math.min(560, Math.max(240, window.innerWidth - 56));
-    setPanelPos({ left: Math.max(8, Math.min(b.left, window.innerWidth - w - 8)), top: b.bottom + 6 });
+    const w = Math.min(560, Math.max(240, window.innerWidth - 24));
+    const maxTop = Math.max(8, window.innerHeight - Math.min(window.innerHeight * 0.7, 360) - 8);
+    setPanelPos({
+      left: Math.max(8, Math.min(b.left, window.innerWidth - w - 8)),
+      top: Math.max(8, Math.min(b.bottom + 6, maxTop)),
+    });
   }, [moreOpen]);
 
   useEffect(() => {
@@ -59,8 +64,13 @@ export function CategoryBars(props: {
     const place = () => {
       const b = moreBtn.current?.getBoundingClientRect();
       if (!b) return;
-      const w = Math.min(560, Math.max(240, window.innerWidth - 56));
-      setPanelPos({ left: Math.max(8, Math.min(b.left, window.innerWidth - w - 8)), top: b.bottom + 6 });
+      const w = Math.min(560, Math.max(240, window.innerWidth - 24));
+      const h = panelRef.current?.offsetHeight || Math.min(window.innerHeight * 0.7, 360);
+      const maxTop = Math.max(8, window.innerHeight - h - 8);
+      setPanelPos({
+        left: Math.max(8, Math.min(b.left, window.innerWidth - w - 8)),
+        top: Math.max(8, Math.min(b.bottom + 6, maxTop)),
+      });
     };
     place();
     const onDown = (e: MouseEvent) => {
@@ -154,7 +164,7 @@ export function CategoryBars(props: {
             >
               更多分类 <span className="cat-chip-n">{more.length}</span> {moreOpen ? "▴" : "▾"}
             </button>
-            {moreOpen && (
+            {moreOpen && typeof document !== "undefined" && createPortal(
               <div
                 id="cat-more-panel"
                 ref={panelRef}
@@ -176,7 +186,8 @@ export function CategoryBars(props: {
                     () => pick(UNCATEGORIZED_ID, "", true), "只看未分类")}
                 </div>
                 <div className="hint">常用分类常显；这里只是收起，不会被隐藏生效。</div>
-              </div>
+              </div>,
+              document.body,
             )}
           </span>
         )}

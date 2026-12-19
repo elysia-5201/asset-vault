@@ -58,6 +58,53 @@ test("BOOTH extension inbox requires a click-safe product ID, deduplicates, and 
   } finally { await app.close(); temp.close(); }
 });
 
+test("BOOTH extension inbox handles SQLITE_CONSTRAINT_UNIQUE race cleanly for active and trashed items", async () => {
+  const temp = openTempDb();
+  const repo = new Repo(temp.db);
+  const app = Fastify();
+  const headers = { host: "127.0.0.1:7319", origin: "chrome-extension://" + "d".repeat(32), "x-assetvault-extension": "booth-status-v1" };
+  const origCreate = repo.createItem.bind(repo);
+  repo.createItem = (input) => {
+    origCreate(input);
+    const err = Object.assign(new Error("UNIQUE constraint failed: items.source_site, items.source_item_id"), { code: "SQLITE_CONSTRAINT_UNIQUE" });
+    throw err;
+  };
+  registerBoothExtensionRoutes(app, repo);
+  try {
+    const racedActive = await app.inject({ method: "POST", url: "/api/booth-extension/inbox", headers, payload: { itemId: "9010", title: "Race active" } });
+    assert.equal(racedActive.statusCode, 200);
+    assert.deepEqual(racedActive.json(), { created: false, alreadyInLibrary: true });
+
+    repo.createItem = () => {
+      addItem(temp.db, { source_site: "booth", source_item_id: "9011", status: "trashed" });
+      throw Object.assign(new Error("UNIQUE constraint failed: items.source_site, items.source_item_id"), { code: "SQLITE_CONSTRAINT_UNIQUE" });
+    };
+    const racedTrashed = await app.inject({ method: "POST", url: "/api/booth-extension/inbox", headers, payload: { itemId: "9011", title: "Race trashed" } });
+    assert.equal(racedTrashed.statusCode, 409);
+    assert.equal(racedTrashed.json().error.code, "TRASHED");
+  } finally { await app.close(); temp.close(); }
+});
+
+test("BOOTH extension concurrent inbox requests return one 201 and deduplicate the rest", async () => {
+  const temp = openTempDb();
+  const app = Fastify();
+  registerBoothExtensionRoutes(app, new Repo(temp.db));
+  const headers = { host: "127.0.0.1:7319", origin: "chrome-extension://" + "e".repeat(32), "x-assetvault-extension": "booth-status-v1" };
+  try {
+    const results = await Promise.all(
+      Array.from({ length: 5 }, (_, i) =>
+        app.inject({ method: "POST", url: "/api/booth-extension/inbox", headers, payload: { itemId: "9020", title: "Concurrent " + i } }),
+      ),
+    );
+    const created = results.filter((r) => r.statusCode === 201);
+    const dupes = results.filter((r) => r.statusCode === 200);
+    assert.equal(created.length, 1);
+    assert.equal(dupes.length, 4);
+    assert.equal(created[0].json().created, true);
+    for (const d of dupes) assert.equal(d.json().alreadyInLibrary, true);
+  } finally { await app.close(); temp.close(); }
+});
+
 test("BOOTH 扩展状态拒绝网页来源、非回环和无效编号", async () => {
   const temp = openTempDb();
   const app = Fastify();
@@ -80,5 +127,23 @@ test("BOOTH 扩展状态拒绝网页来源、非回环和无效编号", async ()
     for (const itemIds of [[], [1], ["01"], ["1' OR 1=1"], Array(101).fill("1")]) {
       assert.equal((await app.inject({ method: "POST", url, headers, payload: { itemIds } })).statusCode, 400);
     }
+  } finally { await app.close(); temp.close(); }
+});
+
+test("BOOTH 扩展 ping 返回连接状态与非回收站计数并拒绝未授权请求", async () => {
+  const temp = openTempDb();
+  const app = Fastify();
+  registerBoothExtensionRoutes(app, new Repo(temp.db));
+  const headers = { host: "127.0.0.1:7319", origin: "chrome-extension://" + "c".repeat(32), "x-assetvault-extension": "booth-status-v1" };
+  try {
+    addItem(temp.db, { source_site: "booth", source_item_id: "501", status: "active" });
+    addItem(temp.db, { source_site: "local", source_item_id: "502", status: "active" });
+    addItem(temp.db, { source_site: "booth", source_item_id: "503", status: "trashed" });
+    const ok = await app.inject({ method: "GET", url: "/api/booth-extension/ping", headers });
+    assert.equal(ok.statusCode, 200);
+    assert.equal(ok.headers["cache-control"], "no-store");
+    assert.deepEqual(ok.json(), { protocol: "booth-status-v1", ok: true, totalItems: 2, boothItems: 1 });
+    assert.equal((await app.inject({ method: "GET", url: "/api/booth-extension/ping", headers: {} })).statusCode, 403);
+    assert.equal((await app.inject({ method: "GET", url: "/api/booth-extension/ping", headers: { ...headers, origin: "https://booth.pm" } })).statusCode, 403);
   } finally { await app.close(); temp.close(); }
 });

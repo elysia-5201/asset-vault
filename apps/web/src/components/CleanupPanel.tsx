@@ -81,6 +81,7 @@ export function CleanupPanel(props: CleanupPanelProps) {
   const [ignoresLoading, setIgnoresLoading] = useState(false);
   const [ignoresError, setIgnoresError] = useState("");
   const todoRequest = useRef(0);
+  const ignoreRequest = useRef(0);
 
   const toast = (kind: "ok" | "bad" | "info", text: string) => props.onToast?.(kind, text);
 
@@ -103,12 +104,13 @@ export function CleanupPanel(props: CleanupPanelProps) {
   }, [rule, debouncedQ, avatarIds, categoryIds, ignored, sort, policy, limit, offset]);
 
   const reloadIgnores = useCallback(() => {
-    if (!managementOpen) { setIgnores(null); return; }
+    const request = ++ignoreRequest.current;
+    if (!managementOpen) { setIgnores(null); setIgnoresLoading(false); setIgnoresError(""); return; }
     setIgnoresLoading(true); setIgnoresError("");
     listCleanupIgnores({ resolved: resolvedFilter, localSourcePolicy: policy, limit: 100 })
-      .then(setIgnores)
-      .catch((e) => setIgnoresError(errorText(e)))
-      .finally(() => setIgnoresLoading(false));
+      .then((result) => { if (request === ignoreRequest.current) setIgnores(result); })
+      .catch((e) => { if (request === ignoreRequest.current) setIgnoresError(errorText(e)); })
+      .finally(() => { if (request === ignoreRequest.current) setIgnoresLoading(false); });
   }, [managementOpen, resolvedFilter, policy]);
 
   const reloadFilters = useCallback(() => {
@@ -120,6 +122,7 @@ export function CleanupPanel(props: CleanupPanelProps) {
   useEffect(() => { reloadTodos(); }, [reloadTodos, props.refreshKey]);
   useEffect(() => { reloadIgnores(); }, [reloadIgnores, props.refreshKey]);
   useEffect(() => { reloadFilters(); }, [reloadFilters]);
+  useEffect(() => { setConfirmDeleteFilter(null); }, [selectedFilterId]);
   useEffect(() => {
     // 过滤选项失败不阻塞列表；不伪造选项。
     listAvatars().then((res) => setAvatars(res.avatars)).catch(() => { /* 选项降级 */ });

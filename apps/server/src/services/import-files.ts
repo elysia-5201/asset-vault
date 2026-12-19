@@ -105,7 +105,7 @@ export async function copyAcceptedFile(file: AcceptedFile, destination: string, 
   const registeredPath = join(requestedDir, basename(file.path));
   checkOwner(registeredPath);
   if (registeredPath !== target) checkOwner(target);
-  if (target === source) return registeredPath;
+  if (normalizePath(target) === normalizePath(source)) return registeredPath;
   const scratch = await mkdtemp(join(dir, ".assetvault-import-"));
   try {
     const tempFile = join(scratch, "content");

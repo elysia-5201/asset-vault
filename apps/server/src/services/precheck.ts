@@ -36,7 +36,7 @@ export interface PrecheckInput {
 // ---------- 输出 ----------
 
 export interface PrecheckExactMatch {
-  itemId: number; assetId: number; path: string; size: number;
+  itemId: number; itemTitle?: string; assetId: number; path: string; size: number;
   hashFresh: true; rehashVerified: true;
 }
 export interface PrecheckSameProductMatch { itemId: number; sourceItemId: string; title: string; status: string }
@@ -53,9 +53,19 @@ export interface PrecheckVersionMatch {
 export interface PrecheckCompanionMatch { markers: string[]; existingAssetId: number | null }
 export type PrecheckWeakReason =
   | "existing_hash_stale" | "existing_hash_mismatch" | "existing_hash_unverified" | "name_size_hint";
-export interface PrecheckWeakMatch { reason: PrecheckWeakReason; assetId: number | null }
+export interface PrecheckWeakMatch {
+  reason: PrecheckWeakReason;
+  assetId: number | null;
+  itemId?: number;
+  itemTitle?: string;
+  path?: string;
+  contentMatched?: boolean;
+}
 export interface PrecheckPathCollision {
-  itemId: number; assetId: number; path: string; pathNorm: string; sameItem: boolean;
+  itemId: number; itemTitle?: string; assetId: number; path: string; pathNorm: string; sameItem: boolean;
+}
+export interface PrecheckSameNameMatch {
+  itemId: number; itemTitle: string; assetId: number; path: string; size: number | null;
 }
 export interface PrecheckMatch {
   exact: PrecheckExactMatch | null;
@@ -64,6 +74,7 @@ export interface PrecheckMatch {
   companion: PrecheckCompanionMatch | null;
   weak: PrecheckWeakMatch | null;
   pathCollision: PrecheckPathCollision | null;
+  sameName?: PrecheckSameNameMatch | null;
 }
 export type PrecheckSummary =
   | "exact" | "version-candidate" | "companion-candidate" | "same-product"
@@ -139,7 +150,13 @@ export async function precheckPaths(
   };
   const files = await expandInputs(paths, budget, signal, deps.log);
   const results: PrecheckResult[] = [];
-  for (const f of files) results.push(await precheckOne(deps, f, input.source, budget, signal));
+  for (const f of files) {
+    if (results.length > 0 && signal?.aborted) {
+      budget.truncated = true;
+      break;
+    }
+    results.push(await precheckOne(deps, f, input.source, budget, signal));
+  }
   return {
     checkedAt: new Date().toISOString(),
     budget: {
@@ -203,6 +220,10 @@ async function expandInputs(
       continue;
     }
     if (!st.isDirectory()) {
+      if (!st.isFile()) {
+        out.push({ path: p, rootPath: dirname(p), size: null, mtime: null, statError: "unreadable" });
+        continue;
+      }
       out.push({ path: p, rootPath: dirname(p), size: st.size, mtime: st.mtime.toISOString(), statError: null });
       continue;
     }
@@ -285,10 +306,10 @@ async function precheckOne(
     : await hashWithinBudget(f.path, size, budget, signal);
 
   const match: PrecheckMatch = {
-    exact: null, sameProduct: null, version: null, companion: null, weak: null, pathCollision: null,
+    exact: null, sameProduct: null, version: null, companion: null, weak: null, pathCollision: null, sameName: null,
   };
   try {
-    const sameProduct = findSameProduct(repo, f.path);
+    const sameProduct = findSameProduct(repo, f.path, source);
     if (sameProduct) {
       match.sameProduct = {
         itemId: sameProduct.item.id,
@@ -302,6 +323,7 @@ async function precheckOne(
     if (collisionRow) {
       match.pathCollision = {
         itemId: collisionRow.item_id,
+        itemTitle: itemTitleById(repo, collisionRow.item_id),
         assetId: collisionRow.id,
         path: collisionRow.path,
         pathNorm: collisionRow.path_norm,
@@ -322,8 +344,17 @@ async function precheckOne(
       }
     }
 
-    if (!match.weak && hash.state === "unknown" && size !== null) {
-      match.weak = nameSizeHint(repo, f.path, size);
+    if (!match.exact && !match.weak && size !== null) {
+      if (hash.state === "unknown") {
+        match.weak = nameSizeHint(repo, f.path, size);
+      } else {
+        match.weak = await evaluateUnhashedCandidates(repo, f.path, pathNorm, size, hash.sha256, budget, signal);
+      }
+    }
+
+    if (!match.exact && !match.pathCollision) {
+      const excludeAssetId = match.weak?.assetId ?? null;
+      match.sameName = findSameNameAsset(repo, f.path, pathNorm, excludeAssetId);
     }
   } catch (e) {
     deps.log?.("precheck: 单文件匹配失败 " + f.path + ": " + String((e as Error)?.message ?? e));
@@ -400,18 +431,28 @@ function ancestorNames(p: string): string[] {
   return names;
 }
 
-function findSameProduct(repo: Repo, path: string): { item: ItemRow; sourceItemId: string } | null {
+function itemTitleById(repo: Repo, itemId: number): string | undefined {
+  const row = repo.connection
+    .prepare("SELECT title FROM items WHERE id=? LIMIT 1")
+    .get(itemId) as { title?: string } | undefined;
+  return typeof row?.title === "string" && row.title ? row.title : undefined;
+}
+
+function findSameProduct(repo: Repo, path: string, source?: PrecheckSourceHint): { item: ItemRow; sourceItemId: string } | null {
   const filename = coreBasename(path);
   const named = identifyFromNames([filename]).candidates.filter((candidate) => candidate.confidence >= 0.9);
   const best = named.length === 1 ? named[0] : identifyFromNames([
     filename, ...ancestorNames(path).map(withoutDateTokens),
   ]).best;
-  if (!best) return null;
+  const sourceHintId = (!source?.site || source.site === "booth") && typeof source?.itemId === "string"
+    && /^[1-9]\d{0,15}$/.test(source.itemId.trim()) ? source.itemId.trim() : null;
+  const itemId = best?.itemId ?? sourceHintId;
+  if (!itemId) return null;
   const row = repo.connection
-    .prepare("SELECT * FROM items WHERE source_site='booth' AND source_item_id=? LIMIT 1")
-    .get(best.itemId) as ItemRow | undefined;
+    .prepare("SELECT * FROM items WHERE source_site='booth' AND source_item_id=? ORDER BY CASE WHEN status='trashed' THEN 1 ELSE 0 END, id LIMIT 1")
+    .get(itemId) as ItemRow | undefined;
   if (!row) return null;
-  return { item: row, sourceItemId: best.itemId };
+  return { item: row, sourceItemId: itemId };
 }
 
 function withoutDateTokens(name: string): string {
@@ -482,12 +523,102 @@ function companionMarkers(path: string): string[] {
 }
 
 function nameSizeHint(repo: Repo, path: string, size: number): PrecheckWeakMatch | null {
-  const name = coreBasename(path);
+  const name = coreBasename(path).toLowerCase();
   const rows = repo.connection
     .prepare("SELECT * FROM assets WHERE size=? AND status<>'trashed' ORDER BY id")
     .all(size) as AssetRow[];
-  const hit = rows.find((a) => coreBasename(a.path) === name);
-  return hit ? { reason: "name_size_hint", assetId: hit.id } : null;
+  const hit = rows.find((a) => coreBasename(a.path).toLowerCase() === name);
+  return hit
+    ? { reason: "name_size_hint", assetId: hit.id, itemId: hit.item_id, itemTitle: itemTitleById(repo, hit.item_id), path: hit.path }
+    : null;
+}
+
+const GENERIC_SAME_NAMES = new Set(["readme.txt", "readme.md", "license.txt", "license.md", "icon.png", "preview.png", "thumbnail.png"]);
+
+function findSameNameAsset(repo: Repo, path: string, pathNorm: string, excludeAssetId: number | null): PrecheckSameNameMatch | null {
+  const name = coreBasename(path);
+  const lower = name.toLowerCase();
+  if (lower.length < 4 || GENERIC_SAME_NAMES.has(lower)) return null;
+  const escaped = lower.replace(/[\\%_]/g, "\\$&");
+  const rows = repo.connection.prepare(
+    `SELECT a.id, a.item_id, a.path, a.path_norm, a.size, i.title AS item_title
+     FROM assets a JOIN items i ON i.id = a.item_id
+     WHERE a.status <> 'trashed' AND i.status <> 'trashed' AND a.container <> 'dir'
+       AND lower(a.path_norm) LIKE ? ESCAPE '\\'
+     ORDER BY a.id LIMIT 12`,
+  ).all("%/" + escaped) as Array<{ id: number; item_id: number; path: string; path_norm: string; size: number | null; item_title: string }>;
+  const hit = rows.find((r) =>
+    r.id !== excludeAssetId
+    && r.path_norm !== pathNorm
+    && coreBasename(r.path).toLowerCase() === lower,
+  );
+  if (!hit) return null;
+  return { itemId: hit.item_id, itemTitle: hit.item_title, assetId: hit.id, path: hit.path, size: hit.size ?? null };
+}
+
+/**
+ * 兜底检查：库内存在尚未完成哈希索引（sha256_state<>'ok'）但大小相同的资产时，
+ * 现场按预算校验内容，避免把已导入的未索引文件静默判成「未发现重复」。
+ * 仍不冒充 exact（exact 必须满足库内 sha256_state='ok' 四条件），只以 weak 返回真实证据。
+ */
+async function evaluateUnhashedCandidates(
+  repo: Repo,
+  incomingPath: string,
+  incomingPathNorm: string,
+  size: number,
+  incomingSha256: string,
+  budget: BudgetState,
+  signal: AbortSignal | undefined,
+): Promise<PrecheckWeakMatch | null> {
+  if (size <= 0) return null;
+  const incomingName = coreBasename(incomingPath).toLowerCase();
+  const rows = repo.connection.prepare(
+    `SELECT * FROM assets
+     WHERE size=? AND status<>'trashed' AND container<>'dir'
+       AND (sha256_state<>'ok' OR sha256 IS NULL OR sha256='')
+     ORDER BY id LIMIT 16`,
+  ).all(size) as AssetRow[];
+  if (!rows.length) return null;
+  const ordered = rows
+    .filter((c) => c.path_norm !== incomingPathNorm)
+    .sort((a, b) => {
+      const aSame = coreBasename(a.path).toLowerCase() === incomingName ? 0 : 1;
+      const bSame = coreBasename(b.path).toLowerCase() === incomingName ? 0 : 1;
+      return aSame - bSame || a.id - b.id;
+    })
+    .slice(0, 6);
+
+  let nameHintFallback: PrecheckWeakMatch | null = null;
+  for (const c of ordered) {
+    if (signal?.aborted || budget.truncated) break;
+    const sameName = coreBasename(c.path).toLowerCase() === incomingName;
+    let st;
+    try { st = statSync(c.path); } catch {
+      if (sameName && !nameHintFallback) {
+        nameHintFallback = { reason: "name_size_hint", assetId: c.id, itemId: c.item_id, itemTitle: itemTitleById(repo, c.item_id), path: c.path, contentMatched: false };
+      }
+      continue;
+    }
+    if (!st.isFile() || Number(st.size) !== size) continue;
+    const re = await hashWithinBudget(c.path, st.size, budget, signal);
+    if (re.state === "ok") {
+      if (re.sha256 === incomingSha256) {
+        return {
+          reason: "existing_hash_unverified",
+          assetId: c.id,
+          itemId: c.item_id,
+          itemTitle: itemTitleById(repo, c.item_id),
+          path: c.path,
+          contentMatched: true,
+        };
+      }
+      continue;
+    }
+    if (sameName && !nameHintFallback) {
+      nameHintFallback = { reason: "name_size_hint", assetId: c.id, itemId: c.item_id, itemTitle: itemTitleById(repo, c.item_id), path: c.path, contentMatched: false };
+    }
+  }
+  return nameHintFallback;
 }
 
 async function evaluateExact(
@@ -513,25 +644,28 @@ async function evaluateExact(
     let st;
     try { st = statSync(c.path); }
     catch {
-      weak = weak ?? { reason: "existing_hash_stale", assetId: c.id };
+      weak = weak ?? { reason: "existing_hash_stale", assetId: c.id, itemId: c.item_id, itemTitle: itemTitleById(repo, c.item_id), path: c.path };
       continue;
     }
     if (!st.isFile() || Number(st.size) !== Number(c.size) || st.mtime.toISOString() !== String(c.mtime ?? "")) {
-      weak = weak ?? { reason: "existing_hash_stale", assetId: c.id };
+      weak = weak ?? { reason: "existing_hash_stale", assetId: c.id, itemId: c.item_id, itemTitle: itemTitleById(repo, c.item_id), path: c.path };
       continue;
     }
     const re = await hashWithinBudget(c.path, st.size, budget, signal);
     if (re.state !== "ok") {
-      weak = weak ?? { reason: "existing_hash_unverified", assetId: c.id };
+      weak = weak ?? { reason: "existing_hash_unverified", assetId: c.id, itemId: c.item_id, itemTitle: itemTitleById(repo, c.item_id), path: c.path };
       continue;
     }
-    if (re.sha256 !== c.sha256 || re.sha256 !== incoming) {
-      weak = weak ?? { reason: "existing_hash_mismatch", assetId: c.id };
+    if (re.sha256 !== c.sha256) {
+      weak = weak ?? { reason: "existing_hash_mismatch", assetId: c.id, itemId: c.item_id, itemTitle: itemTitleById(repo, c.item_id), path: c.path };
+      continue;
+    }
+    if (re.sha256 !== incoming) {
       continue;
     }
     return {
       exact: {
-        itemId: c.item_id, assetId: c.id, path: c.path, size: Number(c.size),
+        itemId: c.item_id, itemTitle: itemTitleById(repo, c.item_id), assetId: c.id, path: c.path, size: Number(c.size),
         hashFresh: true, rehashVerified: true,
       },
       weak: null,

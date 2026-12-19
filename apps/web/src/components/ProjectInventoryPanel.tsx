@@ -125,7 +125,12 @@ function InventoryProject({ path, onOpenItem }: { path: string; onOpenItem: (id:
         setSync(result);
         setSyncError("");
         if (result.active) next = setTimeout(poll, 2500);
-      } catch (err) { if (!request.signal.aborted) setSyncError(describeError(err)); }
+      } catch (err) {
+        if (!request.signal.aborted) {
+          setSyncError(describeError(err));
+          next = setTimeout(poll, 5000);
+        }
+      }
     };
     void poll();
     return () => { request.abort(); clearTimeout(next); };
@@ -170,6 +175,7 @@ function InventoryProject({ path, onOpenItem }: { path: string; onOpenItem: (id:
     try {
       const result = await recheckProjectInventory(path);
       setRecheckSummary(`已核对 ${result.total} 项：${result.unchanged} 项未移动，${result.moved} 项已移动，${result.missing} 项缺失。`);
+      setReload((n) => n + 1);
     } catch (err) { setError(describeError(err)); }
     finally { setRechecking(false); }
   }

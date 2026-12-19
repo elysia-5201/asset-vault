@@ -100,9 +100,18 @@ export function ArchiveView(props: { asset: AssetRow; onToast: (kind: "ok" | "ba
   const [pkgByAsset, setPkgByAsset] = useState<Record<number, { assets: UpAssetRow[]; byType: Record<string, number> | null; packages: PkgRow[]; truncated?: boolean; error?: string }>>({});
   const [pkgLoadingId, setPkgLoadingId] = useState<number | null>(null);
   const inFlight = useRef<Set<number>>(new Set());
+  const nestedInFlight = useRef<Set<string>>(new Set());
+  const previewSeq = useRef(0);
+  const previewUrlRef = useRef<string | null>(null);
   const mountedRef = useRef(true);
   const currentAssetId = useRef(asset.id);
   currentAssetId.current = asset.id;
+  const revokePreviewUrl = useCallback(() => {
+    if (previewUrlRef.current) {
+      URL.revokeObjectURL(previewUrlRef.current);
+      previewUrlRef.current = null;
+    }
+  }, []);
   const [meta, setMeta] = useState<{
     truncated?: boolean | null; passwordProtected?: boolean; note?: string;
     /** 目录枚举摘要（null = 旧条目无记录 → 完整性未知，不冒充完整） */
@@ -138,8 +147,11 @@ export function ArchiveView(props: { asset: AssetRow; onToast: (kind: "ok" | "ba
   // 资产切换：重置 + 拉"包内目录"（压缩包）或直接进 unitypackage 页（.unitypackage 本体）
   useEffect(() => {
     let alive = true;
+    previewSeq.current++;
+    revokePreviewUrl();
+    nestedInFlight.current.clear();
     setErr(""); setPreview(null); setEntries([]);
-    setNested({}); setNestedOpen(new Set()); setNeedle(""); setTypeFilter(null);
+    setNested({}); setNestedOpen(new Set()); setNestedBusy(null); setNeedle(""); setTypeFilter(null);
     setExpanded(new Set()); setVisibleCounts(new Map());
     setTab(isUp ? "unitypackage" : "tree");
     getAsset(asset.id).then((d) => { if (alive) setAssetAvatars(d.avatars ?? []); }).catch(() => { /* 证据可缺省 */ });
@@ -164,7 +176,7 @@ export function ArchiveView(props: { asset: AssetRow; onToast: (kind: "ok" | "ba
         .finally(() => { if (alive) setLoading(false); });
     }
     return () => { alive = false; };
-  }, [asset.id, isUp, asset.container]);
+  }, [asset.id, isUp, asset.container, revokePreviewUrl]);
 
   const refreshCachedTree = useCallback(() => {
     if (isUp) return;
@@ -178,7 +190,10 @@ export function ArchiveView(props: { asset: AssetRow; onToast: (kind: "ok" | "ba
     }).catch(() => { /* keep the fast preview visible if the cache refresh races indexing */ });
   }, [asset.id, isUp]);
 
-  useEffect(() => () => { mountedRef.current = false; }, []);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; previewSeq.current++; revokePreviewUrl(); };
+  }, [revokePreviewUrl]);
 
   // unitypackage 页懒加载（压缩包要先把里面的 .unitypackage 解出来解析，别拖慢抽屉打开）
   useEffect(() => {
@@ -235,22 +250,46 @@ export function ArchiveView(props: { asset: AssetRow; onToast: (kind: "ok" | "ba
 
   const openNested = useCallback((p: string) => {
     setNestedOpen((s) => { const n = new Set(s); if (n.has(p)) n.delete(p); else n.add(p); return n; });
-    setNested((m) => {
-      if (m[p]) return m;
-      setNestedBusy(p);
-      getAssetTree(asset.id, { nested: p })
-        .then((d) => setNested((mm) => ({ ...mm, [p]: d.entries })))
-        .catch((e) => { setNested((mm) => ({ ...mm, [p]: [] })); props.onToast("bad", "内层包读不出目录：" + describeError(e)); })
-        .finally(() => setNestedBusy(null));
-      return m;
-    });
-  }, [asset.id, props]);
+    if (nested[p] || nestedInFlight.current.has(p)) return;
+    const id = asset.id;
+    nestedInFlight.current.add(p);
+    setNestedBusy(p);
+    getAssetTree(id, { nested: p })
+      .then((d) => {
+        if (!mountedRef.current || currentAssetId.current !== id) return;
+        setNested((mm) => ({ ...mm, [p]: d.entries }));
+      })
+      .catch((e) => {
+        if (!mountedRef.current || currentAssetId.current !== id) return;
+        setNested((mm) => ({ ...mm, [p]: [] }));
+        props.onToast("bad", "内层包读不出目录：" + describeError(e));
+      })
+      .finally(() => {
+        nestedInFlight.current.delete(p);
+        if (mountedRef.current && currentAssetId.current === id) setNestedBusy((cur) => (cur === p ? null : cur));
+      });
+  }, [asset.id, nested, props]);
 
   const openFile = (p: string) => {
+    const id = asset.id;
+    const seq = ++previewSeq.current;
+    revokePreviewUrl();
     setPreview({ path: p, data: { contentType: "…", url: null, text: "载入中…" } });
-    readEntry(asset.id, p)
-      .then((d) => setPreview({ path: p, data: d }))
-      .catch((e) => { setPreview(null); props.onToast("bad", describeError(e)); });
+    readEntry(id, p)
+      .then((d) => {
+        if (!mountedRef.current || currentAssetId.current !== id || previewSeq.current !== seq) {
+          if (d.url) URL.revokeObjectURL(d.url);
+          return;
+        }
+        revokePreviewUrl();
+        previewUrlRef.current = d.url;
+        setPreview({ path: p, data: d });
+      })
+      .catch((e) => {
+        if (!mountedRef.current || currentAssetId.current !== id || previewSeq.current !== seq) return;
+        setPreview(null);
+        props.onToast("bad", describeError(e));
+      });
   };
 
   const doReindex = () => {
@@ -427,7 +466,7 @@ export function ArchiveView(props: { asset: AssetRow; onToast: (kind: "ok" | "ba
             <span className="hint mono">{preview.path}</span>
             <span className="spacer" />
             <span className="hint">{preview.data.contentType}</span>
-            <button className="btn tiny" onClick={() => { if (preview.data.url) URL.revokeObjectURL(preview.data.url); setPreview(null); }}>关闭预览</button>
+            <button className="btn tiny" onClick={() => { previewSeq.current++; revokePreviewUrl(); setPreview(null); }}>关闭预览</button>
           </div>
           {preview.data.url
             ? <img src={preview.data.url} alt="" style={{ maxWidth: "100%", maxHeight: "300px", borderRadius: "8px", marginTop: "5px" }} />

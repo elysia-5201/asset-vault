@@ -120,7 +120,8 @@ export async function startAssetVault(opts: StartOptions = {}): Promise<AssetVau
   // v3 §4-2：默认标签**只播种一次**（settings.tags_seed_version）——用户删掉的不会被复活。
   const seededTags = repo.seedDefaultTags(DEFAULT_TAGS, TAGS_SEED_VERSION);
   const media = new MediaStore(mediaDir);
-  const booth = new BoothClient({ minIntervalMs: 700 });
+  const boothProxyUrl = process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy || process.env.ALL_PROXY || process.env.all_proxy || undefined;
+  const booth = new BoothClient({ minIntervalMs: 700, proxyUrl: boothProxyUrl });
 
   // ---- v0.6.0 流水线：限制 → 缓存 → 单写入者锁 → pipeline ----
   let limitsRaw: unknown = null;
@@ -158,7 +159,7 @@ export async function startAssetVault(opts: StartOptions = {}): Promise<AssetVau
   const runner = new JobRunner({ repo, media, booth, log, pipeline: pipeline ?? undefined, limits, dataDir, scanChanges });
   const close = async () => {
     clearInterval(stagingTimer);
-    runner.stop();
+    await Promise.resolve(runner.stop());
     await searchIndexer?.terminate().catch(() => {});
     await searchReader.close().catch(() => {});
     scanChanges.close();
@@ -175,6 +176,23 @@ export async function startAssetVault(opts: StartOptions = {}): Promise<AssetVau
 
   if (opts.listen !== false) {
     const fastify = Fastify({ logger: false, bodyLimit: 64 * 1024 * 1024 });
+    const LOOPBACK_HOST_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]{1,5})?$/i;
+    const LOOPBACK_ORIGIN_RE = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]{1,5})?$/i;
+    fastify.addHook("onRequest", async (req, reply) => {
+      const urlPath = (req.url ?? "").split("?", 1)[0] ?? "";
+      if (!urlPath.startsWith("/api/") || urlPath.startsWith("/api/booth-extension/")) return;
+      const host = req.headers.host;
+      if (host !== undefined && !LOOPBACK_HOST_RE.test(String(host))) {
+        return reply.status(403).send({ error: { code: "FORBIDDEN", message: "仅允许本机回环 Host 访问" } });
+      }
+      const method = req.method.toUpperCase();
+      if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
+        const origin = req.headers.origin;
+        if (origin !== undefined && !LOOPBACK_ORIGIN_RE.test(String(origin))) {
+          return reply.status(403).send({ error: { code: "FORBIDDEN", message: "仅允许本机回环 Origin 发起写请求" } });
+        }
+      }
+    });
     registerRoutes(fastify, { repo, media, booth, runner, watcher, log, version: opts.version ?? "0.1.0", dbPath, dataDir, pipeline, cache,
       limits, build: readBuildInfo(), searchReader });
     registerBackupRoutes(fastify, { db, dataDir, log, ownsDataDir: lock.acquired });

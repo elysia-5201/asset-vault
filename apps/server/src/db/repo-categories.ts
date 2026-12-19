@@ -325,13 +325,18 @@ export class RepoCategories {
       const t = now();
       let moved = 0; let movedSuggestions = 0; let deleted = 0;
       if (fromTop) {
-        moved += this.host.stmt("UPDATE items SET cat_id=?, updated_at=? WHERE cat_id=?").run(into.id, t, fromId).changes;
+        const movedIds = new Set(
+          (this.host.stmt("SELECT id FROM items WHERE cat_id=?").all(fromId) as { id: number }[]).map((r) => r.id),
+        );
+        this.host.stmt("UPDATE items SET cat_id=?, updated_at=? WHERE cat_id=?").run(into.id, t, fromId);
         movedSuggestions += this.host.stmt("UPDATE items SET cat_suggest_id=?, cat_suggest_sub_id=NULL WHERE cat_suggest_id=?").run(into.id, fromId).changes;
         for (const kid of defs.filter((d) => d.parentId === fromId).map((d) => d.id)) {
-          moved += this.host.stmt("UPDATE items SET cat_sub_id=NULL, updated_at=? WHERE cat_sub_id=?").run(t, kid).changes;
+          for (const r of this.host.stmt("SELECT id FROM items WHERE cat_sub_id=?").all(kid) as { id: number }[]) movedIds.add(r.id);
+          this.host.stmt("UPDATE items SET cat_sub_id=NULL, updated_at=? WHERE cat_sub_id=?").run(t, kid);
           this.host.stmt("UPDATE items SET cat_suggest_sub_id=NULL WHERE cat_suggest_sub_id=?").run(kid);
           deleted += this.host.stmt("DELETE FROM categories WHERE id=?").run(kid).changes;
         }
+        moved = movedIds.size;
       } else {
         moved += this.host.stmt("UPDATE items SET cat_sub_id=?, updated_at=? WHERE cat_sub_id=?").run(into.id, t, fromId).changes;
         movedSuggestions += this.host.stmt("UPDATE items SET cat_suggest_sub_id=? WHERE cat_suggest_sub_id=?").run(into.id, fromId).changes;

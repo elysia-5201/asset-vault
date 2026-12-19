@@ -357,9 +357,16 @@ export async function checkLatestUnityMcpRelease(opts: {
     "user-agent": "AssetVault-UnityMCP-Check",
   };
   if (opts.token?.trim()) headers.authorization = `Bearer ${opts.token.trim()}`;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  timer.unref?.();
+  const withStepTimeout = async <T>(fn: (signal: AbortSignal) => Promise<T>): Promise<T> => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    timer.unref?.();
+    try {
+      return await fn(controller.signal);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
 
   const remember = (result: UnityMcpLatestRelease): UnityMcpLatestRelease => {
     if (!opts.fetchImpl && result.latestVersion) {
@@ -368,146 +375,132 @@ export async function checkLatestUnityMcpRelease(opts: {
     return result;
   };
 
+  let sawAbort = false;
+  let apiStatus = 0;
   try {
-    let apiStatus = 0;
-    try {
-      const relRes = await fetchFn(`https://api.github.com/repos/${UNITY_MCP_GITHUB_REPO}/releases/latest`, {
-        headers,
-        signal: controller.signal,
-      });
-      apiStatus = relRes.status;
-      if (relRes.ok) {
-        const data = await relRes.json() as { tag_name?: unknown; published_at?: unknown; html_url?: unknown; body?: unknown };
-        const tagName = typeof data.tag_name === "string" ? data.tag_name.trim() : "";
-        const ver = normalizeMcpVersion(tagName);
-        if (ver) {
-          return remember({
-            repo: UNITY_MCP_GITHUB_REPO,
-            bundledVersion: UNITY_MCP_PACKAGE_VERSION,
-            latestVersion: ver,
-            tagName,
-            publishedAt: typeof data.published_at === "string" ? data.published_at : null,
-            releaseUrl: typeof data.html_url === "string" ? data.html_url : `https://github.com/${UNITY_MCP_GITHUB_REPO}/releases/tag/${tagName}`,
-            notes: typeof data.body === "string" ? data.body.slice(0, 1200) : null,
-            checkedAt,
-            source: "release",
-          });
-        }
-      }
-    } catch { /* 继续走网页重定向兜底 */ }
-
-    // 兜底 1：GitHub 网页 /releases/latest 重定向（不走 api.github.com，彻底绕开共享代理 IP 60 次/小时 403 限流）
-    try {
-      const webRes = await fetchFn(`https://github.com/${UNITY_MCP_GITHUB_REPO}/releases/latest`, {
-        method: "HEAD",
-        redirect: "manual",
-        headers: { "user-agent": "AssetVault-UnityMCP-Check" },
-        signal: controller.signal,
-      });
-      const loc = webRes.headers?.get?.("location") || webRes.url || "";
-      const tagName = extractTagFromReleaseUrl(loc);
-      const ver = tagName ? normalizeMcpVersion(tagName) : null;
-      if (ver && tagName) {
+    const relRes = await withStepTimeout((signal) => fetchFn(`https://api.github.com/repos/${UNITY_MCP_GITHUB_REPO}/releases/latest`, {
+      headers,
+      signal,
+    }));
+    apiStatus = relRes.status;
+    if (relRes.ok) {
+      const data = await relRes.json() as { tag_name?: unknown; published_at?: unknown; html_url?: unknown; body?: unknown };
+      const tagName = typeof data.tag_name === "string" ? data.tag_name.trim() : "";
+      const ver = normalizeMcpVersion(tagName);
+      if (ver) {
         return remember({
           repo: UNITY_MCP_GITHUB_REPO,
           bundledVersion: UNITY_MCP_PACKAGE_VERSION,
           latestVersion: ver,
           tagName,
-          publishedAt: null,
-          releaseUrl: `https://github.com/${UNITY_MCP_GITHUB_REPO}/releases/tag/${tagName}`,
-          notes: null,
+          publishedAt: typeof data.published_at === "string" ? data.published_at : null,
+          releaseUrl: typeof data.html_url === "string" ? data.html_url : `https://github.com/${UNITY_MCP_GITHUB_REPO}/releases/tag/${tagName}`,
+          notes: typeof data.body === "string" ? data.body.slice(0, 1200) : null,
           checkedAt,
           source: "release",
         });
       }
-    } catch { /* 继续走 tags 兜底 */ }
-
-    // 兜底 2：若非 API 限流，尝试 GitHub REST tags
-    if (apiStatus !== 403 && apiStatus !== 429) {
-      try {
-        const tagRes = await fetchFn(`https://api.github.com/repos/${UNITY_MCP_GITHUB_REPO}/tags?per_page=20`, {
-          headers,
-          signal: controller.signal,
-        });
-        if (tagRes.ok) {
-          const list = await tagRes.json() as Array<{ name?: unknown }>;
-          const valid = (Array.isArray(list) ? list : [])
-            .map((t) => ({ tag: typeof t?.name === "string" ? t.name.trim() : "", ver: normalizeMcpVersion(typeof t?.name === "string" ? t.name : "") }))
-            .filter((x): x is { tag: string; ver: string } => !!x.ver)
-            .sort((a, b) => compareSemver(b.ver, a.ver));
-          if (valid.length > 0) {
-            const best = valid[0]!;
-            return remember({
-              repo: UNITY_MCP_GITHUB_REPO,
-              bundledVersion: UNITY_MCP_PACKAGE_VERSION,
-              latestVersion: best.ver,
-              tagName: best.tag,
-              publishedAt: null,
-              releaseUrl: `https://github.com/${UNITY_MCP_GITHUB_REPO}/releases/tag/${best.tag}`,
-              notes: null,
-              checkedAt,
-              source: "tag",
-            });
-          }
-        }
-      } catch { /* 继续走 git ls-remote 兜底 */ }
     }
+  } catch (e) { if ((e as Error)?.name === "AbortError") sawAbort = true; /* 继续走网页重定向兜底 */ }
 
-    // 兜底 3：git ls-remote --tags（同样无 API 限流，直接复用本机 git 代理配置）
-    const gitTags = opts.gitTagsImpl
-      ? await opts.gitTagsImpl(`https://github.com/${UNITY_MCP_GITHUB_REPO}.git`)
-      : (opts.fetchImpl ? [] : await listRemoteTagsViaGit(`https://github.com/${UNITY_MCP_GITHUB_REPO}.git`, timeoutMs));
-    const validGitTags = gitTags
-      .map((tag) => ({ tag, ver: normalizeMcpVersion(tag) }))
-      .filter((x): x is { tag: string; ver: string } => !!x.ver)
-      .sort((a, b) => compareSemver(b.ver, a.ver));
-    if (validGitTags.length > 0) {
-      const best = validGitTags[0]!;
+  // 兜底 1：GitHub 网页 /releases/latest 重定向（不走 api.github.com，彻底绕开共享代理 IP 60 次/小时 403 限流）
+  try {
+    const webRes = await withStepTimeout((signal) => fetchFn(`https://github.com/${UNITY_MCP_GITHUB_REPO}/releases/latest`, {
+      method: "HEAD",
+      redirect: "manual",
+      headers: { "user-agent": "AssetVault-UnityMCP-Check" },
+      signal,
+    }));
+    const loc = webRes.headers?.get?.("location") || webRes.url || "";
+    const tagName = extractTagFromReleaseUrl(loc);
+    const ver = tagName ? normalizeMcpVersion(tagName) : null;
+    if (ver && tagName) {
       return remember({
         repo: UNITY_MCP_GITHUB_REPO,
         bundledVersion: UNITY_MCP_PACKAGE_VERSION,
-        latestVersion: best.ver,
-        tagName: best.tag,
+        latestVersion: ver,
+        tagName,
         publishedAt: null,
-        releaseUrl: `https://github.com/${UNITY_MCP_GITHUB_REPO}/releases/tag/${best.tag}`,
+        releaseUrl: `https://github.com/${UNITY_MCP_GITHUB_REPO}/releases/tag/${tagName}`,
         notes: null,
         checkedAt,
-        source: "tag",
+        source: "release",
       });
     }
+  } catch (e) { if ((e as Error)?.name === "AbortError") sawAbort = true; /* 继续走 tags 兜底 */ }
 
-    return {
+  // 兜底 2：若非 API 限流，尝试 GitHub REST tags
+  if (apiStatus !== 403 && apiStatus !== 429) {
+    try {
+      const tagRes = await withStepTimeout((signal) => fetchFn(`https://api.github.com/repos/${UNITY_MCP_GITHUB_REPO}/tags?per_page=20`, {
+        headers,
+        signal,
+      }));
+      if (tagRes.ok) {
+        const list = await tagRes.json() as Array<{ name?: unknown }>;
+        const valid = (Array.isArray(list) ? list : [])
+          .map((t) => ({ tag: typeof t?.name === "string" ? t.name.trim() : "", ver: normalizeMcpVersion(typeof t?.name === "string" ? t.name : "") }))
+          .filter((x): x is { tag: string; ver: string } => !!x.ver)
+          .sort((a, b) => compareSemver(b.ver, a.ver));
+        if (valid.length > 0) {
+          const best = valid[0]!;
+          return remember({
+            repo: UNITY_MCP_GITHUB_REPO,
+            bundledVersion: UNITY_MCP_PACKAGE_VERSION,
+            latestVersion: best.ver,
+            tagName: best.tag,
+            publishedAt: null,
+            releaseUrl: `https://github.com/${UNITY_MCP_GITHUB_REPO}/releases/tag/${best.tag}`,
+            notes: null,
+            checkedAt,
+            source: "tag",
+          });
+        }
+      }
+    } catch (e) { if ((e as Error)?.name === "AbortError") sawAbort = true; /* 继续走 git ls-remote 兜底 */ }
+  }
+
+  // 兜底 3：git ls-remote --tags（同样无 API 限流，直接复用本机 git 代理配置）
+  const gitTags = opts.gitTagsImpl
+    ? await opts.gitTagsImpl(`https://github.com/${UNITY_MCP_GITHUB_REPO}.git`).catch(() => [] as string[])
+    : (opts.fetchImpl ? [] : await listRemoteTagsViaGit(`https://github.com/${UNITY_MCP_GITHUB_REPO}.git`, timeoutMs));
+  const validGitTags = gitTags
+    .map((tag) => ({ tag, ver: normalizeMcpVersion(tag) }))
+    .filter((x): x is { tag: string; ver: string } => !!x.ver)
+    .sort((a, b) => compareSemver(b.ver, a.ver));
+  if (validGitTags.length > 0) {
+    const best = validGitTags[0]!;
+    return remember({
       repo: UNITY_MCP_GITHUB_REPO,
       bundledVersion: UNITY_MCP_PACKAGE_VERSION,
-      latestVersion: null,
-      tagName: null,
+      latestVersion: best.ver,
+      tagName: best.tag,
       publishedAt: null,
-      releaseUrl: `https://github.com/${UNITY_MCP_GITHUB_REPO}/releases`,
+      releaseUrl: `https://github.com/${UNITY_MCP_GITHUB_REPO}/releases/tag/${best.tag}`,
       notes: null,
       checkedAt,
-      source: "fallback",
-      error: apiStatus === 403 || apiStatus === 429
-        ? "GitHub API 限流且网页重定向未取得版本（可在设置中配置 GitHub Token 或稍后重试）"
+      source: "tag",
+    });
+  }
+
+  return {
+    repo: UNITY_MCP_GITHUB_REPO,
+    bundledVersion: UNITY_MCP_PACKAGE_VERSION,
+    latestVersion: null,
+    tagName: null,
+    publishedAt: null,
+    releaseUrl: `https://github.com/${UNITY_MCP_GITHUB_REPO}/releases`,
+    notes: null,
+    checkedAt,
+    source: "fallback",
+    error: apiStatus === 403 || apiStatus === 429
+      ? "GitHub API 限流且网页重定向未取得版本（可在设置中配置 GitHub Token 或稍后重试）"
+      : sawAbort
+        ? "检查 GitHub 最新版本超时"
         : apiStatus
           ? `GitHub 返回 HTTP ${apiStatus}，暂无法获取最新版本`
           : "无法连接 GitHub 获取最新版本",
-    };
-  } catch (e) {
-    return {
-      repo: UNITY_MCP_GITHUB_REPO,
-      bundledVersion: UNITY_MCP_PACKAGE_VERSION,
-      latestVersion: null,
-      tagName: null,
-      publishedAt: null,
-      releaseUrl: `https://github.com/${UNITY_MCP_GITHUB_REPO}/releases`,
-      notes: null,
-      checkedAt,
-      source: "fallback",
-      error: (e as Error)?.name === "AbortError" ? "检查 GitHub 最新版本超时" : "无法连接 GitHub 获取最新版本",
-    };
-  } finally {
-    clearTimeout(timer);
-  }
+  };
 }
 
 export async function createPreview(
@@ -600,6 +593,7 @@ export async function applyPreview(
     throw err("CONFLICT", "manifest 在预览后已变化", 409, "UNITY_INSTALL_PREVIEW_STALE");
   }
   if (preview.package.change === "none") {
+    try { markPreviewUsed(f, deps.dataDir, previewId); } catch { /* non-fatal on already_installed */ }
     return { operationId: null, status: "already_installed", manifestHash: manifest.hash, backupDir: null, warnings: preview.warnings };
   }
   if (preview.package.change === "conflict") {
@@ -647,7 +641,16 @@ export async function applyPreview(
     }
     try {
       writeBytesAtomic(f, project.manifestPath, Buffer.from(afterText));
-    } catch {
+    } catch (e) {
+      try {
+        writeOperation(f, deps.dataDir, {
+          ...op,
+          status: "failed",
+          afterHash: null,
+          updatedAt: iso(deps),
+          error: e instanceof Error ? e.message : "manifest 写入失败",
+        });
+      } catch { /* journal 可能同样不可写 */ }
       throw err("CONFLICT", "manifest 写入失败", 409, "UNITY_INSTALL_WRITE_FAILED", { operationId, backupDir });
     }
     const afterBytes = f.readFileSync(project.manifestPath);

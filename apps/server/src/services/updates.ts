@@ -1,5 +1,5 @@
 import { sha256Text } from "../util";
-import type { BoothItemMeta } from "../../../../packages/core/src/contracts";
+import { AppError, type BoothItemMeta } from "../../../../packages/core/src/contracts";
 import { BoothClient } from "../../../../packages/core/src/source/booth";
 import type { Repo } from "../db/repo";
 
@@ -12,8 +12,12 @@ export async function checkItemUpdate(repo: Repo, client: BoothClient, itemId: n
   if (item.sourceSite !== "booth" || !item.sourceItemId) return { changed: 0, kinds: [] };
   let meta: BoothItemMeta;
   try { meta = await client.fetchItem(item.sourceItemId); }
-  catch (e: any) {
-    if (/404/.test(String(e?.message ?? ""))) { repo.updateItem(itemId, { source_gone: 1 }); repo.addUpdate(itemId, "file_changed", { sourceGone: true }); return { changed: 1, kinds: ["source_gone"] }; }
+  catch (e: unknown) {
+    if ((e instanceof AppError && e.code === "NOT_FOUND") || /\b404\b/.test(String((e as Error)?.message ?? ""))) {
+      repo.updateItem(itemId, { source_gone: 1 });
+      repo.addUpdate(itemId, "file_changed", { sourceGone: true });
+      return { changed: 1, kinds: ["source_gone"] };
+    }
     throw e;
   }
   const prev = repo.latestSnapshot(itemId);
@@ -22,8 +26,16 @@ export async function checkItemUpdate(repo: Repo, client: BoothClient, itemId: n
   const kinds: string[] = [];
   if (prev) {
     if (prev.json_hash && prev.json_hash !== jsonHash) {
-      const oldFiles = prev.files_json ? JSON.parse(prev.files_json) as { name: string }[] : [];
-      const oldNames = new Set(oldFiles.map((f) => f.name));
+      let oldFiles: { name: string }[] = [];
+      if (prev.files_json) {
+        try {
+          const parsed = JSON.parse(prev.files_json);
+          if (Array.isArray(parsed)) oldFiles = parsed as { name: string }[];
+        } catch {
+          oldFiles = [];
+        }
+      }
+      const oldNames = new Set(oldFiles.map((f) => f?.name).filter((n): n is string => typeof n === "string"));
       const newOnes = files.filter((f) => !oldNames.has(f.name));
       const k = newOnes.length > 0 ? "new_file" : "file_changed";
       repo.addUpdate(itemId, k as any, { newFiles: newOnes, oldCount: oldFiles.length, newCount: files.length });

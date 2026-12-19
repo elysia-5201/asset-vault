@@ -240,12 +240,13 @@ describe("fix-r1：user 同 SHA / 事务 / 零字节 / 跨条目 cover", () => {
     assert.equal(out.images, 1);
     const before = images(item).map((i) => i.id);
     assert.ok(before.includes(a1) === false, "成功路径 archive 已删");
-    // 直接调用事务方法并强制失败：把 cover 设为 999999
+    // 直接调用事务方法并强制失败：在真实图片上触发 UPDATE cover_image_id 的 trigger
     t.db.exec("DROP TRIGGER fail_cover");
-    t.db.exec("CREATE TRIGGER fail_cover2 BEFORE UPDATE OF cover_image_id ON items WHEN NEW.cover_image_id = 999999 BEGIN SELECT RAISE(ABORT,'boom'); END;");
+    const b2 = repo.addImage(item, { role: "gallery", origin: "booth" }).id;
+    t.db.exec(`CREATE TRIGGER fail_cover2 BEFORE UPDATE OF cover_image_id ON items WHEN NEW.cover_image_id = ${b2} BEGIN SELECT RAISE(ABORT,'boom'); END;`);
     const a3 = repo.addImage(item, { role: "gallery", origin: "archive" }).id;
     const coverBefore = coverOf(item);
-    assert.throws(() => repo.replaceArchiveImagesWithBooth(item, 999999), /boom/);
+    assert.throws(() => repo.replaceArchiveImagesWithBooth(item, b2), /boom/);
     assert.ok(repo.getImage(a3), "失败必须回滚 archive 删除");
     assert.equal(coverOf(item), coverBefore, "失败必须保留旧 cover");
     t.db.exec("DROP TRIGGER fail_cover2");

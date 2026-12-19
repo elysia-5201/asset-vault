@@ -429,7 +429,7 @@ describe("mergeCategories：同级合并，素材与建议迁移后删源（§6�
     r.setItemCategory(keep, { categoryId: "mg.two.sub", source: "manual" });
 
     const res = r.mergeCategories("mg.one", "mg.two");
-    assert.equal(res.moved, 3, "x 与 z 改指目标 + z 的 cat_sub_id 清空");
+    assert.equal(res.moved, 2, "x 与 z 两条素材改指目标（z 的 cat_sub_id 同步清空，不重复计数）");
     assert.equal(res.movedSuggestions, 1);
     assert.equal(res.deleted, 2, "源一级 + 源子分类");
     assert.equal(r.itemRow(x).cat_id, "mg.two");

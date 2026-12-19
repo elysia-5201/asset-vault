@@ -1,5 +1,5 @@
 import type { FastifyInstance } from "fastify";
-import { lstatSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
 import { listArchive } from "../../../../../packages/core/src/archive/list";
@@ -189,13 +189,15 @@ export function registerAssetRoutes(app: FastifyInstance, deps: AssetRouteDeps):
       const b = (req.body ?? {}) as any;
       const nestedPath = typeof b.nested === "string" ? b.nested.trim() : "";
       if (!nestedPath) return reply.status(400).send({ error: { code: "INVALID_INPUT", message: "需要 JSON body {nested:string}" } });
-      const { readArchiveEntry } = await import("../../../../../packages/core/src/archive/list");
-      const tmp = join(tmpdir(), "av-nested-tree-" + process.pid + "-" + Date.now() + "-" + baseName(nestedPath).replace(/[^\w.\-]+/g, "_"));
+      const { extractArchiveEntryToFile } = await import("../../../../../packages/core/src/archive/list");
+      const dir = mkdtempSync(join(tmpdir(), "av-nested-tree-"));
+      const safeName = baseName(nestedPath).replace(/[^\w.\-]+/g, "_") || "nested";
+      const tmp = join(dir, safeName);
       try {
-        writeFileSync(tmp, await readArchiveEntry(a.path, nestedPath, 2 * 1024 * 1024 * 1024));
+        await extractArchiveEntryToFile(a.path, nestedPath, tmp, 512 * 1024 * 1024);
         const listing = await listArchive(tmp, { maxEntries: 20000 });
         return { container: "nested" as const, path: nestedPath, entries: listing.entries, truncated: listing.truncated, passwordProtected: listing.passwordProtected, cached: false };
-      } finally { try { unlinkSync(tmp); } catch { /* ignore */ } }
+      } finally { try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ } }
     } catch (e) { return fail(reply, e); }
   });
 

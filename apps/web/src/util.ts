@@ -125,7 +125,8 @@ export function splitPaths(text: string): string[] {
 export function uriToPath(s: string): string {
   let t = s.trim();
   if (/^file:\/\//i.test(t)) {
-    t = decodeURIComponent(t.replace(/^file:\/\//i, ""));
+    const rest = t.replace(/^file:\/\//i, "");
+    try { t = decodeURIComponent(rest); } catch { t = rest; }
     // /<drive>:/x → <drive>:/x ; /home/x → /home/x
     if (/^\/[A-Za-z]:\//.test(t)) t = t.slice(1);
   }

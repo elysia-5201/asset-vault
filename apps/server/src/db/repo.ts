@@ -517,6 +517,26 @@ export class Repo {
       .run(itemId, r.title ?? "", r.shop_name ?? "", r.author ?? "", r.description ?? "", r.notes ?? "", tags.join(" "));
   }
 
+  /**
+   * 彻底删除条目数据库记录（绝不删除磁盘上的原始素材文件）。
+   * 需先解除 cover_image_id / project_imports.asset_id 的 ON DELETE RESTRICT 引用。
+   */
+  purgeItem(id: number): { deleted: true; id: number } {
+    return this.connection.transaction(() => {
+      const existing = this.itemRow(id);
+      if (!existing) throw new AppError("NOT_FOUND", "条目不存在", 404);
+      const t = now();
+      this.stmt("UPDATE items SET cover_image_id = NULL WHERE id = ?").run(id);
+      this.stmt("UPDATE items SET cover_image_id = NULL WHERE cover_image_id IN (SELECT id FROM item_images WHERE item_id = ?)").run(id);
+      this.stmt("UPDATE loadouts SET cover_image_id = NULL, version = version + 1, updated_at = ? WHERE cover_image_id IN (SELECT id FROM item_images WHERE item_id = ?)").run(t, id);
+      this.stmt("DELETE FROM project_imports WHERE item_id = ? OR asset_id IN (SELECT id FROM assets WHERE item_id = ?)").run(id, id);
+      this.stmt("DELETE FROM items_fts WHERE rowid = ?").run(id);
+      this.stmt("DELETE FROM items WHERE id = ?").run(id);
+      this.logAudit("item.purge", "item", String(id), { id: existing.id, title: existing.title, status: existing.status, source_site: existing.source_site, source_item_id: existing.source_item_id }, null);
+      return { deleted: true as const, id };
+    }).immediate();
+  }
+
   // ---------- images ----------
   listImages(itemId: number): ImageRow[] {
     return this.stmt("SELECT * FROM item_images WHERE item_id = ? ORDER BY position, id").all(itemId) as ImageRow[];
@@ -540,7 +560,12 @@ export class Repo {
     this.stmt("UPDATE items SET cover_image_id = NULL WHERE cover_image_id = ?").run(imageId);
     this.stmt("DELETE FROM item_images WHERE id = ? AND item_id = ?").run(imageId, itemId);
   }
-  setCover(itemId: number, imageId: number): void { this.stmt("UPDATE items SET cover_image_id=?, updated_at=? WHERE id=?").run(imageId, now(), itemId); }
+  setCover(itemId: number, imageId: number): void {
+    const img = this.stmt("SELECT item_id FROM item_images WHERE id=?").get(imageId) as { item_id: number } | undefined;
+    if (!img) throw new AppError("NOT_FOUND", "图片不存在", 404);
+    if (Number(img.item_id) !== Number(itemId)) throw new AppError("INVALID_INPUT", "该图片不属于当前条目", 400);
+    this.stmt("UPDATE items SET cover_image_id=?, updated_at=? WHERE id=?").run(imageId, now(), itemId);
+  }
   findImageBySha(itemId: number, sha256: string): ImageRow | null {
     return (this.stmt("SELECT * FROM item_images WHERE item_id=? AND sha256=?").get(itemId, sha256) as ImageRow) ?? null;
   }
@@ -845,13 +870,18 @@ export class Repo {
       const srcTags = this.stmt("SELECT tag_id, source FROM item_tags WHERE item_id=?").all(sourceId) as any[];
       for (const t of srcTags) this.stmt("INSERT OR IGNORE INTO item_tags(item_id, tag_id, source) VALUES (?,?,?)").run(targetId, t.tag_id, t.source);
       this.stmt("DELETE FROM item_tags WHERE item_id=?").run(sourceId);
-      // 更新历史 / 快照 / 已导入登记
+      // 更新历史 / 快照 / 已导入登记 / 工程引用 / 导入计划
       this.stmt("UPDATE updates SET item_id=? WHERE item_id=?").run(targetId, sourceId);
       this.stmt("UPDATE source_snapshots SET item_id=? WHERE item_id=?").run(targetId, sourceId);
       this.stmt("UPDATE OR IGNORE project_imports SET item_id=? WHERE item_id=?").run(targetId, sourceId);
       this.stmt("DELETE FROM project_imports WHERE item_id=?").run(sourceId);
+      this.stmt("UPDATE OR IGNORE project_refs SET item_id=? WHERE item_id=?").run(targetId, sourceId);
+      this.stmt("DELETE FROM project_refs WHERE item_id=?").run(sourceId);
+      this.stmt("UPDATE import_plans SET item_id=? WHERE item_id=?").run(targetId, sourceId);
       // 来源信息：目标没有 BOOTH 号而来源有 → 继承
-      const patch: any = { status: "trashed", notes: "已合并到 #" + targetId + "《" + tgt.title + "》" };
+      const mergeNote = "已合并到 #" + targetId + "《" + tgt.title + "》";
+      const existingNotes = typeof src.notes === "string" && src.notes.trim() ? src.notes.trim() : "";
+      const patch: any = { status: "trashed", notes: existingNotes ? existingNotes + "\n" + mergeNote : mergeNote };
       const tgtSets: string[] = []; const tgtVals: unknown[] = [];
       if (!tgt.source_item_id && src.source_item_id) {
         for (const k of ["source_site", "source_item_id", "source_url", "canonical_url", "shop_name", "shop_subdomain", "author", "price_text", "price_yen", "category_name", "category_parent"]) {

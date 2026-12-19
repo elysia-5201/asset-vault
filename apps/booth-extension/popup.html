@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AssetVault BOOTH 状态</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0f141d;
+      --card: #161d2a;
+      --border: #273247;
+      --fg: #eef3fb;
+      --muted: #93a3bc;
+      --ok: #22c55e;
+      --bad: #ef4444;
+      --busy: #60a5fa;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      width: 300px;
+      padding: 14px;
+      background: var(--bg);
+      color: var(--fg);
+      font: 13px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+    }
+    .head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+    }
+    .title { font-weight: 700; font-size: 14px; letter-spacing: 0.2px; }
+    .ver {
+      font-size: 11px;
+      color: var(--muted);
+      padding: 1px 6px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      display: grid;
+      gap: 8px;
+    }
+    .status-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 600;
+      font-size: 13.5px;
+    }
+    .dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      flex: 0 0 auto;
+      background: var(--busy);
+      box-shadow: 0 0 0 3px rgba(96, 165, 250, 0.2);
+    }
+    .dot.ok {
+      background: var(--ok);
+      box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.22);
+    }
+    .dot.bad {
+      background: var(--bad);
+      box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.22);
+    }
+    .meta {
+      display: grid;
+      gap: 4px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      color: var(--fg);
+    }
+    .actions {
+      display: flex;
+      gap: 8px;
+      margin-top: 10px;
+    }
+    button {
+      flex: 1;
+      padding: 7px 10px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--fg);
+      font: 600 12.5px system-ui, sans-serif;
+      cursor: pointer;
+    }
+    button:hover:not(:disabled) { border-color: #46587a; background: #1d2637; }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    button.primary:hover:not(:disabled) { background: var(--accent-hover); }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .foot {
+      margin-top: 10px;
+      font-size: 11px;
+      color: var(--muted);
+      line-height: 1.4;
+    }
+  </style>
+</head>
+<body>
+  <div class="head">
+    <span class="title">AssetVault BOOTH 状态</span>
+    <span class="ver" id="version">v1.2.0</span>
+  </div>
+  <div class="card">
+    <div class="status-row">
+      <span class="dot" id="dot"></span>
+      <span id="statusText">正在检测连接…</span>
+    </div>
+    <div class="meta" id="meta">正在探测本机 AssetVault 服务 (127.0.0.1:7317–7321)…</div>
+  </div>
+  <div class="actions">
+    <button type="button" id="refreshBtn">重新检测</button>
+    <button type="button" class="primary" id="openBtn" disabled>打开 AssetVault</button>
+  </div>
+  <div class="foot">仅连接本机 127.0.0.1，用于同步 BOOTH 商品入库状态与一键收件箱。</div>
+  <script src="popup.js"></script>
+</body>
+</html>

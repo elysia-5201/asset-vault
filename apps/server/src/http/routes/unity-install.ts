@@ -100,7 +100,9 @@ export function registerUnityInstallRoutes(app: FastifyInstance, deps: UnityInst
       assertLoopback(req);
       const q = (req.query ?? {}) as Record<string, unknown>;
       const refresh = q.refresh === "1" || q.refresh === "true";
-      const token = deps.repo.getSetting("updateToken") || undefined;
+      const token = (deps.repo.getSetting("update_token") ?? "").trim()
+        || (deps.repo.getSetting("updateToken") ?? "").trim()
+        || undefined;
       return await checkLatestUnityMcpRelease({ refresh, token });
     } catch (e) { return fail(reply, e); }
   });

@@ -11,8 +11,9 @@ import { createHash } from "node:crypto";
 import { openTempDb, addItem, type TempDb } from "../schema/_db";
 import { Repo } from "../../apps/server/src/db/repo";
 import { MediaStore } from "../../apps/server/src/services/media";
-import { scanMediaCache, previewMediaCache, cleanupMediaCache } from "../../apps/server/src/services/media-cache";
+import { scanMediaCache, previewMediaCache, cleanupMediaCache, compactMediaLibrary } from "../../apps/server/src/services/media-cache";
 import { symlinkOrSkip } from "../helpers/symlink";
+import sharp from "sharp";
 
 const OLD = Date.now() - 25 * 3600 * 1000;
 const touchOld = (p: string) => utimesSync(p, new Date(OLD), new Date(OLD));
@@ -304,5 +305,91 @@ describe("fix-r3 真实默认分支（process.platform 覆盖）", () => {
     } finally {
       Object.defineProperty(process, "platform", desc);
     }
+  });
+});
+
+async function makeLargeCompressiblePng(width = 640, height = 480): Promise<Buffer> {
+  // Smooth multi-channel gradients compress poorly as PNG (>128KB) and very well as WebP.
+  const raw = Buffer.alloc(width * height * 3);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = (y * width + x) * 3;
+      raw[i] = Math.floor((x / width) * 255 + Math.sin(y / 13) * 18) & 0xff;
+      raw[i + 1] = Math.floor((y / height) * 255 + Math.cos(x / 17) * 18) & 0xff;
+      raw[i + 2] = Math.floor(((x + y) / (width + height)) * 255 + Math.sin((x - y) / 23) * 18) & 0xff;
+    }
+  }
+  return sharp(raw, { raw: { width, height, channels: 3 } }).png({ compressionLevel: 1 }).toBuffer();
+}
+
+describe("WebP compression & empty numeric dir cleanup", () => {
+  test("cleanupMediaCache 删除最后一个 orphan 后移除空的数字子目录", async () => {
+    const dEmpty = join(mediaRoot, "42");
+    mkdirSync(dEmpty, { recursive: true });
+    const orphan = mkFile(dEmpty, "abababababababab.jpg");
+    const nonNumeric = join(mediaRoot, "keep-empty");
+    mkdirSync(nonNumeric, { recursive: true });
+    const p = previewMediaCache(mediaRoot, repo);
+    assert.equal(p.candidates.some((c) => c.path === orphan), true);
+    const r = await cleanupMediaCache(mediaRoot, repo, { token: p.token, confirm: true });
+    assert.equal(r.deleted, 1);
+    assert.equal(existsSync(orphan), false);
+    assert.equal(existsSync(dEmpty), false, "空数字目录应被移除");
+    assert.equal(existsSync(nonNumeric), true, "非数字目录不得移除");
+  });
+
+  test("MediaStore.saveImage 自动将大于 128KB 的 PNG 压成 WebP，并保留原图 sha256", async () => {
+    const png = await makeLargeCompressiblePng(640, 480);
+    assert.ok(png.length > 128 * 1024, `expected PNG > 128KB, got ${png.length}`);
+    const saved = await media.saveImage(7, png, "png");
+    assert.equal(saved.ext, "webp");
+    assert.ok(saved.filePath.endsWith(".webp"));
+    assert.equal(saved.sha256, createHash("sha256").update(png).digest("hex"));
+    assert.ok(saved.bytes < png.length * 0.85);
+    assert.equal(saved.width, 640);
+    assert.equal(saved.height, 480);
+    assert.equal((await sharp(readFileSync(saved.filePath)).metadata()).format, "webp");
+  });
+
+  test("compactMediaLibrary 将已有大 PNG 转为更小 WebP、更新 item_images、删除旧 PNG、清理空目录", async () => {
+    const png = await makeLargeCompressiblePng(640, 480);
+    assert.ok(png.length > 128 * 1024, `expected PNG > 128KB, got ${png.length}`);
+    const d1 = join(mediaRoot, "10");
+    const dEmpty = join(mediaRoot, "99");
+    mkdirSync(d1, { recursive: true });
+    mkdirSync(dEmpty, { recursive: true });
+    const oldPath = join(d1, `${sha16(png)}.png`);
+    writeFileSync(oldPath, png);
+    const item = addItem(t.db, { title: "compact-item" });
+    const img = repo.addImage(item, { role: "cover", origin: "booth", file_path: oldPath, bytes: png.length, width: 640, height: 480 });
+
+    const res = await compactMediaLibrary(mediaRoot, repo);
+    assert.equal(res.scanned, 1);
+    assert.equal(res.compressed, 1);
+    assert.equal(res.emptyDirsRemoved, 1);
+    assert.equal(res.bytesBefore, png.length);
+    assert.ok(res.bytesAfter < res.bytesBefore * 0.85);
+    assert.ok(res.bytesSaved > 0);
+
+    const newPath = join(d1, `${sha16(png)}.webp`);
+    assert.equal(existsSync(oldPath), false, "旧 PNG 应被删除");
+    assert.equal(existsSync(newPath), true, "新 WebP 应存在");
+    assert.equal(existsSync(dEmpty), false, "空数字目录应被移除");
+
+    const updated = repo.getImage(img.id)!;
+    assert.equal(updated.file_path, newPath);
+    assert.equal(updated.bytes, res.bytesAfter);
+    assert.equal(updated.width, 640);
+    assert.equal(updated.height, 480);
+    assert.equal((await sharp(readFileSync(newPath)).metadata()).format, "webp");
+  });
+
+  test("compactMediaLibrary 遇到 root symlink 拒绝执行", async (t) => {
+    const real = mkdtempSync(join(tmpdir(), "av-mc-creal-"));
+    const linkRoot = join(tmpdir(), "av-mc-clink-" + Date.now());
+    if (!symlinkOrSkip(t, real, linkRoot, "junction")) { rmSync(real, { recursive: true, force: true }); return; }
+    await assert.rejects(() => compactMediaLibrary(linkRoot, repo), /ROOT_LINK_UNSUPPORTED/);
+    rmSync(linkRoot, { force: true });
+    rmSync(real, { recursive: true, force: true });
   });
 });

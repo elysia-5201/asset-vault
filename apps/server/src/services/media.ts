@@ -56,7 +56,28 @@ export class MediaStore {
       try { probe = await (probeImage as unknown as (b: Buffer, o?: { maxPixels?: number }) => Promise<{ width: number; height: number; format: string }>)(bytes, { maxPixels: opts.maxPixels }); }
       catch { probe = null; }
       if (opts.refresh && !probe) throw new Error("下载的图片无法解码");
-      const ext = (probe?.format ?? extHint).replace("jpeg", "jpg");
+      let storeBytes = bytes;
+      let ext = (probe?.format ?? extHint).replace("jpeg", "jpg");
+      let width = probe?.width ?? null;
+      let height = probe?.height ?? null;
+      if (probe && probe.format !== "gif" && ((probe.format === "png" && bytes.length > 128 * 1024) || bytes.length > 384 * 1024)) {
+        try {
+          const converted = await makeThumbnail(bytes, {
+            maxSize: 1920,
+            format: "webp",
+            quality: 85,
+            limitInputPixels: opts.maxPixels,
+          });
+          if (converted.data.length < bytes.length * 0.85) {
+            storeBytes = converted.data;
+            ext = "webp";
+            width = converted.width;
+            height = converted.height;
+          }
+        } catch {
+          // Keep original bytes if WebP compression fails.
+        }
+      }
       assertRootNotLink(this.root);
       const phys = physicalRoot(this.root);
       const dir = join(phys, String(itemId));
@@ -65,11 +86,11 @@ export class MediaStore {
       const name = `${sha.slice(0, 16)}.${ext}`;
       const physFile = join(dir, name);
       const filePath = join(this.root, String(itemId), name);
-      await saveManagedBytes(physFile, bytes, opts.refresh);
+      await saveManagedBytes(physFile, storeBytes, opts.refresh);
       let thumbPath: string | null = null;
       if (!opts.noThumb) {
         try {
-          const t = await (makeThumbnail as unknown as (b: Buffer, o: Record<string, unknown>) => Promise<{ data: Buffer }>)(bytes, {
+          const t = await (makeThumbnail as unknown as (b: Buffer, o: Record<string, unknown>) => Promise<{ data: Buffer }>)(storeBytes, {
             maxSize: opts.maxSize ?? 512, format: "webp", limitInputPixels: opts.maxPixels,
           });
           const tname = `${sha.slice(0, 16)}.thumb.webp`;
@@ -79,7 +100,7 @@ export class MediaStore {
           thumbPath = tp;
         } catch { thumbPath = null; }
       }
-      return { filePath, thumbPath, sha256: sha, width: probe?.width ?? null, height: probe?.height ?? null, bytes: bytes.length, ext };
+      return { filePath, thumbPath, sha256: sha, width, height, bytes: storeBytes.length, ext };
     });
   }
   readThumbOrOriginal(image: { thumb_path: string | null; file_path: string | null }, width?: number): { data: Buffer; contentType: string } | null {

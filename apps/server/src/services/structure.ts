@@ -485,19 +485,23 @@ async function readPackageAssetPaths(asset: any, relPath: string, ctx: AnalyzeCt
     return r;
   };
   if (ctx.budget.packages >= MAX_PACKAGE_PARSES) return fail("limited", "单元解析包数超过上限 " + MAX_PACKAGE_PARSES);
+  if (ctx.budget.bytes >= MAX_PACKAGE_BYTES) return fail("limited", "单元解析累计体积超过上限 " + MAX_PACKAGE_BYTES);
   if (Date.now() - ctx.budget.started > PACKAGE_PARSE_BUDGET_MS) return fail("limited", "单元解析超过时间预算 " + PACKAGE_PARSE_BUDGET_MS + "ms");
   const direct = String(asset.kind) === "unitypackage" || String(asset.container) === "unitypackage";
   let dir: string | null = null;
   let target = String(asset.path);
   let bytes = 0;
   try {
+    const remainingBytes = MAX_PACKAGE_BYTES - ctx.budget.bytes;
     if (!direct) {
       const parts = relPath.split("::").filter(Boolean);
       dir = mkdtempSync(join(tmpdir(), "av-upkg-"));
       if (parts.length === 0) return fail("limited", "空嵌套路径，无法按需解析");
-      target = await extractNestedToFile(String(asset.path), parts, dir);
+      target = await extractNestedToFile(String(asset.path), parts, dir, { maxEntryBytes: remainingBytes });
     }
-    const listing = await listUnityPackage(target, { maxAssets: MAX_PACKAGE_ASSETS, maxTotalBytes: MAX_PACKAGE_BYTES - bytes });
+    try { bytes = Math.max(0, statSync(target).size); } catch { bytes = 0; }
+    if (bytes > remainingBytes) return fail("limited", "单元解析累计体积超过上限 " + MAX_PACKAGE_BYTES);
+    const listing = await listUnityPackage(target, { maxAssets: MAX_PACKAGE_ASSETS, maxTotalBytes: remainingBytes });
     const paths = (listing.assets ?? []).map((a) => String(a.assetPath)).filter(Boolean);
     const guids = (listing.assets ?? []).map((a) => String(a.guid)).filter(Boolean);
     ctx.budget.packages++;
@@ -1166,9 +1170,17 @@ export async function precheckImportPlanWithRisk(repo: Repo, planId: number): Pr
   }
   const mismatch = Number(stored.scannerVersion) !== current.scannerVersion || String(stored.digest) !== current.digest || String(checked.plan.risk_state ?? "") !== current.state;
   if (mismatch) {
+    const existingPrecheck = safeJson(checked.plan.precheck_json);
+    const mergedPrecheck = {
+      ...(existingPrecheck && typeof existingPrecheck === "object" && !Array.isArray(existingPrecheck) ? existingPrecheck : {}),
+      checkedAt: nowIso(),
+      riskChanged: true,
+      previous: { scannerVersion: stored.scannerVersion, digest: stored.digest, state: stored.state },
+      current: { scannerVersion: current.scannerVersion, digest: current.digest, state: current.state },
+    };
     repo.updateImportPlan(planId, {
       risk_json: JSON.stringify(current), risk_state: current.state, status: "blocked",
-      precheck_json: JSON.stringify({ checkedAt: nowIso(), riskChanged: true, previous: { scannerVersion: stored.scannerVersion, digest: stored.digest, state: stored.state }, current: { scannerVersion: current.scannerVersion, digest: current.digest, state: current.state } }),
+      precheck_json: JSON.stringify(mergedPrecheck),
     });
     throw appErr("RISK_CHANGED", "风险扫描与计划快照不一致（版本/摘要变化），已阻断，请重新确认", 409);
   }
@@ -1500,14 +1512,14 @@ async function runImportPlan(deps: ExecuteDeps, planId: number): Promise<{ run: 
       phase = "importing";
       transitionRunItem(repo, ri.id, "importing", { started_at: nowIso() });
       await clearUnityConsole(unity);
-      const guardedProject = rootFolderName || preview ? String(plan.project_path) : undefined;
+      const guardedProject = String(plan.project_path);
       const r = await importPackagesIntoUnity(unity, [stagedPath], guardedProject);
       if (r.failed.length > 0) {
         failed++;
         transitionRunItem(repo, ri.id, "failed", { finished_at: nowIso(), error: r.failed.join("; "), detail_json: JSON.stringify({ stagedPath, raw: r.raw, phase: "importing", possible_side_effect: false }) });
         continue;
       }
-      if (guardedProject && r.queued.length === 0) {
+      if (r.queued.length === 0 && r.failed.length === 0) {
         commandSent = true;
         throw appErr("IMPORT_RESULT_UNKNOWN", "Unity 没有返回可识别的导入结果", 502);
       }
@@ -1563,7 +1575,8 @@ async function runImportPlan(deps: ExecuteDeps, planId: number): Promise<{ run: 
     } catch (e) {
       const msg = (e as Error)?.message ?? String(e);
       const code = String((e as any)?.code ?? "");
-      const disconnected = commandSent || /UPSTREAM|HTTP|session|connect|socket|ECONN|timeout|abort|disconnect/i.test(msg + " " + code);
+      const unityCallPhase = phase === "importing" || phase === "verifying";
+      const disconnected = commandSent || (unityCallPhase && /UPSTREAM|HTTP|session|connect|socket|ECONN|timeout|abort|disconnect/i.test(msg + " " + code));
       if (disconnected) {
         // 命令可能已送达：unknown（可能产生副作用），绝不自动重试
         unknown++;

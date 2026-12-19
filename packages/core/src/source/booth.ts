@@ -23,6 +23,7 @@ const DEFAULT_BACKOFF_BASE_MS = 600;
 const MAX_BACKOFF_MS = 8000;
 const DEFAULT_ALLOWED_IMAGE_HOSTS = ["booth.pximg.net", "booth.pm"];
 const DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
+const MAX_REDIRECTS = 5;
 
 /** BOOTH 老站点会把 shop 放在子域：<shop>.booth.pm；这些子域不是店铺。 */
 const NON_SHOP_SUBDOMAINS = new Set(["www", "img", "image", "manage", "account", "help", "api", "static", "assets", "download"]);
@@ -55,6 +56,7 @@ interface RawResponse {
   contentType: string | null;
   buf: Buffer;
   url: string;
+  location?: string | null;
 }
 
 function clampNum(v: number | undefined, def: number, min: number, max: number): number {
@@ -332,9 +334,49 @@ export class BoothClient {
           throw new AppError("UPSTREAM_ERROR", "undici 已安装但没有 ProxyAgent 导出，无法使用 proxyUrl：" + proxy);
         }
         return new mod.ProxyAgent(proxy);
-      })();
+      })().catch((e) => {
+        this.dispatcherPromise = null;
+        throw e;
+      });
     }
     return this.dispatcherPromise;
+  }
+
+  private async readBodyBounded(res: Response, url: string): Promise<Buffer> {
+    const clHeader = res.headers.get("content-length");
+    if (clHeader !== null) {
+      const cl = Number(clHeader);
+      if (Number.isFinite(cl) && cl > this.maxResponseBytes) {
+        try { await res.body?.cancel(); } catch { /* ignore */ }
+        throw new AppError("UPSTREAM_ERROR", "BOOTH 响应体过大（" + cl + " bytes）：" + url);
+      }
+    }
+    if (res.body && typeof res.body.getReader === "function") {
+      const reader = res.body.getReader();
+      const chunks: Buffer[] = [];
+      let total = 0;
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+          total += value.byteLength;
+          if (total > this.maxResponseBytes) {
+            try { await reader.cancel(); } catch { /* ignore */ }
+            throw new AppError("UPSTREAM_ERROR", "BOOTH 响应体过大（>" + this.maxResponseBytes + " bytes）：" + url);
+          }
+          chunks.push(Buffer.from(value));
+        }
+      } finally {
+        try { reader.releaseLock(); } catch { /* ignore */ }
+      }
+      return chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, total);
+    }
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length > this.maxResponseBytes) {
+      throw new AppError("UPSTREAM_ERROR", "BOOTH 响应体过大（" + buf.length + " bytes）：" + url);
+    }
+    return buf;
   }
 
   private async attempt(url: string, accept: string, dispatcher: unknown): Promise<RawResponse> {
@@ -347,13 +389,15 @@ export class BoothClient {
         headers.set("accept", accept);
         headers.set("accept-language", "ja,en;q=0.8");
         if (this.adultCookie) headers.set("cookie", "adult=t");
-        const init: FetchInit = { headers, signal: controller.signal, redirect: "follow" };
+        const init: FetchInit = { headers, signal: controller.signal, redirect: "manual" };
         if (dispatcher) init.dispatcher = dispatcher;
         const res = await this.fetchImpl(url, init);
-        const buf = Buffer.from(await res.arrayBuffer());
-        if (buf.length > this.maxResponseBytes) {
-          throw new AppError("UPSTREAM_ERROR", "BOOTH 响应体过大（" + buf.length + " bytes）：" + url);
+        if (res.status >= 300 && res.status < 400) {
+          const location = res.headers.get("location");
+          try { await res.body?.cancel(); } catch { /* ignore */ }
+          return { status: res.status, contentType: res.headers.get("content-type"), buf: Buffer.alloc(0), url, location };
         }
+        const buf = await this.readBodyBounded(res, url);
         return { status: res.status, contentType: res.headers.get("content-type"), buf, url };
       } catch (e) {
         if (controller.signal.aborted) {
@@ -367,13 +411,47 @@ export class BoothClient {
     });
   }
 
+  private async attemptWithRedirects(
+    startUrl: string,
+    accept: string,
+    dispatcher: unknown,
+    validateRedirect: (nextUrl: URL) => void,
+  ): Promise<RawResponse> {
+    let curUrl = startUrl;
+    for (let hops = 0; ; hops++) {
+      const res = await this.attempt(curUrl, accept, dispatcher);
+      if (res.status >= 300 && res.status < 400) {
+        if (hops >= MAX_REDIRECTS) {
+          throw new AppError("UPSTREAM_ERROR", "BOOTH 重定向次数过多（>" + MAX_REDIRECTS + "）：" + curUrl);
+        }
+        if (!res.location) {
+          throw new AppError("UPSTREAM_ERROR", "BOOTH 重定向缺少 Location（HTTP " + res.status + "）：" + curUrl);
+        }
+        let next: URL;
+        try {
+          next = new URL(res.location, curUrl);
+        } catch {
+          throw new AppError("INVALID_INPUT", "BOOTH 重定向目标 URL 非法：" + curUrl);
+        }
+        validateRedirect(next);
+        curUrl = next.toString();
+        continue;
+      }
+      return res;
+    }
+  }
+
   /** 带退避重试的请求（429/5xx/网络错误/超时重试；4xx 直接抛出）。 */
-  private async request(url: string, accept: string): Promise<RawResponse> {
+  private async request(
+    url: string,
+    accept: string,
+    validateRedirect: (nextUrl: URL) => void,
+  ): Promise<RawResponse> {
     const dispatcher = await this.dispatcher();
     let lastErr: unknown = null;
     for (let i = 0; i <= this.maxRetries; i++) {
       try {
-        const res = await this.attempt(url, accept, dispatcher);
+        const res = await this.attemptWithRedirects(url, accept, dispatcher, validateRedirect);
         if (res.status === 429 || res.status >= 500) {
           lastErr = new AppError("UPSTREAM_ERROR", "BOOTH 返回 HTTP " + res.status + "：" + url);
           if (i < this.maxRetries) {
@@ -393,12 +471,29 @@ export class BoothClient {
     throw lastErr instanceof Error ? lastErr : new AppError("UPSTREAM_ERROR", "BOOTH 请求失败：" + url);
   }
 
+  private isAllowedImageHost(host: string): boolean {
+    return this.allowedImageHosts.some((a) => host === a || host.endsWith("." + a));
+  }
+
+  private isAllowedItemHost(host: string): boolean {
+    const baseHost = hostOf(this.baseUrl);
+    return host === baseHost || host === "booth.pm" || host.endsWith(".booth.pm");
+  }
+
   /** GET https://booth.pm/ja/items/<id>.json → BoothItemMeta（404/登录页/非 JSON/超时都有明确错误）。 */
   async fetchItem(itemId: string): Promise<BoothItemMeta> {
     const id = typeof itemId === "string" ? itemId.trim() : String(itemId ?? "").trim();
     if (!/^\d{5,9}$/.test(id)) throw new AppError("INVALID_INPUT", "非法 BOOTH 商品号：" + String(itemId));
     const url = this.baseUrl + "/ja/items/" + id + ".json";
-    const res = await this.request(url, "application/json");
+    const res = await this.request(url, "application/json", (next) => {
+      if (next.protocol !== "https:") {
+        throw new AppError("INVALID_INPUT", "BOOTH 重定向协议不受支持（仅允许 https）：" + next.hostname);
+      }
+      const nextHost = next.hostname.toLowerCase();
+      if (!this.isAllowedItemHost(nextHost)) {
+        throw new AppError("INVALID_INPUT", "BOOTH 重定向域名不在白名单：" + nextHost);
+      }
+    });
     ensureOk(res);
     const ct = (res.contentType ?? "").toLowerCase();
     const kind = sniffKind(res.buf);
@@ -432,11 +527,18 @@ export class BoothClient {
       throw new AppError("INVALID_INPUT", "图片 URL 协议不支持：" + target);
     }
     const host = u.hostname.toLowerCase();
-    const allowed = this.allowedImageHosts.some((a) => host === a || host.endsWith("." + a));
-    if (!allowed) {
+    if (!this.isAllowedImageHost(host)) {
       throw new AppError("INVALID_INPUT", "图片域名不在白名单（" + this.allowedImageHosts.join(", ") + "）：" + host);
     }
-    const res = await this.request(target, "image/*");
+    const res = await this.request(target, "image/*", (next) => {
+      if (next.protocol !== "https:") {
+        throw new AppError("INVALID_INPUT", "图片重定向协议不受支持（仅允许 https）：" + next.hostname);
+      }
+      const nextHost = next.hostname.toLowerCase();
+      if (!this.isAllowedImageHost(nextHost)) {
+        throw new AppError("INVALID_INPUT", "图片重定向域名不在白名单（" + this.allowedImageHosts.join(", ") + "）：" + nextHost);
+      }
+    });
     ensureOk(res);
     const ct = res.contentType;
     const kind = sniffKind(res.buf);

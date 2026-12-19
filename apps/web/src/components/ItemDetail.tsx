@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import type { AvatarMatch, ItemAssetScanResult, UnitySelectionSource } from "@core/contracts";
 import { COMPONENTS, COMPOSITION, COMPOSITIONS, CONTENTS, FEATURE } from "@core/categories/facets";
 import {
@@ -81,10 +82,12 @@ function DetailDisclosure({ label, meta, children, onOpen }: {
   );
 }
 
-function ItemRecycleCheck({ itemId, disabled, onConfirm }: {
+function ItemRecycleCheck({ itemId, disabled, onConfirm, buttonClass = "btn tiny danger", label = "删除素材" }: {
   itemId: number;
   disabled: boolean;
-  onConfirm: () => void;
+  onConfirm: (force: boolean) => void;
+  buttonClass?: string;
+  label?: string;
 }) {
   const [usage, setUsage] = useState<ItemDependencyReport>();
   const [pending, setPending] = useState(false);
@@ -107,16 +110,18 @@ function ItemRecycleCheck({ itemId, disabled, onConfirm }: {
   const blocked = projectCount > 0 || loadoutCount > 0;
 
   return <div>
-    {!usage && <button type="button" className="btn tiny danger" disabled={disabled || pending} onClick={() => void checkDependencies()}>
-      {pending ? "检查依赖中…" : "检查后删除"}
+    {!usage && <button type="button" className={buttonClass} disabled={disabled || pending} onClick={() => void checkDependencies()}>
+      {pending ? "检查依赖中…" : label}
     </button>}
     {error && <p className="err" role="alert">{error}</p>}
-    {usage && <div className="row wrap">
+    {usage && <div className="row wrap" style={{ gap: "6px", alignItems: "center" }}>
       <span className="hint" role="status">{blocked
-        ? `发现 ${projectCount} 个工程和 ${loadoutCount} 个搭配的使用记录。请在「素材依赖」中核对。`
+        ? `发现 ${projectCount} 个工程和 ${loadoutCount} 个搭配的使用记录。仅移入回收站（不删硬盘原文件），仍要删除？`
         : "已登记记录中暂无使用。确认后将素材条目移入回收站，原文件保留在原路径。"}</span>
-      {!blocked && <button type="button" className="btn tiny danger" disabled={disabled} onClick={() => { setUsage(undefined); onConfirm(); }}>移入回收站</button>}
-      <button type="button" className="btn tiny" disabled={disabled} onClick={() => setUsage(undefined)}>{blocked ? "关闭" : "取消"}</button>
+      <button type="button" className="btn tiny danger" disabled={disabled} onClick={() => { setUsage(undefined); onConfirm(blocked); }}>
+        {blocked ? "仍要移入回收站" : "移入回收站"}
+      </button>
+      <button type="button" className="btn tiny" disabled={disabled} onClick={() => setUsage(undefined)}>取消</button>
     </div>}
   </div>;
 }
@@ -216,6 +221,8 @@ export function ItemDetail(props: {
   const [compatMatch, setCompatMatch] = useState<AvatarMatch>("any");
   const [busy, setBusy] = useState(false);
   const detailRequest = useRef(0);
+  const mergeSearchSeq = useRef(0);
+  useEffect(() => { mergeSearchSeq.current++; setMergeQ(""); setMergeHits([]); }, [itemId]);
   /** 只在商品页标题/标签/描述里出现过、素材内容里毫无痕迹的适配模型（可用「按包内证据校正」一键去掉）。 */
   const weakAvatars = useMemo(() => {
     const FILE_SOURCES = ["archive_path", "unitypackage_path", "filename"];
@@ -607,7 +614,14 @@ export function ItemDetail(props: {
   }, [collIds]);
 
   const backdropProps = { className: "backdrop item-detail-backdrop", hidden: props.hidden };
-  if (loading) return <div {...backdropProps}><div className="drawer"><div className="empty"><Spinner /> 载入条目 #{itemId}…</div></div></div>;
+  if (loading) return (
+    <div {...backdropProps} onClick={requestClose}>
+      <div className="drawer" onClick={(e) => e.stopPropagation()}>
+        <div className="drawer-head"><h3>条目 #{itemId}</h3><button className="btn" data-dialog-close onClick={requestClose}>关闭</button></div>
+        <div className="empty"><Spinner /> 载入条目 #{itemId}…</div>
+      </div>
+    </div>
+  );
   if (!detail) return (
     <div {...backdropProps} onClick={requestClose}>
       <div className="drawer" onClick={(e) => e.stopPropagation()}>
@@ -804,6 +818,60 @@ export function ItemDetail(props: {
                 itemId, title: detail.title, assetIds: [], units: [],
               })}>导入到 Unity</button>
             )}
+            <div className="row wrap" style={{ gap: "6px", alignItems: "center" }}>
+              {detail.status === "trashed" ? (
+                <>
+                  <button
+                    type="button"
+                    className="btn primary"
+                    disabled={busy}
+                    title="从回收站恢复条目到素材库"
+                    onClick={() => guard(restoreItem(itemId), "已从回收站恢复")}
+                  >从回收站恢复</button>
+                  <button
+                    type="button"
+                    className="btn danger"
+                    disabled={busy}
+                    title="彻底删除素材库记录（不会删除硬盘上的原始文件）"
+                    onClick={async () => {
+                      if (!window.confirm(`彻底删除「${detail.title}」的素材库记录？\n此操作不可撤销，但不会删除你硬盘上的原始文件。`)) return;
+                      setBusy(true);
+                      try {
+                        await deleteItem(itemId, { permanent: true, force: true });
+                        props.onToast("ok", "已彻底删除素材记录（硬盘原文件未动）");
+                        props.onChanged();
+                        props.onClose();
+                      } catch (e) {
+                        props.onToast("bad", describeError(e));
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                  >彻底删除记录</button>
+                </>
+              ) : (
+                <ItemRecycleCheck
+                  key={"top-" + itemId}
+                  itemId={itemId}
+                  disabled={busy}
+                  buttonClass="btn danger"
+                  label="删除素材"
+                  onConfirm={async (force) => {
+                    setBusy(true);
+                    try {
+                      await deleteItem(itemId, { force });
+                      props.onToast("ok", "已移入回收站（原文件保留在硬盘；可在筛选→状态→回收站中恢复或彻底删除）");
+                      props.onChanged();
+                      props.onClose();
+                    } catch (e) {
+                      props.onToast("bad", describeError(e));
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                />
+              )}
+            </div>
             <DetailDisclosure label="素材依赖">
               <UnityDependencyPanel key={itemId} itemId={itemId} />
             </DetailDisclosure>
@@ -873,10 +941,10 @@ export function ItemDetail(props: {
                             <Badge tone="muted">{im.role}</Badge>
                           </div>
                           <div className="ops">
-                            <button className="btn tiny" disabled={i === 0} onClick={() => moveImage(im.id, -1)} title="本地前移">↑</button>
-                            <button className="btn tiny" disabled={i === images.length - 1} onClick={() => moveImage(im.id, 1)} title="本地后移">↓</button>
-                            <button className="btn tiny" onClick={() => guard(setCover(itemId, im.id), "已设为封面")}>封面</button>
-                            <button className="btn tiny danger" onClick={() => guard(deleteImage(itemId, im.id), "已删除图片")}>删</button>
+                            <button className="btn tiny" disabled={busy || i === 0} onClick={() => moveImage(im.id, -1)} title="本地前移">↑</button>
+                            <button className="btn tiny" disabled={busy || i === images.length - 1} onClick={() => moveImage(im.id, 1)} title="本地后移">↓</button>
+                            <button className="btn tiny" disabled={busy} onClick={() => guard(setCover(itemId, im.id), "已设为封面")}>封面</button>
+                            <button className="btn tiny danger" disabled={busy} onClick={() => guard(deleteImage(itemId, im.id), "已删除图片")}>删</button>
                           </div>
                         </div>
                       ))}
@@ -915,7 +983,7 @@ export function ItemDetail(props: {
                       {detail.avatars.map((a) => (
                         <span className="tag-chip" key={a.id} title={a.evidence ?? "无证据字段"}>
                           @{a.name} · {MATCH_LABEL[a.match]}{a.confidence !== undefined && a.confidence !== null ? " · " + a.confidence.toFixed(2) : ""}
-                          <button onClick={() => guard(removeItemAvatar(itemId, a.id), "已移除适配模型 @" + a.name)} title="移除">×</button>
+                          <button disabled={busy} onClick={() => guard(removeItemAvatar(itemId, a.id), "已移除适配模型 @" + a.name)} title="移除">×</button>
                         </span>
                       ))}
                       {!detail.avatars.length && <span className="hint">未标注适配模型</span>}
@@ -966,7 +1034,7 @@ export function ItemDetail(props: {
                       </select>
                       <button
                         className="btn"
-                        disabled={compatPick === ""}
+                        disabled={busy || compatPick === ""}
                         onClick={() => { if (compatPick !== "") guard(addItemAvatars(itemId, [compatPick], compatMatch), "已标注适配模型"); }}
                       >添加</button>
                     </div>
@@ -1036,8 +1104,8 @@ export function ItemDetail(props: {
                       {(detail.collections ?? []).map((c) => (
                         <span key={c.id} className="row" style={{ gap: "2px", alignItems: "center" }}>
                           <Badge tone="violet">{c.name}</Badge>
-                          <button className="btn tiny" title="把本条移出这个套装" onClick={() => guard(removeFromCollection(c.id, itemId), "已移出套装")}>×</button>
-                          <button className="btn tiny danger" title="删除整个套装（只删分组，不动条目本身）" onClick={() => { if (window.confirm("删除套装「" + c.name + "」？\n只删这个分组，条目本身不受影响。")) guard(deleteCollection(c.id), "已删除套装「" + c.name + "」"); }}>🗑</button>
+                          <button className="btn tiny" disabled={busy} title="把本条移出这个套装" onClick={() => guard(removeFromCollection(c.id, itemId), "已移出套装")}>×</button>
+                          <button className="btn tiny danger" disabled={busy} title="删除整个套装（只删分组，不动条目本身）" onClick={() => { if (window.confirm("删除套装「" + c.name + "」？\n只删这个分组，条目本身不受影响。")) guard(deleteCollection(c.id), "已删除套装「" + c.name + "」"); }}>🗑</button>
                         </span>
                       ))}
                     </div>
@@ -1104,7 +1172,22 @@ export function ItemDetail(props: {
                       「恢复」只恢复条目状态，已并过去的压缩包/标签/模型不会自动迁回；图片保留在原条目）
                     </label>
                     <div className="row">
-                      <input placeholder="搜索目标条目标题…" value={mergeQ} onChange={(e) => { setMergeQ(e.target.value); const q = e.target.value.trim(); if (q.length >= 2) listItems({ q, limit: 6 }).then((r) => setMergeHits(r.items.filter((x) => x.id !== itemId).map((x) => ({ id: x.id, title: x.title })))).catch(() => setMergeHits([])); else setMergeHits([]); }} style={{ flex: 1 }} />
+                      <input placeholder="搜索目标条目标题…" value={mergeQ} onChange={(e) => {
+                        const raw = e.target.value;
+                        setMergeQ(raw);
+                        const q = raw.trim();
+                        const seq = ++mergeSearchSeq.current;
+                        if (q.length >= 2) {
+                          listItems({ q, limit: 6 })
+                            .then((r) => {
+                              if (mergeSearchSeq.current !== seq) return;
+                              setMergeHits(r.items.filter((x) => x.id !== itemId).map((x) => ({ id: x.id, title: x.title })));
+                            })
+                            .catch(() => { if (mergeSearchSeq.current === seq) setMergeHits([]); });
+                        } else {
+                          setMergeHits([]);
+                        }
+                      }} style={{ flex: 1 }} />
                     </div>
                     {mergeQ.trim().length >= 2 && mergeHits.length === 0 && (
                       <div className="hint">没有匹配的条目（搜索只含其他条目，不含本条；本页没有反向搜索）</div>
@@ -1129,17 +1212,17 @@ export function ItemDetail(props: {
                       {canPickLocalFiles && <button type="button" className="btn tiny" onClick={() => void chooseAssetFile()}>选择文件…</button>}
                       {canPickLocalFolder && <button type="button" className="btn tiny" onClick={() => void chooseAssetFolder()}>选择目录…</button>}
                       <span className="spacer" />
-                      <button className="btn" disabled={!assetPath.trim()} onClick={() => { guard(addAsset(itemId, assetPath.trim()), "已挂接资产"); setAssetPath(""); }}>挂接</button>
+                      <button className="btn" disabled={busy || !assetPath.trim()} onClick={() => { guard(addAsset(itemId, assetPath.trim()), "已挂接资产"); setAssetPath(""); }}>挂接</button>
                     </div>
                   </div>
                 </DetailDisclosure>
                 <DetailDisclosure label="来源与条目操作">
                   <div className="row wrap item-detail-actions">
-                    <button className="btn tiny" onClick={() => guard(checkUpdate(itemId), "已开始检查更新")}>检查更新</button>
-                    <button className="btn tiny" onClick={() => guard(matchAvatars(itemId), "已开始匹配头像")}>重跑头像匹配</button>
+                    <button className="btn tiny" disabled={busy} onClick={() => guard(checkUpdate(itemId), "已开始检查更新")}>检查更新</button>
+                    <button className="btn tiny" disabled={busy} onClick={() => guard(matchAvatars(itemId), "已开始匹配头像")}>重跑头像匹配</button>
                     {detail.status === "trashed"
-                      ? <button className="btn tiny" title="只恢复条目状态；合并时已迁到别处的压缩包/图片/标签/模型不会自动迁回" onClick={() => guard(restoreItem(itemId), "已从回收站恢复（资源不自动迁回）")}>恢复</button>
-                      : <ItemRecycleCheck key={itemId} itemId={itemId} disabled={busy} onConfirm={() => guard(deleteItem(itemId), "已移到回收站")} />}
+                      ? <button className="btn tiny" disabled={busy} title="只恢复条目状态；合并时已迁到别处的压缩包/图片/标签/模型不会自动迁回" onClick={() => guard(restoreItem(itemId), "已从回收站恢复（资源不自动迁回）")}>恢复</button>
+                      : <ItemRecycleCheck key={itemId} itemId={itemId} disabled={busy} onConfirm={(force) => guard(deleteItem(itemId, { force }), "已移到回收站")} />}
                   </div>
                   <Section title="元数据">
                     <table className="kv">
@@ -1266,22 +1349,28 @@ export function ItemDetail(props: {
             </DetailDisclosure>
           )}
         </div>
-        {mergePreview && (
-          <MergePreview
-            sourceId={mergePreview.sourceId}
-            targetId={mergePreview.targetId}
-            onClose={() => setMergePreview(null)}
-            onConfirm={(sourceId, targetId) => { setMergePreview(null); guard(mergeItems(sourceId, targetId), "已合并 #" + sourceId + " → #" + targetId); }}
-          />
-        )}
-        {lightboxIndex !== null && lightboxSlides.length > 0 && (
-          <ImageLightbox
-            title={detail.title}
-            slides={lightboxSlides}
-            initialIndex={lightboxIndex}
-            onClose={() => setLightboxIndex(null)}
-          />
-        )}
+        {mergePreview && (() => {
+          const node = (
+            <MergePreview
+              sourceId={mergePreview.sourceId}
+              targetId={mergePreview.targetId}
+              onClose={() => setMergePreview(null)}
+              onConfirm={(sourceId, targetId) => { setMergePreview(null); guard(mergeItems(sourceId, targetId), "已合并 #" + sourceId + " → #" + targetId); }}
+            />
+          );
+          return typeof document !== "undefined" ? createPortal(node, document.body) : node;
+        })()}
+        {lightboxIndex !== null && lightboxSlides.length > 0 && (() => {
+          const node = (
+            <ImageLightbox
+              title={detail.title}
+              slides={lightboxSlides}
+              initialIndex={lightboxIndex}
+              onClose={() => setLightboxIndex(null)}
+            />
+          );
+          return typeof document !== "undefined" ? createPortal(node, document.body) : node;
+        })()}
       </div>
     </div>
   );

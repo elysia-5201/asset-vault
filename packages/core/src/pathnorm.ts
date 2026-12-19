@@ -27,7 +27,7 @@ const MAX_PATH_LIMIT = 260;
 export function normalizePath(p: string): string {
   if (typeof p !== "string") return "";
   let s = p.replace(/\\/g, "/");
-  if (s.startsWith("//?/UNC/")) s = "//" + s.slice(8);
+  if (/^\/\/\?\/unc\//i.test(s)) s = "//" + s.slice(8);
   else if (s.startsWith("//?/")) s = s.slice(4);
   const unc = s.startsWith("//");
   s = s.replace(/\/{2,}/g, "/");
@@ -58,13 +58,50 @@ export function toWinLongPath(p: string): string {
   return LONG_PREFIX + raw;
 }
 
+function collapseSegments(p: string): string {
+  if (p === "") return "";
+  let prefix = "";
+  let rest = p;
+  if (p.startsWith("//")) {
+    const m = /^(\/\/[^/]+\/[^/]+)(\/.*)?$/.exec(p);
+    if (m) {
+      prefix = m[1]!;
+      rest = m[2] ?? "";
+    } else {
+      prefix = "//";
+      rest = p.slice(2);
+    }
+  } else if (/^[a-z]:/i.test(p)) {
+    prefix = p.slice(0, 2);
+    rest = p.slice(2);
+  }
+  const rooted = rest.startsWith("/");
+  const stack: string[] = [];
+  for (const seg of rest.split("/")) {
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") {
+      if (stack.length > 0 && stack[stack.length - 1] !== "..") stack.pop();
+      else if (!rooted && prefix === "") stack.push("..");
+      continue;
+    }
+    stack.push(seg);
+  }
+  const body = stack.join("/");
+  if (prefix !== "") {
+    if (body === "") return prefix === "//" ? "/" : prefix;
+    return rooted ? `${prefix}/${body}` : `${prefix}${body}`;
+  }
+  if (rooted) return body === "" ? "/" : `/${body}`;
+  return body;
+}
+
 /**
- * child 是否位于 parent 之下（含相等）。比较前两侧都归一化。
- * 反例：isSubPath("/a/bc", "/a/b") === false（不做裸前缀比较），isSubPath("/a/b", "/a/b") === true。
+ * child 是否位于 parent 之下（含相等）。比较前两侧都归一化并折叠 ./.. 段。
+ * 反例：isSubPath("/a/bc", "/a/b") === false（不做裸前缀比较），isSubPath("/a/b/../c", "/a/b") === false，isSubPath("/a/b", "/a/b") === true。
  */
 export function isSubPath(child: string, parent: string): boolean {
-  const c = normalizePath(child);
-  const p = normalizePath(parent);
+  const c = collapseSegments(normalizePath(child));
+  const p = collapseSegments(normalizePath(parent));
   if (p === "") return false;
   if (c === p) return true;
   const prefix = p.endsWith("/") ? p : p + "/";

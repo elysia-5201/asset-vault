@@ -18,6 +18,12 @@ const UPDATE_TIMEOUT_MS = 8000;
 const UPDATE_NOTES_LIMIT = 2000;
 const REPO_SLUG_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
+function isValidRepoSlug(slug: string): boolean {
+  if (!REPO_SLUG_RE.test(slug)) return false;
+  const [owner, repo] = slug.split("/");
+  return owner !== "." && owner !== ".." && repo !== "." && repo !== "..";
+}
+
 interface UpdateCacheEntry { repo: string; checkedAt: string; payload: Record<string, unknown> }
 
 function tagById(repo: Repo, id: number): any {
@@ -28,7 +34,7 @@ function tagById(repo: Repo, id: number): any {
 function updateRepoSlug(repo: Repo): string {
   const raw = (repo.getSetting(UPDATE_REPO_KEY) ?? "").trim();
   const slug = raw || DEFAULT_UPDATE_REPO;
-  return REPO_SLUG_RE.test(slug) ? slug : "";
+  return isValidRepoSlug(slug) ? slug : "";
 }
 
 function readUpdateCache(repo: Repo): UpdateCacheEntry | null {
@@ -190,13 +196,18 @@ export function registerSystemRoutes(app: FastifyInstance, deps: SystemRouteDeps
       let nextUpdateRepo: string | null = null;
       if (typeof b.updateRepo === "string") {
         const v = b.updateRepo.trim();
-        if (v && !REPO_SLUG_RE.test(v)) return reply.status(400).send({ error: { code: "INVALID_INPUT", message: "updateRepo 形状应为 owner/repo" } });
+        if (v && !isValidRepoSlug(v)) return reply.status(400).send({ error: { code: "INVALID_INPUT", message: "updateRepo 形状应为 owner/repo" } });
         nextUpdateRepo = v;
       }
-      const nextDownloadRoot = typeof b.downloadRoot === "string" && b.downloadRoot.trim() ? b.downloadRoot.trim() : null;
+      let nextDownloadRoot: string | null = null;
+      if (b.downloadRoot === null) {
+        nextDownloadRoot = "";
+      } else if (typeof b.downloadRoot === "string") {
+        nextDownloadRoot = b.downloadRoot.trim();
+      }
       const nextUpdateToken = typeof b.updateToken === "string" ? b.updateToken.trim() : null;
-      if (nextDownloadRoot) {
-        mkdirSync(nextDownloadRoot, { recursive: true });
+      if (nextDownloadRoot !== null) {
+        if (nextDownloadRoot) mkdirSync(nextDownloadRoot, { recursive: true });
         repo.setSetting("download_root", nextDownloadRoot);
       }
       if (nextUnityUrl !== null) repo.setSetting("unity_mcp_url", nextUnityUrl);
@@ -283,7 +294,8 @@ export function registerSystemRoutes(app: FastifyInstance, deps: SystemRouteDeps
       if (!img) return reply.status(404).send({ error: { code: "NOT_FOUND", message: "图片不存在" } });
       const p = media.resolvePath(img);
       if (!p) return reply.status(404).send({ error: { code: "NOT_FOUND", message: "图片文件缺失" } });
-      const ct = p.endsWith(".webp") ? "image/webp" : p.endsWith(".png") ? "image/png" : p.endsWith(".gif") ? "image/gif" : "image/jpeg";
+      const lp = p.toLowerCase();
+      const ct = lp.endsWith(".webp") ? "image/webp" : lp.endsWith(".png") ? "image/png" : lp.endsWith(".gif") ? "image/gif" : "image/jpeg";
       return reply.header("content-type", ct).header("cache-control", "public, max-age=86400").send(createReadStream(p));
     } catch (e) { return fail(reply, e); }
   });

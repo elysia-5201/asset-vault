@@ -24,6 +24,13 @@ function dialogControls(dialog: HTMLElement): HTMLElement[] {
     .filter((element) => element.tabIndex >= 0 && !element.matches(":disabled") && visible(element));
 }
 
+function isEditableElement(target: Element | null): target is HTMLElement {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+}
+
 function closeButton(dialog: HTMLElement): HTMLButtonElement | null {
   return dialog.querySelector<HTMLButtonElement>("button[data-dialog-close]:not(:disabled)");
 }
@@ -81,6 +88,13 @@ export function useDialogKeyboard(): void {
         sync();
       }
       if (event.key === "Escape" && !event.isComposing) {
+        const active = document.activeElement;
+        if (dialog.contains(active) && isEditableElement(active)) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          active.blur();
+          return;
+        }
         const close = closeButton(dialog);
         if (!close && !dialog.querySelector("button[data-dialog-close]")) return;
         event.preventDefault();

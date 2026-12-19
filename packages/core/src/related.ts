@@ -195,14 +195,16 @@ export function relateItems(a: RelatedInput, b: RelatedInput, minScore = DEFAULT
   if (A.size === 0 || B.size === 0) return null;
 
   const hits: KeyHit[] = [];
-  let exact = false;
+  let exactTitleBoth = false;
   for (const [na, ha] of A) {
     for (const [nb, hb] of B) {
       const la = [...na].length;
       const lb = [...nb].length;
       let matched = false;
-      if (na === nb) { matched = true; exact = true; }
-      else {
+      if (na === nb) {
+        matched = true;
+        if (ha.inTitle && hb.inTitle) exactTitleBoth = true;
+      } else {
         const L = lcsLength(na, nb);
         if (L >= Math.max(3, Math.ceil(0.6 * Math.min(la, lb)))) matched = true;
       }
@@ -234,7 +236,7 @@ export function relateItems(a: RelatedInput, b: RelatedInput, minScore = DEFAULT
   const allTagOnly = hits.every((h) => h.tagOnly);
   // 标签单独命中给 0.6（正好在默认阈值上：可见但排最后；通用标签已被服务端按文档频率滤掉）；
   // 只靠包内文件名 / 单个短词 → 0.55，默认不出现。
-  const score = strong ? (exact ? 1 : 0.75) : allTagOnly ? 0.6 : 0.55;
+  const score = strong ? (exactTitleBoth ? 1 : 0.75) : allTagOnly ? 0.6 : 0.55;
   if (score < min) return null;
 
   // 去重（按归一化）、按长度降序、最多 MAX_SHARED 条
@@ -250,5 +252,5 @@ export function relateItems(a: RelatedInput, b: RelatedInput, minScore = DEFAULT
   const first = dedup[0]!;
   const reason = (strong ? (first.entry ? "标题/包内文件共有" : "标题共有") : allTagOnly ? "仅标签共有" : tooShort ? "只共有单个短词" : "仅包内文件名共有") + "「" + first.surface + "」";
 
-  return { itemId: b.itemId, score, level: strong && exact ? "same-product" : "likely", shared, reason };
+  return { itemId: b.itemId, score, level: strong && exactTitleBoth ? "same-product" : "likely", shared, reason };
 }

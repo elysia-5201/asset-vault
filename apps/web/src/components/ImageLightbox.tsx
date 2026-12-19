@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type WheelEvent as ReactWheelEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { dropEscLayer, isTopEscLayer, pushEscLayer } from "../ui-state";
 import { Spinner } from "./ui";
 
@@ -27,6 +27,8 @@ export function ImageLightbox(props: {
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const dragRef = useRef<{ pointerId: number; startX: number; startY: number; originX: number; originY: number } | null>(null);
   const [dragging, setDragging] = useState(false);
+  const [failedSrcs, setFailedSrcs] = useState<Record<string, boolean>>({});
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const thumbRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const onCloseRef = useRef(props.onClose);
   onCloseRef.current = props.onClose;
@@ -96,13 +98,28 @@ export function ImageLightbox(props: {
     };
   }, [resetView, step]);
 
-  const current = slides[index] ?? null;
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const handleWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
+      setZoom((current) => {
+        const clamped = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Math.round(current * factor * 100) / 100));
+        if (clamped <= 1) setPan({ x: 0, y: 0 });
+        return clamped;
+      });
+    };
+    el.addEventListener("wheel", handleWheel, { passive: false });
+    return () => el.removeEventListener("wheel", handleWheel);
+  }, []);
 
-  const onWheel = (e: ReactWheelEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
-    adjustZoom(zoom * factor);
-  };
+  const current = slides[index] ?? null;
+  const primarySrc = current?.src ?? "";
+  const fallbackSrc = current?.thumbSrc && current.thumbSrc !== primarySrc ? current.thumbSrc : "";
+  const displaySrc = primarySrc && !failedSrcs[primarySrc]
+    ? primarySrc
+    : (fallbackSrc && !failedSrcs[fallbackSrc] ? fallbackSrc : "");
 
   const onPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (zoom <= 1 || e.button !== 0) return;
@@ -153,8 +170,8 @@ export function ImageLightbox(props: {
         </div>
 
         <div
+          ref={stageRef}
           className={"lightbox-stage" + (zoom > 1 ? " zoomable" : "") + (dragging ? " dragging" : "")}
-          onWheel={onWheel}
           onDoubleClick={(e) => {
             if ((e.target as HTMLElement | null)?.closest("button")) return;
             adjustZoom(zoom > 1.05 ? 1 : 2);
@@ -168,13 +185,18 @@ export function ImageLightbox(props: {
             <button type="button" className="lightbox-nav prev" onClick={() => step(-1)} aria-label="上一张" title="上一张（←）">‹</button>
           )}
           {current ? (
-            <img
-              key={current.id + ":" + current.src}
-              src={current.src}
-              alt={current.label || props.title}
-              draggable={false}
-              style={{ transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})` }}
-            />
+            displaySrc ? (
+              <img
+                key={current.id + ":" + displaySrc}
+                src={displaySrc}
+                alt={current.label || props.title}
+                draggable={false}
+                onError={() => setFailedSrcs((prev) => (prev[displaySrc] ? prev : { ...prev, [displaySrc]: true }))}
+                style={{ transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})` }}
+              />
+            ) : (
+              <div className="empty">图片加载失败</div>
+            )
           ) : (
             <div className="empty">暂无可预览图片</div>
           )}

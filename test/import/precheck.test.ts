@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { openTempDb, addRoot, addItem, addAsset, count } from "../schema/_db";
 import { Repo } from "../../apps/server/src/db/repo";
 import { sha256Buffer } from "../../packages/core/src/hash";
+import { normalizePath } from "../../packages/core/src/pathnorm";
 import { precheckPaths } from "../../apps/server/src/services/precheck";
 
 test("exact 只由 stat 一致 + 本次重算相等得出", async () => {
@@ -100,6 +101,117 @@ test("日期父目录不会抢占文件名商品号，也不会独立形成商�
     const { results } = await precheckPaths({ repo }, { paths: [named, plain] });
     assert.equal(results[0]!.match.sameProduct?.itemId, itemId);
     assert.equal(results[1]!.match.sameProduct, null);
+  } finally {
+    t.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("导入前比对：未哈希库内副本、同名不同版本、以及 source.itemId 都能提示已存在", async () => {
+  const t = openTempDb();
+  const dir = mkdtempSync(join(tmpdir(), "av-pre-cmp-"));
+  try {
+    const repo = new Repo(t.db);
+    const rootId = addRoot(t.db, dir);
+    const libDir = join(dir, "lib");
+    const dlDir = join(dir, "downloads");
+    mkdirSync(libDir);
+    mkdirSync(dlDir);
+
+    // 1) 库内已有但 sha256_state='pending'（尚未索引）的完全相同副本
+    const existingPending = join(libDir, "SaltOutfit.zip");
+    const incomingCopy = join(dlDir, "SaltOutfit_copy.zip");
+    writeFileSync(existingPending, "SAME-CONTENT-BYTES");
+    writeFileSync(incomingCopy, "SAME-CONTENT-BYTES");
+    const itemA = addItem(t.db, { title: "Salt 服装套装" });
+    addAsset(t.db, itemA, rootId, existingPending, {
+      path: existingPending, path_norm: existingPending.replace(/\\/g, "/"),
+      size: statSync(existingPending).size, sha256: null, sha256_state: "pending",
+    });
+
+    // 2) 非 BOOTH 同名不同大小（可能是不同版本）
+    const existingName = join(libDir, "CustomShaderPack.unitypackage");
+    const incomingName = join(dlDir, "CustomShaderPack.unitypackage");
+    writeFileSync(existingName, "OLD-SHADER-V1");
+    writeFileSync(incomingName, "NEW-SHADER-V2-LONGER");
+    const itemB = addItem(t.db, { title: "自定义 Shader 包" });
+    addAsset(t.db, itemB, rootId, existingName, {
+      path: existingName, path_norm: existingName.replace(/\\/g, "/"),
+      size: statSync(existingName).size, sha256: null, sha256_state: "pending",
+    });
+
+    // 3) 通过 source.itemId 识别同 BOOTH 商品
+    const boothItem = addItem(t.db, { title: "已入库 BOOTH 商品", source_site: "booth", source_item_id: "778899" });
+    const plainForBooth = join(dlDir, "archive_without_id.zip");
+    writeFileSync(plainForBooth, "BOOTH-ARCHIVE");
+
+    const r1 = await precheckPaths({ repo }, { paths: [incomingCopy] });
+    assert.equal(r1.results[0].summary, "weak");
+    assert.equal(r1.results[0].match.weak?.reason, "existing_hash_unverified");
+    assert.equal(r1.results[0].match.weak?.contentMatched, true);
+    assert.equal(r1.results[0].match.weak?.itemId, itemA);
+    assert.equal(r1.results[0].match.weak?.itemTitle, "Salt 服装套装");
+
+    const r2 = await precheckPaths({ repo }, { paths: [incomingName] });
+    assert.equal(r2.results[0].match.sameName?.itemId, itemB);
+    assert.equal(r2.results[0].match.sameName?.itemTitle, "自定义 Shader 包");
+
+    const r3 = await precheckPaths({ repo }, { paths: [plainForBooth], source: { site: "booth", itemId: "778899" } });
+    assert.equal(r3.results[0].summary, "same-product");
+    assert.equal(r3.results[0].match.sameProduct?.itemId, boothItem);
+    assert.equal(r3.results[0].match.sameProduct?.title, "已入库 BOOTH 商品");
+  } finally {
+    t.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("已有路径的 DB 哈希与磁盘一致但不同于 incoming 时，不误报 existing_hash_mismatch", async () => {
+  const t = openTempDb();
+  const dir = mkdtempSync(join(tmpdir(), "av-pre-collision-valid-"));
+  try {
+    const repo = new Repo(t.db);
+    const rootId = addRoot(t.db, dir);
+    const existing = join(dir, "existing.zip");
+    const incoming = join(dir, "incoming.zip");
+    writeFileSync(existing, "AAA");
+    writeFileSync(incoming, "BBB");
+    const st = statSync(existing);
+    const itemId = addItem(t.db, { title: "Existing" });
+    // Simulate a path_norm collision row whose on-disk file is intact and matches DB sha256 ("AAA").
+    addAsset(t.db, itemId, rootId, existing, {
+      path: existing,
+      path_norm: normalizePath(incoming),
+      size: st.size,
+      mtime: st.mtime.toISOString(),
+      sha256: sha256Buffer(Buffer.from("AAA")),
+      sha256_state: "ok",
+    });
+    const r = await precheckPaths({ repo }, { paths: [incoming] });
+    assert.equal(r.results[0].match.pathCollision?.itemId, itemId);
+    assert.equal(r.results[0].match.exact, null);
+    assert.equal(r.results[0].match.weak, null);
+  } finally {
+    t.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("预检多文件时 AbortSignal 在首个文件后停止并标记 truncated", async () => {
+  const t = openTempDb();
+  const dir = mkdtempSync(join(tmpdir(), "av-pre-abort-"));
+  try {
+    const repo = new Repo(t.db);
+    const f1 = join(dir, "one.zip");
+    const f2 = join(dir, "two.zip");
+    writeFileSync(f1, "ONE");
+    writeFileSync(f2, "TWO");
+    const ac = new AbortController();
+    ac.abort();
+    const r = await precheckPaths({ repo }, { paths: [f1, f2] }, ac.signal);
+    assert.equal(r.results.length, 1);
+    assert.equal(r.results[0].hash.state, "unknown");
+    assert.equal(r.budget.truncated, true);
   } finally {
     t.close();
     rmSync(dir, { recursive: true, force: true });

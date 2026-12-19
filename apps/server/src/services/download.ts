@@ -86,6 +86,56 @@ function redactDiagnostic(text: string): string {
     .replace(/\b(token|signature|sig|key|expires|auth)=[^\s&"'<>]+/gi, "$1=<redacted>");
 }
 
+const NATIVE_FETCH = globalThis.fetch;
+let cachedProxy: { url: string; promise: Promise<unknown> } | null = null;
+
+function configuredProxyUrl(): string | null {
+  const raw = (
+    process.env.HTTPS_PROXY
+    || process.env.https_proxy
+    || process.env.HTTP_PROXY
+    || process.env.http_proxy
+    || process.env.ALL_PROXY
+    || process.env.all_proxy
+    || ""
+  ).trim();
+  return raw || null;
+}
+
+async function proxyDispatcher(proxyUrl: string): Promise<unknown | undefined> {
+  if (!cachedProxy || cachedProxy.url !== proxyUrl) {
+    cachedProxy = {
+      url: proxyUrl,
+      promise: (async () => {
+        const importer = new Function("s", "return import(s);") as (s: string) => Promise<any>;
+        const mod = await importer("undici");
+        if (!mod || typeof mod.ProxyAgent !== "function") {
+          throw err("undici 已安装但没有 ProxyAgent 导出，无法使用代理", "UPSTREAM_ERROR", 502);
+        }
+        return new mod.ProxyAgent(proxyUrl);
+      })().catch((e) => {
+        if (cachedProxy?.url === proxyUrl) cachedProxy = null;
+        throw e;
+      }),
+    };
+  }
+  return cachedProxy.promise;
+}
+
+function parseContentDispositionFileName(cd: string): string | null {
+  if (!cd) return null;
+  const extMatch = /filename\*\s*=\s*(?:UTF-8|utf-8)'[^']*'([^;\s]+)/i.exec(cd);
+  if (extMatch) {
+    const raw = extMatch[1]!.replace(/^["']|["']$/g, "");
+    try { return decodeURIComponent(raw); } catch { /* fallback to filename= */ }
+  }
+  const quoted = /filename\s*=\s*"((?:\\.|[^"\\])*)"/i.exec(cd);
+  if (quoted) return quoted[1]!.replace(/\\(.)/g, "$1");
+  const unquoted = /filename\s*=\s*([^;\s]+)/i.exec(cd);
+  if (unquoted) return unquoted[1]!;
+  return null;
+}
+
 /** 清理等待有上限：即使流/句柄再也不回调，也不能让清理本身永挂。 */
 function waitBounded(p: Promise<unknown>, ms: number): Promise<void> {
   return new Promise<void>((resolve) => {
@@ -185,7 +235,17 @@ export async function downloadBoothFile(opts: DownloadOptions): Promise<Download
       if (remainingMs() <= 0) throw timedOut(deadlineMs);
       let r: Response;
       try {
-        r = await fetch(url, { redirect: "manual", signal: ac.signal, headers: { "user-agent": "AssetVault/0.1 (local)" } });
+        const fetchInit: RequestInit & { dispatcher?: unknown } = {
+          redirect: "manual",
+          signal: ac.signal,
+          headers: { "user-agent": "AssetVault/0.1 (local)" },
+        };
+        const proxyUrl = globalThis.fetch === NATIVE_FETCH ? configuredProxyUrl() : null;
+        if (proxyUrl) {
+          const dispatcher = await proxyDispatcher(proxyUrl);
+          if (dispatcher) fetchInit.dispatcher = dispatcher;
+        }
+        r = await fetch(url, fetchInit);
       } catch (e) {
         if (ac.signal.aborted) throw timedOut(deadlineMs);
         throw err("下载请求失败: " + redactDiagnostic(String((e as Error)?.message ?? e)).slice(0, 200), "UPSTREAM_ERROR", 502);
@@ -221,8 +281,7 @@ export async function downloadBoothFile(opts: DownloadOptions): Promise<Download
       throw tooLarge(declaredLen, maxBytes);
     }
     const cd = res.headers.get("content-disposition") ?? "";
-    const cdMatch = /filename[*]?=(?:UTF-8..|")?([^";]+)/i.exec(cd);
-    const cdName = cdMatch ? cdMatch[1] : null;
+    const cdName = parseContentDispositionFileName(cd);
     const fileName = sanitizeFileName(opts.fileName || cdName || basename(new URL(url).pathname) || "download.zip");
 
     const reader = res.body?.getReader();

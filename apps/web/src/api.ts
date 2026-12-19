@@ -84,6 +84,8 @@ export class ApiError extends Error {
 let mode: ViewMode = "live";
 let forcedMock = false;                       // ?mock=1：用户自己要 mock，别去自愈
 let retryTimer: ReturnType<typeof setInterval> | null = null;
+let retryTick: (() => void) | null = null;
+let retryVisibilityHandler: (() => void) | null = null;
 const listeners = new Set<(m: ViewMode) => void>();
 
 export function apiMode(): ViewMode { return mode; }
@@ -114,13 +116,18 @@ async function probeHealth(timeoutMs = 2500): Promise<boolean> {
  */
 function startRetryLoop(): void {
   if (retryTimer !== null || forcedMock || typeof window === "undefined") return;
-  const tick = (): void => { void (async () => { if (mode === "mock" && await probeHealth()) setMode("live"); })(); };
-  retryTimer = setInterval(tick, 4000);
-  window.addEventListener("focus", tick);
-  document.addEventListener("visibilitychange", () => { if (!document.hidden) tick(); });
+  retryTick = (): void => { void (async () => { if (mode === "mock" && await probeHealth()) setMode("live"); })(); };
+  retryVisibilityHandler = (): void => { if (typeof document !== "undefined" && !document.hidden) retryTick?.(); };
+  retryTimer = setInterval(retryTick, 4000);
+  window.addEventListener("focus", retryTick);
+  if (typeof document !== "undefined") document.addEventListener("visibilitychange", retryVisibilityHandler);
 }
 function stopRetryLoop(): void {
   if (retryTimer !== null) { clearInterval(retryTimer); retryTimer = null; }
+  if (retryTick && typeof window !== "undefined") window.removeEventListener("focus", retryTick);
+  if (retryVisibilityHandler && typeof document !== "undefined") document.removeEventListener("visibilitychange", retryVisibilityHandler);
+  retryTick = null;
+  retryVisibilityHandler = null;
 }
 /** 手动「重试连接」按钮用。 */
 export async function retryConnect(): Promise<ViewMode> {
@@ -559,8 +566,28 @@ export function deleteCategory(id: string, transferTo?: string | null): Promise<
   const q = transferTo === undefined ? "" : "?transferTo=" + encodeURIComponent(transferTo === null ? "none" : transferTo);
   return request("DELETE", "/categories/" + encodeURIComponent(id) + q);
 }
-export function deleteItem(id: number): Promise<unknown> { return request("DELETE", "/items/" + id); }
+export function deleteItem(id: number, opts?: { force?: boolean; permanent?: boolean }): Promise<unknown> {
+  const qs = queryString({
+    force: opts?.force ? "1" : undefined,
+    permanent: opts?.permanent ? "1" : undefined,
+  });
+  return request("DELETE", "/items/" + id + qs);
+}
 export function restoreItem(id: number): Promise<ItemCardWeb> { return request("POST", "/items/" + id + "/restore"); }
+export function batchDeleteItems(body: { itemIds: number[]; force?: boolean; permanent?: boolean }): Promise<{
+  requested: number;
+  deleted: number;
+  failed: { itemId: number; reason: string; code?: string }[];
+}> {
+  return request("POST", "/items/batch-delete", body);
+}
+export function batchRestoreItems(body: { itemIds: number[] }): Promise<{
+  requested: number;
+  restored: number;
+  failed: { itemId: number; reason: string }[];
+}> {
+  return request("POST", "/items/batch-restore", body);
+}
 export function addImages(id: number, body: { paths?: string[]; url?: string; role?: string; origin?: string }): Promise<unknown> {
   return request("POST", "/items/" + id + "/images", body);
 }
@@ -843,10 +870,93 @@ export async function readEntry(assetId: number, path: string): Promise<EntryPre
 }
 
 // ---------------- 导入 / 扫描 ----------------
-export async function boothPeek(url: string): Promise<BoothPeekResponse> {
-  const raw = await request<BoothPeekResponse>("GET", "/booth/peek" + queryString({ url }));
+export async function boothPeek(url: string, opts: { signal?: AbortSignal } = {}): Promise<BoothPeekResponse> {
+  const raw = await request<BoothPeekResponse>("GET", "/booth/peek" + queryString({ url }), undefined, opts);
   const r = rec(raw);
-  return { ...(raw as BoothPeekResponse), images: arr(r.images), tags: arr(r.tags), variations: arr(r.variations) };
+  const images = arr<unknown>(r.images)
+    .map((im) => {
+      if (typeof im === "string") return im ? { original: im, resized: im } : null;
+      const o = rec(im);
+      const original = typeof o.original === "string" ? o.original : typeof o.resized === "string" ? o.resized : "";
+      if (!original) return null;
+      return {
+        original,
+        resized: typeof o.resized === "string" ? o.resized : original,
+        caption: typeof o.caption === "string" ? o.caption : o.caption === null ? null : undefined,
+      };
+    })
+    .filter((im): im is NonNullable<typeof im> => im !== null);
+  const tags = arr<unknown>(r.tags)
+    .map((t) => {
+      if (typeof t === "string") return t ? { name: t } : null;
+      const o = rec(t);
+      const name = typeof o.name === "string" ? o.name : "";
+      if (!name) return null;
+      return { name, url: typeof o.url === "string" ? o.url : undefined };
+    })
+    .filter((t): t is NonNullable<typeof t> => t !== null);
+  const normalizeFile = (f: unknown) => {
+    const fo = rec(f);
+    const name = typeof fo.name === "string" ? fo.name : "";
+    if (!name) return null;
+    const sz = fo.file_size ?? fo.size;
+    return {
+      name,
+      file_name: typeof fo.file_name === "string" ? fo.file_name : undefined,
+      file_extension: typeof fo.file_extension === "string" ? fo.file_extension : undefined,
+      file_size: typeof sz === "string" ? sz : typeof sz === "number" ? String(sz) : undefined,
+      url: typeof fo.url === "string" ? fo.url : "",
+    };
+  };
+  const rawVariations = arr<unknown>(r.variations);
+  const flatFiles = arr<unknown>(r.files).map(normalizeFile).filter((f): f is NonNullable<typeof f> => f !== null);
+  const variations = rawVariations.length > 0
+    ? rawVariations.map((v, i) => {
+        const o = rec(v);
+        return {
+          id: numOr(o.id, i),
+          price: numOr(o.price, 0),
+          name: typeof o.name === "string" ? o.name : o.name === null ? null : undefined,
+          files: arr<unknown>(o.files).map(normalizeFile).filter((f): f is NonNullable<typeof f> => f !== null),
+        };
+      })
+    : (flatFiles.length > 0 ? [{ id: 0, price: numOr(r.priceYen, 0), name: null, files: flatFiles }] : []);
+  const libRaw = r.inLibrary && typeof r.inLibrary === "object" ? rec(r.inLibrary) : null;
+  const libId = libRaw ? numOr(libRaw.itemId ?? libRaw.id, 0) : 0;
+  const inLibrary = libId > 0
+    ? { itemId: libId, title: typeof libRaw?.title === "string" ? libRaw.title : "" }
+    : null;
+  const shopRaw = r.shop && typeof r.shop === "object" ? rec(r.shop) : null;
+  const shop = shopRaw && typeof shopRaw.name === "string"
+    ? { name: shopRaw.name, subdomain: typeof shopRaw.subdomain === "string" ? shopRaw.subdomain : "" }
+    : null;
+  const catRaw = r.category && typeof r.category === "object" ? rec(r.category) : null;
+  const category = catRaw && typeof catRaw.name === "string"
+    ? {
+        id: typeof catRaw.id === "number" ? catRaw.id : undefined,
+        name: catRaw.name,
+        parent: catRaw.parent && typeof catRaw.parent === "object" && typeof rec(catRaw.parent).name === "string"
+          ? { name: String(rec(catRaw.parent).name) }
+          : null,
+      }
+    : null;
+  return {
+    ...(raw as BoothPeekResponse),
+    itemId: typeof r.itemId === "string" ? r.itemId : String(r.itemId ?? ""),
+    title: typeof r.title === "string" ? r.title : "",
+    description: typeof r.description === "string" ? r.description : "",
+    priceText: typeof r.priceText === "string" ? r.priceText : null,
+    priceYen: typeof r.priceYen === "number" && Number.isFinite(r.priceYen) ? r.priceYen : null,
+    publishedAt: typeof r.publishedAt === "string" ? r.publishedAt : null,
+    isAdult: Boolean(r.isAdult),
+    url: typeof r.url === "string" ? r.url : typeof r.canonicalUrl === "string" ? r.canonicalUrl : url,
+    shop,
+    category,
+    images,
+    tags,
+    variations,
+    inLibrary,
+  };
 }
 export async function importUrl(url: string, downloadImages = true): Promise<JobIdResponse> {
   return jobIdResponse(await request<unknown>("POST", "/import/url", { url, downloadImages }));
@@ -1982,6 +2092,8 @@ export async function stagingCleanup(olderThanDays: number, dryRun: boolean): Pr
 export async function mediaCacheUsage(): Promise<import("./types").MediaCacheUsage> { return request("GET", "/media-cache"); }
 export async function mediaCachePreview(): Promise<import("./types").MediaCachePreview> { return request("POST", "/media-cache/preview", {}); }
 export async function mediaCacheCleanup(token: string): Promise<import("./types").MediaCacheCleanupResult> { return request("POST", "/media-cache/cleanup", { token, confirm: true }); }
+export interface MediaCompactResult { scanned: number; compressed: number; emptyDirsRemoved: number; bytesBefore: number; bytesAfter: number; bytesSaved: number }
+export async function compactMediaLibrary(): Promise<MediaCompactResult> { return request("POST", "/media/compact", {}, { timeoutMs: 300000 }); }
 
 // ---------- 搭配清单（avatar-loadouts spec §6.1；P3-T4 增量，复用既有 request/ApiError/AbortSignal 约定） ----------
 // 只加本模块已准端点；不改旧调用行为、不建第二套传输层。

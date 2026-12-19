@@ -11,11 +11,11 @@ import { assertNoForeignOwner, copyAcceptedFile, shouldSkipForOwnerConflict, ver
 import { indexAsset } from "../services/indexing";
 import { matchItem } from "../services/match";
 import { checkItemUpdate } from "../services/updates";
-import { walkCandidates, planFromFiles, registerAssets, missingWriteGate, scannedFileOf, createBackpressureGate, type ScanManifest, type WalkBatchStats, type ScannedFile, type ScanStats } from "../services/scan";
+import { SKIP_DIR, walkCandidates, planFromFiles, registerAssets, missingWriteGate, scannedFileOf, createBackpressureGate, type ScanManifest, type WalkBatchStats, type ScannedFile, type ScanStats } from "../services/scan";
 import { generateScanPreview, finalizeApplyRun } from "../services/scanpreview";
 import { createScanOwnershipItem, findScanOwnershipItem } from "../services/scan-ownership";
 import type { ScanApplyEntry } from "../../../../packages/core/src/scan-ownership";
-import type { ScanChanges } from "../services/scan-changes";
+import { scanRelativeParts, type ScanChanges } from "../services/scan-changes";
 import { stat } from "node:fs/promises";
 import { createAssetPathInspector } from "../services/item-asset-scan";
 import { analyzeItemStructure, executeImportPlan, markImportInterrupted } from "../services/structure";
@@ -206,9 +206,7 @@ export async function runJob(deps: JobDeps, jobId: number, opts: RunJobOptions =
         ? roots.find((r) => r.id === group.rootId)?.id ?? null
         : null;
       const groupRootPath = group && typeof group.rootPath === "string" && group.rootPath ? group.rootPath : null;
-      let rootId = destination ? undefined : rootRow?.id
-        ?? groupRootId
-        ?? repo.ensureRoot(groupRootPath ?? (isFile ? dirname(scanPath) : scanPath), "index_in_place").id;
+      let rootId = destination ? undefined : rootRow?.id ?? groupRootId ?? undefined;
       // M1：预览生成分支（只写 scan_preview_*，不建条目/资产；scanpreview 自己走 onBatch）
       if (payload.mode === "preview" && payload.previewId) {
         // task-20 R4：预览也接 limits（limit=本轮候选上限，batchSize=流式批大小，signal=可取消）
@@ -235,6 +233,9 @@ export async function runJob(deps: JobDeps, jobId: number, opts: RunJobOptions =
           throw e;
         }
       } else {
+        if (!destination && rootId == null) {
+          rootId = repo.ensureRoot(groupRootPath ?? (isFile ? dirname(scanPath) : scanPath), "index_in_place").id;
+        }
         const limits = deps.limits ?? DEFAULT_LIMITS;
         const maxDepth = payload.deep ? 10 : 6;
         const batchSize = Math.max(1, Math.floor(Number(limits.registerBatchSize) || 200));
@@ -247,10 +248,6 @@ export async function runJob(deps: JobDeps, jobId: number, opts: RunJobOptions =
           scratch.visibleFailures.push({ kind: "ownership", target: "scan_preview_item:" + entry.id, message: "stale: " + message });
         };
         const pathNorm = normalizePath(scanPath);
-        const depthOf = (p: string) => {
-          const rel = normalizePath(p).slice(pathNorm.length).replace(/^\/+/, "");
-          return rel === "" ? 0 : rel.split("/").length - 1;
-        };
         // v0.6.1-G2：只保留计数，不再保留 filesOut/seen/assetIds/fileNames（按批消费后立即丢弃）
         let filesSeen = 0, assetNew = 0, assetChanged = 0, assetQueued = 0, unchanged = 0, batches = 0, throttled = 0, ownerSkipped = 0;
         let scan: ScanStats | null = null;
@@ -535,7 +532,12 @@ export async function runJob(deps: JobDeps, jobId: number, opts: RunJobOptions =
         if (scan) {
           scanGate = missingWriteGate(scan);
           if (scanGate.allowed) {
-            const missing = repo.listMissingUnderPath(pathNorm).filter((a) => depthOf(a.path) <= maxDepth).map((a) => a.id);
+            const missing = repo.listMissingUnderPath(pathNorm)
+              .filter((a) => {
+                const parts = scanRelativeParts(scanPath, a.path);
+                return parts !== null && parts.length <= maxDepth + 1 && !parts.some((segment) => SKIP_DIR.has(segment));
+              })
+              .map((a) => a.id);
             repo.markAssetsMissing(missing, fence);
           } else {
             // 不完整的一轮：不写 missing，但必须留下可查询的证据（作业状态机不变，只追加诊断事件）。
@@ -908,6 +910,9 @@ export class JobRunner {
   private timer: NodeJS.Timeout | null = null;
   private maintenance: NodeJS.Timeout | null = null;
   private busy = false;
+  private stopped = false;
+  private activeAc: AbortController | null = null;
+  private inFlight: Promise<void> | null = null;
   private scanProgress: { jobId: number; previewId?: number; data: ScanJobProgress } | null = null;
   progressForJob(id: number) { return this.scanProgress?.jobId === id ? this.scanProgress.data : undefined; }
   progressForPreview(id: number) { return this.scanProgress?.previewId === id ? this.scanProgress.data : undefined; }
@@ -917,14 +922,30 @@ export class JobRunner {
   constructor(private deps: JobDeps) {}
   start(intervalMs = 500): void {
     if (this.timer) return;
-    this.timer = setInterval(() => { void this.tick(); }, intervalMs);
+    this.stopped = false;
+    this.timer = setInterval(() => { if (!this.stopped) void this.tick(); }, intervalMs);
     this.timer.unref?.();
-    this.maintenance = setInterval(() => { this.safeReap(); }, this.heartbeatMs);
+    this.maintenance = setInterval(() => { if (!this.stopped) this.safeReap(); }, this.heartbeatMs);
     this.maintenance.unref?.();
   }
-  stop(): void {
+  async stop(waitMs = 5000): Promise<void> {
+    this.stopped = true;
     if (this.timer) { clearInterval(this.timer); this.timer = null; }
     if (this.maintenance) { clearInterval(this.maintenance); this.maintenance = null; }
+    if (this.activeAc) {
+      try { this.activeAc.abort("shutdown"); } catch { /* noop */ }
+    }
+    const p = this.inFlight;
+    if (!p) return;
+    let t: NodeJS.Timeout | undefined;
+    await Promise.race([
+      p.catch(() => {}),
+      new Promise<void>((resolve) => {
+        t = setTimeout(resolve, waitMs);
+        t.unref?.();
+      }),
+    ]);
+    if (t) clearTimeout(t);
   }
   private safeReap(): void {
     // 关键：运行期间绝不回收自己的过期租约。长同步段阻塞 > leaseMs 时本进程的 heartbeat 可能还
@@ -946,6 +967,7 @@ export class JobRunner {
     this.busy = true;
     const lease: JobLease = { holder: this.holder, token: Number(job.lease_token) };
     const ac = new AbortController();
+    this.activeAc = ac;
     let beating = true;
     const beat = setInterval(() => {
       if (!beating) return;
@@ -957,11 +979,26 @@ export class JobRunner {
       } catch { /* DB 瞬时错误不当作丢租约：下个心跳重试；真过期后由回收器接管 */ }
     }, this.heartbeatMs);
     beat.unref?.();
-    try { await runJob(this.deps, job.id, { lease, signal: ac.signal,
-      onScanProgress: (data, previewId) => { this.scanProgress = { jobId: job.id, previewId, data }; },
-    }); }
-    catch (e) { this.deps.log(`runner error: ${asError(e).message}`); }
-    finally { beating = false; clearInterval(beat); this.scanProgress = null; this.busy = false; }
+    const run = (async () => {
+      try {
+        await runJob(this.deps, job.id, {
+          lease,
+          signal: ac.signal,
+          onScanProgress: (data, previewId) => { this.scanProgress = { jobId: job.id, previewId, data }; },
+        });
+      } catch (e) {
+        this.deps.log(`runner error: ${asError(e).message}`);
+      } finally {
+        beating = false;
+        clearInterval(beat);
+        this.scanProgress = null;
+        if (this.activeAc === ac) this.activeAc = null;
+        this.busy = false;
+      }
+    })();
+    this.inFlight = run;
+    await run;
+    if (this.inFlight === run) this.inFlight = null;
     return true;
   }
   async drain(maxJobs = 200): Promise<number> {

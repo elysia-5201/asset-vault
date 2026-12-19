@@ -152,6 +152,7 @@ function assertOwnershipUndoReady(repo: Repo, undoId: number, changes: UndoChang
   const db = repo.connection;
   const moves = changes.filter((c) => c.table === "assets" && c.columns.includes("item_id"));
   const ids = moves.map((c) => Number(c.key.id));
+  if (!ids.length) return [];
   const marks = ids.map(() => "?").join(",");
   if (db.prepare(`SELECT 1 FROM index_tasks WHERE asset_id IN (${marks}) AND state IN ('queued','running','waiting_retry') LIMIT 1`).get(...ids) ||
       db.prepare(`SELECT 1 FROM import_plan_items p JOIN import_plans h ON h.id=p.plan_id WHERE p.asset_id IN (${marks}) AND h.status IN ('planned','ready','needs_confirmation','executing') LIMIT 1`).get(...ids)) {

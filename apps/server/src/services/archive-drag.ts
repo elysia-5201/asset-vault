@@ -14,6 +14,7 @@ const DEFAULT_MAX_LOOSE_DRAG_BYTES = 4 * GIB;
 const DEFAULT_MAX_ENTRY_BYTES = 4 * GIB;
 const DEFAULT_MAX_CACHE_BYTES = 4 * GIB;
 const EXTRACT_TIMEOUT_MS = 180_000;
+const DISPOSE_TIMEOUT_MS = 3_000;
 const MAX_FILES = 24;
 const MAX_PENDING = 4;
 const TTL_MS = 15 * 60_000;
@@ -185,6 +186,7 @@ export function createArchiveDragStaging(getAsset: (id: number) => AssetRef | nu
       if (existing) return existing;
       if (pending.size >= MAX_PENDING) throw new Error("其他文件正在解压，请稍后再拖");
       const task = queue.then(async () => {
+        if (stopped) throw new Error("文件拖动已关闭");
         if (file) await discard(key, file);
         return stage(ref, source, key, leaf);
       }).finally(() => { pending.delete(key); });
@@ -205,9 +207,16 @@ export function createArchiveDragStaging(getAsset: (id: number) => AssetRef | nu
     },
     async dispose() {
       stopped = true;
-      await queue;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      await Promise.race([
+        queue,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, DISPOSE_TIMEOUT_MS);
+          timer.unref?.();
+        }),
+      ]).finally(() => { if (timer) clearTimeout(timer); });
       files.clear();
-      if (root) await rm(root, { recursive: true, force: true });
+      if (root) await rm(root, { recursive: true, force: true }).catch(() => {});
     },
   };
 }

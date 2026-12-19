@@ -64,14 +64,14 @@
       "!**/*.map",
       "!**/*.bak",
       "!**/node_modules/better-sqlite3/deps/**",
-      "!**/node_modules/better-sqlite3/src/**"
-    ],
-    "asarUnpack": [
-      "**/node_modules/better-sqlite3/**",
-      "**/node_modules/sharp/**",
-      "**/node_modules/@img/**",
-      "**/node_modules/7zip-bin/**",
-      "**/node_modules/node-unrar-js/**"
+      "!**/node_modules/better-sqlite3/src/**",
+      "!**/node_modules/fastify/**",
+      "!**/node_modules/@fastify/**",
+      "!**/node_modules/undici/**",
+      "!**/node_modules/ajv/**",
+      "!**/node_modules/pino/**",
+      "!**/node_modules/chokidar/**",
+      "!**/node_modules/node-stream-zip/**"
     ],
     "win": {
       "target": [

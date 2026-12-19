@@ -12,6 +12,7 @@ const GIB = 1024 * MIB;
 const DEFAULT_MAX_TOTAL_BYTES = 4 * GIB;
 const DEFAULT_MAX_FILES = 5000;
 const EXTRACT_TIMEOUT_MS = 180_000;
+const DISPOSE_TIMEOUT_MS = 3_000;
 const MAX_PENDING = 3;
 const STALE_TTL_MS = 24 * 60 * 60_000;
 
@@ -115,6 +116,7 @@ export function createArchiveTempExtractor(
   type CachedExtract = { dir: string; files: number; bytes: number; source: Source; touched: number };
   const cache = new Map<string, CachedExtract>();
   const pending = new Map<string, Promise<ArchiveExtractResult>>();
+  let disposed = false;
   let queue = Promise.resolve();
 
   function currentSource(assetId: number): Source {
@@ -142,6 +144,7 @@ export function createArchiveTempExtractor(
   }
 
   async function perform(req: ArchiveExtractRequest, source: Source, key: string): Promise<ArchiveExtractResult> {
+    if (disposed) throw new Error("解压服务已关闭");
     if (!sameSource(source, currentSource(req.assetId))) {
       throw new Error("源压缩包已更改，请重试");
     }
@@ -189,6 +192,7 @@ export function createArchiveTempExtractor(
 
   return {
     async extract(value: unknown): Promise<ArchiveExtractResult> {
+      if (disposed) throw new Error("解压服务已关闭");
       const req = parseReq(value);
       const source = currentSource(req.assetId);
       const key = JSON.stringify([req.assetId, source.path, source.signature, req.nested ?? "", req.entryPrefix ?? ""]);
@@ -204,6 +208,20 @@ export function createArchiveTempExtractor(
       queue = task.then(() => {}, () => {});
       pending.set(key, task);
       return task;
+    },
+    async dispose() {
+      disposed = true;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      await Promise.race([
+        queue,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, DISPOSE_TIMEOUT_MS);
+          timer.unref?.();
+        }),
+      ]).finally(() => { if (timer) clearTimeout(timer); });
+      cache.clear();
+      pending.clear();
+      await rm(baseRoot, { recursive: true, force: true }).catch(() => {});
     },
   };
 }

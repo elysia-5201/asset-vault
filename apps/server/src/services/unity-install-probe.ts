@@ -83,6 +83,9 @@ function readProbe(deps: UnityInstallDeps, projectPathNorm: string): UnityInstal
 function resolveProbeProject(deps: UnityInstallDeps, input: { previewId?: string; operationId?: string }): string {
   if (input.operationId) return getOperation(deps, input.operationId).projectPath;
   if (input.previewId) {
+    if (typeof input.previewId !== "string" || !/^[0-9a-f-]{8,64}$/i.test(input.previewId)) {
+      throw new AppError("INVALID_INPUT", "预览 ID 无效", 400, { code: "UNITY_INSTALL_INVALID_ID" });
+    }
     const file = join(deps.dataDir, "unity-install", "previews", input.previewId + ".json");
     let raw: string;
     try { raw = readFileSync(file, "utf8"); }

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import type { ProjectRow } from "../api";
 import { ApiError, describeError } from "../api";
 import { formatBytes, formatDate } from "../util";
@@ -65,10 +66,15 @@ export function ProjectTimeline({ projects, onClose, onRegisterCurrentProject, o
     finally { if (!signal?.aborted) setLoading(false); }
   }, [projectId]);
 
+  useEffect(() => {
+    if (projectId === 0 && projects.length > 0) setProjectId(projects[0]!.id);
+  }, [projectId, projects]);
+
   useEffect(() => { active.current = true; closeRef.current?.focus(); const c = new AbortController(); void refresh(c.signal); return () => { active.current = false; c.abort(); }; }, [refresh]);
   useEffect(() => {
     if (!job || job.state === "done" || job.state === "failed") return;
     const controller = new AbortController();
+    let retryTimer: number | undefined;
     const timer = window.setTimeout(() => void getProjectTimelineJob(projectId, job.id, controller.signal).then((next) => {
       if (controller.signal.aborted) return;
       setError("");
@@ -88,10 +94,16 @@ export function ProjectTimeline({ projects, onClose, onRegisterCurrentProject, o
       if (e instanceof ApiError && e.status === 404) {
         setJob((current) => current?.id === job.id ? { ...current, state: "failed", error: "任务记录不存在，请刷新项目时间线后确认状态。" } : current);
       } else {
-        window.setTimeout(() => setPollTick((tick) => tick + 1), 1600);
+        retryTimer = window.setTimeout(() => {
+          if (!controller.signal.aborted) setPollTick((tick) => tick + 1);
+        }, 1600);
       }
     }), 700);
-    return () => { controller.abort(); window.clearTimeout(timer); };
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+      if (retryTimer !== undefined) window.clearTimeout(retryTimer);
+    };
   }, [job, projectId, refresh, pollTick, lastOperation]);
 
   const busy = job?.state === "queued" || job?.state === "running";
@@ -236,7 +248,21 @@ export function ProjectTimeline({ projects, onClose, onRegisterCurrentProject, o
         </div></li>)}</ol>}
       </>}
     </div>
-    {confirmRestore && restoreTarget && <div className="timeline-confirm" role="alertdialog" aria-labelledby="timeline-confirm-title"><h4 id="timeline-confirm-title">确认恢复项目？</h4><p>将完整恢复到“{restoreTarget.name}”。当前项目会先自动创建恢复前备份快照。请先关闭 Unity，确保项目文件没有被占用。</p><div><button className="btn" onClick={() => setConfirmRestore(false)}>返回检查</button><button className="btn danger" disabled={!diff?.token || busy || launching} onClick={() => void confirmRestoreNow()}>确认完整恢复</button></div></div>}
+    {confirmRestore && restoreTarget && (typeof document !== "undefined"
+      ? createPortal(
+          <div className="timeline-confirm-backdrop" role="presentation" onClick={() => setConfirmRestore(false)}>
+            <div className="timeline-confirm" role="alertdialog" aria-labelledby="timeline-confirm-title" onClick={(e) => e.stopPropagation()}>
+              <h4 id="timeline-confirm-title">确认恢复项目？</h4>
+              <p>将完整恢复到“{restoreTarget.name}”。当前项目会先自动创建恢复前备份快照。请先关闭 Unity，确保项目文件没有被占用。</p>
+              <div>
+                <button className="btn" onClick={() => setConfirmRestore(false)}>返回检查</button>
+                <button className="btn danger" disabled={!diff?.token || busy || launching} onClick={() => void confirmRestoreNow()}>确认完整恢复</button>
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )
+      : null)}
   </section></div>;
 }
 

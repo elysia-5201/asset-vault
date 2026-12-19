@@ -158,7 +158,18 @@ function applyFiles(source, target, files) {
 function withUpdateLock(root, fn) {
   closeCheck();
   const lock = join(root, ".assetvault-code-update.lock");
-  const fd = openSync(lock, "wx");
+  let fd;
+  try {
+    fd = openSync(lock, "wx");
+  } catch (error) {
+    if (error?.code === "EEXIST") {
+      let pid = "";
+      try { pid = readFileSync(lock, "utf8").trim(); } catch {}
+      const owner = pid ? ` (PID ${pid})` : "";
+      throw new Error(`Another portable update is already in progress${owner}; if no update is running, remove the stale lock file: ${lock}`);
+    }
+    throw error;
+  }
   try {
     writeFileSync(fd, String(process.pid));
     return fn();
@@ -184,12 +195,15 @@ function pruneBackups(root, keep = defaultKeepBackups) {
       const full = join(backups, name);
       const infoStat = stat(full);
       if (!infoStat?.isDirectory()) return null;
-      let ts = infoStat.mtimeMs;
+      let receipt;
       try {
-        const receipt = loadJson(join(full, "receipt.json"));
-        const parsed = Date.parse(receipt?.createdAt ?? "");
-        if (Number.isFinite(parsed)) ts = parsed;
-      } catch {}
+        receipt = loadJson(join(full, "receipt.json"));
+      } catch {
+        return null;
+      }
+      if (!receipt || typeof receipt !== "object" || receipt.format !== 1) return null;
+      const parsed = Date.parse(receipt.createdAt ?? "");
+      const ts = Number.isFinite(parsed) ? parsed : infoStat.mtimeMs;
       return { name, full, ts };
     })
     .filter(Boolean)
@@ -215,17 +229,22 @@ function apply(root, payload, expectedServer, keepBackups = defaultKeepBackups) 
     if ([...programFiles, ...web].some((path) => !before[path])) throw new Error("Installed program is incomplete");
     const backups = join(root, backupDir);
     mkdirSync(backups, { recursive: true });
-    const backup = mkdtempSync(join(directory(backups), "release-"));
-    for (const [path, hash] of Object.entries(before)) {
-      if (hash === null) continue;
-      const destination = join(backup, path);
-      mkdirSync(dirname(destination), { recursive: true });
-      copyFileSync(safeFile(target, path), destination);
-      if (sha256(destination) !== hash) throw new Error("Backup checksum mismatch: " + path);
-    }
     const desired = Object.fromEntries(paths.map((path) => [path, after[path] ?? null]));
     Object.assign(desired, after);
-    writeJson(join(backup, "receipt.json"), { format: 1, createdAt: new Date().toISOString(), before, after: desired });
+    const backup = mkdtempSync(join(directory(backups), "release-"));
+    try {
+      for (const [path, hash] of Object.entries(before)) {
+        if (hash === null) continue;
+        const destination = join(backup, path);
+        mkdirSync(dirname(destination), { recursive: true });
+        copyFileSync(safeFile(target, path), destination);
+        if (sha256(destination) !== hash) throw new Error("Backup checksum mismatch: " + path);
+      }
+      writeJson(join(backup, "receipt.json"), { format: 1, createdAt: new Date().toISOString(), before, after: desired });
+    } catch (error) {
+      rmSync(backup, { recursive: true, force: true });
+      throw error;
+    }
     closeCheck();
     try {
       applyFiles(payload, target, desired);

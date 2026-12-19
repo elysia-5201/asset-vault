@@ -1,7 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { normalizePath } from "@core/pathnorm";
 import {
-  analyzeWorkbenchItem, confirmImportPlan, createImportPlans, describeError, downloadImportRunReport, executeImportPlan, getImportPlan, getImportRun,
+  analyzeWorkbenchItem, confirmImportPlan, createImportPlans, describeError, downloadImportRunReport, executeImportPlan, getImportPlan, getImportRun, getInventoryItems,
   checkImportRunLocations, getJob, listImportPlans, locateImportRunAsset, mediaUrl, retryImportRunFolderRename, scanAllWorkbench, unityStatus, workbenchAvatars, workbenchItems, type ImportLocationStatus,
 } from "../api";
 import type { ImportPlan, PlanLatestRun, ImportRun, ImportRunUnit, WorkbenchAvatar, WorkbenchItem } from "../types";
@@ -561,6 +561,15 @@ export function ImportDiffDetails({ plan, busy, onExclude }: {
       {diff.state === "unavailable" ? <div className="notice warn">未核对工程差异 · {diff.reason}
         <button className="btn tiny" disabled={busy} onClick={() => onExclude(diff.unitId)}>本次跳过</button>
       </div> : <>
+        <div className="row wrap" style={{ marginBottom: "4px" }}>
+          {diff.added === 0 && diff.existing > 0 && diff.conflicts === 0
+            ? <Badge tone="warn">该包文件已全部存在于当前工程（可能已导入过）</Badge>
+            : diff.existing > 0
+              ? <Badge tone="warn">当前工程中已有 {diff.existing} 个同 GUID 文件（可能已导入过）</Badge>
+              : diff.conflicts === 0 && diff.added > 0
+                ? <Badge tone="ok">当前工程未发现相同文件（全新导入）</Badge>
+                : null}
+        </div>
         <div className="row wrap">
           <Badge tone="ok">将新增 {diff.added}</Badge>
           <Badge tone={diff.existing ? "warn" : "muted"}>同路径同 GUID {diff.existing}{diff.existing > 0 ? "（可能覆盖）" : ""}</Badge>
@@ -728,8 +737,36 @@ export function AvatarWorkbench(props: {
   const [submitErrors, setSubmitErrors] = useState<string[]>([]);
   const [history, setHistory] = useState<ImportPlan[]>([]);
   const [historyError, setHistoryError] = useState("");
+  const [projectImported, setProjectImported] = useState<Map<number, { verifiedAt: string | null; partialAt: string | null; scannedAt: string | null; recordedAt: string | null }>>(() => new Map());
 
   const matchesEditor = !!projectPath.trim() && !!editorPath && normalizePath(editorPath) === normalizePath(projectPath.trim());
+
+  const importedProjectRef = useRef("");
+  useEffect(() => {
+    const trimmed = projectPath.trim();
+    if (importedProjectRef.current !== trimmed) {
+      importedProjectRef.current = trimmed;
+      setProjectImported(new Map());
+    }
+    if (!trimmed) return;
+    const ctl = new AbortController();
+    getInventoryItems(trimmed, ctl.signal)
+      .then((res) => {
+        if (ctl.signal.aborted) return;
+        const next = new Map<number, { verifiedAt: string | null; partialAt: string | null; scannedAt: string | null; recordedAt: string | null }>();
+        for (const item of res.items ?? []) {
+          next.set(item.itemId, {
+            verifiedAt: item.verifiedAt ?? null,
+            partialAt: item.partialAt ?? null,
+            scannedAt: item.scannedAt ?? null,
+            recordedAt: item.recordedAt ?? null,
+          });
+        }
+        setProjectImported(next);
+      })
+      .catch(() => { if (!ctl.signal.aborted) setProjectImported(new Map()); });
+    return () => { ctl.abort(); };
+  }, [projectPath, revision]);
 
   async function refreshUnity() {
     setRefreshingUnity(true);
@@ -982,6 +1019,7 @@ export function AvatarWorkbench(props: {
       setPicked((before) => before.filter((unit) => !sent.has(unit.unitId)));
       if (renameDraft && sent.has(renameDraft.unitId)) setRenameDraft(null);
       setSubmitted([]);
+      setRevision((n) => n + 1);
     }
     setPage("pick"); setBatch(null); setActionError(""); setPartialAck(false); setRiskAck(false);
   }
@@ -1124,6 +1162,18 @@ export function AvatarWorkbench(props: {
                   <summary>
                     {first?.coverImageId && <img src={mediaUrl(first.coverImageId, 96)} alt="" loading="lazy" />}
                     <b>{row.title}</b>
+                    {projectImported.has(row.id) && (() => {
+                      const rec = projectImported.get(row.id)!;
+                      const at = rec.verifiedAt ?? rec.partialAt ?? rec.scannedAt ?? rec.recordedAt;
+                      const tone: Tone = rec.verifiedAt ? "ok" : rec.partialAt ? "warn" : "muted";
+                      const label = rec.verifiedAt ? "已导入此工程" : rec.partialAt ? "部分导入" : "工程已记录";
+                      const desc = rec.verifiedAt
+                        ? "此素材已验证导入当前目标 Unity 工程"
+                        : rec.partialAt
+                          ? "此素材在当前目标 Unity 工程仅部分导入"
+                          : "此素材在当前目标 Unity 工程已有扫描或登记记录";
+                      return <Badge tone={tone} title={desc + (at ? "（记录时间：" + formatDate(at) + "）" : "")}>{label}</Badge>;
+                    })()}
                     {row.notice ? <Badge tone="warn">{row.notice}</Badge> : <span className="hint">
                       {group.some((u) => selectedIds.has(u.unitId)) && `${group.filter((u) => selectedIds.has(u.unitId)).length} 已选 · `}
                       {loadout && candidates > 1 ? `${candidates} 个候选包` : `${group.length} 包`}

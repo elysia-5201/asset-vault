@@ -143,7 +143,7 @@ export function SearchBar(props: {
             <span className="chip" key={"at-" + n}>@{n}<button onClick={() => props.onRemoveAt(n)} title={"移除 @" + n} aria-label={"移除 @" + n}>×</button></span>
           ))}
           {props.unresolved.map((n) => (
-            <span className="chip" key={"un-" + n} style={{ borderColor: "rgba(232,98,79,.5)", background: "rgba(232,98,79,.12)", color: "#ffcdc4" }} title="未匹配到已知头像">
+            <span className="chip" key={"un-" + n} style={{ borderColor: "rgba(232,98,79,.5)", background: "rgba(232,98,79,.12)", color: "var(--bad)" }} title="未匹配到已知头像">
               @{n} 未识别
             </span>
           ))}

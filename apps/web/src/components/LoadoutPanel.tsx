@@ -12,6 +12,7 @@
  * - 父挂载（AvatarRail 入口、ItemDetail 按钮）归 P1-T5/task34；本组件只提供可接 props，不假称已主 UI 可用。
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { createPortal } from "react-dom";
 import {
   ApiError, cloneLoadout, collectLoadout, createLoadout, deleteLoadout, describeError, getLoadout, getLoadoutCheck, getProjectUsage, listAvatarLoadouts,
   mediaUrl, patchLoadout, patchLoadoutItem, removeLoadoutItem, reorderLoadoutItems, scanProjectUsage, type ProjectRow,
@@ -134,63 +135,66 @@ function LoadoutPackagePicker(props: {
         <span className="outfit-pkg-trigger-label">{triggerText}</span>
         <span className="outfit-pkg-caret" aria-hidden="true">▾</span>
       </button>
-      {open && pos && (
-        <div
-          ref={popoverRef}
-          className="outfit-pkg-popover"
-          style={pos}
-          role="dialog"
-          aria-label={`选择 ${props.itemTitle} 的素材包`}
-          onClick={(e) => e.stopPropagation()}
-        >
-          <div className="outfit-pkg-pop-head">
-            <span className="hint">候选素材包（{formatted.length}）</span>
-            {props.pinnedLabel && (
-              <button
-                type="button"
-                className="btn tiny ghost"
-                onClick={() => { setOpen(false); props.onSelect(null); }}
-              >
-                解除锁定
-              </button>
-            )}
-          </div>
-          {formatted.length >= 5 && (
-            <div className="outfit-pkg-search">
-              <input
-                type="search"
-                autoFocus
-                placeholder="筛选包名或子目录…"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-              />
-            </div>
-          )}
-          <div className="outfit-pkg-list" role="listbox">
-            {filtered.map((opt) => {
-              const active = opt.unitId === props.selectedUnitId;
-              return (
+      {open && pos && (() => {
+        const popover = (
+          <div
+            ref={popoverRef}
+            className="outfit-pkg-popover"
+            style={pos}
+            role="dialog"
+            aria-label={`选择 ${props.itemTitle} 的素材包`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="outfit-pkg-pop-head">
+              <span className="hint">候选素材包（{formatted.length}）</span>
+              {props.pinnedLabel && (
                 <button
-                  key={opt.unitId}
                   type="button"
-                  role="option"
-                  aria-selected={active}
-                  className={`outfit-pkg-opt${active ? " on" : ""}`}
-                  title={opt.fullLabel}
-                  onClick={() => { setOpen(false); props.onSelect(opt.unitId); }}
+                  className="btn tiny ghost"
+                  onClick={() => { setOpen(false); props.onSelect(null); }}
                 >
-                  <span className="outfit-pkg-opt-top">
-                    <span className="outfit-pkg-name">{opt.name}</span>
-                    {active && <span className="outfit-pkg-check">✓</span>}
-                  </span>
-                  {opt.subpath && <span className="outfit-pkg-path">{opt.subpath}</span>}
+                  解除锁定
                 </button>
-              );
-            })}
-            {filtered.length === 0 && <div className="hint" style={{ padding: "12px", textAlign: "center" }}>没有匹配的素材包</div>}
+              )}
+            </div>
+            {formatted.length >= 5 && (
+              <div className="outfit-pkg-search">
+                <input
+                  type="search"
+                  autoFocus
+                  placeholder="筛选包名或子目录…"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                />
+              </div>
+            )}
+            <div className="outfit-pkg-list" role="listbox">
+              {filtered.map((opt) => {
+                const active = opt.unitId === props.selectedUnitId;
+                return (
+                  <button
+                    key={opt.unitId}
+                    type="button"
+                    role="option"
+                    aria-selected={active}
+                    className={`outfit-pkg-opt${active ? " on" : ""}`}
+                    title={opt.fullLabel}
+                    onClick={() => { setOpen(false); props.onSelect(opt.unitId); }}
+                  >
+                    <span className="outfit-pkg-opt-top">
+                      <span className="outfit-pkg-name">{opt.name}</span>
+                      {active && <span className="outfit-pkg-check">✓</span>}
+                    </span>
+                    {opt.subpath && <span className="outfit-pkg-path">{opt.subpath}</span>}
+                  </button>
+                );
+              })}
+              {filtered.length === 0 && <div className="hint" style={{ padding: "12px", textAlign: "center" }}>没有匹配的素材包</div>}
+            </div>
           </div>
-        </div>
-      )}
+        );
+        return typeof document !== "undefined" ? createPortal(popover, document.body) : popover;
+      })()}
     </>
   );
 }

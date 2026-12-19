@@ -6,6 +6,7 @@
  * 只需要三件事——initialize → notifications/initialized → tools/call。
  * 端点优先取 settings.unity_mcp_url，缺省按 UNITY_MCP_URLS 逐个探测。
  */
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { basename, join } from "node:path";
@@ -219,15 +220,16 @@ interface McpSession { url: string; sid: string; name: string; version: string }
 /** 极简 MCP(Streamable HTTP) 客户端：一个进程一个会话，会话失效自动重连一次。 */
 export class UnityMcp {
   private session: McpSession | null = null;
+  private connectPromise: Promise<McpSession> | null = null;
   private id = 1;
   constructor(private urls: string[] = UNITY_MCP_URLS, private timeoutMs = 120000) {}
 
   get endpoint(): string { return this.session?.url ?? this.urls[0] ?? UNITY_MCP_URLS[0]!; }
   get serverName(): string { return this.session?.name ?? ""; }
 
-  private async post(url: string, payload: unknown, sid?: string | null): Promise<{ status: number; json: any; sid: string | null }> {
+  private async post(url: string, payload: unknown, sid?: string | null, timeoutMs = this.timeoutMs): Promise<{ status: number; json: any; sid: string | null }> {
     const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), this.timeoutMs);
+    const timer = setTimeout(() => ac.abort(), timeoutMs);
     try {
       const res = await fetch(url, {
         method: "POST",
@@ -245,27 +247,39 @@ export class UnityMcp {
   /** 探测并握手；force=true 时丢弃旧会话重连。 */
   async connect(force = false): Promise<McpSession> {
     if (this.session && !force) return this.session;
-    this.session = null;
-    const errors: string[] = [];
-    for (const url of this.urls) {
-      try {
-        const r = await this.post(url, {
-          jsonrpc: "2.0", id: this.id++,
-          method: "initialize",
-          params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "asset-vault", version: "0.1.0" } },
-        });
-        const info = r.json?.result?.serverInfo;
-        if (r.status !== 200 || !info || !r.sid) { errors.push(sanitizeMcpUrl(url) + ": HTTP " + r.status + (r.json?.error?.message ? " " + r.json.error.message : "")); continue; }
-        await this.post(url, { jsonrpc: "2.0", method: "notifications/initialized" }, r.sid).catch(() => null);
-        this.session = { url, sid: r.sid, name: String(info.name ?? ""), version: String(info.version ?? "") };
-        return this.session;
-      } catch (e) { errors.push(sanitizeMcpUrl(url) + ": " + String((e as Error).message ?? e)); }
+    if (this.connectPromise && !force) return this.connectPromise;
+    if (force) this.session = null;
+    const run = (async (): Promise<McpSession> => {
+      this.session = null;
+      const probeTimeoutMs = Math.min(this.timeoutMs, 5000);
+      const errors: string[] = [];
+      for (const url of this.urls) {
+        try {
+          const r = await this.post(url, {
+            jsonrpc: "2.0", id: this.id++,
+            method: "initialize",
+            params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "asset-vault", version: "0.1.0" } },
+          }, null, probeTimeoutMs);
+          const info = r.json?.result?.serverInfo;
+          if (r.status !== 200 || !info || !r.sid) { errors.push(sanitizeMcpUrl(url) + ": HTTP " + r.status + (r.json?.error?.message ? " " + r.json.error.message : "")); continue; }
+          await this.post(url, { jsonrpc: "2.0", method: "notifications/initialized" }, r.sid, probeTimeoutMs).catch(() => null);
+          this.session = { url, sid: r.sid, name: String(info.name ?? ""), version: String(info.version ?? "") };
+          return this.session;
+        } catch (e) { errors.push(sanitizeMcpUrl(url) + ": " + String((e as Error).message ?? e)); }
+      }
+      throw Object.assign(new Error("连不上 Unity MCP（" + errors.join("；") + "）"), { code: "UPSTREAM_ERROR", status: 503 });
+    })();
+    this.connectPromise = run;
+    try {
+      return await run;
+    } finally {
+      if (this.connectPromise === run) this.connectPromise = null;
     }
-    throw Object.assign(new Error("连不上 Unity MCP（" + errors.join("；") + "）"), { code: "UPSTREAM_ERROR", status: 503 });
   }
 
   private async callOn(s: McpSession, name: string, args: unknown): Promise<{ isError: boolean; text: string; structured: any }> {
     const r = await this.post(s.url, { jsonrpc: "2.0", id: this.id++, method: "tools/call", params: { name, arguments: args ?? {} } }, s.sid);
+    if (r.status === 404) throw Object.assign(new Error("Unity MCP " + name + " HTTP 404 (session lost)"), { code: "SESSION_LOST", status: 404 });
     if (r.status !== 200) throw Object.assign(new Error("Unity MCP " + name + " HTTP " + r.status), { status: 502 });
     if (r.json?.error) {
       const msg = String(r.json.error.message ?? "MCP 调用失败");
@@ -301,6 +315,7 @@ export class UnityMcp {
 
   private async listToolsOn(s: McpSession): Promise<Array<{ name: string; inputSchema?: unknown }>> {
     const r = await this.post(s.url, { jsonrpc: "2.0", id: this.id++, method: "tools/list", params: {} }, s.sid);
+    if (r.status === 404) throw Object.assign(new Error("Unity MCP tools/list HTTP 404 (session lost)"), { code: "SESSION_LOST", status: 404 });
     if (r.status !== 200) throw Object.assign(new Error("Unity MCP tools/list HTTP " + r.status), { status: 502 });
     if (r.json?.error) {
       const msg = String(r.json.error.message ?? "MCP tools/list 失败");
@@ -463,7 +478,14 @@ export async function stageUnityPackage(cand: UnityPackageCandidate, stagingDir:
   }
   const dir = join(stagingDir, String(cand.assetId));
   mkdirSync(dir, { recursive: true });
-  const safe = String(cand.label).replace(/[^\w.\-\u4e00-\u9fff]+/g, "_") || "package.unitypackage";
+  const hash = createHash("sha256")
+    .update(String(cand.entryPath ?? "") + "\0" + String(cand.innerEntryPath ?? ""))
+    .digest("hex")
+    .slice(0, 8);
+  const rawSafe = String(cand.label).replace(/[^\w.\-\u3040-\u30ff\u4e00-\u9fff]+/g, "_") || "package.unitypackage";
+  const safe = /\.unitypackage$/i.test(rawSafe)
+    ? rawSafe.replace(/(\.unitypackage)$/i, `-${hash}$1`)
+    : `${rawSafe}-${hash}`;
   const dest = join(dir, safe);
   let outerBuf: Buffer;
   if (cand.innerEntryPath) {

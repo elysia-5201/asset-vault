@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  addRoot, addWatch, describeError, getSettings, listRoots, listWatches, removeRoot, removeWatch,
+  addRoot, addWatch, compactMediaLibrary, describeError, getSettings, listRoots, listWatches, removeRoot, removeWatch,
   maintainLibrary, mediaCacheCleanup, mediaCachePreview, mediaCacheUsage, stagingCleanup, stagingUsage, updateSettings,
   unityInstallApply, unityInstallCancelPreview, unityInstallOperation, unityInstallPreview, unityInstallProbe,
   unityInstallRollback, unityInstallStatus,
@@ -64,6 +64,7 @@ export function SettingsPanel(props: {
   const [mcUsage, setMcUsage] = useState<import("../types").MediaCacheUsage | null>(null);
   const [mcPreview, setMcPreview] = useState<import("../types").MediaCachePreview | null>(null);
   const [mcResult, setMcResult] = useState<import("../types").MediaCacheCleanupResult | null>(null);
+  const [compactResult, setCompactResult] = useState<import("../api").MediaCompactResult | null>(null);
   // Unity 一键安装：工程路径初始为空（不自动填充、不猜工程）
   const [uiProject, setUiProject] = useState("");
   const [uiPreview, setUiPreview] = useState<UnityInstallPreview | null>(null);
@@ -121,6 +122,14 @@ export function SettingsPanel(props: {
   useEffect(() => { loadMc(); }, []);
   const doMcPreview = () => run("缓存预览", async () => { const r = await mediaCachePreview(); setMcPreview(r); setMcResult(null); props.onToast("info", "可清理 " + r.candidates.length + " 个文件"); });
   const doMcCleanup = () => run("缓存清理", async () => { if (!mcPreview) return; if (!window.confirm("清理 " + mcPreview.candidates.length + " 个未引用的托管缩略图副本？")) return; const r = await mediaCacheCleanup(mcPreview.token); setMcResult(r); setMcPreview(null); props.onToast("ok", "已清理 " + r.deleted + " 个文件"); loadMc(); });
+  const doMediaCompact = () => run("压缩媒体库", async () => {
+    if (!window.confirm("将已有较大的 PNG/JPEG/WebP 原图等比压缩为 WebP（≤1920px，仅节省≥15% 时替换），并清理空目录。GIF 与小图保留不动。继续？")) return;
+    const r = await compactMediaLibrary();
+    setCompactResult(r);
+    const savedMb = (r.bytesSaved / (1024 * 1024)).toFixed(2);
+    props.onToast("ok", `压缩完成：处理 ${r.compressed}/${r.scanned} 张，节省 ${savedMb} MB，清理空目录 ${r.emptyDirsRemoved} 个`);
+    loadMc();
+  });
   const run = (label: string, fn: () => Promise<void>) => {
     if (busy) return;
     setBusy(label);
@@ -188,7 +197,7 @@ export function SettingsPanel(props: {
 
   const doSave = () => run("保存设置", async () => {
     const patch: any = {};
-    if (draft.downloadRoot.trim() && draft.downloadRoot.trim() !== settings?.downloadRoot) patch.downloadRoot = draft.downloadRoot.trim();
+    if (draft.downloadRoot.trim() !== (settings?.downloadRoot ?? "")) patch.downloadRoot = draft.downloadRoot.trim();
     if (draft.unityMcpUrl.trim() !== (settings?.unityMcpUrl ?? "")) patch.unityMcpUrl = draft.unityMcpUrl.trim();
     if (draft.unityMcpAllowRemote !== (settings?.unityMcpAllowRemote === true)) patch.unityMcpAllowRemote = draft.unityMcpAllowRemote;
     if (draft.updateRepo.trim() !== (settings?.updateRepo ?? "")) patch.updateRepo = draft.updateRepo.trim();
@@ -366,9 +375,11 @@ export function SettingsPanel(props: {
             <div className="row" style={{ gap: "6px", marginTop: "8px" }}>
               <button className="btn" disabled={!!busy} onClick={doMcPreview}>预览可清理</button>
               <button className="btn danger" disabled={!!busy || !mcPreview || mcPreview.candidates.length === 0} onClick={doMcCleanup}>执行清理</button>
+              <button className="btn" disabled={!!busy} onClick={doMediaCompact}>压缩已有原图 (WebP) 并清理空目录</button>
             </div>
             {mcPreview && <div className="hint">预览：{mcPreview.candidates.length} 个文件 / {formatBytes(mcPreview.candidates.reduce((n, c) => n + c.size, 0))}；确认后仅删这些。</div>}
             {mcResult && <div className="hint">已清理 {mcResult.deleted} 个 / {formatBytes(mcResult.bytesFreed)}；跳过 {mcResult.skipped}，失败 {mcResult.failed}。</div>}
+            {compactResult && <div className="hint">已压缩 {compactResult.compressed}/{compactResult.scanned} 张，节省 {(compactResult.bytesSaved / (1024 * 1024)).toFixed(2)} MB（{formatBytes(compactResult.bytesBefore)} → {formatBytes(compactResult.bytesAfter)}），清理空目录 {compactResult.emptyDirsRemoved} 个。</div>}
           </div>
             </section>
 

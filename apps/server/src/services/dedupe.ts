@@ -14,6 +14,7 @@ import {
   type DuplicateMatch, type EntryLike, type Fingerprint,
 } from "../../../../packages/core/src/dedupe";
 import { listUnityPackage } from "../../../../packages/core/src/unitypackage";
+import { compareVersions } from "../../../../packages/core/src/version";
 import type { Repo } from "../db/repo";
 import { baseName, listUnityPackageCandidates, stageUnityPackage } from "./unity";
 
@@ -183,11 +184,13 @@ async function candidateAssetIds(repo: Repo, fp: Fingerprint, excludeItemId: num
   for (const r of fast) ids.add(Number(r.id));
 
   const n = fp.entries.length;
-  const near = db.prepare(`SELECT s.asset_id AS id FROM asset_signatures s JOIN assets a ON a.id = s.asset_id
-      WHERE a.status <> 'trashed' AND a.item_id <> ? AND a.container = ?
-        AND s.entry_count BETWEEN ? AND ? LIMIT ?`)
-    .all(excludeItemId, fp.container, Math.floor(n * 0.75), Math.ceil(n * 1.25), CANDIDATE_LIMIT) as any[];
-  for (const r of near) ids.add(Number(r.id));
+  if (n > 0) {
+    const near = db.prepare(`SELECT s.asset_id AS id FROM asset_signatures s JOIN assets a ON a.id = s.asset_id
+        WHERE a.status <> 'trashed' AND a.item_id <> ? AND a.container = ?
+          AND s.entry_count BETWEEN ? AND ? LIMIT ?`)
+      .all(excludeItemId, fp.container, Math.floor(n * 0.75), Math.ceil(n * 1.25), CANDIDATE_LIMIT) as any[];
+    for (const r of near) ids.add(Number(r.id));
+  }
 
   // 老库（本次改动之前扫进来的）没有签名行：同容器、体积 ±25% 的按大小兜一批。
   // 这些资产就地由已缓存清单算指纹（纯内存，不重解包），没清单的自然会被相似度过滤掉。
@@ -374,7 +377,10 @@ export async function listDuplicateGroups(repo: Repo, opts: { minSimilarity?: nu
       const keys = new Set(list.map((r) => String(r.version_key)));
       if (keys.size < 2) continue;
       const items = toItems(list)
-        .sort((a, b) => a.versionKey!.localeCompare(b.versionKey!) || a.assetId - b.assetId);
+        .sort((a, b) => {
+          try { return compareVersions(a.versionKey!, b.versionKey!) || a.assetId - b.assetId; }
+          catch { return a.versionKey!.localeCompare(b.versionKey!) || a.assetId - b.assetId; }
+        });
       const key = "booth-version:" + Math.min(...items.map((item) => item.assetId));
       groups.push({ key, similarity: 0, items, kind: "booth-version" });
     }

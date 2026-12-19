@@ -57,6 +57,7 @@ export function CategoryManager(props: {
     return null;
   };
   const sel = findNode(selId);
+  const impactNode = impact ? findNode(impact.id) : null;
   const selParent = sel?.parentId ? findNode(sel.parentId) : null;
   const siblings = (parentId: string | null | undefined): CategoryNode[] =>
     parentId ? [...(findNode(parentId)?.children ?? [])].sort(bySort) : tops;
@@ -113,7 +114,7 @@ export function CategoryManager(props: {
   const selectedTags: TagListRow[] = props.tags as TagListRow[];
 
   return (
-    <div className="backdrop" onClick={props.onClose}>
+    <div className="backdrop" onClick={() => { if (!busy) props.onClose(); }}>
       <div className="drawer cat-manager" role="dialog" aria-label="分类管理" onClick={(e) => e.stopPropagation()}>
         <div className="drawer-head">
           <h3>分类管理</h3>
@@ -138,7 +139,7 @@ export function CategoryManager(props: {
                 <input
                   type="text" placeholder="新增一级分类名称" value={newTop}
                   onChange={(e) => setNewTop(e.target.value)}
-                  onKeyDown={(e) => { if (e.key === "Enter" && newTop.trim()) { run(createCategory({ name: newTop.trim() }), "已新增一级分类：" + newTop.trim(), "新增一级分类", () => setNewTop("")); } }}
+                  onKeyDown={(e) => { if (e.key === "Enter" && !busy && !e.nativeEvent.isComposing && newTop.trim()) { run(createCategory({ name: newTop.trim() }), "已新增一级分类：" + newTop.trim(), "新增一级分类", () => setNewTop("")); } }}
                 />
                 <button
                   className="btn tiny" disabled={busy || !newTop.trim()}
@@ -224,7 +225,7 @@ export function CategoryManager(props: {
                       <div className="cat-manager-list">
                         {[...(sel.children ?? [])].sort(bySort).map((c) => (
                           <div key={c.id} className={"cat-mgr-row sub" + (selId === c.id ? " on" : "")}>
-                            <button className="nm link" onClick={() => setSelId(c.id)} title={"编辑 " + c.name}>{c.name}</button>
+                            <button className="nm link" onClick={() => { setSelId(c.id); setRenameFor(null); setImpact(null); }} title={"编辑 " + c.name}>{c.name}</button>
                             <span className="n">{c.itemCount}</span>
                             {c.builtin && <span className="mark">系统</span>}
                             {!c.enabled && <span className="mark off">停用</span>}
@@ -285,7 +286,7 @@ export function CategoryManager(props: {
                           <span className="hint">合并到（同级）</span>
                           <select style={{ maxWidth: "240px" }} value={mergeInto} onChange={(e) => setMergeInto(e.target.value)}>
                             <option value="">选择目标…</option>
-                            {sameLevel(sel).map((n) => <option key={n.id} value={n.id}>{n.name}</option>)}
+                            {(impactNode ? sameLevel(impactNode) : []).map((n) => <option key={n.id} value={n.id}>{n.name}</option>)}
                           </select>
                           <button className="btn tiny danger" disabled={busy || !mergeInto} onClick={doMerge}>确认合并</button>
                           <button className="btn tiny" disabled={busy} onClick={() => setImpact(null)}>取消</button>

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { createReadStream, createWriteStream, promises as fs } from "node:fs";
+import { createWriteStream, promises as fs } from "node:fs";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import path from "node:path";
@@ -153,12 +153,12 @@ async function stageSnapshot(store: ProjectSnapshotStore, snapshot: StoredProjec
   }
   for (const entry of files) {
     if (!entry.sha256 || !Number.isSafeInteger(entry.size) || entry.size < 0) throw new Error(`Snapshot file metadata is invalid: ${entry.path}`);
-    const source = await store.objectSource(entry.sha256, entry.size);
+    const source = await store.openObjectStream(entry.sha256, entry.size);
     const target = path.join(destination, ...entry.path.split("/"));
     await fs.mkdir(path.dirname(target), { recursive: true });
     const hasher = createHash("sha256"); let size = 0;
     const meter = new Transform({ transform(chunk, _encoding, callback) { size += chunk.length; hasher.update(chunk); callback(null, chunk); } });
-    await pipeline(createReadStream(source), meter, createWriteStream(target, { flags: "wx" }));
+    await pipeline(source, meter, createWriteStream(target, { flags: "wx" }));
     if (hasher.digest("hex") !== entry.sha256 || size !== entry.size) throw new Error(`快照文件校验失败：${entry.path}`);
     progress?.("staging", ++count);
   }

@@ -3,7 +3,7 @@
 import { app, BrowserWindow, Menu, Notification, dialog, ipcMain, nativeImage, shell } from "electron";
 import { join, dirname, isAbsolute } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { existsSync, mkdirSync, appendFileSync } from "node:fs";
+import { existsSync, mkdirSync, appendFileSync, renameSync, statSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 
 const PROTOCOL = "booth-library-manager";
@@ -33,7 +33,34 @@ function pickDataDir() {
 const dataDir = pickDataDir();
 const logsDir = join(process.platform === "win32" ? dirname(app.getPath("exe")) : app.getPath("userData"), "logs");
 try { mkdirSync(logsDir, { recursive: true }); } catch { /* ignore */ }
-function logLine(s) { const line = "[" + new Date().toISOString() + "] " + s; try { appendFileSync(join(logsDir, "desktop.log"), line + "\n"); } catch { /* ignore */ } if (process.env.ASSETVAULT_VERBOSE) console.log(line); }
+const MAX_LOG_BYTES = 2 * 1024 * 1024;
+function logLine(s) {
+  const line = "[" + new Date().toISOString() + "] " + s;
+  try {
+    const logPath = join(logsDir, "desktop.log");
+    try {
+      if (statSync(logPath).size > MAX_LOG_BYTES) renameSync(logPath, join(logsDir, "desktop.log.1"));
+    } catch { /* ignore */ }
+    appendFileSync(logPath, line + "\n");
+  } catch { /* ignore */ }
+  if (process.env.ASSETVAULT_VERBOSE) console.log(line);
+}
+
+function redactProtocolUrl(raw) {
+  const s = String(raw ?? "");
+  const qIdx = s.indexOf("?");
+  const hIdx = s.indexOf("#");
+  const cut = qIdx === -1 ? hIdx : (hIdx === -1 ? qIdx : Math.min(qIdx, hIdx));
+  return cut === -1 ? s : s.slice(0, cut) + "?[redacted]";
+}
+
+function redactArgv(argv) {
+  return (argv || []).map((a) => {
+    const s = String(a);
+    const unquoted = s.replace(/^"+|"+$/g, "").trim();
+    return unquoted.toLowerCase().startsWith(PROTOCOL + "://") ? redactProtocolUrl(unquoted) : s;
+  });
+}
 
 /** 从命令行参数里挑出协议 URL（Windows 部分调用路径会带外围引号，先剥掉）。 */
 function protocolUrlFromArgv(argv) {
@@ -43,7 +70,7 @@ function protocolUrlFromArgv(argv) {
 
 // ① 单实例锁必须在起服务之前：第二实例只负责让系统把 URL 转发给已运行实例
 const isFirstInstance = SERVER_ONLY ? true : app.requestSingleInstanceLock();
-logLine("booting; packaged=" + isPackaged + " serverOnly=" + SERVER_ONLY + " firstInstance=" + isFirstInstance + " data=" + dataDir + " argv=" + JSON.stringify(process.argv.slice(1)));
+logLine("booting; packaged=" + isPackaged + " serverOnly=" + SERVER_ONLY + " firstInstance=" + isFirstInstance + " data=" + dataDir + " argv=" + JSON.stringify(redactArgv(process.argv.slice(1))));
 if (!isFirstInstance) {
   logLine("second instance: handing off and exiting (no server, no db)");
   app.quit();
@@ -58,7 +85,8 @@ if (!isFirstInstance) {
 
   let win = null;
   let handle = null;
-  let pendingUrl = null;
+  const pendingUrls = [];
+  let shuttingDown = false;
   let nativeDragActive = false;
   const dragIcon = nativeImage.createFromDataURL(
     "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABQAAAAUCAYAAACNiR0NAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAMUlEQVQ4jWNgGHLg7rv//0nBDKMGYoARHoampRux4sHjwrujXr476MLw7qA0kGGwAQDPJMWrevE5NQAAAABJRU5ErkJggg==",
@@ -182,13 +210,30 @@ if (!isFirstInstance) {
   }
 
   function createWindow(url) {
+    if (shuttingDown) return;
     win = new BrowserWindow({
       width: 1560, height: 980, minWidth: 1100, minHeight: 700, backgroundColor: "#14192b",
       title: "AssetVault 资源库", webPreferences: { contextIsolation: true, nodeIntegration: false, preload: join(here, "preload.cjs") },
     });
     win.loadURL(url);
     win.on("closed", () => { win = null; });
-    win.webContents.setWindowOpenHandler(({ url: u }) => { void shell.openExternal(u); return { action: "deny" }; });
+    win.webContents.on("will-navigate", (event, targetUrl) => {
+      if (targetUrl === BOOT_SPLASH_URL) return;
+      try {
+        if (handle && new URL(targetUrl).origin === new URL(handle.url).origin) return;
+      } catch { /* deny invalid URL */ }
+      event.preventDefault();
+      logLine("blocked navigation to unexpected origin");
+    });
+    win.webContents.setWindowOpenHandler(({ url: u }) => {
+      try {
+        const parsed = new URL(u);
+        if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+          shell.openExternal(u).catch((e) => logLine("openExternal failed: " + String((e && e.message) || e)));
+        }
+      } catch { /* ignore invalid URL */ }
+      return { action: "deny" };
+    });
     logLine("window created");
   }
 
@@ -208,8 +253,8 @@ if (!isFirstInstance) {
   function notify(title, body) { try { new Notification({ title, body }).show(); } catch { /* ignore */ } logLine("notify: " + title + " | " + body); }
 
   async function handleProtocolImport(rawUrl) {
-    if (!handle) { pendingUrl = rawUrl; return; }
-    logLine("protocol import: " + String(rawUrl).slice(0, 140));
+    if (!handle) { pendingUrls.push(rawUrl); return; }
+    logLine("protocol import: " + redactProtocolUrl(rawUrl).slice(0, 140));
     try {
       const res = await fetch(handle.url + "/api/import/download", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ protocolUrl: rawUrl }) });
       const json = await res.json();
@@ -221,7 +266,7 @@ if (!isFirstInstance) {
 
   if (!SERVER_ONLY) {
     app.on("second-instance", (_e, argv) => {
-      logLine("second-instance argv=" + JSON.stringify(argv));
+      logLine("second-instance argv=" + JSON.stringify(redactArgv(argv)));
       const url = protocolUrlFromArgv(argv);
       if (win) { if (win.isMinimized()) win.restore(); win.focus(); }
       if (url) void handleProtocolImport(url);
@@ -234,9 +279,10 @@ if (!isFirstInstance) {
   serverPromise.then((h) => {
     handle = h;
     logLine("server up: " + h.url);
-    const u = pendingUrl ?? protocolUrlFromArgv(process.argv);
-    pendingUrl = null;
-    if (u) void handleProtocolImport(u);
+    const queued = pendingUrls.splice(0);
+    const bootUrl = protocolUrlFromArgv(process.argv);
+    if (bootUrl && !queued.includes(bootUrl)) queued.unshift(bootUrl);
+    for (const u of queued) void handleProtocolImport(u);
   }).catch((e) => { logLine("server startup failed: " + String((e && e.stack) || e)); if (!SERVER_ONLY) dialog.showErrorBox("AssetVault 启动失败", String((e && e.message) || e)); app.quit(); });
 
   // ③ 等 GUI ready 立即显示启动窗口，待本地服务就绪后自动切入主界面（避免冷启动长时间无反馈）
@@ -249,17 +295,17 @@ if (!isFirstInstance) {
         try { createWindow(handle ? handle.url : BOOT_SPLASH_URL); } catch (e) { logLine("window failed: " + String((e && e.message) || e)); }
       }
       serverPromise.then(() => {
+        if (shuttingDown) return;
         try {
           if (!win) createWindow(handle.url);
           else if (win.webContents.getURL() !== handle.url) void win.loadURL(handle.url);
           buildMenu();
         } catch (e) { logLine("window failed: " + String((e && e.message) || e)); }
-      });
+      }).catch((e) => logLine("window server wait failed: " + String((e && e.message) || e)));
     }).catch((e) => logLine("whenReady rejected: " + String((e && e.stack) || e)));
   }
 
   app.on("window-all-closed", () => { void shutdown(); });
-  let shuttingDown = false;
   app.on("before-quit", (event) => {
     if (shuttingDown) return;
     event.preventDefault();
@@ -269,7 +315,12 @@ if (!isFirstInstance) {
     if (shuttingDown) return; shuttingDown = true;
     try {
       const h = await serverPromise;
-      try { await h.archiveDrag?.dispose(); } finally { await h.close(); }
+      try {
+        await Promise.allSettled([
+          h.archiveDrag?.dispose?.(),
+          h.archiveExtract?.dispose?.(),
+        ]);
+      } finally { await h.close(); }
     } catch { /* ignore */ }
     app.quit();
   }

@@ -58,6 +58,7 @@ class ProjectAssetWatch {
   private running: Promise<void> | undefined;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private problem: string | null = null;
+  private failedPaths = new Set<string>();
   private lastSyncAt: string | null = null;
   private revision = 0;
 
@@ -135,16 +136,23 @@ class ProjectAssetWatch {
       return;
     }
     const changed = new Set<string>();
+    let hadError = false;
     for (let i = 0; i < paths.length && !this.stopped; i += BATCH) {
       await Promise.all(paths.slice(i, i + BATCH).map(async (path) => {
         try {
           const guid = await readGuid(join(this.projectPath, path));
           if (guid && !this.files.has(path) && this.files.size >= MAX_FILES) {
+            hadError = true;
             this.limit("工程文件较多，清单仅显示已核对的文件");
             return;
           }
+          this.failedPaths.delete(path);
           this.update(path, guid, changed);
-        } catch { this.limit("部分工程文件暂时无法读取"); }
+        } catch {
+          hadError = true;
+          this.failedPaths.add(path);
+          this.limit("部分工程文件暂时无法读取");
+        }
       }));
     }
     if (this.stopped) return;
@@ -154,6 +162,9 @@ class ProjectAssetWatch {
       for (const { guid } of refs) changed.add(guid.toLowerCase());
     }
     this.reconcile(changed);
+    if (!hadError && !this.failedPaths.size && this.problem === "部分工程文件暂时无法读取") {
+      this.problem = null;
+    }
     if (changed.size || !this.initialized) {
       this.lastSyncAt = new Date().toISOString();
       this.revision++;

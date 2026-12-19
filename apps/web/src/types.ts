@@ -947,7 +947,7 @@ export interface PrecheckResult {
   mtime: string;
   hash: { state: "ok" | "unknown"; sha256?: string; reason?: string };
   match: {
-    exact: { itemId: number; assetId: number; path: string; size: number; hashFresh: boolean; rehashVerified: boolean } | null;
+    exact: { itemId: number; itemTitle?: string; assetId: number; path: string; size: number; hashFresh: boolean; rehashVerified: boolean } | null;
     sameProduct: { itemId: number; sourceItemId: string; title: string; status: ItemStatus } | null;
     version: {
       relation: "newer" | "older" | "same" | "unknown";
@@ -958,8 +958,16 @@ export interface PrecheckResult {
       existingAssetId: number;
     } | null;
     companion: { markers: string[] } | null;
-    weak: { reason: "existing_hash_stale" | "existing_hash_unverified" | "existing_hash_mismatch" | "name_size_hint" } | null;
-    pathCollision: { itemId: number; assetId: number; path: string; pathNorm: string; sameItem: boolean } | null;
+    weak: {
+      reason: "existing_hash_stale" | "existing_hash_unverified" | "existing_hash_mismatch" | "name_size_hint";
+      assetId?: number | null;
+      itemId?: number;
+      itemTitle?: string;
+      path?: string;
+      contentMatched?: boolean;
+    } | null;
+    pathCollision: { itemId: number; itemTitle?: string; assetId: number; path: string; pathNorm: string; sameItem: boolean } | null;
+    sameName?: { itemId: number; itemTitle: string; assetId: number; path: string; size: number | null } | null;
   };
   summary: "exact" | "version-candidate" | "companion-candidate" | "same-product" | "pathCollision" | "weak" | "unknown" | "none";
   warnings: string[];

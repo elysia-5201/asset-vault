@@ -1,5 +1,5 @@
 import { readdirSync, statSync, type Stats } from "node:fs";
-import { join, basename, dirname, extname } from "node:path";
+import { join, basename, dirname, extname, isAbsolute, relative, sep } from "node:path";
 import { normalizePath, extOf } from "../../../../packages/core/src/pathnorm";
 import { identifyFromNames, extractItemIds } from "../../../../packages/core/src/identify";
 import type { ContainerKind, ScanJobProgress } from "../../../../packages/core/src/contracts";
@@ -285,16 +285,26 @@ export async function walkCandidates(rootPath: string, opts: WalkOptions = {}): 
   }
 
   // 显式栈：存"待检查的条目"（文件或目录），弹出顺序即 DFS 前序。
-  const stack: { path: string; depth: number }[] = [{ path: rootPath, depth: 0 }];
+  // exitKey 哨兵用于在离开目录时弹出 activeAncestors，防止符号链接/junction 成环导致死循环。
+  type StackEntry = { path: string; depth: number; exitKey?: never } | { exitKey: string; path?: never; depth?: never };
+  const activeAncestors = new Set<string>();
+  const dirKeyOf = (st: Stats): string | null => (st.ino ? `${st.dev}:${st.ino}` : null);
+  const stack: StackEntry[] = [{ path: rootPath, depth: 0 }];
   let yieldAt = performance.now() + WALK_SLICE_MS;
+  let seenSinceYield = 0;
   while (stack.length > 0 && !truncated) {
-    if (performance.now() >= yieldAt) {
+    if (performance.now() >= yieldAt || ++seenSinceYield >= 2000) {
       report();
       await new Promise<void>((done) => setImmediate(done));
       yieldAt = performance.now() + WALK_SLICE_MS;
+      seenSinceYield = 0;
     }
     if (signal?.aborted) throw walkCancelledError();
     const item = stack.pop()!;
+    if (item.exitKey !== undefined) {
+      activeAncestors.delete(item.exitKey);
+      continue;
+    }
     let st;
     try { st = item.depth === 0 ? rootStat : statSync(item.path); }
     catch (err) { readability.entriesStatFailed++; noteError(item.path, "stat", err); continue; }
@@ -302,11 +312,17 @@ export async function walkCandidates(rootPath: string, opts: WalkOptions = {}): 
       currentDirectory = item.path;
       if (item.depth > 0) dirs++;              // 根本身不计入 dirs（与旧版一致）
       if (item.depth > maxDepth) continue;     // 越界目录：计数但不下沉
+      const key = dirKeyOf(st);
+      if (key !== null && activeAncestors.has(key)) continue;
       let entries;
       try { entries = readdirSync(item.path, { withFileTypes: true }); }
       catch (e) { readability.dirsFailed++; noteError(item.path, "readdir", e); continue; }
       readability.dirsRead++;
       if (item.depth === 0) readability.rootReadable = true;
+      if (key !== null) {
+        activeAncestors.add(key);
+        stack.push({ exitKey: key });
+      }
       // 逆序入栈 → 弹出顺序与 readdir 顺序一致
       for (let i = entries.length - 1; i >= 0; i--) {
         const entry = entries[i];
@@ -377,10 +393,21 @@ export function archiveCandidate(path: string, st: Stats): ScannedFile | null {
 /** 把扫到的文件按"同目录/同 itemId"归组，产出建条目计划（不落库，便于测试）。 */
 export function planFromFiles(rootPath: string, files: ScannedFile[]): ScanPlanItem[] {
   const groups = new Map<string, ScanPlanItem>();
-  const rootPrefix = rootPath.replace(/[\\/]+$/, "");
+  const rootNorm = normalizePath(rootPath);
+  const rootPrefix = rootNorm === "/" ? "/" : rootNorm + "/";
   for (const f of files) {
-    const rel = f.path.startsWith(rootPrefix) ? f.path.slice(rootPrefix.length).replace(/^[\\/]+/, "") : f.path;
-    const parts = rel.split(/[\\/]+/).filter(Boolean);
+    const fileNorm = normalizePath(f.path);
+    const r = relative(rootPath, f.path);
+    let parts: string[];
+    if (r && !isAbsolute(r) && r !== ".." && !r.startsWith(".." + sep)) {
+      parts = r.split(/[\\/]+/).filter(Boolean);
+    } else if (fileNorm.startsWith(rootPrefix)) {
+      const relParts = fileNorm.slice(rootPrefix.length).split("/").filter(Boolean);
+      const origParts = f.path.split(/[\\/]+/).filter(Boolean);
+      parts = origParts.length >= relParts.length ? origParts.slice(origParts.length - relParts.length) : relParts;
+    } else {
+      parts = f.path.split(/[\\/]+/).filter(Boolean);
+    }
     const fileName = parts.pop() ?? f.path;
     const ancestors = parts; // 相对扫描根的上层目录名（商品号可能在任意一层）
     const id = identifyFromNames([fileName, ...ancestors], []);

@@ -76,7 +76,9 @@ export function downloadRootOf(repo: Repo, dataDir: string): string {
 
 export function fail(reply: FastifyReply, e: unknown): FastifyReply {
   const err = e as any;
-  const status = typeof err?.status === "number" ? err.status : Array.isArray(err?.statusCode) ? 400 : 500;
+  const status = typeof err?.status === "number"
+    ? err.status
+    : (typeof err?.statusCode === "number" && err.statusCode >= 400 && err.statusCode < 600 ? err.statusCode : 500);
   const code = err?.code && typeof err.code === "string" ? err.code : status === 500 ? "INTERNAL" : "INVALID_INPUT";
   if (status >= 500) deps_log(String(err?.stack ?? err));
   const payload: { error: { code: string; message: string; details?: unknown } } = { error: { code, message: String(err?.message ?? err) } };
@@ -87,6 +89,7 @@ export function fail(reply: FastifyReply, e: unknown): FastifyReply {
 let deps_log: (m: string) => void = () => {};
 
 const isTrue = (v: unknown): boolean => v === true || v === 1 || v === "1" || v === "true";
+const strParam = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined);
 
 /** 逗号分隔 / 重复键都接受（`?tags=a,b` 与 `&tags=a&tags=b` 等价）。 */
 const csvParam = (v: unknown): string[] =>
@@ -106,14 +109,14 @@ function parseItemQuery(q: any): ItemQuery {
     avatarMatch: q.avatarMatch === "all" ? "all" : "any",
     includeUniversal: isTrue(q.includeUniversal),
     ownedOnly: isTrue(q.ownedOnly),
-    site: q.site, status: q.status, tag: q.tag, container: q.container,
+    site: strParam(q.site), status: strParam(q.status), tag: strParam(q.tag), container: strParam(q.container),
     imported: q.imported === "1" || q.imported === "true" ? true : q.imported === "0" || q.imported === "false" ? false : undefined,
     collectionId: q.collection ? toInt(q.collection, 0) || undefined : undefined,
     categoryIds: csvParam(q.catIds), categoryMatch: q.catMatch === "all" ? "all" : "any",
     uncategorized: isTrue(q.uncategorized),
     pendingCategory: isTrue(q.pendingCategory),
     tagNames: csvParam(q.tags), tagMatch: q.tagsMatch === "all" ? "all" : "any",
-    composition: q.composition, component: q.component,
+    composition: strParam(q.composition), component: strParam(q.component),
     favoriteOnly: isTrue(q.favoriteOnly),
     sort: q.sort === "title" || q.sort === "size" || q.sort === "updated" || q.sort === "relevance" ? q.sort : undefined,
     searchDebug: isTrue(q.debug),
@@ -162,11 +165,27 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
       const parsed = parseBoothUrl(url);
       if (!parsed) return reply.status(400).send({ error: { code: "INVALID_INPUT", message: "不是有效的 BOOTH 链接" } });
       const meta = await booth.fetchItem(parsed.itemId);
+      const existing = repo.getItemBySource("booth", meta.itemId);
+      const inLibrary = existing && existing.status !== "trashed"
+        ? { itemId: existing.id, status: existing.status, title: existing.title }
+        : null;
       return {
-        itemId: meta.itemId, title: meta.title, shop: meta.shop, priceText: meta.priceText, isAdult: meta.isAdult,
-        category: meta.category, tags: meta.tags.map((t) => t.name), images: meta.images.slice(0, 12).map((i) => i.original),
+        itemId: meta.itemId,
+        title: meta.title,
+        description: (meta.description ?? "").slice(0, 2000),
+        priceText: meta.priceText,
+        priceYen: meta.priceYen,
+        publishedAt: meta.publishedAt,
+        isAdult: meta.isAdult,
+        url: meta.url || parsed.canonicalUrl,
+        shop: meta.shop,
+        tags: meta.tags,
+        category: meta.category,
+        images: meta.images,
+        variations: meta.variations,
         files: meta.variations.flatMap((v) => v.files.map((f) => ({ name: f.name, size: f.file_size ?? null }))),
-        description: (meta.description ?? "").slice(0, 2000), canonicalUrl: parsed.canonicalUrl,
+        canonicalUrl: parsed.canonicalUrl,
+        inLibrary,
       };
     } catch (e) { return fail(reply, e); }
   });
@@ -197,15 +216,42 @@ export function registerRoutes(app: FastifyInstance, deps: RouteDeps): void {
           { url: dlUrl, itemId, fileName, downloadRoot: b.downloadRoot },
         );
       }
-      const root = String(b.downloadRoot ?? downloadRootOf(repo, deps.dataDir));
-      const destDir = join(root, itemId ? "b" + itemId : "b-unknown");
+      let validatedItemId: string | null = protocol?.itemId ?? null;
+      if (!protocol && b.itemId !== undefined && b.itemId !== null && b.itemId !== "") {
+        const rawItemId = String(b.itemId);
+        if (!/^[0-9]{1,12}$/.test(rawItemId)) {
+          return reply.status(400).send({ error: { code: "INVALID_INPUT", message: "itemId 必须是 1-12 位数字" } });
+        }
+        validatedItemId = rawItemId;
+      }
+      const configuredRoot = downloadRootOf(repo, deps.dataDir);
+      let root = configuredRoot;
+      if (b.downloadRoot !== undefined && b.downloadRoot !== null) {
+        if (typeof b.downloadRoot !== "string") {
+          return reply.status(400).send({ error: { code: "INVALID_INPUT", message: "downloadRoot 必须是字符串路径" } });
+        }
+        const rawRoot = b.downloadRoot.trim();
+        if (rawRoot !== "") {
+          const candidateNorm = normalizePath(rawRoot);
+          const allowedRoots = [
+            configuredRoot,
+            ...(repo.listRoots() as any[]).map((r) => String(r.path)),
+          ];
+          const matched = allowedRoots.find((p) => normalizePath(p) === candidateNorm);
+          if (!matched) {
+            return reply.status(400).send({ error: { code: "INVALID_INPUT", message: "downloadRoot 只能是服务端配置的下载根或已启用的素材库根目录" } });
+          }
+          root = matched;
+        }
+      }
+      const destDir = join(root, validatedItemId ? "b" + validatedItemId : "b-unknown");
       const dl = await downloadBoothFile({ dlUrl, destDir, fileName, log: deps.log });
 
       let targetItem: number | null = null;
       let images = 0;
-      if (itemId) {
+      if (validatedItemId) {
         try {
-          const meta = await importBoothUrl(repo, deps.media, booth, "https://booth.pm/ja/items/" + itemId);
+          const meta = await importBoothUrl(repo, deps.media, booth, "https://booth.pm/ja/items/" + validatedItemId);
           targetItem = meta.itemId; images = meta.images;
         } catch (e) { deps.log("download: 元数据抓取失败（文件已保存）: " + String((e as Error).message)); }
       }

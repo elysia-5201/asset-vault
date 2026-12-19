@@ -4,6 +4,7 @@
   const REFRESH_MS = 20_000;
   const RETRY_MS = 8_000;
   const BADGE = "data-assetvault-booth-status";
+  const CONN_ATTR = "data-assetvault-booth-conn";
   const styles = {
     imported: ["已导入 AssetVault", "#e8f5ee", "#17663a"],
     saved: ["已入库 AssetVault · 无本地文件", "#fff4d6", "#755300"],
@@ -15,6 +16,18 @@
   let timer = null;
   let scanning = false;
   let pending = false;
+  let connState = "checking";
+  let connPort = null;
+  let connCheckedAt = 0;
+  let connMinimized = false;
+  let lastConnKey = null;
+
+  const OWN_SELECTOR = "[" + BADGE + "],[" + CONN_ATTR + '],[data-assetvault-booth-inbox="1"],[data-assetvault-booth-open="1"]';
+
+  function isOwnNode(node) {
+    const el = node instanceof Element ? node : node?.parentElement;
+    return Boolean(el?.closest?.(OWN_SELECTOR));
+  }
 
   function boothItemId(raw) {
     try {
@@ -49,11 +62,127 @@
   async function query(itemIds) {
     try {
       const reply = await chrome.runtime.sendMessage({ type: "booth-status", itemIds });
-      return reply?.ok ? reply.items : null;
-    } catch { return null; }
+      if (reply?.ok) {
+        connState = "connected";
+        connPort = reply.port ?? connPort;
+        connCheckedAt = Date.now();
+        return reply.items;
+      }
+      if (reply?.error && reply.error !== "offline") {
+        connCheckedAt = Date.now();
+        return null;
+      }
+      connState = "offline";
+      connPort = null;
+      connCheckedAt = Date.now();
+      return null;
+    } catch {
+      connState = "offline";
+      connPort = null;
+      connCheckedAt = Date.now();
+      return null;
+    }
+  }
+
+  async function ping(refresh = false) {
+    try {
+      const reply = await chrome.runtime.sendMessage({ type: "booth-ping", refresh });
+      connState = reply?.ok ? "connected" : "offline";
+      connPort = reply?.ok ? (reply.port ?? connPort) : null;
+      connCheckedAt = Date.now();
+      return Boolean(reply?.ok);
+    } catch {
+      connState = "offline";
+      connPort = null;
+      connCheckedAt = Date.now();
+      return false;
+    }
+  }
+
+  function renderConnectionPill() {
+    if (!document.body) return;
+    let host = document.querySelector("[" + CONN_ATTR + '="1"]');
+    let created = false;
+    if (!host) {
+      created = true;
+      lastConnKey = null;
+      host = document.createElement("div");
+      host.setAttribute(CONN_ATTR, "1");
+      host.style.cssText = "position:fixed;right:14px;bottom:14px;z-index:2147483000;display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:999px;font:600 12px/1.4 system-ui,-apple-system,sans-serif;box-shadow:0 4px 14px rgba(0,0,0,0.28);backdrop-filter:blur(8px);user-select:none;transition:opacity 120ms ease;";
+      const mainBtn = document.createElement("button");
+      mainBtn.type = "button";
+      mainBtn.dataset.role = "status";
+      mainBtn.style.cssText = "display:inline-flex;align-items:center;gap:6px;padding:0;margin:0;border:0;background:transparent;color:inherit;font:inherit;cursor:pointer;";
+      const dot = document.createElement("span");
+      dot.dataset.role = "dot";
+      dot.style.cssText = "width:8px;height:8px;border-radius:50%;flex:0 0 auto;";
+      const label = document.createElement("span");
+      label.dataset.role = "label";
+      mainBtn.append(dot, label);
+      mainBtn.addEventListener("click", async () => {
+        if (connMinimized) {
+          connMinimized = false;
+          renderConnectionPill();
+          return;
+        }
+        connState = "checking";
+        renderConnectionPill();
+        statuses.clear();
+        await ping(true);
+        renderConnectionPill();
+        schedule();
+      });
+      const minBtn = document.createElement("button");
+      minBtn.type = "button";
+      minBtn.dataset.role = "toggle";
+      minBtn.textContent = "×";
+      minBtn.title = "折叠状态角标";
+      minBtn.style.cssText = "padding:0 2px;margin:0 0 0 2px;border:0;background:transparent;color:inherit;opacity:0.7;font:700 13px/1 system-ui,sans-serif;cursor:pointer;";
+      minBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        connMinimized = true;
+        renderConnectionPill();
+      });
+      host.append(mainBtn, minBtn);
+      document.body.append(host);
+    }
+
+    const nextKey = connState + "|" + connMinimized + "|" + (connPort ?? "");
+    if (!created && lastConnKey === nextKey) return;
+
+    const dot = host.querySelector('[data-role="dot"]');
+    const label = host.querySelector('[data-role="label"]');
+    const minBtn = host.querySelector('[data-role="toggle"]');
+    if (!dot || !label || !minBtn) return;
+
+    const palette = connState === "connected"
+      ? { bg: "rgba(15, 23, 35, 0.92)", border: "1px solid rgba(34, 197, 94, 0.55)", color: "#dcfce7", dot: "#22c55e", text: "AssetVault 已连接", title: "AssetVault 已连接" + (connPort ? " (127.0.0.1:" + connPort + ")" : "") + " · 点击刷新状态" }
+      : connState === "offline"
+        ? { bg: "rgba(28, 19, 22, 0.94)", border: "1px solid rgba(239, 68, 68, 0.6)", color: "#fee2e2", dot: "#ef4444", text: "AssetVault 未连接 · 重试", title: "未连接到 AssetVault 桌面端 · 点击重试" }
+        : { bg: "rgba(15, 23, 35, 0.92)", border: "1px solid rgba(96, 165, 250, 0.5)", color: "#dbeafe", dot: "#60a5fa", text: "AssetVault 连接中…", title: "正在检测 AssetVault 连接…" };
+
+    const dotShadow = "0 0 0 3px " + palette.dot + "33";
+    if (host.style.background !== palette.bg) host.style.background = palette.bg;
+    if (host.style.border !== palette.border) host.style.border = palette.border;
+    if (host.style.color !== palette.color) host.style.color = palette.color;
+    if (host.title !== palette.title) host.title = palette.title;
+    if (dot.style.background !== palette.dot) dot.style.background = palette.dot;
+    if (dot.style.boxShadow !== dotShadow) dot.style.boxShadow = dotShadow;
+    if (connMinimized) {
+      if (host.style.padding !== "7px") host.style.padding = "7px";
+      if (label.style.display !== "none") label.style.display = "none";
+      if (minBtn.style.display !== "none") minBtn.style.display = "none";
+    } else {
+      if (host.style.padding !== "5px 10px") host.style.padding = "5px 10px";
+      if (label.style.display !== "inline") label.style.display = "inline";
+      if (label.textContent !== palette.text) label.textContent = palette.text;
+      if (minBtn.style.display !== "inline") minBtn.style.display = "inline";
+    }
+    lastConnKey = nextKey;
   }
 
   function render(targets, detailId) {
+    renderConnectionPill();
     const expected = new Map();
     for (const [id, target] of targets) {
       if (!target?.parentElement || !target.isConnected) continue;
@@ -108,7 +237,7 @@
       const state = statuses.get(detailId);
       let old = document.querySelector('[data-assetvault-booth-inbox="1"]');
       if (old && old.dataset.itemId !== detailId) { old.remove(); old = null; }
-      if (state?.inLibrary || !title?.isConnected) old?.remove();
+      if (state?.inLibrary || state?.offline || !title?.isConnected) old?.remove();
       else if (!old) {
         const button = document.createElement("button");
         button.type = "button";
@@ -119,16 +248,27 @@
         button.addEventListener("click", async () => {
           button.disabled = true;
           button.textContent = "正在添加…";
-          const reply = await chrome.runtime.sendMessage({ type: "booth-inbox", itemId: detailId, title: title.textContent.trim().slice(0, 300) });
+          let reply;
+          try {
+            reply = await chrome.runtime.sendMessage({ type: "booth-inbox", itemId: detailId, title: title.textContent.trim().slice(0, 300) });
+          } catch {
+            button.disabled = false;
+            button.textContent = "扩展已更新，请刷新页面";
+            return;
+          }
           if (reply?.ok) {
+            connState = "connected";
+            renderConnectionPill();
             button.textContent = reply.alreadyInLibrary ? "已在 AssetVault 中" : "已添加到 AssetVault 收件箱";
             statuses.set(detailId, { inLibrary: true, hasLocalFile: false, expires: Date.now() + REFRESH_MS });
             setTimeout(() => { button.remove(); schedule(); }, 1200);
           } else {
+            if (reply?.error === "offline") { connState = "offline"; renderConnectionPill(); }
             button.disabled = false;
             button.textContent = reply?.error === "invalid-request" ? "无法添加此商品"
               : reply?.error === "trashed" ? "该商品已在 AssetVault 回收站，请先恢复"
-                : "AssetVault 不可用，点击重试";
+                : reply?.error === "server-error" ? "AssetVault 服务异常，请稍后重试"
+                  : "AssetVault 不可用，点击重试";
           }
         });
         title.after(button);
@@ -146,9 +286,22 @@
         button.addEventListener("click", async () => {
           button.disabled = true;
           button.textContent = "正在打开 AssetVault…";
-          const reply = await chrome.runtime.sendMessage({ type: "booth-open", itemId: detailId });
+          let reply;
+          try {
+            reply = await chrome.runtime.sendMessage({ type: "booth-open", itemId: detailId });
+          } catch {
+            button.disabled = false;
+            button.textContent = "扩展已更新，请刷新页面";
+            return;
+          }
+          if (reply?.ok) { connState = "connected"; renderConnectionPill(); }
+          else if (reply?.error === "offline") { connState = "offline"; renderConnectionPill(); }
           button.disabled = false;
-          button.textContent = reply?.ok ? "已在 AssetVault 中打开" : "AssetVault 不可用，点击重试";
+          button.textContent = reply?.ok ? "已在 AssetVault 中打开"
+            : reply?.error === "not-found" ? "库中未找到该商品"
+              : reply?.error === "invalid-request" ? "无效的商品编号"
+                : reply?.error === "server-error" ? "AssetVault 服务异常，请稍后重试"
+                  : "AssetVault 不可用，点击重试";
           if (reply?.ok) setTimeout(() => { button.textContent = "在 AssetVault 中打开商品"; }, 1500);
         });
         title.after(button);
@@ -175,6 +328,8 @@
         if (statuses.size <= 300) break;
         if (!targets.has(id)) statuses.delete(id);
       }
+    } else if (now - connCheckedAt >= (connState === "connected" ? REFRESH_MS : RETRY_MS)) {
+      await ping(false);
     }
     if (location.href === page) render(targets, detailId);
     else schedule();
@@ -194,9 +349,20 @@
     }, 200);
   }
 
+  chrome.runtime.onMessage?.addListener((message) => {
+    if (message?.type === "booth-rescan") {
+      statuses.clear();
+      connCheckedAt = 0;
+      schedule();
+    }
+  });
+
   new MutationObserver((records) => {
-    const changedOutsideBadges = records.some((record) => record.type === "attributes"
-      || [...record.addedNodes, ...record.removedNodes].some((node) => !(node instanceof Element && node.hasAttribute(BADGE))));
+    const changedOutsideBadges = records.some((record) => {
+      if (isOwnNode(record.target)) return false;
+      return record.type === "attributes"
+        || [...record.addedNodes, ...record.removedNodes].some((node) => !isOwnNode(node));
+    });
     if (changedOutsideBadges) schedule();
   }).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["href"] });
   addEventListener("focus", schedule);

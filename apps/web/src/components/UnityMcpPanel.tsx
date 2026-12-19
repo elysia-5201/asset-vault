@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   describeError, unityInstallApply, unityInstallCancelPreview, unityInstallLatest, unityInstallOperation,
   unityInstallPreview, unityInstallProbe, unityInstallRollback, unityInstallStatus, type ProjectRow,
@@ -78,44 +78,60 @@ export function UnityMcpPanel(props: {
     return bundledVersion;
   }, [versionMode, customVersion, latest?.latestVersion, bundledVersion]);
 
+  const { onToast } = props;
+  const onToastRef = useRef(onToast);
+  useEffect(() => { onToastRef.current = onToast; }, [onToast]);
+  const statusSeqRef = useRef(0);
+
   const fetchLatest = useCallback(async (refresh = false) => {
     setCheckingLatest(true);
     try {
       const info = await unityInstallLatest(refresh);
       setLatest(info);
       if (refresh) {
-        if (info.latestVersion) props.onToast("ok", `已获取最新版本：v${info.latestVersion}`);
-        else props.onToast("info", info.error || "暂无法联网获取最新版，已使用内置稳定版");
+        if (info.latestVersion) onToastRef.current("ok", `已获取最新版本：v${info.latestVersion}`);
+        else onToastRef.current("info", info.error || "暂无法联网获取最新版，已使用内置稳定版");
       }
     } catch (e) {
-      if (refresh) props.onToast("bad", "检查最新版本失败：" + describeError(e));
+      if (refresh) onToastRef.current("bad", "检查最新版本失败：" + describeError(e));
     } finally {
       setCheckingLatest(false);
     }
-  }, [props]);
+  }, []);
 
   useEffect(() => { void fetchLatest(false); }, [fetchLatest]);
 
   const refreshStatus = useCallback(async (pathRaw: string, ver: string) => {
+    const seq = ++statusSeqRef.current;
     const p = pathRaw.trim();
-    if (!p) { setStatus(null); return; }
+    if (!p) { setStatus(null); setStatusLoading(false); return; }
     setStatusLoading(true);
     setError("");
     try {
       const next = await unityInstallStatus(p, ver || undefined);
+      if (statusSeqRef.current !== seq) return;
       setStatus(next);
     } catch (e) {
+      if (statusSeqRef.current !== seq) return;
       setStatus(null);
       setError(describeError(e));
     } finally {
-      setStatusLoading(false);
+      if (statusSeqRef.current === seq) setStatusLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    if (!projectPath.trim()) { setStatus(null); return; }
+    if (!projectPath.trim()) {
+      statusSeqRef.current++;
+      setStatus(null);
+      setStatusLoading(false);
+      return;
+    }
     const timer = window.setTimeout(() => { void refreshStatus(projectPath, targetVersion); }, 220);
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(timer);
+      statusSeqRef.current++;
+    };
   }, [projectPath, targetVersion, refreshStatus]);
 
   const selectProjectPath = (nextPath: string) => {
@@ -130,8 +146,14 @@ export function UnityMcpPanel(props: {
   const canBrowseFolder = typeof window !== "undefined" && typeof window.assetVaultDesktop?.chooseImportFolder === "function";
 
   const browseFolder = async () => {
-    const picked = await window.assetVaultDesktop?.chooseImportFolder?.(projectPath.trim() || undefined);
-    if (picked) selectProjectPath(picked);
+    try {
+      const picked = await window.assetVaultDesktop?.chooseImportFolder?.(projectPath.trim() || undefined);
+      if (picked) selectProjectPath(picked);
+    } catch (e) {
+      const msg = describeError(e);
+      setError(msg);
+      onToastRef.current("bad", "选择工程目录失败：" + msg);
+    }
   };
 
   const useCurrentEditor = async () => {
@@ -183,28 +205,42 @@ export function UnityMcpPanel(props: {
     }
     setBusy("apply");
     setError("");
+    let applied = false;
     try {
       const res = await unityInstallApply(preview.previewId, confirmReplace);
+      applied = true;
       const actionText = preview.package.change === "replace" ? "更新" : "安装";
       setPreview(null);
       setConfirmReplace(false);
+      let opFetchError = "";
       if (res.operationId) {
-        const op = await unityInstallOperation(res.operationId);
-        setOperation(op);
+        try {
+          const op = await unityInstallOperation(res.operationId);
+          setOperation(op);
+        } catch (opErr) {
+          setOperation(null);
+          opFetchError = describeError(opErr);
+        }
       } else {
         setOperation(null);
       }
       await refreshStatus(projectPath, targetVersion);
-      props.onToast(
-        "ok",
-        res.status === "already_installed"
-          ? "该版本已安装，未修改文件"
-          : `MCP ${actionText}配置已安全写入 manifest.json（已自动备份）`,
-      );
+      if (opFetchError) {
+        const notice = `manifest.json 已写入，但读取操作详情失败：${opFetchError}`;
+        setError(notice);
+        props.onToast("info", notice);
+      } else {
+        props.onToast(
+          "ok",
+          res.status === "already_installed"
+            ? "该版本已安装，未修改文件"
+            : `MCP ${actionText}配置已安全写入 manifest.json（已自动备份）`,
+        );
+      }
     } catch (e) {
       const msg = describeError(e);
       setError(msg);
-      props.onToast("bad", "写入失败：" + msg);
+      props.onToast("bad", (applied ? "manifest.json 已写入，但后续刷新失败：" : "写入失败：") + msg);
     } finally {
       setBusy("");
     }
@@ -232,6 +268,7 @@ export function UnityMcpPanel(props: {
     }
     setBusy("probe");
     setError("");
+    let tempPreviewId: string | null = null;
     try {
       let input: { previewId?: string; operationId?: string } | null = preview
         ? { previewId: preview.previewId }
@@ -240,7 +277,8 @@ export function UnityMcpPanel(props: {
           : null;
       if (!input) {
         const tempPreview = await unityInstallPreview(p, targetVersion || undefined);
-        input = { previewId: tempPreview.previewId };
+        tempPreviewId = tempPreview.previewId;
+        input = { previewId: tempPreviewId };
       }
       const next = await unityInstallProbe(input);
       setProbe(next);
@@ -255,6 +293,9 @@ export function UnityMcpPanel(props: {
       setError(msg);
       props.onToast("bad", "验证连接失败：" + msg);
     } finally {
+      if (tempPreviewId) {
+        void unityInstallCancelPreview(tempPreviewId).catch(() => {});
+      }
       setBusy("");
     }
   };
