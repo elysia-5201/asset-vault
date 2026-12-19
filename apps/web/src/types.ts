@@ -125,6 +125,19 @@ export interface SettingsResponse {
   unityMcpCandidates: string[];
   updateRepo: string;
   updateTokenSet: boolean;
+  closeAction?: "tray" | "quit";
+  startMinimized?: boolean;
+  proxyMode?: "system" | "manual" | "direct";
+  proxyUrl?: string;
+  effectiveProxy?: string | null;
+  liteUi?: boolean;
+  autoCheckUpdate?: boolean;
+  backupKeepCount?: number;
+  themeMode?: "dark" | "light" | "system";
+  serverUrl?: string;
+  serverPort?: number;
+  logsDir?: string;
+  backupsDir?: string;
 }
 export interface TagsResponse {
   tags: TagRow[];

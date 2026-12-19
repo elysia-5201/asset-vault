@@ -3,6 +3,7 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 static BOOTH_ID_RE: Lazy<Regex> =
@@ -49,47 +50,221 @@ pub fn is_allowed_booth_url(raw: &str) -> bool {
     h == "booth.pm" || h.ends_with(".booth.pm") || h == "pximg.net" || h.ends_with(".pximg.net")
 }
 
+fn is_supported_proxy_scheme(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("socks5://")
+        || lower.starts_with("socks5h://")
+}
+
+#[cfg(any(windows, test))]
+fn parse_windows_proxy_server(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains('=') {
+        let mut https_val: Option<String> = None;
+        let mut http_val: Option<String> = None;
+        let mut socks_val: Option<String> = None;
+        for part in trimmed.split(';') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            let Some((k, v)) = part.split_once('=') else {
+                continue;
+            };
+            let val = v.trim();
+            if val.is_empty() {
+                continue;
+            }
+            match k.trim().to_ascii_lowercase().as_str() {
+                "https" => {
+                    https_val = Some(if is_supported_proxy_scheme(val) {
+                        val.to_string()
+                    } else {
+                        format!("http://{val}")
+                    });
+                }
+                "http" => {
+                    http_val = Some(if is_supported_proxy_scheme(val) {
+                        val.to_string()
+                    } else {
+                        format!("http://{val}")
+                    });
+                }
+                "socks" => {
+                    socks_val = Some(if is_supported_proxy_scheme(val) {
+                        val.to_string()
+                    } else {
+                        format!("socks5h://{val}")
+                    });
+                }
+                _ => {}
+            }
+        }
+        https_val.or(http_val).or(socks_val)
+    } else if is_supported_proxy_scheme(trimmed) {
+        Some(trimmed.to_string())
+    } else {
+        Some(format!("http://{trimmed}"))
+    }
+}
+
+pub fn detect_system_proxy() -> Option<String> {
+    for var in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use winreg::enums::HKEY_CURRENT_USER;
+        use winreg::RegKey;
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        if let Ok(key) = hkcu.open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings") {
+            let enabled: u32 = key.get_value("ProxyEnable").unwrap_or(0);
+            if enabled == 1 {
+                if let Ok(server) = key.get_value::<String, _>("ProxyServer") {
+                    return parse_windows_proxy_server(&server);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn build_http_client(proxy: Option<&str>) -> AppResult<Client> {
+    let mut b = Client::builder()
+        .user_agent("AssetVault/0.8 (Desktop; +https://github.com)")
+        .timeout(Duration::from_secs(20))
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(p) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
+        let parsed = reqwest::Proxy::all(p)
+            .map_err(|e| AppError::invalid(format!("代理地址无效: {e}")))?;
+        b = b.proxy(parsed);
+    } else {
+        b = b.no_proxy();
+    }
+    b.build()
+        .map_err(|e| AppError::internal(format!("创建 HTTP 客户端失败: {e}")))
+}
+
 #[derive(Clone)]
 pub struct BoothClient {
-    http: Client,
+    http: Arc<RwLock<Client>>,
+    proxy_mode: Arc<RwLock<String>>,
+    proxy_url: Arc<RwLock<Option<String>>>,
+    effective_proxy: Arc<RwLock<Option<String>>>,
 }
 
 impl BoothClient {
     pub fn new(proxy_url: Option<&str>) -> Self {
-        let mut b = Client::builder()
-            .user_agent("AssetVault/0.8 (Desktop; +https://github.com)")
-            .timeout(Duration::from_secs(20))
-            .connect_timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none());
-        if let Some(p) = proxy_url.filter(|s| !s.trim().is_empty()) {
-            if let Ok(proxy) = reqwest::Proxy::all(p) {
-                b = b.proxy(proxy);
-            }
+        let clean = proxy_url.map(str::trim).filter(|s| !s.is_empty());
+        let http = build_http_client(clean).unwrap_or_else(|_| Client::new());
+        let (mode, eff) = if let Some(p) = clean {
+            ("manual".to_string(), Some(p.to_string()))
+        } else {
+            ("direct".to_string(), None)
+        };
+        Self {
+            http: Arc::new(RwLock::new(http)),
+            proxy_mode: Arc::new(RwLock::new(mode)),
+            proxy_url: Arc::new(RwLock::new(eff.clone())),
+            effective_proxy: Arc::new(RwLock::new(eff)),
         }
-        let http = b.build().unwrap_or_else(|_| Client::new());
-        Self { http }
     }
 
     pub fn from_env() -> Self {
-        let proxy = std::env::var("HTTPS_PROXY")
-            .or_else(|_| std::env::var("https_proxy"))
-            .or_else(|_| std::env::var("HTTP_PROXY"))
-            .or_else(|_| std::env::var("http_proxy"))
-            .or_else(|_| std::env::var("ALL_PROXY"))
-            .or_else(|_| std::env::var("all_proxy"))
-            .ok();
-        Self::new(proxy.as_deref())
+        let detected = detect_system_proxy();
+        let http = build_http_client(detected.as_deref()).unwrap_or_else(|_| Client::new());
+        Self {
+            http: Arc::new(RwLock::new(http)),
+            proxy_mode: Arc::new(RwLock::new("system".to_string())),
+            proxy_url: Arc::new(RwLock::new(None)),
+            effective_proxy: Arc::new(RwLock::new(detected)),
+        }
     }
 
-    pub fn http(&self) -> &Client {
-        &self.http
+    pub fn reload_proxy(&self, mode: &str, manual_url: Option<&str>) -> AppResult<Option<String>> {
+        let mode_norm = match mode.trim().to_ascii_lowercase().as_str() {
+            "direct" => "direct",
+            "manual" => "manual",
+            _ => "system",
+        };
+        let stored_url = manual_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let (new_client, effective) = match mode_norm {
+            "direct" => (build_http_client(None)?, None),
+            "manual" => {
+                let Some(ref raw) = stored_url else {
+                    return Err(AppError::invalid("手动代理模式需要填写代理地址"));
+                };
+                if !is_supported_proxy_scheme(raw) {
+                    return Err(AppError::invalid(
+                        "代理地址必须以 http://、https://、socks5:// 或 socks5h:// 开头",
+                    ));
+                }
+                let parsed = url::Url::parse(raw)
+                    .map_err(|e| AppError::invalid(format!("代理地址格式无效: {e}")))?;
+                if parsed.host_str().map(|s| s.is_empty()).unwrap_or(true) {
+                    return Err(AppError::invalid("代理地址缺少主机名"));
+                }
+                (build_http_client(Some(raw))?, Some(raw.clone()))
+            }
+            _ => {
+                let detected = detect_system_proxy();
+                let client = build_http_client(detected.as_deref())?;
+                (client, detected)
+            }
+        };
+        *self.http.write().unwrap_or_else(|e| e.into_inner()) = new_client;
+        *self.proxy_mode.write().unwrap_or_else(|e| e.into_inner()) = mode_norm.to_string();
+        *self.proxy_url.write().unwrap_or_else(|e| e.into_inner()) = stored_url;
+        *self.effective_proxy.write().unwrap_or_else(|e| e.into_inner()) = effective.clone();
+        Ok(effective)
+    }
+
+    pub fn client(&self) -> Client {
+        self.http.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn http(&self) -> Client {
+        self.client()
+    }
+
+    pub fn effective_proxy(&self) -> Option<String> {
+        self.effective_proxy.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn proxy_mode(&self) -> String {
+        self.proxy_mode.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn proxy_url(&self) -> Option<String> {
+        self.proxy_url.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub async fn fetch_item(&self, item_id: &str) -> AppResult<BoothItemMeta> {
         let canonical_url = format!("https://booth.pm/ja/items/{item_id}");
         let json_url = format!("https://booth.pm/ja/items/{item_id}.json");
         let resp = self
-            .http
+            .client()
             .get(&json_url)
             .header("Accept", "application/json")
             .send()

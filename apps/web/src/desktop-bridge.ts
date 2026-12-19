@@ -1,9 +1,10 @@
 /**
  * Tauri 2 desktop bridge adapter.
  * When running inside Tauri 2 (withGlobalTauri: true), populates `window.assetVaultDesktop`
- * with the exact same 9-method contract as Electron's `preload.cjs` — zero changes needed
- * across all React components.
+ * with the same contract as Electron's `preload.cjs`, plus optional Tauri desktop prefs methods.
  */
+
+import type { DesktopPrefs } from "./file-intake";
 
 type TauriGlobal = {
   core?: { invoke: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T> };
@@ -51,6 +52,11 @@ export function installTauriDesktopBridge(): void {
       invoke<{ ok: true } | { ok: false; error: string; retry?: boolean }>("start_archive_drag", { token }),
     extractArchiveAndOpen: (req) =>
       invoke("extract_archive_and_open", { req }),
+    getDesktopPrefs: () => invoke<DesktopPrefs>("get_desktop_prefs"),
+    setAutostart: (enabled: boolean, startMinimized: boolean) =>
+      invoke<{ ok: boolean; autostart: boolean }>("set_autostart", { enabled, startMinimized }),
+    registerProtocol: () => invoke<{ ok: boolean; exe: string }>("register_protocol"),
+    openDirectory: (path: string) => invoke<boolean>("open_directory", { path }),
   };
 }
 

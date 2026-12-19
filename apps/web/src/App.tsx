@@ -2,8 +2,8 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type
 import type { AvatarMatch, CategoryNode, JobRow, LibraryRootRow, TagRow, UnitySelectionSource } from "@core/contracts";
 import {
   acceptCategorySuggestion, apiMode, categoryApiMessage, checkAppUpdate, describeError, getCategories, getCategoryCounts, getHealth,
-  getItem, listAvatars, listItems, listJobs, listProjects, listRoots, listTags, listUndoOperations, locateItemInUnity, mediaUrl,
-  onModeChange, patchItem, recordImport, registerProject, retryConnect, setItemCategory, undoOperation, unityStatus, jobAction as apiJobAction,
+  getItem, getSettings, listAvatars, listItems, listJobs, listProjects, listRoots, listTags, listUndoOperations, locateItemInUnity, mediaUrl,
+  onModeChange, patchItem, recordImport, registerProject, retryConnect, setItemCategory, undoOperation, unityStatus, updateSettings, jobAction as apiJobAction,
   type ProjectRow,
 } from "./api";
 import type { AvatarCard, CategoryCounts, CategoryStats, HealthResponse, ItemCardWeb, ItemsResponse, UpdateCheckResponse, ViewMode } from "./types";
@@ -51,13 +51,44 @@ const ImageLightbox = lazy(() => import("./components/ImageLightbox").then((modu
 const UnityMcpPanel = lazy(() => import("./components/UnityMcpPanel").then((module) => ({ default: module.UnityMcpPanel })));
 const HOME_SEARCH_KEY = "av.homeSearch";
 const THEME_KEY = "av.theme";
-type ThemeMode = "dark" | "light";
+const LITE_UI_KEY = "av.liteUi";
+type ThemeMode = "dark" | "light" | "system";
+type ResolvedTheme = "dark" | "light";
 type HomeSearch = { text: string; filters: FilterState; selectedAvatarIds: number[]; avatarMatch: AvatarMatch; ownedOnly: boolean };
 type MaintenanceTab = "health" | "cleanup" | "safe-cleanup" | "duplicates" | "booth-updates" | "search-index" | "undo" | "migration";
 type UnityTab = "mcp-install" | "lookup" | "inventory" | "timeline" | "avatar-health" | "history";
 
-function readTheme(): ThemeMode {
-  try { return localStorage.getItem(THEME_KEY) === "light" ? "light" : "dark"; } catch { return "dark"; }
+function readThemeMode(): ThemeMode {
+  try {
+    const v = localStorage.getItem(THEME_KEY);
+    return v === "light" || v === "system" ? v : "dark";
+  } catch { return "dark"; }
+}
+
+function readLiteUi(): boolean {
+  try { return localStorage.getItem(LITE_UI_KEY) === "1"; } catch { return false; }
+}
+
+function getSystemTheme(): ResolvedTheme {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return "dark";
+  return window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+}
+
+function applyThemeAttr(mode: ThemeMode, systemTheme: ResolvedTheme): void {
+  if (typeof document !== "undefined") {
+    document.documentElement.dataset.theme = mode === "system" ? systemTheme : mode;
+  }
+}
+
+function applyLiteAttr(enabled: boolean): void {
+  if (typeof document !== "undefined") {
+    document.documentElement.dataset.lite = enabled ? "1" : "0";
+  }
+}
+
+if (typeof document !== "undefined") {
+  applyThemeAttr(readThemeMode(), getSystemTheme());
+  applyLiteAttr(readLiteUi());
 }
 
 function readHomeSearch(): HomeSearch | null {
@@ -72,11 +103,30 @@ function readHomeSearch(): HomeSearch | null {
 
 export default function App() {
   useDialogKeyboard();
-  const [theme, setTheme] = useState<ThemeMode>(readTheme);
+  const [themeMode, setThemeMode] = useState<ThemeMode>(readThemeMode);
+  const [systemTheme, setSystemTheme] = useState<ResolvedTheme>(getSystemTheme);
+  const [liteUi, setLiteUi] = useState<boolean>(readLiteUi);
+  const resolvedTheme: ResolvedTheme = themeMode === "system" ? systemTheme : themeMode;
   useEffect(() => {
-    if (typeof document !== "undefined") document.documentElement.dataset.theme = theme;
-    try { localStorage.setItem(THEME_KEY, theme); } catch { /* 忽略 */ }
-  }, [theme]);
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(prefers-color-scheme: light)");
+    const onChange = (ev: MediaQueryListEvent) => setSystemTheme(ev.matches ? "light" : "dark");
+    setSystemTheme(mq.matches ? "light" : "dark");
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", onChange);
+      return () => mq.removeEventListener("change", onChange);
+    }
+    mq.addListener(onChange);
+    return () => mq.removeListener(onChange);
+  }, []);
+  useEffect(() => {
+    applyThemeAttr(themeMode, systemTheme);
+    try { localStorage.setItem(THEME_KEY, themeMode); } catch { /* 忽略 */ }
+  }, [themeMode, systemTheme]);
+  useEffect(() => {
+    applyLiteAttr(liteUi);
+    try { localStorage.setItem(LITE_UI_KEY, liteUi ? "1" : "0"); } catch { /* 忽略 */ }
+  }, [liteUi]);
   const [savedHome, setSavedHome] = useState<HomeSearch | null>(readHomeSearch);
   const [mode, setMode] = useState<ViewMode>(apiMode());
   const unity = useUnityLiveStatus(mode === "live");
@@ -213,6 +263,8 @@ export default function App() {
   /** 检查更新：正在请求 / 有更新时的面板数据（无更新只 toast，不弹面板）。 */
   const [updateBusy, setUpdateBusy] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResponse | null>(null);
+  const [updateBadge, setUpdateBadge] = useState<UpdateCheckResponse | null>(null);
+  const autoUpdateCheckedRef = useRef(false);
 
   useEffect(() => {
     try {
@@ -264,16 +316,41 @@ export default function App() {
 
   useEffect(() => { loadAvatars(); loadMeta(); loadJobs(); loadCategories(); }, [mode, loadAvatars, loadMeta, loadJobs, loadCategories]);
 
-  // 启动后**静默**检查一次更新：有更新才弹面板，失败/已是最新都不打扰（离线可用性优先）。
-  // 依赖 mode：内置 mock 模式下后端不可达，等切回 live 再试。
-  useEffect(() => {
+  // 启动时读取后端设置，同步轻量省内存模式、主题模式，并按 autoCheckUpdate 执行一次静默更新检查。
+  const syncAppSettings = useCallback((isBoot = false) => {
     if (mode !== "live") return;
-    let alive = true;
-    checkAppUpdate(false)
-      .then((r) => { if (alive && r.ok && r.hasUpdate) setUpdateInfo(r); })
-      .catch(() => { /* 静默 */ });
-    return () => { alive = false; };
-  }, [mode]);
+    getSettings()
+      .then((s) => {
+        if (typeof s.liteUi === "boolean") {
+          setLiteUi(s.liteUi);
+          applyLiteAttr(s.liteUi);
+          try { localStorage.setItem(LITE_UI_KEY, s.liteUi ? "1" : "0"); } catch { /* 忽略 */ }
+        }
+        if (s.themeMode === "dark" || s.themeMode === "light" || s.themeMode === "system") {
+          setThemeMode(s.themeMode);
+          try { localStorage.setItem(THEME_KEY, s.themeMode); } catch { /* 忽略 */ }
+        }
+        if (isBoot && s.autoCheckUpdate && !autoUpdateCheckedRef.current) {
+          autoUpdateCheckedRef.current = true;
+          checkAppUpdate(false)
+            .then((r) => {
+              if (r.ok && r.hasUpdate) {
+                setUpdateBadge(r);
+                toast("info", `发现新版本 v${r.latest}（当前 v${r.current}）`, {
+                  label: "查看",
+                  onClick: () => setUpdateInfo(r),
+                });
+              }
+            })
+            .catch(() => { /* 静默 */ });
+        }
+      })
+      .catch(() => { /* 旧后端或离线时保留本地缓存 */ });
+  }, [mode, toast]);
+
+  useEffect(() => {
+    syncAppSettings(true);
+  }, [syncAppSettings]);
 
   const doCheckUpdate = useCallback(() => {
     if (updateBusy) return;
@@ -281,7 +358,8 @@ export default function App() {
     checkAppUpdate(true)
       .then((r) => {
         if (!r.ok) { toast("bad", "检查更新失败：" + (r.error ?? "未知原因")); return; }
-        if (r.hasUpdate) { setUpdateInfo(r); return; }
+        if (r.hasUpdate) { setUpdateBadge(r); setUpdateInfo(r); return; }
+        setUpdateBadge(null);
         toast("ok", "已是最新（v" + r.current + "）");
       })
       .catch((e) => toast("bad", "检查更新失败：" + describeError(e)))
@@ -864,6 +942,16 @@ export default function App() {
               ? ["Unity", currentEditor.projectName || currentEditor.projectPath, unityPhase].filter(Boolean).join(" · ")
               : unity.checking ? "正在检测 Unity…" : "Unity 未连接"}
           </button>
+          {updateBadge?.hasUpdate && (
+            <button
+              type="button"
+              className="badge badge-btn ok"
+              onClick={() => setUpdateInfo(updateBadge)}
+              title={`发现新版本 v${updateBadge.latest}（当前 v${updateBadge.current}），点击查看`}
+            >
+              新版本 v{updateBadge.latest}
+            </button>
+          )}
           <span className="spacer" />
           <div className="main-actions">
             <button
@@ -916,11 +1004,15 @@ export default function App() {
           <button
             type="button"
             className="btn ghost icon-btn"
-            aria-label={theme === "dark" ? "切换到浅色主题" : "切换到深色主题"}
-            title={theme === "dark" ? "切换到浅色主题（Paper Studio）" : "切换到深色主题（Obsidian Studio）"}
-            onClick={() => setTheme((current) => (current === "dark" ? "light" : "dark"))}
+            aria-label={resolvedTheme === "dark" ? "切换到浅色主题" : "切换到深色主题"}
+            title={resolvedTheme === "dark" ? "切换到浅色主题（Paper Studio）" : "切换到深色主题（Obsidian Studio）"}
+            onClick={() => {
+              const next: ThemeMode = resolvedTheme === "dark" ? "light" : "dark";
+              setThemeMode(next);
+              if (mode === "live") void updateSettings({ themeMode: next }).catch(() => { /* 忽略 */ });
+            }}
           >
-            {theme === "dark" ? (
+            {resolvedTheme === "dark" ? (
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <circle cx="12" cy="12" r="4" /><path d="M12 2v2" /><path d="M12 20v2" /><path d="m4.93 4.93 1.41 1.41" /><path d="m17.66 17.66 1.41 1.41" /><path d="M2 12h2" /><path d="M20 12h2" /><path d="m6.34 17.66-1.41 1.41" /><path d="m19.07 4.93-1.41 1.41" />
               </svg>
@@ -1147,8 +1239,17 @@ export default function App() {
       {/* 查重面板先渲染：点条目打开详情时，详情（后渲染、同 z-index）盖在它上面，关掉详情即回到面板 */}
       {settingsPanel && (
         <Suspense fallback={<div className="pane-body"><Spinner /></div>}>
-          <SettingsPanel hidden={previewPanel || !!updateInfo} onClose={() => setSettingsPanel(false)} onToast={toast} onChanged={() => { loadMeta(); loadItems(); void unity.refresh(); }}
-            onOpenScan={openScanPanel} onCheckUpdate={doCheckUpdate} checkingUpdate={updateBusy} />
+          <SettingsPanel
+            hidden={previewPanel || !!updateInfo}
+            onClose={() => setSettingsPanel(false)}
+            onToast={toast}
+            onChanged={() => { loadMeta(); loadItems(); syncAppSettings(false); void unity.refresh(); }}
+            onThemeModeChange={setThemeMode}
+            onLiteUiChange={setLiteUi}
+            onOpenScan={openScanPanel}
+            onCheckUpdate={doCheckUpdate}
+            checkingUpdate={updateBusy}
+          />
         </Suspense>
       )}
       {previewPanel && (

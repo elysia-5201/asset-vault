@@ -1206,3 +1206,57 @@ input[type=color] { background: var(--surface-input); border: 1px solid var(--li
   display: flex; flex-direction: column; gap: 5px; padding: 8px 10px;
   border: 1px solid var(--line-soft); border-radius: 9px; background: var(--surface-inset);
 }
+
+.settings-path-row { display: flex; align-items: center; gap: 6px; }
+.settings-path-row > input { flex: 1 1 0; width: auto; min-width: 0; }
+.settings-kv { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.settings-check-stack { display: flex; flex-direction: column; gap: 6px; }
+.settings-body select {
+  padding: 6px 10px; border-radius: var(--radius-sm); border: 1px solid var(--line);
+  background: var(--surface-input); color: var(--fg); font-size: 12.5px;
+}
+
+/* 轻量省内存模式（降低 WebView2 GPU 合成层与显存占用） */
+html[data-lite="1"] {
+  --bg-glass: var(--bg-panel);
+  --bg-elevated: var(--bg-solid);
+  --bg-soft: var(--bg-panel);
+  --bg-card: var(--bg-solid);
+  --bg-hi: #222a44;
+}
+html[data-lite="1"][data-theme="light"] {
+  --bg-glass: var(--bg-panel);
+  --bg-elevated: var(--bg-solid);
+  --bg-soft: #f5f7fc;
+  --bg-card: var(--bg-solid);
+  --bg-hi: #e8eef9;
+}
+html[data-lite="1"],
+html[data-lite="1"] *,
+html[data-lite="1"] *::before,
+html[data-lite="1"] *::after {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  transition-duration: 0.01ms !important;
+  animation-duration: 0.01ms !important;
+}
+html[data-lite="1"] .main-head,
+html[data-lite="1"] .side-panel,
+html[data-lite="1"] .history-panel,
+html[data-lite="1"] .search-wrap,
+html[data-lite="1"] .more-menu,
+html[data-lite="1"] .cat-more-panel,
+html[data-lite="1"] .import-drop-overlay {
+  background: var(--bg-glass);
+}
+html[data-lite="1"] .backdrop {
+  background: rgba(4, 7, 13, 0.78);
+}
+html[data-lite="1"][data-theme="light"] .backdrop {
+  background: rgba(15, 23, 42, 0.42);
+}
+html[data-lite="1"] .thumb .corner .badge,
+html[data-lite="1"] .thumb-bar,
+html[data-lite="1"] .card .overlay-bar {
+  background: var(--bg-elevated);
+}

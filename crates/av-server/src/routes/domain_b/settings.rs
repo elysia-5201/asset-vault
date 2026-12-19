@@ -390,13 +390,52 @@ async fn delete_tag(State(state): State<AppState>, AxumPath(id_raw): AxumPath<St
 
 // ---------- settings ----------
 
-async fn get_settings(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+fn settings_payload(state: &AppState) -> ApiResult<Value> {
     let mcp_url = get_setting_val(&state.db, "unity_mcp_url")?.unwrap_or_default();
     let allow_remote = get_setting_val(&state.db, "unity_mcp_allow_remote")?.unwrap_or_default() == "1";
     let update_repo = get_setting_val(&state.db, UPDATE_REPO_KEY)?.unwrap_or_default().trim().to_string();
     let update_token_set = !get_setting_val(&state.db, UPDATE_TOKEN_KEY)?.unwrap_or_default().trim().is_empty();
     let watches = parse_watches(get_setting_val(&state.db, WATCH_KEY)?);
-    Ok(Json(json!({
+
+    let close_action = match get_setting_val(&state.db, "close_action")?
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "quit" => "quit",
+        _ => "tray",
+    };
+    let start_minimized = get_setting_val(&state.db, "start_minimized")?.unwrap_or_default() == "1";
+    let proxy_mode = match get_setting_val(&state.db, "proxy_mode")?
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "manual" => "manual",
+        "direct" => "direct",
+        _ => "system",
+    };
+    let proxy_url = get_setting_val(&state.db, "proxy_url")?.unwrap_or_default().trim().to_string();
+    let lite_ui = get_setting_val(&state.db, "lite_ui")?.unwrap_or_default() == "1";
+    let auto_check_update = get_setting_val(&state.db, "auto_check_update")?.unwrap_or_default() == "1";
+    let backup_keep_count = get_setting_val(&state.db, "backup_keep_count")?
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .map(|n| n.clamp(1, 100))
+        .unwrap_or(10);
+    let theme_mode = match get_setting_val(&state.db, "theme_mode")?
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "light" => "light",
+        "system" => "system",
+        _ => "dark",
+    };
+
+    Ok(json!({
         "downloadRoot": download_root_of(&state.db, &state.data_dir),
         "dataDir": state.data_dir.to_string_lossy(),
         "dbPath": state.db.path().to_string_lossy(),
@@ -406,7 +445,24 @@ async fn get_settings(State(state): State<AppState>) -> ApiResult<Json<Value>> {
         "unityMcpCandidates": UNITY_MCP_URLS,
         "updateRepo": update_repo,
         "updateTokenSet": update_token_set,
-    })))
+        "closeAction": close_action,
+        "startMinimized": start_minimized,
+        "proxyMode": proxy_mode,
+        "proxyUrl": proxy_url,
+        "effectiveProxy": state.booth.effective_proxy(),
+        "liteUi": lite_ui,
+        "autoCheckUpdate": auto_check_update,
+        "backupKeepCount": backup_keep_count,
+        "themeMode": theme_mode,
+        "serverUrl": state.url,
+        "serverPort": state.port,
+        "logsDir": state.logs_dir.to_string_lossy(),
+        "backupsDir": state.backups_dir().to_string_lossy(),
+    }))
+}
+
+async fn get_settings(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    Ok(Json(settings_payload(&state)?))
 }
 
 async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
@@ -443,6 +499,76 @@ async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>) ->
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string());
 
+    let next_close_action: Option<String> = match body.get("closeAction") {
+        Some(Value::String(s)) => {
+            let v = s.trim().to_ascii_lowercase();
+            if v != "tray" && v != "quit" {
+                return Err(ApiError(AppError::invalid("closeAction 只能是 tray 或 quit")));
+            }
+            Some(v)
+        }
+        Some(_) => return Err(ApiError(AppError::invalid("closeAction 只能是 tray 或 quit"))),
+        None => None,
+    };
+
+    let next_theme_mode: Option<String> = match body.get("themeMode") {
+        Some(Value::String(s)) => {
+            let v = s.trim().to_ascii_lowercase();
+            if v != "dark" && v != "light" && v != "system" {
+                return Err(ApiError(AppError::invalid("themeMode 只能是 dark、light 或 system")));
+            }
+            Some(v)
+        }
+        Some(_) => return Err(ApiError(AppError::invalid("themeMode 只能是 dark、light 或 system"))),
+        None => None,
+    };
+
+    let has_proxy_mode = body.get("proxyMode").is_some();
+    let has_proxy_url = body.get("proxyUrl").is_some();
+    let next_proxy_mode_opt: Option<String> = match body.get("proxyMode") {
+        Some(Value::String(s)) => {
+            let v = s.trim().to_ascii_lowercase();
+            if v != "system" && v != "manual" && v != "direct" {
+                return Err(ApiError(AppError::invalid("proxyMode 只能是 system、manual 或 direct")));
+            }
+            Some(v)
+        }
+        Some(_) => return Err(ApiError(AppError::invalid("proxyMode 只能是 system、manual 或 direct"))),
+        None => None,
+    };
+    let next_proxy_url_opt: Option<String> = match body.get("proxyUrl") {
+        Some(Value::Null) => Some(String::new()),
+        Some(Value::String(s)) => Some(s.trim().to_string()),
+        Some(_) => return Err(ApiError(AppError::invalid("proxyUrl 必须是字符串"))),
+        None => None,
+    };
+
+    let next_start_minimized = body.get("startMinimized").and_then(|v| v.as_bool());
+    let next_lite_ui = body.get("liteUi").and_then(|v| v.as_bool());
+    let next_auto_check_update = body.get("autoCheckUpdate").and_then(|v| v.as_bool());
+    let next_backup_keep_count = match body.get("backupKeepCount") {
+        Some(v) => {
+            let n = v
+                .as_i64()
+                .ok_or_else(|| ApiError(AppError::invalid("backupKeepCount 必须是整数")))?;
+            Some(n.clamp(1, 100))
+        }
+        None => None,
+    };
+
+    // Validate and reload proxy live before persisting to DB.
+    if has_proxy_mode || has_proxy_url {
+        let cur_proxy_mode = get_setting_val(&state.db, "proxy_mode")?
+            .unwrap_or_else(|| "system".to_string());
+        let cur_proxy_url = get_setting_val(&state.db, "proxy_url")?.unwrap_or_default();
+        let eff_mode = next_proxy_mode_opt.as_deref().unwrap_or(cur_proxy_mode.as_str());
+        let eff_url = next_proxy_url_opt.as_deref().unwrap_or(cur_proxy_url.as_str());
+        state
+            .booth
+            .reload_proxy(eff_mode, Some(eff_url))
+            .map_err(ApiError)?;
+    }
+
     if let Some(ref dr) = next_download_root {
         if !dr.is_empty() {
             std::fs::create_dir_all(dr)?;
@@ -467,19 +593,32 @@ async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>) ->
     if let Some(ref tok) = next_update_token {
         set_setting_val(&state.db, UPDATE_TOKEN_KEY, Some(tok))?;
     }
+    if let Some(ref ca) = next_close_action {
+        set_setting_val(&state.db, "close_action", Some(ca))?;
+    }
+    if let Some(v) = next_start_minimized {
+        set_setting_val(&state.db, "start_minimized", Some(if v { "1" } else { "0" }))?;
+    }
+    if let Some(ref pm) = next_proxy_mode_opt {
+        set_setting_val(&state.db, "proxy_mode", Some(pm))?;
+    }
+    if let Some(ref pu) = next_proxy_url_opt {
+        set_setting_val(&state.db, "proxy_url", Some(pu))?;
+    }
+    if let Some(v) = next_lite_ui {
+        set_setting_val(&state.db, "lite_ui", Some(if v { "1" } else { "0" }))?;
+    }
+    if let Some(v) = next_auto_check_update {
+        set_setting_val(&state.db, "auto_check_update", Some(if v { "1" } else { "0" }))?;
+    }
+    if let Some(n) = next_backup_keep_count {
+        set_setting_val(&state.db, "backup_keep_count", Some(&n.to_string()))?;
+    }
+    if let Some(ref tm) = next_theme_mode {
+        set_setting_val(&state.db, "theme_mode", Some(tm))?;
+    }
 
-    let mcp_url = get_setting_val(&state.db, "unity_mcp_url")?.unwrap_or_default();
-    let allow_remote = get_setting_val(&state.db, "unity_mcp_allow_remote")?.unwrap_or_default() == "1";
-    let update_repo = get_setting_val(&state.db, UPDATE_REPO_KEY)?.unwrap_or_default().trim().to_string();
-    let update_token_set = !get_setting_val(&state.db, UPDATE_TOKEN_KEY)?.unwrap_or_default().trim().is_empty();
-
-    Ok(Json(json!({
-        "downloadRoot": download_root_of(&state.db, &state.data_dir),
-        "unityMcpUrl": public_mcp_url(&mcp_url),
-        "unityMcpAllowRemote": allow_remote,
-        "updateRepo": update_repo,
-        "updateTokenSet": update_token_set,
-    })))
+    Ok(Json(settings_payload(&state)?))
 }
 
 // ---------- update-check ----------
@@ -548,7 +687,7 @@ async fn update_check(
     let url = format!("https://api.github.com/repos/{slug}/releases/latest");
     let mut req = state
         .booth
-        .http()
+        .client()
         .get(&url)
         .timeout(Duration::from_secs(8))
         .header("user-agent", "AssetVault-UpdateCheck")

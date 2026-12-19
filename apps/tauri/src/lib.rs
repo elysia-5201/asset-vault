@@ -84,6 +84,84 @@ fn pick_logs_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("logs")
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct SavedWindowBounds {
+    width: Option<f64>,
+    height: Option<f64>,
+    x: Option<i32>,
+    y: Option<i32>,
+    maximized: Option<bool>,
+}
+
+fn load_window_bounds(db: &av_db::pool::DbPool) -> Option<SavedWindowBounds> {
+    let raw = av_db::repo::get_setting(db, "window_bounds").ok().flatten()?;
+    serde_json::from_str::<SavedWindowBounds>(&raw).ok()
+}
+
+fn save_window_bounds(win: &WebviewWindow, db: &av_db::pool::DbPool) {
+    let mut bounds = load_window_bounds(db).unwrap_or_default();
+    let maximized = win.is_maximized().unwrap_or(false);
+    bounds.maximized = Some(maximized);
+    if !maximized {
+        let scale = win.scale_factor().unwrap_or(1.0).max(0.5);
+        if let Ok(size) = win.inner_size() {
+            let logical = size.to_logical::<f64>(scale);
+            if logical.width >= 1100.0 && logical.height >= 700.0 {
+                bounds.width = Some(logical.width.round());
+                bounds.height = Some(logical.height.round());
+            }
+        }
+        if let Ok(pos) = win.outer_position() {
+            let logical_pos = pos.to_logical::<f64>(scale);
+            let x = logical_pos.x.round() as i32;
+            let y = logical_pos.y.round() as i32;
+            if (-2000..=10000).contains(&x) && (-2000..=10000).contains(&y) {
+                bounds.x = Some(x);
+                bounds.y = Some(y);
+            }
+        }
+    }
+    if let Ok(serialized) = serde_json::to_string(&bounds) {
+        let _ = av_db::repo::set_setting(db, "window_bounds", Some(&serialized));
+    }
+}
+
+fn forward_protocol_urls(server_url: &str, args: impl IntoIterator<Item = String>) {
+    for arg in args {
+        let cleaned = arg.trim_matches('"').trim();
+        if cleaned.to_ascii_lowercase().starts_with("booth-library-manager://") {
+            let target = format!("{}/api/import/download", server_url);
+            let raw = cleaned.to_string();
+            tauri::async_runtime::spawn(async move {
+                let _ = reqwest::Client::new()
+                    .post(target)
+                    .json(&json!({ "protocolUrl": raw }))
+                    .send()
+                    .await;
+            });
+        }
+    }
+}
+
+#[cfg(windows)]
+fn extract_exe_from_command(cmd: &str) -> Option<String> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let exe = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().unwrap_or("")
+    } else {
+        trimmed.split_whitespace().next().unwrap_or("")
+    };
+    let exe = exe.trim();
+    if exe.is_empty() {
+        None
+    } else {
+        Some(exe.to_string())
+    }
+}
+
 fn open_or_focus_main_window(app: &AppHandle, server_url: &str) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
@@ -94,29 +172,74 @@ fn open_or_focus_main_window(app: &AppHandle, server_url: &str) {
     let Ok(parsed) = url::Url::parse(server_url) else {
         return;
     };
-    let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(parsed))
+    let saved = app
+        .try_state::<DesktopState>()
+        .and_then(|s| load_window_bounds(&s.server_state.db));
+    let mut width = 1440.0;
+    let mut height = 920.0;
+    let mut saved_pos: Option<(f64, f64)> = None;
+    let mut start_maximized = false;
+    if let Some(b) = saved {
+        if let (Some(w), Some(h)) = (b.width, b.height) {
+            if w >= 1100.0 && h >= 700.0 {
+                width = w;
+                height = h;
+            }
+        }
+        if let (Some(x), Some(y)) = (b.x, b.y) {
+            if (-2000..=10000).contains(&x) && (-2000..=10000).contains(&y) {
+                saved_pos = Some((x as f64, y as f64));
+            }
+        }
+        start_maximized = b.maximized.unwrap_or(false);
+    }
+
+    let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(parsed))
         .title("AssetVault 资源库")
-        .inner_size(1440.0, 920.0)
+        .inner_size(width, height)
         .min_inner_size(1100.0, 700.0)
         .resizable(true)
-        .center()
         .additional_browser_args(
             "--js-flags=--max-old-space-size=128 --disable-features=BackForwardCache --disable-background-networking --disable-component-update --disable-sync",
         );
+    if let Some((x, y)) = saved_pos {
+        builder = builder.position(x, y);
+    } else {
+        builder = builder.center();
+    }
+    if start_maximized {
+        builder = builder.maximized(true);
+    }
     match builder.build() {
         Ok(win) => {
             let app_clone = app.clone();
             win.on_window_event(move |event| {
                 if let WindowEvent::CloseRequested { api, .. } = event {
-                    let quitting = app_clone
-                        .try_state::<DesktopState>()
-                        .map(|s| s.quitting.load(Ordering::SeqCst))
-                        .unwrap_or(false);
-                    if !quitting {
-                        // Destroy WebView2 window on close to drop RAM to ~15 MB while keeping backend & tray alive!
-                        api.prevent_close();
+                    let (quitting, close_action) = if let Some(state) = app_clone.try_state::<DesktopState>() {
                         if let Some(w) = app_clone.get_webview_window("main") {
-                            let _ = w.destroy();
+                            save_window_bounds(&w, &state.server_state.db);
+                        }
+                        let q = state.quitting.load(Ordering::SeqCst);
+                        let ca = av_db::repo::get_setting(&state.server_state.db, "close_action")
+                            .ok()
+                            .flatten()
+                            .unwrap_or_else(|| "tray".to_string());
+                        (q, ca)
+                    } else {
+                        (false, "tray".to_string())
+                    };
+                    if !quitting {
+                        if close_action.trim().eq_ignore_ascii_case("quit") {
+                            if let Some(state) = app_clone.try_state::<DesktopState>() {
+                                state.quitting.store(true, Ordering::SeqCst);
+                            }
+                            app_clone.exit(0);
+                        } else {
+                            // Destroy WebView2 window on close to drop RAM to ~15 MB while keeping backend & tray alive!
+                            api.prevent_close();
+                            if let Some(w) = app_clone.get_webview_window("main") {
+                                let _ = w.destroy();
+                            }
                         }
                     }
                 }
@@ -126,6 +249,143 @@ fn open_or_focus_main_window(app: &AppHandle, server_url: &str) {
             tracing::error!("Failed to create main window: {e}");
         }
     }
+}
+
+#[tauri::command]
+fn get_desktop_prefs(state: State<'_, DesktopState>) -> Result<Value, String> {
+    let current_exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    #[cfg(windows)]
+    let (autostart, protocol_exe) = {
+        use winreg::enums::HKEY_CURRENT_USER;
+        use winreg::RegKey;
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let auto = hkcu
+            .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")
+            .ok()
+            .and_then(|k| k.get_value::<String, _>("AssetVault").ok())
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+        let proto_exe = hkcu
+            .open_subkey(r"Software\Classes\booth-library-manager\shell\open\command")
+            .ok()
+            .and_then(|k| k.get_value::<String, _>("").ok())
+            .and_then(|v| extract_exe_from_command(&v));
+        (auto, proto_exe)
+    };
+    #[cfg(not(windows))]
+    let (autostart, protocol_exe): (bool, Option<String>) = (false, None);
+
+    Ok(json!({
+        "autostart": autostart,
+        "protocolRegistered": protocol_exe.is_some(),
+        "protocolExe": protocol_exe,
+        "currentExe": current_exe,
+        "dataDir": state.data_dir.to_string_lossy(),
+        "logsDir": state.server_state.logs_dir.to_string_lossy(),
+        "serverUrl": state.server_url,
+        "serverPort": state.server_state.port,
+    }))
+}
+
+#[tauri::command]
+fn set_autostart(enabled: bool, start_minimized: bool) -> Result<Value, String> {
+    #[cfg(windows)]
+    {
+        use winreg::enums::HKEY_CURRENT_USER;
+        use winreg::RegKey;
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let (key, _) = hkcu
+            .create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")
+            .map_err(|e| e.to_string())?;
+        if enabled {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let val = if start_minimized {
+                format!("\"{}\" --tray", exe.to_string_lossy())
+            } else {
+                format!("\"{}\"", exe.to_string_lossy())
+            };
+            key.set_value("AssetVault", &val).map_err(|e| e.to_string())?;
+        } else {
+            let _ = key.delete_value("AssetVault");
+        }
+        Ok(json!({ "ok": true, "autostart": enabled }))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (enabled, start_minimized);
+        Err("仅支持 Windows 开机自启".to_string())
+    }
+}
+
+#[tauri::command]
+fn register_protocol() -> Result<Value, String> {
+    #[cfg(windows)]
+    {
+        use winreg::enums::HKEY_CURRENT_USER;
+        use winreg::RegKey;
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let exe_str = exe.to_string_lossy().to_string();
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let (proto_key, _) = hkcu
+            .create_subkey(r"Software\Classes\booth-library-manager")
+            .map_err(|e| e.to_string())?;
+        proto_key
+            .set_value("", &"URL:AssetVault BOOTH Protocol")
+            .map_err(|e| e.to_string())?;
+        proto_key
+            .set_value("URL Protocol", &"")
+            .map_err(|e| e.to_string())?;
+        let (cmd_key, _) = hkcu
+            .create_subkey(r"Software\Classes\booth-library-manager\shell\open\command")
+            .map_err(|e| e.to_string())?;
+        cmd_key
+            .set_value("", &format!("\"{exe_str}\" \"%1\""))
+            .map_err(|e| e.to_string())?;
+        Ok(json!({ "ok": true, "exe": exe_str }))
+    }
+    #[cfg(not(windows))]
+    {
+        Err("仅支持 Windows 协议注册".to_string())
+    }
+}
+
+#[tauri::command]
+fn open_directory(state: State<'_, DesktopState>, path: String) -> Result<Value, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("目录路径不能为空".to_string());
+    }
+    let pb = PathBuf::from(trimmed);
+    let norm = av_core::pathnorm::normalize_path(trimmed);
+    let known_dirs = [
+        state.data_dir.to_string_lossy().to_string(),
+        state.server_state.logs_dir.to_string_lossy().to_string(),
+        state.server_state.backups_dir().to_string_lossy().to_string(),
+    ];
+    let is_known = known_dirs
+        .iter()
+        .any(|d| av_core::pathnorm::normalize_path(d) == norm);
+    if !pb.exists() {
+        if is_known {
+            std::fs::create_dir_all(&pb).map_err(|e| e.to_string())?;
+        } else {
+            return Err("目录不存在".to_string());
+        }
+    }
+    if !pb.is_dir() {
+        return Err("路径不是目录".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(&pb)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(json!({ "ok": true }))
 }
 
 #[tauri::command]
@@ -462,20 +722,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_single_instance::init(move |app, argv, _cwd| {
             open_or_focus_main_window(app, &url_for_single);
-            for arg in argv {
-                let cleaned = arg.trim_matches('"').trim();
-                if cleaned.to_ascii_lowercase().starts_with("booth-library-manager://") {
-                    let target = format!("{}/api/import/download", url_for_single);
-                    let raw = cleaned.to_string();
-                    tauri::async_runtime::spawn(async move {
-                        let _ = reqwest::Client::new()
-                            .post(target)
-                            .json(&json!({ "protocolUrl": raw }))
-                            .send()
-                            .await;
-                    });
-                }
-            }
+            forward_protocol_urls(&url_for_single, argv);
         }))
         .manage(desktop_state)
         .invoke_handler(tauri::generate_handler![
@@ -487,6 +734,10 @@ pub fn run() {
             extract_archive_and_open,
             prepare_archive_drag,
             start_archive_drag,
+            get_desktop_prefs,
+            set_autostart,
+            register_protocol,
+            open_directory,
         ])
         .setup(move |app| {
             let show_item = MenuItem::with_id(app, "show", "打开 AssetVault 窗口", true, None::<&str>)?;
@@ -543,10 +794,18 @@ pub fn run() {
                 })
                 .build(app)?;
 
-            let start_in_tray = std::env::args().any(|a| a == "--tray" || a == "--minimized");
+            let start_minimized_pref = app
+                .try_state::<DesktopState>()
+                .and_then(|s| av_db::repo::get_setting(&s.server_state.db, "start_minimized").ok().flatten())
+                .map(|v| v == "1")
+                .unwrap_or(false);
+            let args: Vec<String> = std::env::args().collect();
+            let start_in_tray = start_minimized_pref
+                || args.iter().any(|a| a == "--tray" || a == "--minimized");
             if !start_in_tray {
                 open_or_focus_main_window(app.handle(), &url_for_setup);
             }
+            forward_protocol_urls(&url_for_setup, args);
             Ok(())
         })
         .build(tauri::generate_context!())

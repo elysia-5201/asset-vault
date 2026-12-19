@@ -7,8 +7,6 @@ use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use reqwest::redirect::Policy;
-use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path as FsPath, PathBuf};
@@ -99,29 +97,6 @@ fn latest_cache() -> &'static Mutex<Option<(Instant, Value)>> {
     CACHE.get_or_init(|| Mutex::new(None))
 }
 
-fn build_proxied_client(timeout: Duration, follow_redirects: bool) -> Client {
-    let mut b = Client::builder()
-        .timeout(timeout)
-        .redirect(if follow_redirects {
-            Policy::limited(5)
-        } else {
-            Policy::none()
-        });
-    // Explicitly honor HTTPS_PROXY / HTTP_PROXY / ALL_PROXY if set in env (reqwest also checks these by default unless disabled)
-    if let Ok(p) = std::env::var("HTTPS_PROXY")
-        .or_else(|_| std::env::var("https_proxy"))
-        .or_else(|_| std::env::var("ALL_PROXY"))
-        .or_else(|_| std::env::var("all_proxy"))
-    {
-        if !p.trim().is_empty() {
-            if let Ok(proxy) = reqwest::Proxy::https(p.trim()) {
-                b = b.proxy(proxy);
-            }
-        }
-    }
-    b.build().unwrap_or_else(|_| Client::new())
-}
-
 async fn get_latest(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -149,11 +124,12 @@ async fn get_latest(
         .filter(|s| !s.is_empty());
 
     let checked_at = now_iso();
-    let api_client = build_proxied_client(Duration::from_secs(8), true);
+    let api_client = state.booth.client();
     let mut req = api_client
         .get(format!(
             "https://api.github.com/repos/{UNITY_MCP_GITHUB_REPO}/releases/latest"
         ))
+        .timeout(Duration::from_secs(8))
         .header("accept", "application/vnd.github+json")
         .header("user-agent", "AssetVault-UnityMCP-Check");
     if let Some(tok) = &token {
@@ -197,11 +173,12 @@ async fn get_latest(
     }
 
     // Fallback 1: GitHub web redirect (avoids api.github.com 60/hr rate limit)
-    let web_client = build_proxied_client(Duration::from_secs(8), false);
+    let web_client = state.booth.client();
     if let Ok(resp) = web_client
         .head(format!(
             "https://github.com/{UNITY_MCP_GITHUB_REPO}/releases/latest"
         ))
+        .timeout(Duration::from_secs(8))
         .header("user-agent", "AssetVault-UnityMCP-Check")
         .send()
         .await
@@ -237,6 +214,7 @@ async fn get_latest(
         .get(format!(
             "https://api.github.com/repos/{UNITY_MCP_GITHUB_REPO}/tags?per_page=10"
         ))
+        .timeout(Duration::from_secs(8))
         .header("accept", "application/vnd.github+json")
         .header("user-agent", "AssetVault-UnityMCP-Check");
     if let Some(tok) = &token {

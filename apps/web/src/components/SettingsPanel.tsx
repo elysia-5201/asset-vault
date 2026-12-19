@@ -8,6 +8,7 @@ import {
 import {
   createUnityInstallHandlers, installApplyBody, installCanApply, installChangeLabel, installStepLabel,
 } from "../unity-install-view";
+import type { DesktopPrefs } from "../file-intake";
 import type {
   LibraryRootRow, SettingsResponse, StagingCleanupResult, StagingUsage, UnityInstallOperation,
   UnityInstallPreview, UnityInstallProbe, UnityInstallStatus, WatchEntry,
@@ -19,6 +20,7 @@ import { BackupPanel } from "./BackupPanel";
 import { DesktopVersion } from "./DesktopVersion";
 
 const SETTINGS_SECTIONS = [
+  ["general", "常规与桌面"],
   ["library", "素材目录"],
   ["import", "导入与下载"],
   ["backup", "备份与导出"],
@@ -29,8 +31,18 @@ const SETTINGS_SECTIONS = [
 type SettingsSection = typeof SETTINGS_SECTIONS[number][0];
 import { IMPORT_ORGANIZATION_KEY, readImportOrganization, validateImportRules } from "../import-organization";
 
+function normalizeExePath(p: string | null | undefined): string {
+  return String(p ?? "").trim().replace(/\//g, "\\").toLowerCase();
+}
+
+function joinSubDir(base: string | undefined, leaf: string): string {
+  if (!base) return "";
+  const sep = base.includes("\\") ? "\\" : "/";
+  return base.replace(/[\\/]+$/, "") + sep + leaf;
+}
+
 /**
- * 设置：库根（扫描范围）、收件箱监听、下载目录 / Unity MCP / 检查更新仓库与 token。
+ * 设置：常规与桌面、库根（扫描范围）、收件箱监听、下载目录 / Unity MCP / 检查更新仓库与 token。
  * 这些端点早就有（GET/POST/DELETE /roots、/watch，GET/PUT /settings），此前只能调 API；
  * 这里补齐界面，并且每个操作都落到真实接口 + 明确的成功/失败提示。
  */
@@ -38,22 +50,39 @@ export function SettingsPanel(props: {
   onClose: () => void;
   onToast: (kind: "ok" | "bad" | "info", text: string) => void;
   onChanged: () => void;
+  onThemeModeChange?: (mode: "dark" | "light" | "system") => void;
+  onLiteUiChange?: (enabled: boolean) => void;
   hidden?: boolean;
   onOpenScan: (rootId: number) => void;
   onCheckUpdate: () => void;
   checkingUpdate: boolean;
 }) {
-  const [section, setSection] = useState<SettingsSection>("library");
+  const [section, setSection] = useState<SettingsSection>("general");
   const content = useRef<HTMLDivElement>(null);
   const [roots, setRoots] = useState<LibraryRootRow[]>([]);
   const [watches, setWatches] = useState<WatchEntry[]>([]);
   const [settings, setSettings] = useState<SettingsResponse | null>(null);
+  const [desktopPrefs, setDesktopPrefs] = useState<DesktopPrefs | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState("");
   const [err, setErr] = useState("");
   const [newRoot, setNewRoot] = useState("");
   const [newWatch, setNewWatch] = useState("");
-  const [draft, setDraft] = useState({ downloadRoot: "", unityMcpUrl: "", unityMcpAllowRemote: false, updateRepo: "", updateToken: "" });
+  const [draft, setDraft] = useState({
+    downloadRoot: "",
+    unityMcpUrl: "",
+    unityMcpAllowRemote: false,
+    updateRepo: "",
+    updateToken: "",
+    closeAction: "tray" as "tray" | "quit",
+    startMinimized: false,
+    proxyMode: "system" as "system" | "manual" | "direct",
+    proxyUrl: "",
+    liteUi: false,
+    autoCheckUpdate: false,
+    backupKeepCount: 10,
+    themeMode: "dark" as "dark" | "light" | "system",
+  });
   const [importOrg, setImportOrg] = useState(readImportOrganization);
   // staging（导入落地包缓存）用量与清理
   const [staging, setStaging] = useState<StagingUsage | null>(null);
@@ -79,12 +108,49 @@ export function SettingsPanel(props: {
   const [maintenanceOffset, setMaintenanceOffset] = useState(0);
   const [maintenanceResult, setMaintenanceResult] = useState<LibraryMaintenanceResult | null>(null);
 
-  const reload = () => Promise.all([listRoots(), listWatches(), getSettings()])
+  const canPickFolder = typeof window !== "undefined" && typeof window.assetVaultDesktop?.chooseImportFolder === "function";
+  const canOpenDir = typeof window !== "undefined" && typeof window.assetVaultDesktop?.openDirectory === "function";
+  const hasAutostart = typeof window !== "undefined" && typeof window.assetVaultDesktop?.setAutostart === "function";
+  const hasProtocol = typeof window !== "undefined" && typeof window.assetVaultDesktop?.registerProtocol === "function";
+
+  const pickFolder = async (current: string, onPicked: (path: string) => void) => {
+    const choose = window.assetVaultDesktop?.chooseImportFolder;
+    if (!choose) return;
+    try {
+      const picked = await choose(current.trim() || undefined);
+      if (picked) onPicked(picked);
+    } catch (e) {
+      props.onToast("bad", "选择目录失败：" + describeError(e));
+    }
+  };
+
+  const loadDesktopPrefs = () => {
+    const getter = typeof window !== "undefined" ? window.assetVaultDesktop?.getDesktopPrefs : undefined;
+    if (!getter) return Promise.resolve();
+    return getter()
+      .then((p) => setDesktopPrefs(p))
+      .catch(() => { /* 非桌面端或旧版忽略 */ });
+  };
+
+  const reload = () => Promise.all([listRoots(), listWatches(), getSettings(), loadDesktopPrefs()])
     .then(([r, w, s]) => {
       setRoots(r.roots); setWatches(w.watches); setSettings(s);
       setDraft({
-        downloadRoot: s.downloadRoot ?? "", unityMcpUrl: s.unityMcpUrl ?? "",
-        unityMcpAllowRemote: s.unityMcpAllowRemote === true, updateRepo: s.updateRepo ?? "", updateToken: "",
+        downloadRoot: s.downloadRoot ?? "",
+        unityMcpUrl: s.unityMcpUrl ?? "",
+        unityMcpAllowRemote: s.unityMcpAllowRemote === true,
+        updateRepo: s.updateRepo ?? "",
+        updateToken: "",
+        closeAction: s.closeAction === "quit" ? "quit" : "tray",
+        startMinimized: s.startMinimized === true,
+        proxyMode: s.proxyMode === "manual" || s.proxyMode === "direct" ? s.proxyMode : "system",
+        proxyUrl: s.proxyUrl ?? "",
+        liteUi: s.liteUi === true,
+        autoCheckUpdate: s.autoCheckUpdate === true,
+        backupKeepCount: typeof s.backupKeepCount === "number" && Number.isFinite(s.backupKeepCount)
+          ? Math.max(1, Math.min(100, Math.round(s.backupKeepCount)))
+          : 10,
+        themeMode: s.themeMode === "light" || s.themeMode === "system" ? s.themeMode : "dark",
       });
     })
     .catch((e) => setErr(describeError(e)));
@@ -195,18 +261,106 @@ export function SettingsPanel(props: {
     setWatches(r.watches);
   });
 
+  const doToggleAutostart = (enabled: boolean) => run("开机自启动", async () => {
+    const fn = window.assetVaultDesktop?.setAutostart;
+    if (!fn) { props.onToast("info", "仅桌面端支持设置开机自启动"); return; }
+    const res = await fn(enabled, draft.startMinimized);
+    setDesktopPrefs((cur) => (cur ? { ...cur, autostart: res.autostart } : cur));
+    props.onToast("ok", res.autostart ? "已开启开机自启动" : "已关闭开机自启动");
+  });
+
+  const doToggleStartMinimized = (enabled: boolean) => run("启动最小化设置", async () => {
+    setDraft((d) => ({ ...d, startMinimized: enabled }));
+    await updateSettings({ startMinimized: enabled });
+    if (desktopPrefs?.autostart && window.assetVaultDesktop?.setAutostart) {
+      await window.assetVaultDesktop.setAutostart(true, enabled);
+    }
+    props.onToast("ok", enabled ? "已开启启动时静默最小化到系统托盘" : "已关闭启动时静默最小化");
+    await reload();
+  });
+
+  const doToggleLiteUi = (enabled: boolean) => run("轻量省内存模式", async () => {
+    setDraft((d) => ({ ...d, liteUi: enabled }));
+    if (typeof document !== "undefined") document.documentElement.dataset.lite = enabled ? "1" : "0";
+    try { localStorage.setItem("av.liteUi", enabled ? "1" : "0"); } catch { /* 忽略 */ }
+    props.onLiteUiChange?.(enabled);
+    await updateSettings({ liteUi: enabled });
+    props.onToast("ok", enabled ? "已开启轻量省内存模式（已立即生效）" : "已关闭轻量省内存模式");
+    await reload(); props.onChanged();
+  });
+
+  const doChangeThemeMode = (next: "dark" | "light" | "system") => run("主题模式", async () => {
+    setDraft((d) => ({ ...d, themeMode: next }));
+    props.onThemeModeChange?.(next);
+    try { localStorage.setItem("av.theme", next); } catch { /* 忽略 */ }
+    await updateSettings({ themeMode: next });
+    props.onToast("ok", "主题模式已更新");
+    await reload(); props.onChanged();
+  });
+
+  const doRegisterProtocol = () => run("注册协议", async () => {
+    const fn = window.assetVaultDesktop?.registerProtocol;
+    if (!fn) { props.onToast("info", "仅桌面端支持注册协议"); return; }
+    const res = await fn();
+    props.onToast("ok", "已注册 booth-library-manager:// 协议：" + res.exe);
+    await loadDesktopPrefs();
+  });
+
+  const doOpenDirectory = (label: string, dirPath: string) => run("打开" + label, async () => {
+    const fn = window.assetVaultDesktop?.openDirectory;
+    if (!fn || !dirPath) { props.onToast("info", "仅桌面端支持直接打开本地目录"); return; }
+    const ok = await fn(dirPath);
+    if (!ok) props.onToast("bad", `无法打开${label}：${dirPath}`);
+  });
+
+  const doCopyServerUrl = async (url: string) => {
+    if (!url) return;
+    try {
+      await navigator.clipboard.writeText(url);
+      props.onToast("ok", "已复制本地服务地址：" + url);
+    } catch {
+      props.onToast("bad", "复制失败，请手动复制：" + url);
+    }
+  };
+
   const doSave = () => run("保存设置", async () => {
-    const patch: any = {};
+    const patch: Parameters<typeof updateSettings>[0] = {};
+    const keepCount = Math.max(1, Math.min(100, Math.round(Number(draft.backupKeepCount) || 10)));
     if (draft.downloadRoot.trim() !== (settings?.downloadRoot ?? "")) patch.downloadRoot = draft.downloadRoot.trim();
     if (draft.unityMcpUrl.trim() !== (settings?.unityMcpUrl ?? "")) patch.unityMcpUrl = draft.unityMcpUrl.trim();
     if (draft.unityMcpAllowRemote !== (settings?.unityMcpAllowRemote === true)) patch.unityMcpAllowRemote = draft.unityMcpAllowRemote;
     if (draft.updateRepo.trim() !== (settings?.updateRepo ?? "")) patch.updateRepo = draft.updateRepo.trim();
     if (draft.updateToken.trim()) patch.updateToken = draft.updateToken.trim();
+    if (draft.closeAction !== (settings?.closeAction === "quit" ? "quit" : "tray")) patch.closeAction = draft.closeAction;
+    if (draft.startMinimized !== (settings?.startMinimized === true)) patch.startMinimized = draft.startMinimized;
+    const baseProxyMode = settings?.proxyMode === "manual" || settings?.proxyMode === "direct" ? settings.proxyMode : "system";
+    if (draft.proxyMode !== baseProxyMode) patch.proxyMode = draft.proxyMode;
+    if (draft.proxyUrl.trim() !== (settings?.proxyUrl ?? "")) patch.proxyUrl = draft.proxyUrl.trim();
+    if (draft.liteUi !== (settings?.liteUi === true)) patch.liteUi = draft.liteUi;
+    if (draft.autoCheckUpdate !== (settings?.autoCheckUpdate === true)) patch.autoCheckUpdate = draft.autoCheckUpdate;
+    const baseKeep = typeof settings?.backupKeepCount === "number" && Number.isFinite(settings.backupKeepCount)
+      ? Math.max(1, Math.min(100, Math.round(settings.backupKeepCount)))
+      : 10;
+    if (keepCount !== baseKeep) patch.backupKeepCount = keepCount;
+    const baseTheme = settings?.themeMode === "light" || settings?.themeMode === "system" ? settings.themeMode : "dark";
+    if (draft.themeMode !== baseTheme) patch.themeMode = draft.themeMode;
     if (Object.keys(patch).length === 0) { props.onToast("info", "没有需要保存的改动"); return; }
     await updateSettings(patch);
     props.onToast("ok", "设置已保存" + (patch.updateToken ? "（token 已写入，之后只显示「已配置」）" : ""));
     await reload(); props.onChanged();
   });
+
+  const protocolMatchesCurrent = Boolean(
+    desktopPrefs?.protocolRegistered &&
+    desktopPrefs.protocolExe &&
+    desktopPrefs.currentExe &&
+    normalizeExePath(desktopPrefs.protocolExe) === normalizeExePath(desktopPrefs.currentExe),
+  );
+  const baseDataDir = settings?.dataDir || desktopPrefs?.dataDir || "";
+  const logsDir = settings?.logsDir || desktopPrefs?.logsDir || joinSubDir(baseDataDir, "logs");
+  const backupsDir = settings?.backupsDir || joinSubDir(baseDataDir, "backups");
+  const downloadsDir = settings?.downloadRoot || draft.downloadRoot.trim() || joinSubDir(baseDataDir, "downloads");
+  const serverUrl = desktopPrefs?.serverUrl || settings?.serverUrl || (typeof location !== "undefined" ? location.origin : "");
 
   const saveImportOrganization = () => {
     const parsed = validateImportRules(importOrg.rules);
@@ -237,8 +391,183 @@ export function SettingsPanel(props: {
           </nav>
           <div className="settings-body settings-content" ref={content}>
             {err && <div className="notice bad">设置接口不可用：{err}</div>}
+            <section className="settings-group" id="settings-general" hidden={section !== "general"} aria-label="常规与桌面">
+              <div className="section">
+                <h4>启动与关闭行为</h4>
+                <div className="settings-check-stack">
+                  <label className="chk">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(desktopPrefs?.autostart)}
+                      disabled={!!busy || !hasAutostart}
+                      onChange={(e) => doToggleAutostart(e.target.checked)}
+                    />
+                    开机自启动{!hasAutostart ? "（仅桌面版可用）" : ""}
+                  </label>
+                  <label className="chk">
+                    <input
+                      type="checkbox"
+                      checked={draft.startMinimized}
+                      disabled={!!busy}
+                      onChange={(e) => doToggleStartMinimized(e.target.checked)}
+                    />
+                    启动时静默最小化到系统托盘（与自启动联动更新 <span className="mono">--tray</span> 参数）
+                  </label>
+                </div>
+                <label className="hint" htmlFor="settings-close-action" style={{ display: "block", marginTop: "8px" }}>
+                  点击窗口关闭按钮（×）时
+                </label>
+                <select
+                  id="settings-close-action"
+                  value={draft.closeAction}
+                  onChange={(e) => setDraft((d) => ({ ...d, closeAction: e.target.value === "quit" ? "quit" : "tray" }))}
+                >
+                  <option value="tray">隐藏到系统托盘并释放窗口内存（推荐）</option>
+                  <option value="quit">直接彻底退出程序</option>
+                </select>
+                <div className="hint" style={{ marginTop: "4px" }}>已自动记住窗口大小、位置与最大化状态。</div>
+                <div className="row settings-form-actions">
+                  <button type="button" className="btn primary" disabled={!!busy} onClick={doSave}>保存设置</button>
+                </div>
+              </div>
+
+              <div className="section">
+                <h4>系统集成（BOOTH 协议）</h4>
+                <div className="settings-kv">
+                  <span className="mono">booth-library-manager://</span>
+                  {!hasProtocol ? (
+                    <Badge tone="muted">仅桌面版可用</Badge>
+                  ) : protocolMatchesCurrent ? (
+                    <Badge tone="ok">已注册当前程序</Badge>
+                  ) : desktopPrefs?.protocolRegistered ? (
+                    <Badge tone="warn">指向其他路径</Badge>
+                  ) : (
+                    <Badge tone="warn">未注册</Badge>
+                  )}
+                  <span className="spacer" />
+                  <button type="button" className="btn" disabled={!!busy || !hasProtocol} onClick={doRegisterProtocol}>
+                    一键注册 / 接管协议
+                  </button>
+                </div>
+                {desktopPrefs?.protocolExe && !protocolMatchesCurrent && (
+                  <div className="hint mono" title={desktopPrefs.protocolExe}>
+                    当前注册：{shortenPath(desktopPrefs.protocolExe, 76)}
+                  </div>
+                )}
+              </div>
+
+              <div className="section">
+                <h4>网络代理（BOOTH / 更新 / Unity MCP）</h4>
+                <label className="hint" htmlFor="settings-proxy-mode">代理模式</label>
+                <select
+                  id="settings-proxy-mode"
+                  value={draft.proxyMode}
+                  onChange={(e) => setDraft((d) => ({
+                    ...d,
+                    proxyMode: e.target.value === "manual" || e.target.value === "direct" ? e.target.value : "system",
+                  }))}
+                >
+                  <option value="system">跟随系统代理（自动识别 OpenClash 等）</option>
+                  <option value="manual">手动指定代理</option>
+                  <option value="direct">直连不使用代理</option>
+                </select>
+                {draft.proxyMode === "manual" && (
+                  <>
+                    <label className="hint" htmlFor="settings-proxy-url" style={{ display: "block", marginTop: "6px" }}>
+                      代理地址
+                    </label>
+                    <input
+                      id="settings-proxy-url"
+                      type="text"
+                      value={draft.proxyUrl}
+                      onChange={(e) => setDraft((d) => ({ ...d, proxyUrl: e.target.value }))}
+                      placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:7891"
+                    />
+                  </>
+                )}
+                <div className="hint" style={{ marginTop: "4px" }}>
+                  当前生效代理：<span className="mono">{settings?.effectiveProxy || "直连"}</span>
+                </div>
+                <div className="row settings-form-actions">
+                  <button type="button" className="btn primary" disabled={!!busy} onClick={doSave}>保存设置</button>
+                </div>
+              </div>
+
+              <div className="section">
+                <h4>界面与省内存</h4>
+                <label className="hint" htmlFor="settings-theme-mode">主题模式</label>
+                <select
+                  id="settings-theme-mode"
+                  value={draft.themeMode}
+                  disabled={!!busy}
+                  onChange={(e) => {
+                    const next = e.target.value === "light" || e.target.value === "system" ? e.target.value : "dark";
+                    doChangeThemeMode(next);
+                  }}
+                >
+                  <option value="dark">深色（Obsidian）</option>
+                  <option value="light">浅色（Paper）</option>
+                  <option value="system">跟随系统</option>
+                </select>
+                <label className="chk" style={{ marginTop: "8px" }}>
+                  <input
+                    type="checkbox"
+                    checked={draft.liteUi}
+                    disabled={!!busy}
+                    onChange={(e) => doToggleLiteUi(e.target.checked)}
+                  />
+                  轻量省内存模式（关闭全屏毛玻璃模糊与过渡动画，降低 WebView2 显存与内存占用，立即生效）
+                </label>
+              </div>
+
+              <div className="section">
+                <h4>本地服务与快捷目录</h4>
+                <div className="settings-kv">
+                  <span className="hint">监听地址</span>
+                  <span className="mono">{serverUrl || "—"}</span>
+                  <button type="button" className="btn tiny" disabled={!serverUrl} onClick={() => void doCopyServerUrl(serverUrl)}>
+                    复制地址
+                  </button>
+                </div>
+                <div className="row wrap" style={{ gap: "6px", marginTop: "8px" }}>
+                  <button type="button" className="btn tiny" disabled={!!busy || !canOpenDir || !baseDataDir} onClick={() => doOpenDirectory("数据目录", baseDataDir)}>
+                    打开数据目录
+                  </button>
+                  <button type="button" className="btn tiny" disabled={!!busy || !canOpenDir || !logsDir} onClick={() => doOpenDirectory("日志目录", logsDir)}>
+                    打开日志目录
+                  </button>
+                  <button type="button" className="btn tiny" disabled={!!busy || !canOpenDir || !backupsDir} onClick={() => doOpenDirectory("备份目录", backupsDir)}>
+                    打开备份目录
+                  </button>
+                  <button type="button" className="btn tiny" disabled={!!busy || !canOpenDir || !downloadsDir} onClick={() => doOpenDirectory("下载目录", downloadsDir)}>
+                    打开下载目录
+                  </button>
+                </div>
+                {!canOpenDir && <div className="hint" style={{ marginTop: "4px" }}>仅桌面版支持一键打开本地目录。</div>}
+              </div>
+            </section>
             <section className="settings-group" id="settings-backup" hidden={section !== "backup"} aria-label="备份与导出">
               <BackupPanel onToast={props.onToast} />
+              <div className="section">
+                <h4>自动备份保留策略</h4>
+                <div className="row wrap" style={{ gap: "8px", alignItems: "center" }}>
+                  <label className="hint" htmlFor="settings-backup-keep">自动保留最近备份份数（1–100）</label>
+                  <input
+                    id="settings-backup-keep"
+                    type="number"
+                    min={1}
+                    max={100}
+                    style={{ width: "80px" }}
+                    value={draft.backupKeepCount}
+                    onChange={(e) => setDraft((d) => ({
+                      ...d,
+                      backupKeepCount: Math.max(1, Math.min(100, Number(e.target.value) || 1)),
+                    }))}
+                  />
+                  <span className="spacer" />
+                  <button type="button" className="btn primary" disabled={!!busy} onClick={doSave}>保存设置</button>
+                </div>
+              </div>
             </section>
             <section className="settings-group" id="settings-import" hidden={section !== "import"} aria-label="导入与下载">
           <div className="section" data-testid="import-organization-settings">
@@ -250,7 +579,14 @@ export function SettingsPanel(props: {
               <option value="copy">复制到指定目录</option>
             </select>
             <label className="hint" style={{ display: "block", marginTop: "8px" }}>默认目标目录</label>
-            <input style={{ width: "100%" }} value={importOrg.destination} onChange={(e) => setImportOrg((s) => ({ ...s, destination: e.target.value }))} placeholder="可填写绝对目录路径" />
+            <div className="settings-path-row">
+              <input value={importOrg.destination} onChange={(e) => setImportOrg((s) => ({ ...s, destination: e.target.value }))} placeholder="可填写绝对目录路径" />
+              {canPickFolder && (
+                <button type="button" className="btn" disabled={!!busy} onClick={() => void pickFolder(importOrg.destination, (p) => setImportOrg((s) => ({ ...s, destination: p })))}>
+                  浏览…
+                </button>
+              )}
+            </div>
             <label className="hint" style={{ display: "block", marginTop: "8px" }}>文件名规则（按顺序匹配，首条生效）</label>
             <textarea rows={4} style={{ width: "100%" }} value={importOrg.rules} onChange={(e) => setImportOrg((s) => ({ ...s, rules: e.target.value }))} placeholder={"# 匹配文字 => 单个文件夹名\navatar => Avatars\nunitypackage => UnityPackages"} />
             <div className="row settings-form-actions"><button type="button" className="btn primary" onClick={saveImportOrganization}>保存整理规则</button></div>
@@ -258,7 +594,14 @@ export function SettingsPanel(props: {
           <div className="section">
             <h4>BOOTH 下载目录</h4>
             <label className="hint" htmlFor="settings-download-root">保存到</label>
-            <input id="settings-download-root" type="text" value={draft.downloadRoot} onChange={(e) => setDraft((d) => ({ ...d, downloadRoot: e.target.value }))} placeholder="留空使用数据目录下的 downloads" />
+            <div className="settings-path-row">
+              <input id="settings-download-root" type="text" value={draft.downloadRoot} onChange={(e) => setDraft((d) => ({ ...d, downloadRoot: e.target.value }))} placeholder="留空使用数据目录下的 downloads" />
+              {canPickFolder && (
+                <button type="button" className="btn" disabled={!!busy} onClick={() => void pickFolder(draft.downloadRoot, (p) => setDraft((d) => ({ ...d, downloadRoot: p })))}>
+                  浏览…
+                </button>
+              )}
+            </div>
             <div className="row settings-form-actions"><button type="button" className="btn primary" disabled={!!busy} onClick={doSave}>保存设置</button></div>
           </div>
             </section>
@@ -282,6 +625,9 @@ export function SettingsPanel(props: {
             {!roots.length && !loading && <div className="hint">还没有库根。加一个目录就能开始扫。</div>}
             <div className="row" style={{ gap: "6px", marginTop: "8px" }}>
               <input type="text" aria-label="库根路径" style={{ flex: 1 }} value={newRoot} onChange={(e) => setNewRoot(e.target.value)} placeholder="例如 D:\素材库" />
+              {canPickFolder && (
+                <button type="button" className="btn" disabled={!!busy} onClick={() => void pickFolder(newRoot, setNewRoot)}>浏览…</button>
+              )}
               <button className="btn" disabled={!!busy} onClick={doAddRoot}>添加库根</button>
             </div>
           </div>
@@ -301,6 +647,9 @@ export function SettingsPanel(props: {
             {!watches.length && !loading && <div className="hint">没有监听目录。</div>}
             <div className="row" style={{ gap: "6px", marginTop: "8px" }}>
               <input type="text" aria-label="监听目录" style={{ flex: 1 }} value={newWatch} onChange={(e) => setNewWatch(e.target.value)} placeholder="例如 D:\Downloads\booth" />
+              {canPickFolder && (
+                <button type="button" className="btn" disabled={!!busy} onClick={() => void pickFolder(newWatch, setNewWatch)}>浏览…</button>
+              )}
               <button className="btn" disabled={!!busy} onClick={doAddWatch}>添加监听</button>
             </div>
           </div>
@@ -410,13 +759,17 @@ export function SettingsPanel(props: {
               预览只读工程；应用前请先保存并暂时关闭 Unity 工程（哈希校验不是原子 CAS）。
             </div>
             <label className="hint" style={{ display: "block", marginTop: "6px" }}>Unity 工程路径（需含 Packages/manifest.json）</label>
-            <input
-              data-testid="unity-install-project"
-              style={{ width: "100%" }}
-              value={uiProject}
-              onChange={(e) => setUiProject(e.target.value)}
-              placeholder="例如 E:\MyUnityProject"
-            />
+            <div className="settings-path-row">
+              <input
+                data-testid="unity-install-project"
+                value={uiProject}
+                onChange={(e) => setUiProject(e.target.value)}
+                placeholder="例如 E:\MyUnityProject"
+              />
+              {canPickFolder && (
+                <button type="button" className="btn" disabled={!!uiBusy} onClick={() => void pickFolder(uiProject, setUiProject)}>浏览…</button>
+              )}
+            </div>
             <div className="row wrap" style={{ gap: "6px", marginTop: "6px" }}>
               <button className="btn" data-testid="unity-install-preview" disabled={!!uiBusy} onClick={() => void uiHandlers.preview()}>预览（只读）</button>
               <button className="btn" data-testid="unity-install-status" disabled={!!uiBusy} onClick={() => void uiHandlers.status()}>读取状态</button>
@@ -500,7 +853,15 @@ export function SettingsPanel(props: {
               <div className="section">
                 <h4>更新设置</h4>
                 <div className="hint">数据目录 <span className="mono">{settings?.dataDir ?? "—"}</span></div>
-                <label className="hint" htmlFor="settings-update-repo">更新仓库（owner/repo，留空使用默认仓库）</label>
+                <label className="chk" style={{ marginTop: "6px" }}>
+                  <input
+                    type="checkbox"
+                    checked={draft.autoCheckUpdate}
+                    onChange={(e) => setDraft((d) => ({ ...d, autoCheckUpdate: e.target.checked }))}
+                  />
+                  启动时自动检查更新
+                </label>
+                <label className="hint" htmlFor="settings-update-repo" style={{ display: "block", marginTop: "6px" }}>更新仓库（owner/repo，留空使用默认仓库）</label>
                 <input id="settings-update-repo" type="text" value={draft.updateRepo} onChange={(e) => setDraft((d) => ({ ...d, updateRepo: e.target.value }))} placeholder="elysia-5201/asset-vault" />
                 <label className="hint" htmlFor="settings-update-token">GitHub token（可选，{settings?.updateTokenSet ? "已配置" : "未配置"}）</label>
                 <input id="settings-update-token" type="password" value={draft.updateToken} onChange={(e) => setDraft((d) => ({ ...d, updateToken: e.target.value }))} placeholder={settings?.updateTokenSet ? "留空保留原值" : "github_pat_…"} />

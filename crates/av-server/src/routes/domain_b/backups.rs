@@ -444,6 +444,51 @@ async fn create_backup(State(state): State<AppState>, headers: HeaderMap) -> Res
                 serde_json::to_vec(&summary).map_err(|e| AppError::internal(e.to_string()))?,
             )?;
             std::fs::rename(&temp, &dest)?;
+            // Prune oldest backups beyond configured retention count.
+            let keep_count = av_db::repo::get_setting(&db, "backup_keep_count")
+                .ok()
+                .flatten()
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .map(|n| n.clamp(1, 100) as usize)
+                .unwrap_or(10);
+            let queued_id = restore_status_val(&data_dir)
+                .get("backupId")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            if let Ok(entries) = std::fs::read_dir(&root) {
+                let mut candidates: Vec<(String, String, PathBuf)> = Vec::new();
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let dir = entry.path();
+                    if !UUID_RE.is_match(&name) || is_symlink(&dir) || !dir.is_dir() {
+                        continue;
+                    }
+                    let created_at = std::fs::read_to_string(dir.join(SUMMARY_NAME))
+                        .ok()
+                        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                        .and_then(|v| v.get("createdAt").and_then(|s| s.as_str()).map(|s| s.to_string()))
+                        .unwrap_or_default();
+                    candidates.push((created_at, name, dir));
+                }
+                if candidates.len() > keep_count {
+                    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                    let to_remove = candidates.len() - keep_count;
+                    let mut removed = 0usize;
+                    for (_, name, dir) in candidates {
+                        if removed >= to_remove {
+                            break;
+                        }
+                        if name == id || queued_id.as_deref() == Some(name.as_str()) {
+                            continue;
+                        }
+                        if let Err(e) = std::fs::remove_dir_all(&dir) {
+                            tracing::warn!("Failed to prune old backup {name}: {e}");
+                        } else {
+                            removed += 1;
+                        }
+                    }
+                }
+            }
             Ok(summary)
         })();
         match work {

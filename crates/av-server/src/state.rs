@@ -45,6 +45,19 @@ impl AppState {
         version: String,
         port: u16,
     ) -> Self {
+        let booth = BoothClient::from_env();
+        let proxy_mode = av_db::repo::get_setting(&db, "proxy_mode")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "system".to_string());
+        let proxy_url = av_db::repo::get_setting(&db, "proxy_url")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if let Err(e) = booth.reload_proxy(&proxy_mode, Some(&proxy_url)) {
+            tracing::warn!("Failed to apply saved proxy settings (mode={proxy_mode}): {e}");
+            let _ = booth.reload_proxy("system", None);
+        }
         Self {
             db,
             data_dir,
@@ -53,7 +66,7 @@ impl AppState {
             version,
             port,
             url: format!("http://127.0.0.1:{port}"),
-            booth: BoothClient::from_env(),
+            booth,
             drag_tokens: Arc::new(Mutex::new(HashMap::new())),
             confirm_tokens: Arc::new(Mutex::new(HashMap::new())),
             timeline_jobs: Arc::new(Mutex::new(HashMap::new())),

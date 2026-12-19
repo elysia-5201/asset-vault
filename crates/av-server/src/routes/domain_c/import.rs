@@ -1471,7 +1471,7 @@ async fn import_download(
                 .unwrap_or_else(|| "b-unknown".to_string()),
         );
         let (dl_path, bytes, final_name) =
-            download_booth_file(state.booth.http(), &dl_url, &dest_dir, file_name.as_deref()).await?;
+            download_booth_file(&state.booth.client(), &dl_url, &dest_dir, file_name.as_deref()).await?;
         let dl_meta = fs::metadata(&dl_path)?;
         let mtime = dl_meta.modified().ok().map(iso_from_system_time).unwrap_or_else(now_iso);
         let (sha, _) = sha256_file_bounded(&dl_path, None, None)
@@ -1585,7 +1585,7 @@ async fn import_download(
             .unwrap_or_else(|| "b-unknown".to_string()),
     );
     let (dl_path, bytes, final_name) =
-        download_booth_file(state.booth.http(), &dl_url, &dest_dir, file_name.as_deref()).await?;
+        download_booth_file(&state.booth.client(), &dl_url, &dest_dir, file_name.as_deref()).await?;
     let dl_path_str = dl_path.to_string_lossy().to_string();
     let dl_meta = fs::metadata(&dl_path)?;
     let mtime = dl_meta.modified().ok().map(iso_from_system_time).unwrap_or_else(now_iso);

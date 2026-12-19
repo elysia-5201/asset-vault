@@ -40,6 +40,17 @@ export type ArchiveExtractOpenResult =
   | { ok: true; dir: string; files: number; bytes: number; reused: boolean }
   | { ok: false; error: string; dir?: string };
 
+export interface DesktopPrefs {
+  autostart: boolean;
+  protocolRegistered: boolean;
+  protocolExe: string | null;
+  currentExe: string;
+  dataDir: string;
+  logsDir: string;
+  serverUrl: string;
+  serverPort: number;
+}
+
 declare global {
   interface Window {
     /** 浏览器和旧桌面版可能没有这些桌面接口。 */
@@ -53,6 +64,10 @@ declare global {
       prepareArchiveDrag?(entry: ArchiveDragEntry): Promise<{ token: string } | { error: string }>;
       startArchiveDrag?(token: string): Promise<{ ok: true } | { ok: false; error: string; retry?: boolean }>;
       extractArchiveAndOpen?(req: ArchiveExtractOpenRequest): Promise<ArchiveExtractOpenResult>;
+      getDesktopPrefs?(): Promise<DesktopPrefs>;
+      setAutostart?(enabled: boolean, startMinimized: boolean): Promise<{ ok: boolean; autostart: boolean }>;
+      registerProtocol?(): Promise<{ ok: boolean; exe: string }>;
+      openDirectory?(path: string): Promise<boolean>;
     };
   }
 }
