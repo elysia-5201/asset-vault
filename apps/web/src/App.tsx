@@ -190,7 +190,7 @@ export default function App() {
   const avatarHealthOpen = unityTab === "avatar-health";
   const [unitySource, setUnitySource] = useState<UnitySelectionSource | null>(null);
   const openUnitySource = useCallback((source: UnitySelectionSource) => {
-    setUnityTab(null); setUnitySource(source); setSelectedItemId(source.itemId);
+    setUnitySource(source); setSelectedItemId(source.itemId);
   }, []);
 
   useEffect(() => {
