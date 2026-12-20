@@ -740,12 +740,16 @@ async fn check_unity_locations(
     let code = format!(
         "{guard}\n\
          var list = \"{joined}\".Split(',');\n\
-         var out = new System.Collections.Generic.List<string>();\n\
+         var lines = new System.Collections.Generic.List<string>();\n\
          foreach (var g in list) {{\n\
            var p = AssetDatabase.GUIDToAssetPath(g);\n\
-           out.Add(g + \"|\" + (p ?? \"\"));\n\
+           if (!string.IsNullOrEmpty(p) && AssetDatabase.AssetPathToGUID(p, AssetPathToGUIDOptions.OnlyExistingAssets) == g) {{\n\
+             lines.Add(g + \"|\" + p);\n\
+           }} else {{\n\
+             lines.Add(g + \"|\");\n\
+           }}\n\
          }}\n\
-         return string.Join(\"\\n\", out.ToArray());"
+         return string.Join(\"\\n\", lines.ToArray());"
     );
     let raw = client.csharp(&code).await?;
     if raw.trim() == "PROJECT_MISMATCH" {
