@@ -1017,6 +1017,56 @@ pub async fn post_item_assets(
     Ok(Json(json!({ "added": added.len(), "assetIds": added })))
 }
 
+fn drive_root_of(p: &StdPath) -> Option<std::path::PathBuf> {
+    use std::path::{Component, PathBuf};
+    let mut root = PathBuf::new();
+    let mut has_root = false;
+    for comp in p.components() {
+        match comp {
+            Component::Prefix(pfx) => root.push(pfx.as_os_str()),
+            Component::RootDir => {
+                root.push(comp.as_os_str());
+                has_root = true;
+                break;
+            }
+            _ => break,
+        }
+    }
+    if has_root { Some(root) } else { None }
+}
+
+fn is_full_abs_path(path_s: &str) -> bool {
+    let p = StdPath::new(path_s);
+    if !p.is_absolute() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        matches!(p.components().next(), Some(std::path::Component::Prefix(_)))
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+fn is_within_root(path: &StdPath, root: &StdPath, allow_eq: bool) -> bool {
+    if !is_full_abs_path(&root.to_string_lossy()) {
+        return false;
+    }
+    match path.strip_prefix(root) {
+        Ok(rel) => allow_eq || !rel.as_os_str().is_empty(),
+        Err(_) => false,
+    }
+}
+
+fn metadata_mtime_iso(meta: &std::fs::Metadata) -> Option<String> {
+    meta.modified().ok().map(|t| {
+        chrono::DateTime::<chrono::Utc>::from(t)
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    })
+}
+
 pub async fn scan_item_assets(
     State(state): State<AppState>,
     Path(item_id): Path<i64>,
@@ -1025,36 +1075,131 @@ pub async fn scan_item_assets(
         return Err(ApiError(AppError::invalid("素材条目 ID 无效")));
     }
     let conn = state.db.conn()?;
-    if item_row_json(&conn, item_id)?.is_none() {
-        return Err(ApiError(AppError::not_found("条目不存在")));
+    let Some(item) = item_row_json(&conn, item_id)? else {
+        return Err(ApiError(AppError::not_found("素材条目不存在")));
+    };
+    if item.get("status").and_then(|v| v.as_str()) == Some("trashed") {
+        return Err(ApiError(AppError::not_found("素材条目不存在")));
     }
+
+    let mut roots: HashMap<i64, String> = HashMap::new();
+    if let Ok(mut stmt) = conn.prepare("SELECT id, path FROM library_roots") {
+        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
+            for row in rows.flatten() {
+                roots.insert(row.0, row.1);
+            }
+        }
+    }
+
+    let mut dir_cache: HashMap<std::path::PathBuf, bool> = HashMap::new();
+    let mut is_dir_accessible = |dir: &StdPath| -> bool {
+        if let Some(&cached) = dir_cache.get(dir) {
+            return cached;
+        }
+        let ok = std::fs::metadata(dir).map(|m| m.is_dir()).unwrap_or(false);
+        dir_cache.insert(dir.to_path_buf(), ok);
+        ok
+    };
+
     let assets = list_assets(&conn, item_id);
-    let mut present = 0usize;
-    let mut missing = 0usize;
     let now = now_iso();
+    let mut files: Vec<Value> = Vec::with_capacity(assets.len());
+
     for a in &assets {
         let Some(aid) = a.get("id").and_then(|v| v.as_i64()) else { continue; };
         let path_s = a.get("path").and_then(|v| v.as_str()).unwrap_or("");
-        if StdPath::new(path_s).exists() {
-            present += 1;
-            let _ = conn.execute(
-                "UPDATE assets SET status='present', last_verified_at=?1 WHERE id=?2",
-                params![now, aid],
-            );
+        let container = a.get("container").and_then(|v| v.as_str()).unwrap_or("");
+        let root_id = a.get("root_id").and_then(|v| v.as_i64()).unwrap_or(0);
+        let old_status = a.get("status").and_then(|v| v.as_str()).unwrap_or("");
+        let old_size = a.get("size").and_then(|v| v.as_i64()).unwrap_or(0);
+        let old_mtime = a.get("mtime").and_then(|v| v.as_str());
+
+        let (mut state_str, mut reason): (&'static str, Option<String>) = if !is_full_abs_path(path_s) {
+            ("unavailable", Some("登记路径不是当前系统的完整路径".to_string()))
         } else {
-            missing += 1;
-            let _ = conn.execute(
-                "UPDATE assets SET status='missing', last_verified_at=?1 WHERE id=?2",
-                params![now, aid],
-            );
+            let p = StdPath::new(path_s);
+            match std::fs::metadata(p) {
+                Ok(meta) => {
+                    let type_ok = if container == "dir" { meta.is_dir() } else { meta.is_file() };
+                    if !type_ok {
+                        ("unavailable", Some("路径类型已改变".to_string()))
+                    } else if old_status == "missing"
+                        && (meta.len() as i64 != old_size
+                            || metadata_mtime_iso(&meta).as_deref() != old_mtime)
+                    {
+                        (
+                            "unavailable",
+                            Some("文件已出现，但与登记时的大小或修改时间不同，请重新挂接".to_string()),
+                        )
+                    } else {
+                        ("present", None)
+                    }
+                }
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                    let code = err
+                        .raw_os_error()
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| format!("{:?}", err.kind()));
+                    ("unavailable", Some(format!("无法访问路径（{code}）")))
+                }
+                Err(_) => {
+                    let drive = drive_root_of(p);
+                    let registered_root = roots.get(&root_id).map(|s| StdPath::new(s.as_str()));
+                    let parent_root = match registered_root {
+                        Some(rr) if is_within_root(p, rr, container == "dir") => Some(rr),
+                        _ => drive.as_deref(),
+                    };
+                    let drive_ok = drive.as_deref().map(&mut is_dir_accessible).unwrap_or(false);
+                    let parent_ok = parent_root.map(&mut is_dir_accessible).unwrap_or(false);
+                    if !drive_ok || !parent_ok {
+                        ("unavailable", Some("库根或磁盘不可访问".to_string()))
+                    } else {
+                        let absent = matches!(
+                            std::fs::symlink_metadata(p),
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                        );
+                        if absent {
+                            ("missing", None)
+                        } else {
+                            ("unavailable", Some("原路径仍有目录项或暂时不可访问".to_string()))
+                        }
+                    }
+                }
+            }
+        };
+
+        let mut changed = false;
+        if state_str != "unavailable" && state_str != old_status {
+            match conn.execute(
+                "UPDATE assets SET status=?1, last_verified_at=?2 WHERE id=?3 AND status=?4",
+                params![state_str, now, aid, old_status],
+            ) {
+                Ok(n) if n > 0 => {
+                    changed = true;
+                }
+                Ok(_) => {
+                    state_str = "unavailable";
+                    reason = Some("记录已被更新，请重试".to_string());
+                }
+                Err(_) => {
+                    state_str = "unavailable";
+                    reason = Some("记录已被更新，请重试".to_string());
+                }
+            }
         }
+
+        let mut obj = serde_json::Map::new();
+        obj.insert("assetId".to_string(), json!(aid));
+        obj.insert("path".to_string(), json!(path_s));
+        obj.insert("state".to_string(), json!(state_str));
+        obj.insert("changed".to_string(), json!(changed));
+        if let Some(r) = reason {
+            obj.insert("reason".to_string(), json!(r));
+        }
+        files.push(Value::Object(obj));
     }
-    Ok(Json(json!({
-        "itemId": item_id,
-        "scanned": assets.len(),
-        "present": present,
-        "missing": missing,
-    })))
+
+    Ok(Json(json!({ "files": files })))
 }
 
 // ---------- Item avatars ----------

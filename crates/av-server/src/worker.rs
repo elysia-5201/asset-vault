@@ -10,7 +10,10 @@ use crate::routes::domain_d::common::{
     UnityMcpClient,
 };
 use crate::state::AppState;
-use av_core::archive::{extract_zip_entry_to_file, list_unitypackage_assets, list_zip_entries};
+use av_core::archive::{
+    extract_archive_entry_to_file, is_archive_container, list_archive_entries,
+    list_unitypackage_assets,
+};
 use av_core::booth::{extract_booth_id, is_allowed_booth_url, BoothItemMeta};
 use av_core::images::{make_thumbnail, probe_image};
 use av_core::pathnorm::{is_sub_path, normalize_path, path_key};
@@ -21,7 +24,6 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -777,8 +779,8 @@ fn classify_file_ext(ext: &str) -> (&'static str, &'static str) {
 fn index_asset_contents(conn: &Connection, asset_id: i64, path: &Path, container: &str) -> usize {
     let ext = ext_lowercase(&path.to_string_lossy());
     let now = now_iso();
-    if container == "zip" || ext == "zip" {
-        match list_zip_entries(path) {
+    if is_archive_container(container) || matches!(ext.as_str(), "zip" | "rar" | "7z") {
+        match list_archive_entries(path) {
             Ok(entries) => {
                 let count = entries.len();
                 let _ = conn.execute("DELETE FROM archive_entries WHERE asset_id = ?1", [asset_id]);
@@ -1044,8 +1046,8 @@ async fn handle_workbench_scan_job(state: &AppState, job: &ClaimedJob) -> Result
                     let _ = index_asset_contents(&conn, asset_id, p, "unitypackage");
                 }
                 dirty_items.insert(iid);
-            } else if container == "zip" || ext == "zip" {
-                if let Ok(entries) = list_zip_entries(p) {
+            } else if is_archive_container(&container) || matches!(ext.as_str(), "zip" | "rar" | "7z") {
+                if let Ok(entries) = list_archive_entries(p) {
                     let has_arch: i64 = conn
                         .query_row(
                             "SELECT COUNT(*) FROM archive_entries WHERE asset_id = ?1",
@@ -1054,7 +1056,12 @@ async fn handle_workbench_scan_job(state: &AppState, job: &ClaimedJob) -> Result
                         )
                         .unwrap_or(0);
                     if has_arch == 0 {
-                        let _ = index_asset_contents(&conn, asset_id, p, "zip");
+                        let target_container = if is_archive_container(&container) {
+                            container.as_str()
+                        } else {
+                            ext.as_str()
+                        };
+                        let _ = index_asset_contents(&conn, asset_id, p, target_container);
                     }
                     for e in entries {
                         if e.is_dir || !e.entry_path.to_ascii_lowercase().ends_with(".unitypackage") {
@@ -1977,49 +1984,26 @@ fn stage_unit_package_sync(
     std::fs::create_dir_all(&dest_dir).map_err(|e| format!("创建 staging 目录失败：{e}"))?;
     let dest = dest_dir.join(sanitize_staged_filename(unit_name, rel_path));
 
-    if asset_container == "zip" {
+    if is_archive_container(asset_container) {
         if parts.len() == 1 {
-            extract_zip_entry_to_file(Path::new(asset_path), parts[0], &dest, MAX_PACKAGE_BYTES)
+            extract_archive_entry_to_file(Path::new(asset_path), parts[0], &dest, MAX_PACKAGE_BYTES)
                 .map_err(|e| e.to_string())?;
         } else {
             let tmp = tempfile::tempdir().map_err(|e| format!("创建临时目录失败：{e}"))?;
             let mut cur_archive = PathBuf::from(asset_path);
             for (idx, part) in parts.iter().enumerate() {
                 if idx + 1 == parts.len() {
-                    extract_zip_entry_to_file(&cur_archive, part, &dest, MAX_PACKAGE_BYTES)
+                    extract_archive_entry_to_file(&cur_archive, part, &dest, MAX_PACKAGE_BYTES)
                         .map_err(|e| e.to_string())?;
                 } else {
-                    let next_path = tmp.path().join(format!("layer-{idx}.zip"));
-                    extract_zip_entry_to_file(&cur_archive, part, &next_path, MAX_PACKAGE_BYTES)
-                        .map_err(|e| e.to_string())?;
-                    cur_archive = next_path;
-                }
-            }
-        }
-        register_staging_file(db, &dest, plan_id, run_id, job_id);
-        return Ok(dest);
-    }
-
-    if asset_container == "7z" || asset_container == "rar" {
-        let Some(seven_z) = find_7z_binary() else {
-            return Err(format!(
-                "暂不支持自动解压 {asset_container} 格式（未找到 7z/7za）：{asset_path}"
-            ));
-        };
-        let tmp = tempfile::tempdir().map_err(|e| format!("创建临时目录失败：{e}"))?;
-        let first_extracted = extract_7z_entry(&seven_z, Path::new(asset_path), parts[0], tmp.path())?;
-        if parts.len() == 1 {
-            std::fs::copy(&first_extracted, &dest)
-                .map_err(|e| format!("复制解压文件到 staging 失败：{e}"))?;
-        } else {
-            let mut cur_archive = first_extracted;
-            for (idx, part) in parts[1..].iter().enumerate() {
-                if idx + 2 == parts.len() {
-                    extract_zip_entry_to_file(&cur_archive, part, &dest, MAX_PACKAGE_BYTES)
-                        .map_err(|e| e.to_string())?;
-                } else {
-                    let next_path = tmp.path().join(format!("layer-{idx}.zip"));
-                    extract_zip_entry_to_file(&cur_archive, part, &next_path, MAX_PACKAGE_BYTES)
+                    let layer_ext = Path::new(part)
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.to_ascii_lowercase())
+                        .filter(|e| matches!(e.as_str(), "zip" | "rar" | "7z"))
+                        .unwrap_or_else(|| "zip".to_string());
+                    let next_path = tmp.path().join(format!("layer-{idx}.{layer_ext}"));
+                    extract_archive_entry_to_file(&cur_archive, part, &next_path, MAX_PACKAGE_BYTES)
                         .map_err(|e| e.to_string())?;
                     cur_archive = next_path;
                 }
@@ -2030,63 +2014,6 @@ fn stage_unit_package_sync(
     }
 
     Err(format!("不支持的容器类型：{asset_container}"))
-}
-
-fn find_7z_binary() -> Option<PathBuf> {
-    for cand in ["7z", "7za"] {
-        if Command::new(cand)
-            .arg("-h")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok()
-        {
-            return Some(PathBuf::from(cand));
-        }
-    }
-    let rels = [
-        "node_modules/7zip-bin/win/x64/7za.exe",
-        "node_modules/7zip-bin/linux/x64/7za",
-        "node_modules/7zip-bin/mac/x64/7za",
-    ];
-    for rel in rels {
-        let p = PathBuf::from(rel);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    None
-}
-
-fn extract_7z_entry(
-    seven_z: &Path,
-    archive_path: &Path,
-    entry_path: &str,
-    out_dir: &Path,
-) -> Result<PathBuf, String> {
-    let status = Command::new(seven_z)
-        .arg("x")
-        .arg("-y")
-        .arg(format!("-o{}", out_dir.display()))
-        .arg(archive_path)
-        .arg(entry_path)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map_err(|e| format!("执行 7z 失败：{e}"))?;
-    if !status.success() {
-        return Err(format!("7z 解压失败（退出码 {:?}）：{entry_path}", status.code()));
-    }
-    let direct = out_dir.join(entry_path.replace('/', std::path::MAIN_SEPARATOR_STR));
-    if direct.is_file() {
-        return Ok(direct);
-    }
-    for e in walkdir::WalkDir::new(out_dir).into_iter().flatten() {
-        if e.file_type().is_file() {
-            return Ok(e.into_path());
-        }
-    }
-    Err(format!("7z 解压后未找到目标文件：{entry_path}"))
 }
 
 fn parse_meta_guid(meta_path: &Path) -> Option<String> {

@@ -1,7 +1,10 @@
 use super::common::*;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
-use av_core::archive::{extract_zip_entry_to_file, list_unitypackage_assets, list_zip_entries};
+use av_core::archive::{
+    extract_archive_entry_to_file, extract_archive_to_dir, is_archive_container,
+    list_archive_entries, list_unitypackage_assets,
+};
 use av_core::error::AppError;
 use av_db::repo::now_iso;
 use axum::extract::{Path, Query, State};
@@ -247,9 +250,9 @@ pub async fn get_asset_tree(
     if q.get("quick").map(|s| s.as_str()) == Some("1")
         && entries.is_empty()
         && listing.is_none()
-        && container == "zip"
+        && is_archive_container(container)
     {
-        if let Ok(quick_entries) = list_zip_entries(StdPath::new(path)) {
+        if let Ok(quick_entries) = list_archive_entries(StdPath::new(path)) {
             let formatted: Vec<Value> = quick_entries
                 .into_iter()
                 .take(10_000)
@@ -361,7 +364,7 @@ pub async fn post_asset_tree(
         .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' { c } else { '_' })
         .collect();
     let dest = tmpdir.path().join(if safe_name.is_empty() { "nested" } else { &safe_name });
-    extract_zip_entry_to_file(StdPath::new(archive_path), nested_path, &dest, 512 * 1024 * 1024)?;
+    extract_archive_entry_to_file(StdPath::new(archive_path), nested_path, &dest, 512 * 1024 * 1024)?;
     let lower = nested_path.to_ascii_lowercase();
     let entries: Vec<Value> = if lower.ends_with(".unitypackage") {
         list_unitypackage_assets(&dest)?
@@ -377,7 +380,7 @@ pub async fn post_asset_tree(
             })
             .collect()
     } else {
-        list_zip_entries(&dest)?
+        list_archive_entries(&dest)?
             .into_iter()
             .take(20_000)
             .map(|e| {
@@ -437,8 +440,8 @@ pub async fn get_asset_unitypackage(
             "size": size,
             "assets": assets.len(),
         }));
-    } else if container == "zip" && StdPath::new(path).exists() {
-        if let Ok(entries) = list_zip_entries(StdPath::new(path)) {
+    } else if is_archive_container(container) && StdPath::new(path).exists() {
+        if let Ok(entries) = list_archive_entries(StdPath::new(path)) {
             let upkgs: Vec<_> = entries
                 .into_iter()
                 .filter(|e| !e.is_dir && e.entry_path.to_ascii_lowercase().ends_with(".unitypackage"))
@@ -453,7 +456,7 @@ pub async fn get_asset_unitypackage(
                 let mut count = 0usize;
                 if let Ok(td) = tempfile::tempdir() {
                     let dest = td.path().join("pkg.unitypackage");
-                    if extract_zip_entry_to_file(StdPath::new(path), &e.entry_path, &dest, 256 * 1024 * 1024).is_ok() {
+                    if extract_archive_entry_to_file(StdPath::new(path), &e.entry_path, &dest, 256 * 1024 * 1024).is_ok() {
                         if let Ok(listing) = list_unitypackage_assets(&dest) {
                             count = listing.len();
                             for u in listing {
@@ -550,10 +553,10 @@ pub async fn get_asset_entry(
         return Ok((StatusCode::OK, [(header::CONTENT_TYPE, ct)], buf).into_response());
     }
 
-    if container == "zip" {
+    if is_archive_container(container) {
         let td = tempfile::tempdir()?;
         let dest = td.path().join("entry.bin");
-        extract_zip_entry_to_file(StdPath::new(file_path), entry_path, &dest, 16 * 1024 * 1024)?;
+        extract_archive_entry_to_file(StdPath::new(file_path), entry_path, &dest, 16 * 1024 * 1024)?;
         let buf = std::fs::read(&dest)?;
         return Ok((StatusCode::OK, [(header::CONTENT_TYPE, ct)], buf).into_response());
     }
@@ -573,9 +576,9 @@ pub async fn extract_temp(
         .ok_or_else(|| AppError::not_found("资产不存在"))?;
     let file_path = a.get("path").and_then(|v| v.as_str()).unwrap_or("");
     let container = a.get("container").and_then(|v| v.as_str()).unwrap_or("");
-    if container != "zip" {
+    if !is_archive_container(container) {
         return Err(ApiError(AppError::invalid(
-            "临时解压目前仅支持 zip 归档",
+            "临时解压目前仅支持 zip / rar / 7z 归档",
         )));
     }
     let entry_prefix = body
@@ -590,35 +593,21 @@ pub async fn extract_temp(
     let out_dir = staging.join(format!("temp-{id}-{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(&out_dir)?;
 
-    let entries = list_zip_entries(StdPath::new(file_path))?;
-    let mut extracted = 0usize;
-    let mut total_bytes = 0u64;
-    for e in entries {
-        if e.is_dir {
-            continue;
-        }
-        let norm = e.entry_path.trim_start_matches('/');
-        if !entry_prefix.is_empty() && !norm.starts_with(&entry_prefix) {
-            continue;
-        }
-        if norm.contains("..") {
-            continue;
-        }
-        let dest = out_dir.join(norm);
-        if let Ok(n) = extract_zip_entry_to_file(StdPath::new(file_path), &e.entry_path, &dest, 256 * 1024 * 1024) {
-            extracted += 1;
-            total_bytes += n;
-            if total_bytes > 512 * 1024 * 1024 {
-                break;
-            }
-        }
-    }
+    let prefix_opt = if entry_prefix.is_empty() {
+        None
+    } else {
+        Some(entry_prefix.as_str())
+    };
+    let (extracted, total_bytes) =
+        extract_archive_to_dir(StdPath::new(file_path), prefix_opt, &out_dir, 512 * 1024 * 1024)?;
     Ok(Json(json!({
         "ok": true,
         "assetId": id,
         "dir": out_dir.to_string_lossy(),
+        "files": extracted,
         "extracted": extracted,
         "bytes": total_bytes,
+        "reused": false,
     })))
 }
 
@@ -669,8 +658,8 @@ pub async fn reindex_asset(
     let mut entry_count = 0usize;
     let mut index_state = "done";
     let mut listing_json: Option<String> = None;
-    if container == "zip" {
-        match list_zip_entries(p) {
+    if is_archive_container(container) {
+        match list_archive_entries(p) {
             Ok(entries) => {
                 entry_count = entries.len();
                 conn.execute("DELETE FROM archive_entries WHERE asset_id=?1", [id])?;
@@ -683,6 +672,31 @@ pub async fn reindex_asset(
                         "INSERT OR IGNORE INTO archive_entries(asset_id, entry_path, entry_size, is_dir, ext) VALUES (?1,?2,?3,?4,?5)",
                         params![id, e.entry_path, e.bytes as i64, if e.is_dir { 1 } else { 0 }, ext],
                     );
+                }
+                let upkgs: Vec<_> = entries
+                    .iter()
+                    .filter(|e| !e.is_dir && e.entry_path.to_ascii_lowercase().ends_with(".unitypackage"))
+                    .take(6)
+                    .collect();
+                if !upkgs.is_empty() {
+                    let _ = conn.execute("DELETE FROM unitypackage_assets WHERE asset_id=?1", [id]);
+                    if let Ok(td) = tempfile::tempdir() {
+                        let dest = td.path().join("pkg.unitypackage");
+                        for u_ent in upkgs {
+                            if extract_archive_entry_to_file(p, &u_ent.entry_path, &dest, 256 * 1024 * 1024).is_ok() {
+                                if let Ok(upkg_assets) = list_unitypackage_assets(&dest) {
+                                    for u in &upkg_assets {
+                                        let t = unity_asset_type(&u.asset_path);
+                                        let _ = conn.execute(
+                                            "INSERT OR IGNORE INTO unitypackage_assets(asset_id, guid, asset_path, type, size, has_preview) VALUES (?1,?2,?3,?4,?5,0)",
+                                            params![id, u.guid, u.asset_path, t, u.bytes as i64],
+                                        );
+                                    }
+                                }
+                                let _ = std::fs::remove_file(&dest);
+                            }
+                        }
+                    }
                 }
                 listing_json = Some(
                     json!({

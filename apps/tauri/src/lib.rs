@@ -518,7 +518,6 @@ async fn export_catalog(
 struct ArchiveDragEntry {
     asset_id: i64,
     entry_path: String,
-    #[allow(dead_code)]
     nested: Option<String>,
 }
 
@@ -581,14 +580,40 @@ async fn prepare_archive_drag(
 
     let archive_clone = archive_path.clone();
     let entry_path = entry.entry_path.clone();
+    let nested_opt = entry.nested.clone().filter(|s| !s.trim().is_empty());
+    let stage_dir_clone = stage_dir.clone();
     let dest_clone = dest.clone();
     let extract_res = tokio::task::spawn_blocking(move || {
-        av_core::archive::extract_zip_entry_to_file(
-            &archive_clone,
-            &entry_path,
-            &dest_clone,
-            512 * 1024 * 1024,
-        )
+        if let Some(nested) = nested_opt {
+            let nested_ext = Path::new(&nested)
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .filter(|e| matches!(e.as_str(), "zip" | "rar" | "7z"))
+                .unwrap_or_else(|| "zip".to_string());
+            let nested_tmp = stage_dir_clone.join(format!(".nested.{nested_ext}"));
+            av_core::archive::extract_archive_entry_to_file(
+                &archive_clone,
+                &nested,
+                &nested_tmp,
+                512 * 1024 * 1024,
+            )?;
+            let res = av_core::archive::extract_archive_entry_to_file(
+                &nested_tmp,
+                &entry_path,
+                &dest_clone,
+                512 * 1024 * 1024,
+            );
+            let _ = std::fs::remove_file(&nested_tmp);
+            res
+        } else {
+            av_core::archive::extract_archive_entry_to_file(
+                &archive_clone,
+                &entry_path,
+                &dest_clone,
+                512 * 1024 * 1024,
+            )
+        }
     })
     .await
     .map_err(|e| e.to_string())?;
