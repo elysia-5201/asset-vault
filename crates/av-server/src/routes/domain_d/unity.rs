@@ -1156,9 +1156,220 @@ fn booth_canonical_url(source_site: &str, source_url: Option<&str>, source_item_
         .map(|id| format!("https://booth.pm/ja/items/{id}"))
 }
 
+fn lookup_guid_sources(
+    conn: &Connection,
+    project_key: &str,
+    guid: &str,
+) -> Result<(Vec<Value>, bool), AppError> {
+    let mut by_key: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
+    let mut limited = false;
+
+    // 1) Indexed unitypackage_assets (direct .unitypackage AND indexed archives)
+    let mut idx_stmt = conn
+        .prepare(
+            "SELECT i.id, a.id, i.title, i.source_site, i.source_url, i.source_item_id, a.path, a.status, u.asset_path \
+             FROM unitypackage_assets u JOIN assets a ON a.id = u.asset_id JOIN items i ON i.id = a.item_id \
+             WHERE LOWER(u.guid) = ?1 AND a.status IN ('present','missing') AND i.status <> 'trashed' \
+             ORDER BY (a.status='present') DESC, i.title, a.id LIMIT 61",
+        )
+        .map_err(|e| AppError::internal(e.to_string()))?;
+    let idx_rows: Vec<_> = idx_stmt
+        .query_map([guid], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+            ))
+        })
+        .map_err(|e| AppError::internal(e.to_string()))?
+        .flatten()
+        .collect();
+    if idx_rows.len() > 60 {
+        limited = true;
+    }
+    for (item_id, asset_id, title, site, surl, sid, pkg_path, status, indexed_path) in idx_rows.into_iter().take(60) {
+        let booth_url = booth_canonical_url(&site, surl.as_deref(), sid.as_deref());
+        by_key.insert(
+            asset_id.to_string(),
+            json!({
+                "itemId": item_id,
+                "assetId": asset_id,
+                "title": title,
+                "boothUrl": booth_url,
+                "packagePath": pkg_path,
+                "packageEntry": null,
+                "packageAssetPath": indexed_path,
+                "status": status,
+                "evidence": "package_index",
+            }),
+        );
+    }
+
+    // 2) project_refs for current project
+    let mut ref_stmt = conn
+        .prepare(
+            "SELECT i.id, a.id, i.title, i.source_site, i.source_url, i.source_item_id, a.path, a.status \
+             FROM project_refs r \
+             JOIN assets a ON a.id = r.asset_id AND a.item_id = r.item_id \
+             JOIN items i ON i.id = a.item_id \
+             WHERE r.project_id = (SELECT id FROM projects WHERE LOWER(path_norm) = LOWER(?1) LIMIT 1) \
+               AND LOWER(r.guid) = ?2 AND a.status IN ('present','missing') AND i.status <> 'trashed' \
+             ORDER BY (a.status='present') DESC, r.scanned_at DESC, a.id LIMIT 61",
+        )
+        .map_err(|e| AppError::internal(e.to_string()))?;
+    let ref_rows: Vec<_> = ref_stmt
+        .query_map(params![project_key, guid], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+            ))
+        })
+        .map_err(|e| AppError::internal(e.to_string()))?
+        .flatten()
+        .collect();
+    if ref_rows.len() > 60 {
+        limited = true;
+    }
+    for (item_id, asset_id, title, site, surl, sid, pkg_path, status) in ref_rows.into_iter().take(60) {
+        let k = asset_id.to_string();
+        if !by_key.contains_key(&k) {
+            let booth_url = booth_canonical_url(&site, surl.as_deref(), sid.as_deref());
+            by_key.insert(
+                k,
+                json!({
+                    "itemId": item_id,
+                    "assetId": asset_id,
+                    "title": title,
+                    "boothUrl": booth_url,
+                    "packagePath": pkg_path,
+                    "packageEntry": null,
+                    "packageAssetPath": null,
+                    "status": status,
+                    "evidence": "project_reference",
+                }),
+            );
+        }
+    }
+
+    // 3) Verified/partial import_run_items locations in this project
+    let mut run_stmt = conn
+        .prepare(
+            "SELECT i.id, a.id, i.title, i.source_site, i.source_url, i.source_item_id, a.path, a.status, u.rel_path, ri.detail_json \
+             FROM import_runs r \
+             JOIN import_plans p ON p.id = r.plan_id \
+             JOIN import_run_items ri ON ri.run_id = r.id \
+             JOIN import_plan_items pi ON pi.id = ri.plan_item_id AND pi.plan_id = r.plan_id \
+             JOIN assets a ON a.id = pi.asset_id \
+             JOIN items i ON i.id = a.item_id \
+             JOIN asset_units u ON u.id = pi.unit_id AND u.asset_id = a.id \
+             WHERE ri.status IN ('verified','partial_success','verifying','import_command_completed') \
+               AND a.status IN ('present','missing') AND i.status <> 'trashed' \
+               AND REPLACE(RTRIM(COALESCE(NULLIF(r.project_path,''), p.project_path), '/' || CHAR(92)), CHAR(92), '/') = ?1 COLLATE NOCASE \
+             ORDER BY ri.id DESC LIMIT 100",
+        )
+        .map_err(|e| AppError::internal(e.to_string()))?;
+    let run_rows: Vec<_> = run_stmt
+        .query_map([project_key], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, Option<String>>(9)?,
+            ))
+        })
+        .map_err(|e| AppError::internal(e.to_string()))?
+        .flatten()
+        .collect();
+    for (item_id, asset_id, title, site, surl, sid, pkg_path, status, rel_path, detail_raw) in run_rows {
+        let detail = safe_json_opt(&detail_raw);
+        let mut matched_path: Option<String> = None;
+        if let Some(locs) = detail.get("locations").and_then(|v| v.as_array()) {
+            for loc in locs {
+                let g = loc.get("guid").and_then(|v| v.as_str()).unwrap_or("");
+                if g.eq_ignore_ascii_case(guid) {
+                    matched_path = loc.get("path").and_then(|v| v.as_str()).map(|s| s.to_string());
+                    break;
+                }
+            }
+        } else if let Some(locs_obj) = detail.get("locations").and_then(|v| v.as_object()) {
+            for (k, v) in locs_obj {
+                if k.eq_ignore_ascii_case(guid) {
+                    matched_path = v.as_str().map(|s| s.to_string());
+                    break;
+                }
+            }
+        }
+        if let Some(mp) = matched_path {
+            let entry_opt = if rel_path.is_empty() { None } else { Some(rel_path.clone()) };
+            let key = match &entry_opt {
+                Some(e) => {
+                    by_key.remove(&asset_id.to_string());
+                    format!("{asset_id}|{e}")
+                }
+                None => asset_id.to_string(),
+            };
+            let booth_url = booth_canonical_url(&site, surl.as_deref(), sid.as_deref());
+            by_key.insert(
+                key,
+                json!({
+                    "itemId": item_id,
+                    "assetId": asset_id,
+                    "title": title,
+                    "boothUrl": booth_url,
+                    "packagePath": pkg_path,
+                    "packageEntry": entry_opt,
+                    "packageAssetPath": mp,
+                    "status": status,
+                    "evidence": "imported_package",
+                }),
+            );
+        }
+    }
+
+    let mut ordered: Vec<Value> = by_key.into_values().collect();
+    ordered.sort_by(|a, b| {
+        let pa = a.get("status").and_then(|v| v.as_str()) == Some("present");
+        let pb = b.get("status").and_then(|v| v.as_str()) == Some("present");
+        pb.cmp(&pa)
+            .then_with(|| {
+                let ta = a.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                let tb = b.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                ta.cmp(tb)
+            })
+            .then_with(|| {
+                let ia = a.get("assetId").and_then(|v| v.as_i64()).unwrap_or(0);
+                let ib = b.get("assetId").and_then(|v| v.as_i64()).unwrap_or(0);
+                ia.cmp(&ib)
+            })
+    });
+    if ordered.len() > 60 {
+        limited = true;
+        ordered.truncate(60);
+    }
+    Ok((ordered, limited))
+}
+
 async fn post_unity_selection_sources(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let plan = unity_endpoint_plan(&state.db);
-    let mut client = UnityMcpClient::new(plan.urls, 5000);
+    let mut client = UnityMcpClient::new(plan.urls, 6000);
     if client.connect().await.is_err() {
         return Err(ApiError(AppError::new(
             "UPSTREAM_ERROR",
@@ -1167,17 +1378,57 @@ async fn post_unity_selection_sources(State(state): State<AppState>) -> ApiResul
         )));
     }
     let code = concat!(
-        "var selected = UnityEditor.Selection.activeObject;\n",
-        "if (selected == null) return \"AV_SELECTION_EMPTY\";\n",
-        "if (!UnityEditor.EditorUtility.IsPersistent(selected)) return \"AV_SELECTION_UNSUPPORTED\";\n",
-        "var path = UnityEditor.AssetDatabase.GetAssetPath(selected);\n",
-        "if (string.IsNullOrEmpty(path) || UnityEditor.AssetDatabase.IsValidFolder(path)) return \"AV_SELECTION_UNSUPPORTED\";\n",
-        "var guid = UnityEditor.AssetDatabase.AssetPathToGUID(path);\n",
-        "if (string.IsNullOrEmpty(guid)) return \"AV_SELECTION_UNSUPPORTED\";\n",
         "var dataPath = UnityEngine.Application.dataPath.Replace((char)92, '/');\n",
         "var root = dataPath.Substring(0, dataPath.LastIndexOf('/'));\n",
-        "return \"AV_SELECTION|\" + guid + \"|\" + System.Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(path))",
-        " + \"|\" + System.Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(root));"
+        "var guids = UnityEditor.Selection.assetGUIDs;\n",
+        "var objs = UnityEditor.Selection.objects;\n",
+        "if ((guids == null || guids.Length == 0) && (objs == null || objs.Length == 0)) return \"AV_SELECTION_EMPTY\";\n",
+        "var seen = new System.Collections.Generic.HashSet<string>(System.StringComparer.OrdinalIgnoreCase);\n",
+        "var pairs = new System.Collections.Generic.List<string>();\n",
+        "int skipped = 0;\n",
+        "bool truncated = false;\n",
+        "System.Action<string, string> addPair = (g, p) => {\n",
+        "  if (string.IsNullOrEmpty(g) || string.IsNullOrEmpty(p)) return;\n",
+        "  p = p.Replace((char)92, '/');\n",
+        "  if (!p.StartsWith(\"Assets/\", System.StringComparison.Ordinal)) { skipped++; return; }\n",
+        "  if (UnityEditor.AssetDatabase.IsValidFolder(p)) return;\n",
+        "  if (pairs.Count >= 60) { truncated = true; return; }\n",
+        "  if (seen.Add(g)) pairs.Add(g + \":\" + System.Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(p)));\n",
+        "};\n",
+        "if (guids != null && guids.Length > 0) {\n",
+        "  foreach (var g in guids) {\n",
+        "    if (pairs.Count >= 60) { truncated = true; break; }\n",
+        "    var p = UnityEditor.AssetDatabase.GUIDToAssetPath(g);\n",
+        "    if (string.IsNullOrEmpty(p)) { skipped++; continue; }\n",
+        "    if (UnityEditor.AssetDatabase.IsValidFolder(p)) {\n",
+        "      var childGuids = UnityEditor.AssetDatabase.FindAssets(\"\", new string[] { p });\n",
+        "      int folderAdded = 0;\n",
+        "      foreach (var cg in childGuids) {\n",
+        "        if (folderAdded >= 12 || pairs.Count >= 60) { truncated = true; break; }\n",
+        "        var cp = UnityEditor.AssetDatabase.GUIDToAssetPath(cg);\n",
+        "        if (!string.IsNullOrEmpty(cp) && !UnityEditor.AssetDatabase.IsValidFolder(cp)) { addPair(cg, cp); folderAdded++; }\n",
+        "      }\n",
+        "      if (folderAdded == 0) skipped++;\n",
+        "    } else {\n",
+        "      addPair(g, p);\n",
+        "    }\n",
+        "  }\n",
+        "}\n",
+        "if (pairs.Count == 0 && objs != null && objs.Length > 0) {\n",
+        "  foreach (var obj in objs) {\n",
+        "    if (obj == null) continue;\n",
+        "    if (pairs.Count >= 60) { truncated = true; break; }\n",
+        "    string p = null;\n",
+        "    if (UnityEditor.EditorUtility.IsPersistent(obj)) p = UnityEditor.AssetDatabase.GetAssetPath(obj);\n",
+        "    if (string.IsNullOrEmpty(p)) { try { p = UnityEditor.PrefabUtility.GetPrefabAssetPathOfNearestInstanceRoot(obj); } catch {} }\n",
+        "    if (string.IsNullOrEmpty(p) || UnityEditor.AssetDatabase.IsValidFolder(p)) { skipped++; continue; }\n",
+        "    var g = UnityEditor.AssetDatabase.AssetPathToGUID(p);\n",
+        "    if (string.IsNullOrEmpty(g)) { skipped++; continue; }\n",
+        "    addPair(g, p);\n",
+        "  }\n",
+        "}\n",
+        "if (pairs.Count == 0) return \"AV_SELECTION_UNSUPPORTED\";\n",
+        "return \"AV_SELECTIONS|\" + System.Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(root)) + \"|\" + skipped + \"|\" + (truncated ? \"1\" : \"0\") + \"|\" + string.Join(\";\", pairs.ToArray());"
     );
     let raw = client
         .csharp(code)
@@ -1207,25 +1458,34 @@ async fn post_unity_selection_sources(State(state): State<AppState>) -> ApiResul
         })));
     }
 
-    let fields: Vec<&str> = trimmed.split('|').collect();
-    if fields.len() != 4 || fields[0] != "AV_SELECTION" || !is_guid32(fields[1]) {
+    let fields: Vec<&str> = trimmed.splitn(5, '|').collect();
+    if fields.len() != 5 || fields[0] != "AV_SELECTIONS" {
         return Err(ApiError(AppError::new(
             "UPSTREAM_ERROR",
             "Unity 返回的选中项格式无法识别，请重新选择 Project 窗口里的文件。",
             502,
         )));
     }
-    let guid = fields[1].to_ascii_lowercase();
-    let Some(asset_path_raw) = base64_decode_utf8(fields[2]) else {
-        return Err(ApiError(AppError::new("UPSTREAM_ERROR", "无法解析选中项路径。", 502)));
-    };
-    let Some(project_path) = base64_decode_utf8(fields[3]) else {
+    let Some(project_path) = base64_decode_utf8(fields[1]) else {
         return Err(ApiError(AppError::new("UPSTREAM_ERROR", "无法解析工程路径。", 502)));
     };
-    let asset_path = asset_path_raw.replace('\\', "/");
-    if !asset_path.starts_with("Assets/")
-        || asset_path.split('/').any(|part| part == "." || part == "..")
-    {
+    let skipped_count = fields[2].parse::<usize>().unwrap_or(0);
+    let csharp_truncated = fields[3] == "1";
+
+    let mut selected_pairs: Vec<(String, String)> = Vec::new();
+    for item in fields[4].split(';') {
+        let Some((g_raw, p_b64)) = item.split_once(':') else { continue };
+        if !is_guid32(g_raw) {
+            continue;
+        }
+        let Some(p_raw) = base64_decode_utf8(p_b64) else { continue };
+        let p = p_raw.replace('\\', "/");
+        if !p.starts_with("Assets/") || p.split('/').any(|part| part == "." || part == "..") {
+            continue;
+        }
+        selected_pairs.push((g_raw.to_ascii_lowercase(), p));
+    }
+    if selected_pairs.is_empty() {
         return Ok(Json(json!({
             "state": "unsupported",
             "selection": null,
@@ -1238,227 +1498,80 @@ async fn post_unity_selection_sources(State(state): State<AppState>) -> ApiResul
     let project_name = base_name(&project_path);
 
     let db = state.db.clone();
-    let guid_clone = guid.clone();
     let project_key_clone = project_key.clone();
-    let (matches, limited) = tokio::task::spawn_blocking(move || -> Result<(Vec<Value>, bool), AppError> {
-        let conn = db.conn()?;
-        let mut by_key: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
-        let mut limited = false;
+    let project_name_clone = project_name.clone();
+    let (selections_out, combined_matches, any_limited) =
+        tokio::task::spawn_blocking(move || -> Result<(Vec<Value>, Vec<Value>, bool), AppError> {
+            let conn = db.conn()?;
+            let mut selections_out = Vec::with_capacity(selected_pairs.len());
+            let mut merged: std::collections::HashMap<String, (Value, Vec<String>)> =
+                std::collections::HashMap::new();
+            let mut merge_order: Vec<String> = Vec::new();
+            let mut any_limited = csharp_truncated;
 
-        // 1) Indexed unitypackage_assets (direct .unitypackage AND indexed archives)
-        let mut idx_stmt = conn
-            .prepare(
-                "SELECT i.id, a.id, i.title, i.source_site, i.source_url, i.source_item_id, a.path, a.status, u.asset_path \
-                 FROM unitypackage_assets u JOIN assets a ON a.id = u.asset_id JOIN items i ON i.id = a.item_id \
-                 WHERE LOWER(u.guid) = ?1 AND a.status IN ('present','missing') AND i.status <> 'trashed' \
-                 ORDER BY (a.status='present') DESC, i.title, a.id LIMIT 61",
-            )
-            .map_err(|e| AppError::internal(e.to_string()))?;
-        let idx_rows: Vec<_> = idx_stmt
-            .query_map([&guid_clone], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                    r.get::<_, Option<String>>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, String>(7)?,
-                    r.get::<_, String>(8)?,
-                ))
-            })
-            .map_err(|e| AppError::internal(e.to_string()))?
-            .flatten()
-            .collect();
-        if idx_rows.len() > 60 {
-            limited = true;
-        }
-        for (item_id, asset_id, title, site, surl, sid, pkg_path, status, indexed_path) in idx_rows.into_iter().take(60) {
-            let booth_url = booth_canonical_url(&site, surl.as_deref(), sid.as_deref());
-            by_key.insert(
-                asset_id.to_string(),
-                json!({
-                    "itemId": item_id,
-                    "assetId": asset_id,
-                    "title": title,
-                    "boothUrl": booth_url,
-                    "packagePath": pkg_path,
-                    "packageEntry": null,
-                    "packageAssetPath": indexed_path,
-                    "status": status,
-                    "evidence": "package_index",
-                }),
-            );
-        }
-
-        // 2) project_refs for current project
-        let mut ref_stmt = conn
-            .prepare(
-                "SELECT i.id, a.id, i.title, i.source_site, i.source_url, i.source_item_id, a.path, a.status \
-                 FROM project_refs r \
-                 JOIN assets a ON a.id = r.asset_id AND a.item_id = r.item_id \
-                 JOIN items i ON i.id = a.item_id \
-                 WHERE r.project_id = (SELECT id FROM projects WHERE LOWER(path_norm) = LOWER(?1) LIMIT 1) \
-                   AND LOWER(r.guid) = ?2 AND a.status IN ('present','missing') AND i.status <> 'trashed' \
-                 ORDER BY (a.status='present') DESC, r.scanned_at DESC, a.id LIMIT 61",
-            )
-            .map_err(|e| AppError::internal(e.to_string()))?;
-        let ref_rows: Vec<_> = ref_stmt
-            .query_map(params![&project_key_clone, &guid_clone], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                    r.get::<_, Option<String>>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, String>(7)?,
-                ))
-            })
-            .map_err(|e| AppError::internal(e.to_string()))?
-            .flatten()
-            .collect();
-        if ref_rows.len() > 60 {
-            limited = true;
-        }
-        for (item_id, asset_id, title, site, surl, sid, pkg_path, status) in ref_rows.into_iter().take(60) {
-            let k = asset_id.to_string();
-            if !by_key.contains_key(&k) {
-                let booth_url = booth_canonical_url(&site, surl.as_deref(), sid.as_deref());
-                by_key.insert(
-                    k,
-                    json!({
-                        "itemId": item_id,
-                        "assetId": asset_id,
-                        "title": title,
-                        "boothUrl": booth_url,
-                        "packagePath": pkg_path,
-                        "packageEntry": null,
-                        "packageAssetPath": null,
-                        "status": status,
-                        "evidence": "project_reference",
-                    }),
-                );
-            }
-        }
-
-        // 3) Verified/partial import_run_items locations in this project
-        let mut run_stmt = conn
-            .prepare(
-                "SELECT i.id, a.id, i.title, i.source_site, i.source_url, i.source_item_id, a.path, a.status, u.rel_path, ri.detail_json \
-                 FROM import_runs r \
-                 JOIN import_plans p ON p.id = r.plan_id \
-                 JOIN import_run_items ri ON ri.run_id = r.id \
-                 JOIN import_plan_items pi ON pi.id = ri.plan_item_id AND pi.plan_id = r.plan_id \
-                 JOIN assets a ON a.id = pi.asset_id \
-                 JOIN items i ON i.id = a.item_id \
-                 JOIN asset_units u ON u.id = pi.unit_id AND u.asset_id = a.id \
-                 WHERE ri.status IN ('verified','partial_success','verifying','import_command_completed') \
-                   AND a.status IN ('present','missing') AND i.status <> 'trashed' \
-                   AND REPLACE(RTRIM(COALESCE(NULLIF(r.project_path,''), p.project_path), '/' || CHAR(92)), CHAR(92), '/') = ?1 COLLATE NOCASE \
-                 ORDER BY ri.id DESC LIMIT 100",
-            )
-            .map_err(|e| AppError::internal(e.to_string()))?;
-        let run_rows: Vec<_> = run_stmt
-            .query_map([&project_key_clone], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                    r.get::<_, Option<String>>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, String>(7)?,
-                    r.get::<_, String>(8)?,
-                    r.get::<_, Option<String>>(9)?,
-                ))
-            })
-            .map_err(|e| AppError::internal(e.to_string()))?
-            .flatten()
-            .collect();
-        for (item_id, asset_id, title, site, surl, sid, pkg_path, status, rel_path, detail_raw) in run_rows {
-            let detail = safe_json_opt(&detail_raw);
-            let mut matched_path: Option<String> = None;
-            if let Some(locs) = detail.get("locations").and_then(|v| v.as_array()) {
-                for loc in locs {
-                    let g = loc.get("guid").and_then(|v| v.as_str()).unwrap_or("");
-                    if g.eq_ignore_ascii_case(&guid_clone) {
-                        matched_path = loc.get("path").and_then(|v| v.as_str()).map(|s| s.to_string());
-                        break;
+            for (guid, asset_path) in selected_pairs {
+                let (matches, lim) = lookup_guid_sources(&conn, &project_key_clone, &guid)?;
+                if lim {
+                    any_limited = true;
+                }
+                for m in &matches {
+                    let asset_id = m.get("assetId").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let entry = m.get("packageEntry").and_then(|v| v.as_str()).unwrap_or("");
+                    let key = format!("{asset_id}:{entry}");
+                    if let Some((_, paths)) = merged.get_mut(&key) {
+                        if !paths.contains(&asset_path) {
+                            paths.push(asset_path.clone());
+                        }
+                    } else {
+                        merge_order.push(key.clone());
+                        merged.insert(key, (m.clone(), vec![asset_path.clone()]));
                     }
                 }
-            } else if let Some(locs_obj) = detail.get("locations").and_then(|v| v.as_object()) {
-                for (k, v) in locs_obj {
-                    if k.eq_ignore_ascii_case(&guid_clone) {
-                        matched_path = v.as_str().map(|s| s.to_string());
-                        break;
+                selections_out.push(json!({
+                    "guid": guid,
+                    "assetPath": asset_path,
+                    "projectName": project_name_clone,
+                    "matches": matches,
+                    "limited": lim,
+                }));
+            }
+
+            let mut combined = Vec::with_capacity(merge_order.len());
+            for key in merge_order {
+                if let Some((mut val, paths)) = merged.remove(&key) {
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("matchedSelectionPaths".to_string(), json!(paths));
                     }
+                    combined.push(val);
                 }
             }
-            if let Some(mp) = matched_path {
-                let entry_opt = if rel_path.is_empty() { None } else { Some(rel_path.clone()) };
-                let key = match &entry_opt {
-                    Some(e) => {
-                        by_key.remove(&asset_id.to_string());
-                        format!("{asset_id}|{e}")
-                    }
-                    None => asset_id.to_string(),
-                };
-                let booth_url = booth_canonical_url(&site, surl.as_deref(), sid.as_deref());
-                by_key.insert(
-                    key,
-                    json!({
-                        "itemId": item_id,
-                        "assetId": asset_id,
-                        "title": title,
-                        "boothUrl": booth_url,
-                        "packagePath": pkg_path,
-                        "packageEntry": entry_opt,
-                        "packageAssetPath": mp,
-                        "status": status,
-                        "evidence": "imported_package",
-                    }),
-                );
+            if combined.len() > 100 {
+                any_limited = true;
+                combined.truncate(100);
             }
-        }
+            Ok((selections_out, combined, any_limited))
+        })
+        .await
+        .map_err(|e| AppError::internal(e.to_string()))??;
 
-        let mut ordered: Vec<Value> = by_key.into_values().collect();
-        ordered.sort_by(|a, b| {
-            let pa = a.get("status").and_then(|v| v.as_str()) == Some("present");
-            let pb = b.get("status").and_then(|v| v.as_str()) == Some("present");
-            pb.cmp(&pa)
-                .then_with(|| {
-                    let ta = a.get("title").and_then(|v| v.as_str()).unwrap_or("");
-                    let tb = b.get("title").and_then(|v| v.as_str()).unwrap_or("");
-                    ta.cmp(tb)
-                })
-                .then_with(|| {
-                    let ia = a.get("assetId").and_then(|v| v.as_i64()).unwrap_or(0);
-                    let ib = b.get("assetId").and_then(|v| v.as_i64()).unwrap_or(0);
-                    ia.cmp(&ib)
-                })
-        });
-        if ordered.len() > 60 {
-            limited = true;
-            ordered.truncate(60);
-        }
-        Ok((ordered, limited))
-    })
-    .await
-    .map_err(|e| AppError::internal(e.to_string()))??;
+    let first_sel = selections_out
+        .first()
+        .map(|s| {
+            json!({
+                "guid": s.get("guid").cloned().unwrap_or(Value::Null),
+                "assetPath": s.get("assetPath").cloned().unwrap_or(Value::Null),
+                "projectName": project_name,
+            })
+        })
+        .unwrap_or(Value::Null);
 
     Ok(Json(json!({
         "state": "selected",
-        "selection": {
-            "guid": guid,
-            "assetPath": asset_path,
-            "projectName": project_name,
-        },
-        "matches": matches,
-        "limited": limited,
+        "selection": first_sel,
+        "selections": selections_out,
+        "matches": combined_matches,
+        "limited": any_limited,
+        "skippedCount": skipped_count,
     })))
 }
 

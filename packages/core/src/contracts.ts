@@ -156,6 +156,15 @@ export interface UnitySelectionSource {
   packageAssetPath: string | null;
   status: "present" | "missing";
   evidence: "package_index" | "project_reference" | "imported_package";
+  matchedSelectionPaths?: string[];
+}
+
+export interface UnitySelectionEntry {
+  guid: string;
+  assetPath: string;
+  projectName: string;
+  matches: UnitySelectionSource[];
+  limited: boolean;
 }
 
 export type UnitySelectionSourcesResult =
@@ -163,8 +172,10 @@ export type UnitySelectionSourcesResult =
   | {
       state: "selected";
       selection: { guid: string; assetPath: string; projectName: string };
+      selections?: UnitySelectionEntry[];
       matches: UnitySelectionSource[];
       limited: boolean;
+      skippedCount?: number;
     };
 
 export interface ProjectInventoryProject { path: string; name: string }
