@@ -146,6 +146,16 @@ function ItemUnityImportHistory({ itemId }: { itemId: number }) {
   </Section>;
 }
 
+function renderLinkedDescription(text: string): ReactNode[] {
+  const urlRe = /(https?:\/\/[^\s<>"'`]+)/g;
+  const parts = text.split(urlRe);
+  return parts.map((part, idx) =>
+    idx % 2 === 1 ? (
+      <a key={idx} href={part} target="_blank" rel="noreferrer">{part}</a>
+    ) : part,
+  );
+}
+
 function DetailFile({ asset, onToast }: {
   asset: AssetRow; onToast: (kind: "ok" | "bad" | "info", text: string) => void;
 }) {
@@ -257,6 +267,8 @@ export function ItemDetail(props: {
   const [relatedLoose, setRelatedLoose] = useState(false);
   const [relatedBusy, setRelatedBusy] = useState(false);
   const [locateBusy, setLocateBusy] = useState(false);
+  const [descExpanded, setDescExpanded] = useState(false);
+  useEffect(() => { setDescExpanded(false); }, [itemId]);
 
   const findRelated = useCallback((loose: boolean) => {
     setRelatedBusy(true);
@@ -701,118 +713,146 @@ export function ItemDetail(props: {
         </div>
         <div className="item-detail-body">
           {err && <div className="err" role="status">刷新失败：{err}</div>}
-          <div className="item-detail-overview">
-            {coverUrl ? (
-              <button
-                type="button"
-                className="item-detail-cover item-detail-cover-btn"
-                title="点击查看大图画廊（支持缩放与 ← / → 切换）"
-                onClick={() => setLightboxIndex(images.length ? coverIndex : 0)}
-              >
-                <img src={refreshedImageUrl(coverUrl)} alt="素材封面" />
-                <span className="cover-zoom-pill" aria-hidden="true">查看大图</span>
-              </button>
-            ) : (
-              <div className="item-detail-cover"><span>暂无封面</span></div>
-            )}
-            <dl className="item-detail-facts">
-              <div>
-                <dt>来源</dt>
-                <dd className="row wrap">
-                  <span>
-                    {it.source_url ? <a href={it.source_url} target="_blank" rel="noreferrer">{sourceName}</a> : sourceName}
-                    {it.shop_name && <> · {it.shop_name}</>}
-                  </span>
-                  {canRefreshImages && <button type="button" className="btn tiny" disabled={refreshingImages || boothBusy}
-                    onClick={() => void doRefreshImages()}>{refreshingImages ? "正在获取图片…" : "重新获取图片"}</button>}
-                </dd>
-              </div>
-              <div><dt>分类</dt><dd>{category || "未分类"}</dd></div>
-              <div>
-                <dt>适配模型</dt>
-                <dd>
-                  {detail.avatars.length ? detail.avatars.slice(0, 3).map((avatar) => avatar.name).join("、") : "未标注"}
-                  {detail.avatars.length > 3 && <span className="hint"> · 另有 {detail.avatars.length - 3} 个</span>}
-                </dd>
-              </div>
-            </dl>
-          </div>
-
-          {props.unitySource && (
-            <div className="unity-source-summary">
-              <div className="row wrap">
-                <strong>Unity 选中来源</strong>
-                {props.unitySource.status === "missing" && <span className="hint">本地文件缺失</span>}
-                {props.unitySource.boothUrl && <a href={props.unitySource.boothUrl} target="_blank" rel="noreferrer">打开 BOOTH 页面</a>}
-              </div>
-              <div className="mono unity-source-path">{props.unitySource.packagePath}</div>
-              {props.unitySource.packageEntry && <div className="hint mono unity-source-path">{props.unitySource.packageEntry}</div>}
-            </div>
-          )}
-          <Section title={"本地文件 " + availableFiles.length} right={detail.assets.length > 0 && detail.status !== "trashed" ? (
-            <>
-              <span className="hint">{formatBytes(availableFiles.reduce((total, file) => total + file.size, 0))}</span>
-              <button className="btn tiny" disabled={fileScanBusy} onClick={() => void scanFiles()}>
-                {fileScanBusy ? "扫描中…" : "扫描本条"}
-              </button>
-            </>
-          ) : undefined}>
-            <div className="item-detail-file-list">
-              {fileScanError && <div className="err" role="alert">扫描失败：{fileScanError}</div>}
-              {fileScan && (
-                <div className="hint" role="status">
-                  已检查 {fileScan.files.length} 个路径 · {fileScan.files.filter((file) => file.state === "missing").length} 个缺失
-                  {unavailable.length > 0 && <> · {unavailable.length} 个无法确认</>}
-                </div>
-              )}
-              {unavailable.length > 0 && (
-                <DetailDisclosure label="无法确认的路径" meta={unavailable.length}>
-                  {unavailable.map((file) => <div key={file.assetId}><span className="mono">{file.path}</span> · {file.reason}</div>)}
-                </DetailDisclosure>
-              )}
-              {availableFiles.slice(0, visibleFiles).map((asset) => <DetailFile key={asset.id} asset={asset} onToast={props.onToast} />)}
-              {!availableFiles.length && <span className="hint">暂无可用本地文件</span>}
-              {availableFiles.length > visibleFiles && (
-                <DetailDisclosure label={"其余 " + (availableFiles.length - visibleFiles) + " 个文件"}>
-                  <div className="item-detail-file-list">
-                    {availableFiles.slice(visibleFiles).map((asset) => <DetailFile key={asset.id} asset={asset} onToast={props.onToast} />)}
+          {(() => {
+            const descText = (detail.description ?? "").trim();
+            const descLong = descText.length > 260 || descText.split(/\r?\n/).length > 7;
+            return (
+              <div className={"item-detail-top" + (descText ? " has-desc" : "")}>
+                <div className="item-detail-top-main">
+                  <div className="item-detail-overview">
+                    {coverUrl ? (
+                      <button
+                        type="button"
+                        className="item-detail-cover item-detail-cover-btn"
+                        title="点击查看大图画廊（支持缩放与 ← / → 切换）"
+                        onClick={() => setLightboxIndex(images.length ? coverIndex : 0)}
+                      >
+                        <img src={refreshedImageUrl(coverUrl)} alt="素材封面" />
+                        <span className="cover-zoom-pill" aria-hidden="true">查看大图</span>
+                      </button>
+                    ) : (
+                      <div className="item-detail-cover"><span>暂无封面</span></div>
+                    )}
+                    <dl className="item-detail-facts">
+                      <div>
+                        <dt>来源</dt>
+                        <dd className="row wrap">
+                          <span>
+                            {it.source_url ? <a href={it.source_url} target="_blank" rel="noreferrer">{sourceName}</a> : sourceName}
+                            {it.shop_name && <> · {it.shop_name}</>}
+                          </span>
+                          {canRefreshImages && <button type="button" className="btn tiny" disabled={refreshingImages || boothBusy}
+                            onClick={() => void doRefreshImages()}>{refreshingImages ? "正在获取图片…" : "重新获取图片"}</button>}
+                        </dd>
+                      </div>
+                      <div><dt>分类</dt><dd>{category || "未分类"}</dd></div>
+                      <div>
+                        <dt>适配模型</dt>
+                        <dd>
+                          {detail.avatars.length ? detail.avatars.slice(0, 3).map((avatar) => avatar.name).join("、") : "未标注"}
+                          {detail.avatars.length > 3 && <span className="hint"> · 另有 {detail.avatars.length - 3} 个</span>}
+                        </dd>
+                      </div>
+                    </dl>
                   </div>
-                </DetailDisclosure>
-              )}
-              {missingFiles.length > 0 && (
-                <DetailDisclosure label="缺失记录" meta={missingFiles.length}>
-                  {missingFiles.map((asset) => (
-                    <div className="missing-asset-row" key={asset.id}>
-                      <div className="mono missing-asset-path">{asset.path}</div>
-                      {detail.status !== "trashed" && <MissingAssetActions asset={asset} onToast={props.onToast}
-                        onChanged={() => { setFileScan(null); load(); props.onChanged(); }} />}
+
+                  {props.unitySource && (
+                    <div className="unity-source-summary">
+                      <div className="row wrap">
+                        <strong>Unity 选中来源</strong>
+                        {props.unitySource.status === "missing" && <span className="hint">本地文件缺失</span>}
+                        {props.unitySource.boothUrl && <a href={props.unitySource.boothUrl} target="_blank" rel="noreferrer">打开 BOOTH 页面</a>}
+                      </div>
+                      <div className="mono unity-source-path">{props.unitySource.packagePath}</div>
+                      {props.unitySource.packageEntry && <div className="hint mono unity-source-path">{props.unitySource.packageEntry}</div>}
                     </div>
-                  ))}
-                </DetailDisclosure>
-              )}
-            </div>
-          </Section>
+                  )}
+                  <Section title={"本地文件 " + availableFiles.length} right={detail.assets.length > 0 && detail.status !== "trashed" ? (
+                    <>
+                      <span className="hint">{formatBytes(availableFiles.reduce((total, file) => total + file.size, 0))}</span>
+                      <button className="btn tiny" disabled={fileScanBusy} onClick={() => void scanFiles()}>
+                        {fileScanBusy ? "扫描中…" : "扫描本条"}
+                      </button>
+                    </>
+                  ) : undefined}>
+                    <div className="item-detail-file-list">
+                      {fileScanError && <div className="err" role="alert">扫描失败：{fileScanError}</div>}
+                      {fileScan && (
+                        <div className="hint" role="status">
+                          已检查 {fileScan.files.length} 个路径 · {fileScan.files.filter((file) => file.state === "missing").length} 个缺失
+                          {unavailable.length > 0 && <> · {unavailable.length} 个无法确认</>}
+                        </div>
+                      )}
+                      {unavailable.length > 0 && (
+                        <DetailDisclosure label="无法确认的路径" meta={unavailable.length}>
+                          {unavailable.map((file) => <div key={file.assetId}><span className="mono">{file.path}</span> · {file.reason}</div>)}
+                        </DetailDisclosure>
+                      )}
+                      {availableFiles.slice(0, visibleFiles).map((asset) => <DetailFile key={asset.id} asset={asset} onToast={props.onToast} />)}
+                      {!availableFiles.length && <span className="hint">暂无可用本地文件</span>}
+                      {availableFiles.length > visibleFiles && (
+                        <DetailDisclosure label={"其余 " + (availableFiles.length - visibleFiles) + " 个文件"}>
+                          <div className="item-detail-file-list">
+                            {availableFiles.slice(visibleFiles).map((asset) => <DetailFile key={asset.id} asset={asset} onToast={props.onToast} />)}
+                          </div>
+                        </DetailDisclosure>
+                      )}
+                      {missingFiles.length > 0 && (
+                        <DetailDisclosure label="缺失记录" meta={missingFiles.length}>
+                          {missingFiles.map((asset) => (
+                            <div className="missing-asset-row" key={asset.id}>
+                              <div className="mono missing-asset-path">{asset.path}</div>
+                              {detail.status !== "trashed" && <MissingAssetActions asset={asset} onToast={props.onToast}
+                                onChanged={() => { setFileScan(null); load(); props.onChanged(); }} />}
+                            </div>
+                          ))}
+                        </DetailDisclosure>
+                      )}
+                    </div>
+                  </Section>
+                  {props.onLocateInUnity && (
+                    <button
+                      className="btn"
+                      disabled={locateBusy || !props.currentUnityProjectPath || detail.status === "trashed"}
+                      title={props.currentUnityProjectPath ? "在当前工程选中并高亮匹配的素材" : "打开 Unity 工程并连接 MCP 后可定位"}
+                      onClick={async () => {
+                        if (!props.currentUnityProjectPath || locateBusy) return;
+                        setLocateBusy(true);
+                        try {
+                          const result = await props.onLocateInUnity!(itemId, props.currentUnityProjectPath);
+                          props.onToast("ok", "已在 Unity 定位 " + result.path);
+                        } catch (error) {
+                          props.onToast("bad", describeError(error));
+                        } finally {
+                          setLocateBusy(false);
+                        }
+                      }}
+                    >{locateBusy ? "正在定位…" : "在 Unity 定位"}</button>
+                  )}
+                </div>
+
+                {descText && (
+                  <aside className={"item-detail-desc-card" + (descExpanded ? " expanded" : "")} aria-label="商品说明">
+                    <div className="item-detail-desc-head">
+                      <span>商品说明</span>
+                      {descLong && (
+                        <button
+                          type="button"
+                          className="btn tiny"
+                          onClick={() => setDescExpanded((v) => !v)}
+                        >{descExpanded ? "收起" : "展开全部"}</button>
+                      )}
+                    </div>
+                    <div className="item-detail-desc-scroll">
+                      <div className="item-detail-description">{renderLinkedDescription(descText)}</div>
+                    </div>
+                  </aside>
+                )}
+              </div>
+            );
+          })()}
 
           <div className="item-detail-panels">
-            {props.onLocateInUnity && (
-              <button
-                className="btn"
-                disabled={locateBusy || !props.currentUnityProjectPath || detail.status === "trashed"}
-                title={props.currentUnityProjectPath ? "在当前工程选中并高亮匹配的素材" : "打开 Unity 工程并连接 MCP 后可定位"}
-                onClick={async () => {
-                  if (!props.currentUnityProjectPath || locateBusy) return;
-                  setLocateBusy(true);
-                  try {
-                    const result = await props.onLocateInUnity!(itemId, props.currentUnityProjectPath);
-                    props.onToast("ok", "已在 Unity 定位 " + result.path);
-                  } catch (error) {
-                    props.onToast("bad", describeError(error));
-                  } finally {
-                    setLocateBusy(false);
-                  }
-                }}
-              >{locateBusy ? "正在定位…" : "在 Unity 定位"}</button>
-            )}
             {props.onOpenWorkbench && detail.status !== "trashed" && (
               <button className="btn primary item-detail-import" onClick={() => props.onOpenWorkbench?.({
                 itemId, title: detail.title, assetIds: [], units: [],
@@ -913,11 +953,6 @@ export function ItemDetail(props: {
                 <div className="hint" style={{ marginTop: "4px" }}>已导入登记只更新素材库记录。扫描引用可核对工程实际使用的文件。</div>
               </Section>
             </DetailDisclosure>
-            {detail.description && (
-              <DetailDisclosure label="商品说明">
-                <div className="item-detail-description">{detail.description}</div>
-              </DetailDisclosure>
-            )}
             <DetailDisclosure label="素材管理">
               <div className="item-detail-manage">
                 <DetailDisclosure label="图片与封面" meta={images.length ? images.length + " 张" : undefined}>
