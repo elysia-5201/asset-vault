@@ -2,8 +2,9 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { normalizePath } from "@core/pathnorm";
 import {
   analyzeWorkbenchItem, confirmImportPlan, createImportPlans, describeError, downloadImportRunReport, executeImportPlan, getImportPlan, getImportRun, getInventoryItems,
-  checkImportRunLocations, getJob, listImportPlans, locateImportRunAsset, mediaUrl, retryImportRunFolderRename, scanAllWorkbench, unityStatus, workbenchAvatars, workbenchItems, type ImportLocationStatus,
+  checkImportRunLocations, getJob, instantiateUnityPrefab, listImportPlans, locateImportRunAsset, mediaUrl, pingUnityAsset, retryImportRunFolderRename, scanAllWorkbench, unityStatus, workbenchAvatars, workbenchItems, type ImportLocationStatus,
 } from "../api";
+import { getProjectTimelineJob, listProjectSnapshots, registerTimelineProject, startProjectTimelineJob } from "../project-timeline-api";
 import type { ImportPlan, PlanLatestRun, ImportRun, ImportRunUnit, WorkbenchAvatar, WorkbenchItem } from "../types";
 import { mapFocusToUnits, sameSlot, type WorkbenchFocus } from "../workbench-focus";
 import { defaultLoadoutPackage, loadLoadoutPackages, type LoadoutPackages, type LoadoutWorkbenchScope } from "../loadout-workbench";
@@ -637,14 +638,16 @@ function RiskDetails({ plan }: { plan: ImportPlan }) {
   </div>;
 }
 
-export function ImportResult({ plan }: { plan: ImportPlan }) {
+export function ImportResult({ plan, onToast }: { plan: ImportPlan; onToast?: (kind: "ok" | "bad" | "info", text: string) => void }) {
   const [run, setRun] = useState<ImportRun | null>(null);
   const [expanded, setExpanded] = useState(false);
   const [error, setError] = useState("");
+  const [mountingPath, setMountingPath] = useState<string | null>(null);
   const { runId, latestRun } = plan;
   const lastStatus = latestRun?.status;
+  const shouldFetchRun = runId !== null && (expanded || PLAN_TERMINAL_STATES.includes(plan.state));
   useEffect(() => {
-    if (!expanded || runId === null) return;
+    if (!shouldFetchRun || runId === null) return;
     let active = true;
     let pending = false;
     const refresh = async () => {
@@ -659,7 +662,38 @@ export function ImportResult({ plan }: { plan: ImportPlan }) {
     void refresh();
     const timer = PLAN_TERMINAL_STATES.includes(plan.state) ? null : setInterval(() => void refresh(), 1500);
     return () => { active = false; if (timer) clearInterval(timer); };
-  }, [expanded, runId, lastStatus, plan.state]);
+  }, [shouldFetchRun, runId, lastStatus, plan.state]);
+
+  const importedPrefabs = useMemo(() => {
+    if (!run) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const u of run.units ?? []) {
+      for (const loc of u.locations ?? []) {
+        if (loc.path && /\.prefab$/i.test(loc.path) && !seen.has(loc.path)) {
+          seen.add(loc.path);
+          out.push(loc.path);
+        }
+      }
+    }
+    return out;
+  }, [run]);
+
+  const mountPrefab = async (prefabPath: string) => {
+    if (mountingPath) return;
+    setMountingPath(prefabPath);
+    try {
+      const res = await instantiateUnityPrefab(prefabPath, true);
+      onToast?.("ok", res.parentName
+        ? `已将「${res.instanceName}」挂载到 ${res.parentName} 下（Unity 中可 Ctrl+Z 撤销）`
+        : `已在 Unity 场景中实例化「${res.instanceName}」（可 Ctrl+Z 撤销）`);
+    } catch (e) {
+      onToast?.("bad", "挂载 Prefab 失败：" + describeError(e));
+    } finally {
+      setMountingPath(null);
+    }
+  };
+
   const queued = plan.jobId !== null && !PLAN_TERMINAL_STATES.includes(plan.state) && !latestRun;
   const label = latestRun ? runVerdictOf(latestRun.status).label
     : queued ? "已提交，等待 Unity" : plan.state === "executed" ? "验证状态未知" : PLAN_STATE_LABEL[plan.state] ?? plan.state;
@@ -673,6 +707,33 @@ export function ImportResult({ plan }: { plan: ImportPlan }) {
       {latestRun && <div className="hint">{runCountsText(latestRun.counts)}</div>}
       {plan.error && <div className="err">{plan.error.message}</div>}
       {latestRun && ["unknown", "interrupted"].includes(latestRun.status) && <div className="notice">{UNKNOWN_STATE_HINT}</div>}
+      {importedPrefabs.length > 0 && (
+        <div className="wb-prefab-quick" style={{ marginTop: "6px", padding: "8px 10px", borderRadius: "8px", background: "var(--surface-inset)", border: "1px solid var(--line-soft)" }}>
+          <div className="row" style={{ marginBottom: "4px" }}>
+            <b>刚导入的 Prefab（{importedPrefabs.length}）</b>
+            <span className="hint">点挂载将自动放入 Unity 当前选中 Avatar 节点下</span>
+          </div>
+          {importedPrefabs.slice(0, 8).map((p) => {
+            const name = p.split("/").at(-1) ?? p;
+            return (
+              <div className="row wrap" key={p} style={{ gap: "6px", padding: "3px 0" }}>
+                <span className="mono" style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={p}>{name}</span>
+                <button type="button" className="btn tiny primary" disabled={mountingPath !== null} onClick={() => void mountPrefab(p)}>
+                  {mountingPath === p ? "挂载中…" : "挂载到选中 Avatar"}
+                </button>
+                <button
+                  type="button"
+                  className="btn tiny ghost"
+                  onClick={() => void pingUnityAsset({ assetPath: p }).then(() => onToast?.("ok", "已在 Unity 高亮定位")).catch((e) => onToast?.("bad", describeError(e)))}
+                >
+                  定位
+                </button>
+              </div>
+            );
+          })}
+          {importedPrefabs.length > 8 && <div className="hint">…还有 {importedPrefabs.length - 8} 个 Prefab（展开下方详情查看）</div>}
+        </div>
+      )}
       <details onToggle={(e) => setExpanded(e.currentTarget.open)}>
         <summary>查看各包与验证详情</summary>
         {plan.units.map((unit) => <div className="wb-package-note" key={unit.unitId}><b>{unit.title}</b>{unit.error && <span className="err-text">{unit.error.message}</span>}</div>)}
@@ -731,6 +792,10 @@ export function AvatarWorkbench(props: {
   const [batch, setBatch] = useState<PlanBatch | null>(null);
   const [riskAck, setRiskAck] = useState(false);
   const [partialAck, setPartialAck] = useState(false);
+  const [autoSnapshot, setAutoSnapshot] = useState<boolean>(() => {
+    try { return localStorage.getItem("av.workbench.autoSnapshot") !== "0"; } catch { return true; }
+  });
+  const [snapProgress, setSnapProgress] = useState("");
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState("");
   const [submitted, setSubmitted] = useState<ImportPlan[]>([]);
@@ -985,13 +1050,45 @@ export function AvatarWorkbench(props: {
 
   async function importChecked() {
     if (!canSubmit) return;
-    setBusy(true); setActionError(""); setSubmitted([]); setSubmitErrors([]);
+    setBusy(true); setActionError(""); setSnapProgress(""); setSubmitted([]); setSubmitErrors([]);
     try {
       const current = await unityStatus().catch(() => null);
       const currentPath = current?.ok ? current.editor?.projectPath : undefined;
       if (!currentPath || normalizePath(currentPath) !== normalizePath(projectPath.trim())) {
         setActionError("Unity 当前打开的工程与本次检查的目标不一致。打开目标工程后重新检测，或返回更改工程。");
         return;
+      }
+      if (autoSnapshot) {
+        try {
+          setSnapProgress("检查近 5 分钟快照…");
+          const savedMatch = savedProjects.find((p) => normalizePath(p.path) === normalizePath(projectPath.trim()));
+          const projId = savedMatch ? savedMatch.id : (await registerTimelineProject(projectPath.trim())).id;
+          const hist = await listProjectSnapshots(projId);
+          const latestTs = hist.snapshots[0]?.createdAt ? Date.parse(hist.snapshots[0].createdAt) : 0;
+          const needSnap = !latestTs || (Date.now() - latestTs > 5 * 60 * 1000);
+          if (needSnap) {
+            const now = new Date();
+            const label = `导入前 · ${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+            setSnapProgress(`正在拍摄导入前快照（${label}）…`);
+            const sjob = await startProjectTimelineJob(projId, { type: "capture", name: label, note: `导入 ${countToImport} 个包前自动保护` });
+            for (let i = 0; i < 90; i++) {
+              await new Promise((r) => setTimeout(r, 1000));
+              const st = await getProjectTimelineJob(projId, sjob.id);
+              if (st.state === "done") {
+                props.onToast("info", `已自动拍摄导入前快照：${label}`);
+                break;
+              }
+              if (st.state === "failed") {
+                props.onToast("info", "导入前快照未完成，继续执行导入");
+                break;
+              }
+            }
+          }
+        } catch {
+          /* 快照失败不阻断用户导入 */
+        } finally {
+          setSnapProgress("");
+        }
       }
       setPage("result");
       for (const plan of readyPlans) {
@@ -1130,7 +1227,7 @@ export function AvatarWorkbench(props: {
               </div>
               {focusOnly && focus && (
                 <div className="row wrap">
-                  {(!units.some((u) => u.importable) && !q) ? (
+                  {(units.length === 0 && !q) ? (
                     <button className="btn" onClick={() => void launchAnalysis(focus.itemId)} disabled={busy || loading || analysisBusy || !!analysis}>分析本条</button>
                   ) : (
                     <details>
@@ -1152,7 +1249,13 @@ export function AvatarWorkbench(props: {
               {listError && <div className="err">{listError} <button className="btn tiny" onClick={() => setRevision((n) => n + 1)}>重试</button></div>}
               {loading && <div className="hint"><Spinner /> 加载素材…</div>}
               {!loading && !listError && !browserRows.length && <div className="hint">
-                {q ? "没有符合搜索条件的包。" : focusOnly ? "分析这条素材后，可在这里选择包。" : "这里显示已分析的包。也可以从素材详情进入，只分析那条素材。"}
+                {q
+                  ? "没有符合搜索条件的包。"
+                  : focusOnly
+                    ? (analysisStatus === "结构分析完成"
+                      ? "已完成结构分析，但该素材尚未关联本地文件，请先在素材详情中关联本地文件。"
+                      : "分析这条素材后，可在这里选择包。")
+                    : "这里显示已分析的包。也可以从素材详情进入，只分析那条素材。"}
               </div>}
               {!loading && browserRows.map((row: LoadoutPackages) => {
                 const group = row.units;
@@ -1199,6 +1302,11 @@ export function AvatarWorkbench(props: {
                           : unit.mixed ? <Badge tone="warn">混合整包</Badge>
                           : <Badge tone={LEVEL_TONE[unit.level]}>{LEVEL_LABEL[unit.level] ?? "待核对"}</Badge>}
                       </label>
+                      {!unit.importable && (unit.evidence?.summary || unit.error?.message) && (
+                        <div className="hint wb-path" style={{ marginTop: "3px" }}>
+                          {unit.error?.message || unit.evidence?.summary}
+                        </div>
+                      )}
                       {(unit.avatarMatches?.length || unit.evidence || unit.error) ? <details className="wb-unit-evidence">
                         <summary>适配与来源</summary>
                         {unit.avatarMatches?.map((avatar) => <div className="hint" key={avatar.id}>{avatar.name} · {LEVEL_LABEL[avatar.level] ?? avatar.level}</div>)}
@@ -1281,6 +1389,20 @@ export function AvatarWorkbench(props: {
           </div>
           <div className="wb-footer">
             {actionError && <div className="err" role="alert">{actionError}</div>}
+            {snapProgress && <div className="hint"><Spinner /> {snapProgress}</div>}
+            <label className="chk" title="若最近 5 分钟内无快照，导入前自动为当前工程拍一份保护快照，改炸随时回滚">
+              <input
+                type="checkbox"
+                checked={autoSnapshot}
+                disabled={busy}
+                onChange={(e) => {
+                  const v = e.target.checked;
+                  setAutoSnapshot(v);
+                  try { localStorage.setItem("av.workbench.autoSnapshot", v ? "1" : "0"); } catch { /* ignore */ }
+                }}
+              />
+              📸 导入前自动拍工程快照（近 5 分钟内已有则自动跳过）
+            </label>
             {skippedCount > 0 && countToImport > 0 && <label className="chk">
               <input type="checkbox" checked={partialAck} disabled={busy} onChange={(e) => setPartialAck(e.target.checked)} />
               {loadout ? `确认跳过 ${skippedCount} 项素材，只导入通过检查的已选包` : "跳过受阻的素材，只导入下方数量所示的包"}
@@ -1306,7 +1428,7 @@ export function AvatarWorkbench(props: {
           {page === "result" && submitErrors.map((error, i) => <div className="err" key={i}>{error}</div>)}
           {page === "history" && historyError && <div className="err">{historyError}</div>}
           {page === "history" && !history.length && !historyError && <div className="hint">暂无导入记录。</div>}
-          {(page === "result" ? submitted : history).map((plan) => <ImportResult key={plan.id} plan={plan} />)}
+          {(page === "result" ? submitted : history).map((plan) => <ImportResult key={plan.id} plan={plan} onToast={props.onToast} />)}
           {page === "result" && <button className="btn" disabled={busy} onClick={backToSelection}>返回选包</button>}
         </div>}
       </div>

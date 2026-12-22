@@ -49,6 +49,8 @@ const ImportHistoryPanel = lazy(() => import("./components/ImportHistoryPanel").
 const SearchIndexPanel = lazy(() => import("./components/SearchIndexPanel").then((module) => ({ default: module.SearchIndexPanel })));
 const ImageLightbox = lazy(() => import("./components/ImageLightbox").then((module) => ({ default: module.ImageLightbox })));
 const UnityMcpPanel = lazy(() => import("./components/UnityMcpPanel").then((module) => ({ default: module.UnityMcpPanel })));
+const ModdingWorkspace = lazy(() => import("./components/ModdingWorkspace").then((module) => ({ default: module.ModdingWorkspace })));
+import type { ModdingRightTab, ModdingToolsSubTab } from "./components/ModdingWorkspace";
 const HOME_SEARCH_KEY = "av.homeSearch";
 const THEME_KEY = "av.theme";
 const LITE_UI_KEY = "av.liteUi";
@@ -180,6 +182,16 @@ export default function App() {
   const [batchSelection, setBatchSelection] = useState<{ scope: string; ids: number[] }>({ scope: "", ids: [] });
   const [selectedItemId, setSelectedItemId] = useState<number | null>(null);
   /** 统一工具中心（库维护中心 / Unity 工具箱）：同抽屉内 Tab 切换，避免 10+ 独立弹窗割裂。 */
+  const [workspaceMode, setWorkspaceMode] = useState<"library" | "modding">("library");
+  const [moddingInit, setModdingInit] = useState<{ tab?: ModdingRightTab; toolsSub?: ModdingToolsSubTab; itemId?: number | null; seq: number }>({ seq: 0 });
+  const enterModdingMode = useCallback((tab?: ModdingRightTab, toolsSub?: ModdingToolsSubTab, itemId?: number | null) => {
+    setUnityTab(null);
+    setMaintenanceTab(null);
+    setWorkbenchOpen(false);
+    setSideOpen(false);
+    setModdingInit((prev) => ({ tab, toolsSub, itemId, seq: prev.seq + 1 }));
+    setWorkspaceMode("modding");
+  }, []);
   const [maintenanceTab, setMaintenanceTab] = useState<MaintenanceTab | null>(null);
   const [unityTab, setUnityTab] = useState<UnityTab | null>(null);
   const closeMaintenanceHub = useCallback(() => setMaintenanceTab(null), []);
@@ -216,6 +228,8 @@ export default function App() {
   const [workbenchLoadout, setWorkbenchLoadout] = useState<LoadoutWorkbenchScope | null>(null);
   /** 设置面板：库根 / 收件箱监听 / 下载与集成。 */
   const [settingsPanel, setSettingsPanel] = useState(false);
+  const [settingsFocus, setSettingsFocus] = useState<string | null>(null);
+  const [agentConfigRev, setAgentConfigRev] = useState(0);
   const [cleanupRefreshKey, setCleanupRefreshKey] = useState(0);
   const closeItemDetail = () => {
     setSelectedItemId(null);
@@ -585,13 +599,27 @@ export default function App() {
   const completedGalleryJobs = useMemo(() => jobs.filter((job) => job.state === "done" && isOwnershipGalleryJob(job)), [jobs]);
   const detailGalleryJobId = completedGalleryJobs.find((job) => job.item_id === selectedItemId)?.id;
   const seenGalleryJobs = useRef(new Set<number>());
+  const seenDoneJobs = useRef<Set<number> | null>(null);
   const prevBusy = useRef(0);
   useEffect(() => {
+    const doneIds = jobs.filter((job) => job.state === "done").map((job) => job.id);
+    const hasNewDone = seenDoneJobs.current !== null && doneIds.some((id) => !seenDoneJobs.current!.has(id));
+    if (seenDoneJobs.current === null && jobs.length > 0) {
+      seenDoneJobs.current = new Set(doneIds);
+    } else if (seenDoneJobs.current !== null) {
+      for (const id of doneIds) seenDoneJobs.current.add(id);
+    }
     const galleryCompleted = completedGalleryJobs.some((job) => !seenGalleryJobs.current.has(job.id));
-    if (galleryCompleted || (prevBusy.current > 0 && busyJobs === 0)) void refreshLoadedItems();
+    if (galleryCompleted || hasNewDone || (prevBusy.current > 0 && busyJobs === 0)) {
+      void refreshLoadedItems();
+      loadMeta();
+      loadCategories();
+      loadAvatars();
+      refreshCategoryResults.current.loadCounts();
+    }
     seenGalleryJobs.current = new Set(completedGalleryJobs.map((job) => job.id));
     prevBusy.current = busyJobs;
-  }, [busyJobs, completedGalleryJobs, refreshLoadedItems]);
+  }, [jobs, busyJobs, completedGalleryJobs, refreshLoadedItems, loadMeta, loadCategories, loadAvatars]);
 
   const refreshOnLibraryFocus = useRef(false);
   useEffect(() => {
@@ -829,11 +857,6 @@ export default function App() {
     setAvatarMatch(savedHome.avatarMatch); setOwnedOnly(savedHome.ownedOnly);
   };
 
-  const openLoadouts = useCallback(() => {
-    setLoadoutAvatarId(effAvatarIds.length === 1 ? effAvatarIds[0] : null);
-    setLoadoutOpen(true);
-  }, [effAvatarIds]);
-
   const openCardLightbox = useCallback((item: ItemCardWeb) => {
     const seq = ++cardLightboxSeq.current;
     const coverSrc = item.coverImageId ? mediaUrl(item.coverImageId, 1600) : (item.coverUrl ?? null);
@@ -896,52 +919,76 @@ export default function App() {
   const inFlight = jobs.filter((j) => ["queued", "resolving", "fetching", "materializing", "indexing", "matching", "releasing", "releasing_done"].includes(j.state)).length;
 
   return (
-    <div className="app">
-      <div className="col rail" inert={avatarHealthOpen}>
-        <div className="brand">
-          <span className="logo" aria-hidden="true">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M12 2 3 7l9 5 9-5-9-5Z" />
-              <path d="m3 12 9 5 9-5" />
-              <path d="m3 17 9 5 9-5" />
-            </svg>
-          </span>
-          <span style={{ minWidth: 0 }}>
-            <div className="t">AssetVault</div>
-            <div className="s" title={mode === "live" && typeof location !== "undefined" ? "后端 " + location.host : undefined}>
-              {mode === "live"
-                ? (counts && typeof counts.items === "number" ? counts.items + " 条目 · " + counts.assets + " 资产" : "已连接本地库")
-                : "离线演示模式 · 正在重连"}
-            </div>
-          </span>
-          <span className="spacer" />
-          {mode === "mock" && <span className="mode-pill mock">MOCK</span>}
-        </div>
-        <AvatarRail
-          avatars={avatars} loading={avatarsLoading} selected={effAvatarIds} onToggle={toggleAvatar}
-          onClear={() => { setSelectedAvatarIds([]); setText((t) => t.replace(/@(?:"[^"]+"|'[^']+'|[^\s@]+)/g, "").replace(/\s+/g, " ").trim()); }}
-          ownedOnly={ownedOnly} onOwnedOnly={setOwnedOnly} match={avatarMatch} onMatch={setAvatarMatch} hits={total}
-          onOpenLoadouts={openLoadouts}
+    <div className={"app" + (workspaceMode === "modding" ? " modding-mode" : "")}>
+      {workspaceMode === "library" && (
+        <div className="col rail" inert={avatarHealthOpen}>
+          <div className="brand">
+            <span className="logo" aria-hidden="true">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M12 2 3 7l9 5 9-5-9-5Z" />
+                <path d="m3 12 9 5 9-5" />
+                <path d="m3 17 9 5 9-5" />
+              </svg>
+            </span>
+            <span style={{ minWidth: 0 }}>
+              <div className="t">AssetVault</div>
+              <div className="s" title={mode === "live" && typeof location !== "undefined" ? "后端 " + location.host : undefined}>
+                {mode === "live"
+                  ? (counts && typeof counts.items === "number" ? counts.items + " 条目 · " + counts.assets + " 资产" : "已连接本地库")
+                  : "离线演示模式 · 正在重连"}
+              </div>
+            </span>
+            <span className="spacer" />
+            {mode === "mock" && <span className="mode-pill mock">MOCK</span>}
+          </div>
+          <AvatarRail
+            avatars={avatars} loading={avatarsLoading} selected={effAvatarIds} onToggle={toggleAvatar}
+            onClear={() => { setSelectedAvatarIds([]); setText((t) => t.replace(/@(?:"[^"]+"|'[^']+'|[^\s@]+)/g, "").replace(/\s+/g, " ").trim()); }}
+            ownedOnly={ownedOnly} onOwnedOnly={setOwnedOnly} match={avatarMatch} onMatch={setAvatarMatch} hits={total}
             onAliasesChanged={loadAvatars}
-        />
-      </div>
+          />
+        </div>
+      )}
 
       <div className="col" inert={avatarHealthOpen}>
         <div className="main-head" ref={mainHeadRef}>
-          <h1>素材库</h1>
-          <button
-            type="button"
-            className={"badge badge-btn unity-live-status " + (currentEditor ? "ok" : "muted")}
-            role="status"
-            onClick={() => setUnityTab("mcp-install")}
-            title={currentEditor
-              ? [currentEditor.projectPath, currentEditor.unityVersion, currentEditor.scenePath, "点击管理 Unity MCP 安装与更新"].filter(Boolean).join("\n")
-              : (unity.status?.error ? unity.status.error + "\n" : "") + "点击打开 Unity MCP 安装与更新"}
-          >
-            {currentEditor
-              ? ["Unity", currentEditor.projectName || currentEditor.projectPath, unityPhase].filter(Boolean).join(" · ")
-              : unity.checking ? "正在检测 Unity…" : "Unity 未连接"}
-          </button>
+          <div className="seg mode-switch" role="tablist" aria-label="工作模式">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={workspaceMode === "library"}
+              className={workspaceMode === "library" ? "on" : ""}
+              onClick={() => setWorkspaceMode("library")}
+            >
+              素材库
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={workspaceMode === "modding"}
+              className={workspaceMode === "modding" ? "on" : ""}
+              onClick={() => enterModdingMode()}
+              title="专为双屏改模设计的伴侣工作区：左屏快速取料/直拖贴图，右屏导包/选中反查/一键快照"
+            >
+              <span className={"mod-dot " + (currentEditor ? "on" : "off")} />
+              改模模式{currentEditor?.projectName ? ` · ${currentEditor.projectName}` : ""}
+            </button>
+          </div>
+          {workspaceMode === "library" && (
+            <button
+              type="button"
+              className={"badge badge-btn unity-live-status " + (currentEditor ? "ok" : "muted")}
+              role="status"
+              onClick={() => currentEditor ? enterModdingMode() : enterModdingMode("tools", "mcp-install")}
+              title={currentEditor
+                ? [currentEditor.projectPath, currentEditor.unityVersion, currentEditor.scenePath, "点击直接进入改模模式"].filter(Boolean).join("\n")
+                : (unity.status?.error ? unity.status.error + "\n" : "") + "点击进入改模模式并配置 Unity MCP"}
+            >
+              {currentEditor
+                ? ["Unity", currentEditor.projectName || currentEditor.projectPath, unityPhase].filter(Boolean).join(" · ")
+                : unity.checking ? "正在检测 Unity…" : "Unity 未连接"}
+            </button>
+          )}
           {updateBadge?.hasUpdate && (
             <button
               type="button"
@@ -954,16 +1001,6 @@ export default function App() {
           )}
           <span className="spacer" />
           <div className="main-actions">
-            <button
-              className="btn tiny"
-              title="Avatar 素材工作台：按 Avatar 看素材证据与打包策略，勾选进导入清单，生成导入计划并跟踪每单元状态"
-              onClick={() => { setWorkbenchFocus(null); setWorkbenchOpen(true); }}
-            >
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <rect x="3" y="3" width="7" height="7" rx="1.5" /><rect x="14" y="3" width="7" height="7" rx="1.5" /><rect x="3" y="14" width="7" height="7" rx="1.5" /><rect x="14" y="14" width="7" height="7" rx="1.5" />
-              </svg>
-              素材工作台
-            </button>
             <button
               className="btn tiny"
               title="扫描素材库目录变更并预览后入库"
@@ -985,8 +1022,8 @@ export default function App() {
               <div className="more-menu" role="menu">
                 <div role="group" aria-label="工具中心">
                   <div className="more-menu-label" aria-hidden="true">工具中心</div>
+                  <button role="menuitem" onClick={() => { closeMoreTools(); enterModdingMode(); }}>进入改模模式（Unity 伴侣）</button>
                   <button role="menuitem" onClick={() => { closeMoreTools(); setMaintenanceTab("health"); }}>库维护中心</button>
-                  <button role="menuitem" onClick={() => { closeMoreTools(); setUnityTab("inventory"); }}>Unity 工具箱</button>
                   <button role="menuitem" onClick={() => { closeMoreTools(); clearBatchSelection(); setSelectMode(true); }}>批量整理（分类 / 标签 / 搭配）</button>
                   <button role="menuitem" onClick={() => { closeMoreTools(); setManagerOpen(true); }}>分类与标签管理</button>
                 </div>
@@ -1037,10 +1074,32 @@ export default function App() {
             导入 / 作业 <span className={"badge " + (inFlight ? "busy" : "muted")} title="进行中的作业数">{inFlight}</span>
           </button>
         </div>
+        {workspaceMode === "modding" ? (
+          <Suspense fallback={<div className="empty"><Spinner /> 正在进入改模模式…</div>}>
+            <ModdingWorkspace
+              avatars={avatars}
+              categories={categories}
+              projects={projects}
+              unity={unity}
+              initialTab={moddingInit.tab}
+              initialToolsSub={moddingInit.toolsSub}
+              initialItemId={moddingInit.itemId}
+              onOpenItemDetail={(id) => { setUnitySource(null); setSelectedItemId(id); }}
+              onRegisterCurrentProject={registerCurrentProject}
+              onProjectsChanged={loadProjects}
+              onLibraryChanged={refreshAfterItemChange}
+              onOpenAiSettings={() => { setSettingsFocus("ai-providers"); setSettingsPanel(true); }}
+              agentConfigRevision={agentConfigRev}
+              onToast={toast}
+            />
+          </Suspense>
+        ) : (
+        <>
         <SearchBar
           text={text} onText={setText} filters={filters} onFilters={setFilters}
           atAvatars={mode === "mock" ? parsed.avatars : []} unresolved={mode === "mock" ? resolved.unresolved : []} onRemoveAt={removeAtName}
           searchSuggestions={mode === "live"}
+          expanded={itemsScope === queryScope ? searchInfo?.expanded : undefined}
           loading={itemsLoading} total={total}
           categories={categories} catCounts={catCounts}
           countsScope={catCounts ? "filtered" : "global"} catErr={catErr}
@@ -1104,6 +1163,13 @@ export default function App() {
             onExitSelectMode={() => { setSelectMode(false); clearBatchSelection(); }}
             onToast={toast}
             onUndoLatest={undoLatest}
+            onUndone={() => {
+              refreshCategoryResults.current.loadItems();
+              refreshCategoryResults.current.loadCounts();
+              loadCategories();
+              loadMeta();
+              loadAvatars();
+            }}
             onOpenLoadout={(avatarId) => { setLoadoutAvatarId(avatarId); setLoadoutOpen(true); }}
             onDone={(failedIds) => {
               refreshCategoryResults.current.loadItems();
@@ -1153,6 +1219,8 @@ export default function App() {
             </div>
           )}
         </div>
+        </>
+        )}
       </div>
 
       <aside
@@ -1241,9 +1309,10 @@ export default function App() {
         <Suspense fallback={<div className="pane-body"><Spinner /></div>}>
           <SettingsPanel
             hidden={previewPanel || !!updateInfo}
-            onClose={() => setSettingsPanel(false)}
+            focusSection={settingsFocus}
+            onClose={() => { setSettingsPanel(false); setSettingsFocus(null); setAgentConfigRev((n) => n + 1); }}
             onToast={toast}
-            onChanged={() => { loadMeta(); loadItems(); syncAppSettings(false); void unity.refresh(); }}
+            onChanged={() => { loadMeta(); loadItems(); syncAppSettings(false); void unity.refresh(); setAgentConfigRev((n) => n + 1); }}
             onThemeModeChange={setThemeMode}
             onLiteUiChange={setLiteUi}
             onOpenScan={openScanPanel}

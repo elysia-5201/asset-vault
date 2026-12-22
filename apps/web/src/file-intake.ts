@@ -68,6 +68,7 @@ declare global {
       setAutostart?(enabled: boolean, startMinimized: boolean): Promise<{ ok: boolean; autostart: boolean }>;
       registerProtocol?(): Promise<{ ok: boolean; exe: string }>;
       openDirectory?(path: string): Promise<boolean>;
+      setAlwaysOnTop?(enabled: boolean): Promise<boolean>;
     };
   }
 }

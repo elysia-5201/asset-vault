@@ -1,0 +1,713 @@
+//! End-to-end integration tests for AssetVault Rust backend write paths.
+//! Every test uses an isolated temporary directory & SQLite DB — never touches real user data.
+
+use av_server::{start_server, ServerHandle, StartOptions};
+use reqwest::Client;
+use serde_json::{json, Value};
+use std::io::Write;
+use std::net::TcpListener;
+use std::path::Path;
+use tempfile::TempDir;
+
+fn free_port() -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port");
+    listener.local_addr().unwrap().port()
+}
+
+async fn boot_test_server(tmp: &Path) -> ServerHandle {
+    let data_dir = tmp.join("data");
+    let logs_dir = tmp.join("logs");
+    let web_dist_dir = tmp.join("web-dist");
+    std::fs::create_dir_all(&web_dist_dir).unwrap();
+    let port = free_port();
+    start_server(StartOptions {
+        data_dir,
+        logs_dir,
+        web_dist_dir,
+        version: "0.8.0-test".to_string(),
+        ports: vec![port],
+    })
+    .await
+    .expect("start_server failed")
+}
+
+fn write_minimal_zip(path: &Path, entry_name: &str, content: &[u8]) {
+    let file = std::fs::File::create(path).expect("create zip");
+    let mut zip = zip::ZipWriter::new(file);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Stored);
+    zip.start_file(entry_name, options).expect("start_file");
+    zip.write_all(content).expect("write zip entry");
+    zip.finish().expect("finish zip");
+}
+
+fn write_test_png(path: &Path) {
+    let img = image::RgbaImage::from_fn(24, 24, |x, y| {
+        image::Rgba([(x * 10) as u8, (y * 10) as u8, 180, 255])
+    });
+    img.save(path).expect("save png");
+}
+
+fn client() -> Client {
+    Client::builder().no_proxy().build().unwrap()
+}
+
+/// 1. Import local file with `destination` copies file to target dir, registers destination path,
+///    triggers alias-aware avatar match & category classification, and rejects stale `expected`.
+#[tokio::test]
+async fn e2e_import_copy_to_destination_and_classify() {
+    let tmp = TempDir::new().unwrap();
+    let handle = boot_test_server(tmp.path()).await;
+    let c = client();
+    let base = handle.url.clone();
+
+    // Pause background job loop to verify both pause works and `POST /api/jobs/{id}/run` executes deterministically.
+    let res = c.post(format!("{base}/api/pipeline/pause")).send().await.unwrap();
+    assert!(res.status().is_success());
+
+    // Register avatar Salt with JP alias ソルト
+    let av: Value = c
+        .post(format!("{base}/api/avatars"))
+        .json(&json!({ "name": "Salt", "aliases": ["ソルト"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(av.get("id").and_then(|v| v.as_i64()).unwrap_or(0) > 0);
+
+    let src_dir = tmp.path().join("downloads");
+    let dst_dir = tmp.path().join("vault-lib");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&dst_dir).unwrap();
+
+    let src_zip = src_dir.join("FacialTracking_Salt_v1.zip");
+    write_minimal_zip(&src_zip, "Salt_FT/readme.txt", b"facial tracking for salt");
+
+    // Precheck
+    let pre: Value = c
+        .post(format!("{base}/api/import/precheck"))
+        .json(&json!({ "paths": [src_zip.to_string_lossy()] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let row = &pre["results"][0];
+    let exp = json!({
+        "size": row["size"],
+        "mtime": row["mtime"],
+        "sha256": row["hash"]["sha256"],
+    });
+
+    // Submit import with `destination`
+    let imp: Value = c
+        .post(format!("{base}/api/import/paths"))
+        .json(&json!({
+            "files": [{ "path": src_zip.to_string_lossy(), "expected": exp }],
+            "destination": dst_dir.to_string_lossy(),
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let job_id = imp["jobIds"][0].as_i64().expect("jobId");
+
+    // Trigger job via `POST /api/jobs/{id}/run` (previously stubbed to processed: 0!)
+    let run_res: Value = c
+        .post(format!("{base}/api/jobs/{job_id}/run"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(run_res["processed"].as_i64(), Some(1));
+
+    // Verify file was physically copied to destination directory!
+    let copied_zip = dst_dir.join("FacialTracking_Salt_v1.zip");
+    assert!(copied_zip.is_file(), "file must be copied into destination dir");
+    assert_eq!(std::fs::read(&copied_zip).unwrap(), std::fs::read(&src_zip).unwrap());
+
+    // Verify DB registered the DESTINATION path (not original downloads path), matched avatar & classified!
+    let items: Value = c
+        .get(format!("{base}/api/items"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let item_id = items["items"][0]["id"].as_i64().expect("imported item");
+    let detail: Value = c
+        .get(format!("{base}/api/items/{item_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let reg_path = detail["assets"][0]["path"].as_str().unwrap_or("");
+    assert!(
+        reg_path.to_ascii_lowercase().contains("vault-lib"),
+        "registered path must be inside destination dir, got: {reg_path}"
+    );
+    assert_eq!(detail["item"]["cat_id"].as_str(), Some("animation"));
+    assert_eq!(detail["item"]["cat_sub_id"].as_str(), Some("animation.expression"));
+    let avatars = detail["avatars"].as_array().expect("avatars array");
+    assert!(
+        avatars.iter().any(|a| a["name"].as_str() == Some("Salt")),
+        "must auto-match Salt avatar, got: {avatars:?}"
+    );
+
+    // Verify stale `expected` fails job cleanly
+    let stale_zip = src_dir.join("StaleCheck.zip");
+    write_minimal_zip(&stale_zip, "a.txt", b"v1");
+    let imp_stale: Value = c
+        .post(format!("{base}/api/import/paths"))
+        .json(&json!({
+            "files": [{ "path": stale_zip.to_string_lossy(), "expected": { "size": 999999, "mtime": "2026-01-01T00:00:00.000Z" } }],
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let stale_job_id = imp_stale["jobIds"][0].as_i64().unwrap();
+    let _ = c
+        .post(format!("{base}/api/jobs/{stale_job_id}/run"))
+        .send()
+        .await
+        .unwrap();
+    let job_detail: Value = c
+        .get(format!("{base}/api/jobs/{stale_job_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let job_obj = job_detail.get("job").unwrap_or(&job_detail);
+    assert_eq!(job_obj["state"].as_str(), Some("failed"), "job_detail={job_detail}");
+    assert!(
+        job_obj["error"].as_str().unwrap_or("").contains("PRECHECK_STALE"),
+        "expected PRECHECK_STALE error, got: {job_detail}"
+    );
+
+    handle.shutdown().await;
+}
+
+/// 2. Scan preview -> apply actually imports new files AND marks deleted files missing (was 0/0 silent no-op!).
+#[tokio::test]
+async fn e2e_scan_preview_and_apply_imports_new_and_marks_missing() {
+    let tmp = TempDir::new().unwrap();
+    let handle = boot_test_server(tmp.path()).await;
+    let c = client();
+    let base = handle.url.clone();
+
+    let _ = c.post(format!("{base}/api/pipeline/pause")).send().await.unwrap();
+
+    let lib_dir = tmp.path().join("scan-lib");
+    std::fs::create_dir_all(&lib_dir).unwrap();
+    let zip1 = lib_dir.join("R18Part_For_Salt.zip");
+    let zip2 = lib_dir.join("WillBeDeleted.zip");
+    write_minimal_zip(&zip1, "a.txt", b"r18part");
+    write_minimal_zip(&zip2, "b.txt", b"deleted-later");
+
+    // Register root
+    let root: Value = c
+        .post(format!("{base}/api/roots"))
+        .json(&json!({ "path": lib_dir.to_string_lossy() }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let root_id = root["id"].as_i64().expect("root id");
+
+    // 1st preview
+    let prev1: Value = c
+        .post(format!("{base}/api/scan/previews"))
+        .json(&json!({ "rootId": root_id }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pid1 = prev1["previewId"].as_i64().expect("preview 1 id");
+    let pjob1 = prev1["jobId"].as_i64().expect("preview 1 jobId");
+    let _ = c.post(format!("{base}/api/jobs/{pjob1}/run")).send().await.unwrap();
+
+    let p1_detail: Value = c
+        .get(format!("{base}/api/scan/previews/{pid1}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(p1_detail["preview"]["state"].as_str(), Some("ready"));
+    assert_eq!(p1_detail["preview"]["counts"]["new"].as_i64(), Some(2));
+    assert!(
+        !p1_detail["preview"]["plan_hash"].as_str().unwrap_or("").is_empty(),
+        "plan_hash must be populated: {p1_detail}"
+    );
+
+    // Apply all pending changes in preview 1
+    let app1: Value = c
+        .post(format!("{base}/api/scan/previews/{pid1}/apply"))
+        .json(&json!({ "mode": "all" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ajob1 = app1["jobId"].as_i64().unwrap_or_else(|| panic!("apply 1 jobId missing: {app1}"));
+    let _ = c.post(format!("{base}/api/jobs/{ajob1}/run")).send().await.unwrap();
+
+    let items: Value = c
+        .get(format!("{base}/api/items"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        items["items"].as_array().map(|a| a.len()),
+        Some(2),
+        "apply must actually import both files (not 0!)"
+    );
+
+    // Delete zip2 from disk and run 2nd scan preview to detect missing
+    std::fs::remove_file(&zip2).unwrap();
+    let prev2: Value = c
+        .post(format!("{base}/api/scan/previews"))
+        .json(&json!({ "rootId": root_id }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pid2 = prev2["previewId"].as_i64().unwrap();
+    let pjob2 = prev2["jobId"].as_i64().unwrap();
+    let _ = c.post(format!("{base}/api/jobs/{pjob2}/run")).send().await.unwrap();
+
+    let p2_detail: Value = c
+        .get(format!("{base}/api/scan/previews/{pid2}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        p2_detail["preview"]["counts"]["missing"].as_i64(),
+        Some(1),
+        "preview 2 must detect 1 missing asset"
+    );
+
+    // Apply all (including mark_missing) in preview 2
+    let app2: Value = c
+        .post(format!("{base}/api/scan/previews/{pid2}/apply"))
+        .json(&json!({ "mode": "all" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ajob2 = app2["jobId"].as_i64().unwrap_or_else(|| panic!("apply 2 jobId missing: {app2}"));
+    let _ = c.post(format!("{base}/api/jobs/{ajob2}/run")).send().await.unwrap();
+
+    // Verify DB asset status is ACTUALLY 'missing'
+    let missing_cnt: i64 = handle
+        .state
+        .db
+        .conn()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM assets WHERE status = 'missing'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(missing_cnt, 1, "apply must actually mark missing asset in DB");
+
+    handle.shutdown().await;
+}
+
+/// 3. Backup -> mutate DB -> queue restore -> restart server -> verify restore actually applied on boot!
+#[tokio::test]
+async fn e2e_backup_create_queue_restore_and_apply_on_restart() {
+    let tmp = TempDir::new().unwrap();
+    let handle = boot_test_server(tmp.path()).await;
+    let c = client();
+    let base = handle.url.clone();
+
+    // Create initial item before backup
+    let item1: Value = c
+        .post(format!("{base}/api/items"))
+        .json(&json!({ "title": "Before Backup Item" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(item1["item"]["title"].as_str(), Some("Before Backup Item"));
+
+    // Create backup
+    let bk: Value = c
+        .post(format!("{base}/api/backups"))
+        .header("Origin", &base)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let backup_id = bk["backup"]["id"].as_str().expect("backup id").to_string();
+
+    // Create 2nd item AFTER backup
+    let _ = c
+        .post(format!("{base}/api/items"))
+        .json(&json!({ "title": "After Backup Item" }))
+        .send()
+        .await
+        .unwrap();
+
+    // Preflight + Queue restore
+    let pf: Value = c
+        .post(format!("{base}/api/backups/preflight"))
+        .header("Origin", &base)
+        .json(&json!({ "backupId": backup_id }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = pf["confirmationToken"].as_str().expect("confirm token");
+
+    let q: Value = c
+        .post(format!("{base}/api/backups/restore"))
+        .header("Origin", &base)
+        .json(&json!({ "backupId": backup_id, "confirmationToken": token }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(q["queued"].as_bool(), Some(true));
+
+    // Shut down and restart on the SAME data_dir!
+    handle.shutdown().await;
+    let handle2 = boot_test_server(tmp.path()).await;
+    let base2 = handle2.url.clone();
+
+    // Restore journal must be cleared and NOT stuck queued
+    let rst: Value = c
+        .get(format!("{base2}/api/backups/restore"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rst["queued"].as_bool(), Some(false));
+
+    // Only "Before Backup Item" should exist now!
+    let items: Value = c
+        .get(format!("{base2}/api/items"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let arr = items["items"].as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["title"].as_str(), Some("Before Backup Item"));
+
+    // Subsequent backup must succeed (no permanent 409 RESTORE_QUEUED)
+    let bk2 = c
+        .post(format!("{base2}/api/backups"))
+        .header("Origin", &base2)
+        .send()
+        .await
+        .unwrap();
+    assert!(bk2.status().is_success(), "creating new backup after restore must succeed");
+
+    handle2.shutdown().await;
+}
+
+/// 4. Media save uses unified relative `{item_id}/{sha16}.{ext}` + `.thumb.webp`, serves 200 on full & thumb,
+///    and is recognized by `GET /api/media-cache` without unknown files.
+#[tokio::test]
+async fn e2e_media_save_serve_and_cache_recognition() {
+    let tmp = TempDir::new().unwrap();
+    let handle = boot_test_server(tmp.path()).await;
+    let c = client();
+    let base = handle.url.clone();
+
+    let created: Value = c
+        .post(format!("{base}/api/items"))
+        .json(&json!({ "title": "Media Test Item" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let item_id = created["item"]["id"].as_i64().unwrap();
+
+    let png_path = tmp.path().join("sample.png");
+    write_test_png(&png_path);
+
+    let uploaded: Value = c
+        .post(format!("{base}/api/items/{item_id}/images"))
+        .json(&json!({ "paths": [png_path.to_string_lossy()] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let img = &uploaded[0];
+    let img_id = img["id"].as_i64().expect("img id");
+    let fp = img["file_path"].as_str().unwrap_or("");
+    let tp = img["thumb_path"].as_str().unwrap_or("");
+    assert!(fp.starts_with(&format!("{item_id}/")) && fp.ends_with(".png"), "fp={fp}");
+    assert!(tp.starts_with(&format!("{item_id}/")) && tp.ends_with(".thumb.webp"), "tp={tp}");
+
+    // Full image & thumbnail both serve HTTP 200
+    let r_full = c.get(format!("{base}/api/media/{img_id}")).send().await.unwrap();
+    assert_eq!(r_full.status().as_u16(), 200);
+    let r_thumb = c.get(format!("{base}/api/media/{img_id}?w=240")).send().await.unwrap();
+    assert_eq!(r_thumb.status().as_u16(), 200);
+
+    // Media cache scanner recognizes both files (0 unknown!)
+    let cache: Value = c
+        .get(format!("{base}/api/media-cache"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(cache["totalFiles"].as_u64().unwrap_or(0) >= 2);
+    assert_eq!(cache["protected"]["unknown"].as_u64(), Some(0));
+
+    handle.shutdown().await;
+}
+
+/// 5. Library maintenance, category batch undo, and admin rematch all perform real DB work.
+#[tokio::test]
+async fn e2e_category_batch_undo_maintenance_and_rematch() {
+    let tmp = TempDir::new().unwrap();
+    let handle = boot_test_server(tmp.path()).await;
+    let c = client();
+    let base = handle.url.clone();
+
+    // Register avatar Salt
+    let _ = c
+        .post(format!("{base}/api/avatars"))
+        .json(&json!({ "name": "Salt", "aliases": ["ソルト"] }))
+        .send()
+        .await
+        .unwrap();
+
+    // Create item directly in DB without classification/avatar so maintenance does real work
+    let created: Value = c
+        .post(format!("{base}/api/items"))
+        .json(&json!({ "title": "R18Part For Salt ソルト" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let item_id = created["item"]["id"].as_i64().unwrap();
+    {
+        let conn = handle.state.db.conn().unwrap();
+        conn.execute(
+            "UPDATE items SET cat_id = NULL, cat_sub_id = NULL, cat_source = NULL WHERE id = ?1",
+            [item_id],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM item_avatars WHERE item_id = ?1", [item_id]).unwrap();
+    }
+
+    // Run library maintenance (previously hardcoded 0s!)
+    let maint: Value = c
+        .post(format!("{base}/api/library/maintenance"))
+        .json(&json!({ "confirm": true, "scope": "all" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(maint["avatarLinksAdded"].as_u64().unwrap_or(0) >= 1, "maint={maint}");
+    assert!(maint["categoryApplied"].as_u64().unwrap_or(0) >= 1, "maint={maint}");
+
+    // Batch override category to clothing -> then undo -> verify restored back to models!
+    let batch: Value = c
+        .post(format!("{base}/api/items/category/batch"))
+        .json(&json!({
+            "itemIds": [item_id],
+            "mode": "set",
+            "categoryId": "clothing",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let undo_id = batch["undoId"].as_i64().expect("undoId");
+
+    let mid: Value = c.get(format!("{base}/api/items/{item_id}")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(mid["item"]["cat_id"].as_str(), Some("clothing"));
+
+    let undo_res = c
+        .post(format!("{base}/api/undo/{undo_id}"))
+        .json(&json!({ "confirm": true }))
+        .send()
+        .await
+        .unwrap();
+    assert!(undo_res.status().is_success(), "undo must succeed: {:?}", undo_res.text().await);
+
+    let after_undo: Value = c.get(format!("{base}/api/items/{item_id}")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(after_undo["item"]["cat_id"].as_str(), Some("models"));
+    assert_eq!(after_undo["item"]["cat_sub_id"].as_str(), Some("models.avatar_extension"));
+
+    // Clear avatar link and verify `POST /api/admin/rematch` restores it via full matcher
+    handle
+        .state
+        .db
+        .conn()
+        .unwrap()
+        .execute("DELETE FROM item_avatars WHERE item_id = ?1", [item_id])
+        .unwrap();
+    let rematch: Value = c
+        .post(format!("{base}/api/admin/rematch"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(rematch["matched"].as_u64().unwrap_or(0) >= 1, "rematch={rematch}");
+
+    handle.shutdown().await;
+}
+
+/// 6. Trashed assets stay hidden & are not resurrected by scan; safe-cleanup blocks trashing duplicate
+///    if the keeper file is missing on disk.
+#[tokio::test]
+async fn e2e_trashed_assets_hidden_and_safe_cleanup_keeper_disk_guard() {
+    let tmp = TempDir::new().unwrap();
+    let handle = boot_test_server(tmp.path()).await;
+    let c = client();
+    let base = handle.url.clone();
+
+    let dir = tmp.path().join("dups");
+    std::fs::create_dir_all(&dir).unwrap();
+    let keeper_path = dir.join("keeper.zip");
+    let dup_path = dir.join("dup.zip");
+    let trashed_path = dir.join("trashed.zip");
+    write_minimal_zip(&keeper_path, "same.txt", b"identical-duplicate-payload");
+    std::fs::copy(&keeper_path, &dup_path).unwrap();
+    write_minimal_zip(&trashed_path, "t.txt", b"trashed-asset");
+
+    let (sha, size) = av_server::routes::domain_c::common::sha256_file_bounded(&keeper_path, None, None).unwrap();
+
+    // Seed items + assets directly in temp DB
+    let (item1, dup_aid) = {
+        let conn = handle.state.db.conn().unwrap();
+        let now = av_db::repo::now_iso();
+        conn.execute(
+            "INSERT INTO library_roots(path, path_norm, mode, enabled, created_at) VALUES (?1, ?2, 'index_in_place', 1, ?3)",
+            rusqlite::params![dir.to_string_lossy().to_string(), av_core::pathnorm::normalize_path(&dir.to_string_lossy()), now],
+        ).unwrap();
+        let root_id = conn.last_insert_rowid();
+
+        conn.execute(
+            "INSERT INTO items(uid, source_site, title, status, created_at, updated_at) VALUES ('u1', 'local', 'Keeper Item', 'active', ?1, ?1)",
+            [&now],
+        ).unwrap();
+        let item1 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO items(uid, source_site, title, status, created_at, updated_at) VALUES ('u2', 'local', 'Dup Item', 'active', ?1, ?1)",
+            [&now],
+        ).unwrap();
+        let item2 = conn.last_insert_rowid();
+
+        let kp_s = keeper_path.to_string_lossy().to_string();
+        let dp_s = dup_path.to_string_lossy().to_string();
+        let tp_s = trashed_path.to_string_lossy().to_string();
+
+        conn.execute(
+            "INSERT INTO assets(item_id, kind, container, path, path_norm, root_id, size, sha256, sha256_state, status, discovered_by, first_seen, index_state) \
+             VALUES (?1, 'archive', 'zip', ?2, ?3, ?4, ?5, ?6, 'ok', 'present', 'scan', ?7, 'done')",
+            rusqlite::params![item1, kp_s, av_core::pathnorm::normalize_path(&kp_s), root_id, size as i64, sha, now],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO assets(item_id, kind, container, path, path_norm, root_id, size, sha256, sha256_state, status, discovered_by, first_seen, index_state) \
+             VALUES (?1, 'archive', 'zip', ?2, ?3, ?4, ?5, ?6, 'ok', 'present', 'scan', ?7, 'done')",
+            rusqlite::params![item2, dp_s, av_core::pathnorm::normalize_path(&dp_s), root_id, size as i64, sha, now],
+        ).unwrap();
+        let dup_aid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO assets(item_id, kind, container, path, path_norm, root_id, size, sha256, sha256_state, status, discovered_by, first_seen, index_state) \
+             VALUES (?1, 'archive', 'zip', ?2, ?3, ?4, 10, NULL, 'pending', 'trashed', 'scan', ?5, 'done')",
+            rusqlite::params![item1, tp_s, av_core::pathnorm::normalize_path(&tp_s), root_id, now],
+        ).unwrap();
+        (item1, dup_aid)
+    };
+
+    // 1. Trashed asset must NOT appear in item detail and must NOT be resurrected by assets/scan
+    let d1: Value = c.get(format!("{base}/api/items/{item1}")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(d1["assets"].as_array().unwrap().len(), 1);
+    let _ = c.post(format!("{base}/api/items/{item1}/assets/scan")).send().await.unwrap();
+    let d2: Value = c.get(format!("{base}/api/items/{item1}")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(d2["assets"].as_array().unwrap().len(), 1, "trashed asset must not be resurrected");
+
+    // 2. Preview safe-cleanup duplicates, then DELETE keeper on disk before executing!
+    let preview: Value = c
+        .post(format!("{base}/api/safe-cleanup/preview"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let preview_id = preview["previewId"].as_str().unwrap_or("").to_string();
+    if !preview_id.is_empty() {
+        std::fs::remove_file(&keeper_path).unwrap();
+        let exec: Value = c
+            .post(format!("{base}/api/safe-cleanup/execute"))
+            .json(&json!({ "previewId": preview_id, "assetIds": [dup_aid], "confirm": true }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let r0 = &exec["results"][0];
+        assert_eq!(r0["ok"].as_bool(), Some(false), "must refuse to trash duplicate when keeper vanished on disk: {exec}");
+        assert_eq!(r0["reasonCode"].as_str(), Some("duplicate_evidence_changed"));
+    }
+
+    handle.shutdown().await;
+}

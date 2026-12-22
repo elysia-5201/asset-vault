@@ -11,6 +11,7 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_opener::OpenerExt;
 
 struct DesktopState {
     server_url: String,
@@ -20,10 +21,25 @@ struct DesktopState {
     quitting: Arc<AtomicBool>,
 }
 
+fn normalize_os_path(path: PathBuf) -> PathBuf {
+    let resolved = std::fs::canonicalize(&path).unwrap_or(path);
+    #[cfg(windows)]
+    {
+        let s = resolved.to_string_lossy();
+        if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{unc}"));
+        }
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    resolved
+}
+
 fn pick_data_dir() -> PathBuf {
     if let Ok(env_dir) = std::env::var("ASSETVAULT_DATA") {
         if !env_dir.trim().is_empty() {
-            return PathBuf::from(env_dir);
+            return normalize_os_path(PathBuf::from(env_dir));
         }
     }
     if let Ok(exe) = std::env::current_exe() {
@@ -34,25 +50,27 @@ fn pick_data_dir() -> PathBuf {
                 exe_dir.join("..").join("..").join("data"),
             ] {
                 if candidate.exists() {
-                    return candidate;
+                    return normalize_os_path(candidate);
                 }
             }
             let portable = exe_dir.join("data");
             if std::fs::create_dir_all(&portable).is_ok() {
-                return portable;
+                return normalize_os_path(portable);
             }
         }
     }
-    dirs::data_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("AssetVault")
-        .join("data")
+    normalize_os_path(
+        dirs::data_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("AssetVault")
+            .join("data"),
+    )
 }
 
 fn pick_web_dist_dir() -> PathBuf {
     if let Ok(env_dir) = std::env::var("ASSETVAULT_WEB_DIST") {
         if !env_dir.trim().is_empty() {
-            return PathBuf::from(env_dir);
+            return normalize_os_path(PathBuf::from(env_dir));
         }
     }
     if let Ok(exe) = std::env::current_exe() {
@@ -64,7 +82,7 @@ fn pick_web_dist_dir() -> PathBuf {
                 exe_dir.join("..").join("..").join("..").join("apps").join("web").join("dist"),
             ] {
                 if candidate.join("index.html").exists() {
-                    return candidate;
+                    return normalize_os_path(candidate);
                 }
             }
         }
@@ -77,11 +95,11 @@ fn pick_logs_dir(data_dir: &Path) -> PathBuf {
         if let Some(exe_dir) = exe.parent() {
             let p = exe_dir.join("logs");
             if std::fs::create_dir_all(&p).is_ok() {
-                return p;
+                return normalize_os_path(p);
             }
         }
     }
-    data_dir.join("logs")
+    normalize_os_path(data_dir.join("logs"))
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -162,6 +180,36 @@ fn extract_exe_from_command(cmd: &str) -> Option<String> {
     }
 }
 
+fn open_http_url_in_browser(app: &AppHandle, raw: &str) -> Result<bool, String> {
+    let trimmed = raw.trim();
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("无效链接：{e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("仅支持打开 http/https 外部链接".to_string());
+    }
+    app.opener()
+        .open_url(parsed.as_str(), None::<&str>)
+        .map_err(|e| format!("无法打开浏览器：{e}"))?;
+    Ok(true)
+}
+
+fn is_local_app_url(url: &url::Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && matches!(url.host_str(), Some("127.0.0.1") | Some("localhost") | Some("::1"))
+}
+
+#[tauri::command]
+fn open_external_url(app: AppHandle, url: String) -> Result<bool, String> {
+    open_http_url_in_browser(&app, &url)
+}
+
+#[tauri::command]
+fn set_always_on_top(window: WebviewWindow, enabled: bool) -> Result<bool, String> {
+    window
+        .set_always_on_top(enabled)
+        .map_err(|e| format!("无法切换窗口置顶：{e}"))?;
+    Ok(enabled)
+}
+
 fn open_or_focus_main_window(app: &AppHandle, server_url: &str) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
@@ -194,11 +242,29 @@ fn open_or_focus_main_window(app: &AppHandle, server_url: &str) {
         start_maximized = b.maximized.unwrap_or(false);
     }
 
+    let app_for_new_win = app.clone();
+    let app_for_nav = app.clone();
     let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(parsed))
         .title("AssetVault 资源库")
         .inner_size(width, height)
         .min_inner_size(1100.0, 700.0)
         .resizable(true)
+        .on_new_window(move |url, _features| {
+            if matches!(url.scheme(), "http" | "https") {
+                let _ = open_http_url_in_browser(&app_for_new_win, url.as_str());
+            }
+            tauri::webview::NewWindowResponse::Deny
+        })
+        .on_navigation(move |url| {
+            if is_local_app_url(url) || url.as_str() == "about:blank" {
+                return true;
+            }
+            if matches!(url.scheme(), "http" | "https") {
+                let _ = open_http_url_in_browser(&app_for_nav, url.as_str());
+                return false;
+            }
+            true
+        })
         .additional_browser_args(
             "--js-flags=--max-old-space-size=128 --disable-features=BackForwardCache --disable-background-networking --disable-component-update --disable-sync",
         );
@@ -438,10 +504,12 @@ async fn choose_local_files(app: AppHandle, options: Option<LocalFilesOpts>) -> 
             .collect()
     } else {
         dialog
-            .blocking_pick_file()
-            .and_then(|p| p.into_path().ok())
-            .map(|p| vec![p.to_string_lossy().to_string()])
+            .blocking_pick_files()
             .unwrap_or_default()
+            .into_iter()
+            .filter_map(|p| p.into_path().ok())
+            .map(|p| p.to_string_lossy().to_string())
+            .collect()
     }
 }
 
@@ -673,15 +741,28 @@ async fn start_archive_drag(
         });
     };
 
-    let item = drag::DragItem::Files(vec![file_path]);
-    let icon = drag::Image::Raw(include_bytes!("../icons/icon.png").to_vec());
-    let res = drag::start_drag(
-        &window,
-        item,
-        icon,
-        |_result, _cursor| {},
-        drag::Options::default(),
-    );
+    let clean_path = normalize_os_path(file_path);
+    let win_clone = window.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+    let dispatch_res = window.run_on_main_thread(move || {
+        let item = drag::DragItem::Files(vec![clean_path]);
+        let icon = drag::Image::Raw(include_bytes!("../icons/icon.png").to_vec());
+        let res = drag::start_drag(
+            &win_clone,
+            item,
+            icon,
+            |_result, _cursor| {},
+            drag::Options::default(),
+        )
+        .map_err(|e| e.to_string());
+        let _ = tx.send(res);
+    });
+    let res = match dispatch_res {
+        Ok(()) => rx
+            .await
+            .unwrap_or_else(|_| Err("主线程拖动任务未返回结果".to_string())),
+        Err(e) => Err(e.to_string()),
+    };
     state.native_drag_active.store(false, Ordering::SeqCst);
     match res {
         Ok(()) => Ok(DragResult {
@@ -697,17 +778,123 @@ async fn start_archive_drag(
     }
 }
 
+const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
+
+#[derive(Clone)]
+struct RollingFileMakeWriter {
+    log_path: PathBuf,
+    lock: Arc<Mutex<Option<std::fs::File>>>,
+}
+
+impl RollingFileMakeWriter {
+    fn new(logs_dir: &Path) -> Self {
+        let _ = std::fs::create_dir_all(logs_dir);
+        let log_path = logs_dir.join("assetvault.log");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .ok();
+        Self {
+            log_path,
+            lock: Arc::new(Mutex::new(file)),
+        }
+    }
+
+    fn rotate_if_needed(log_path: &Path, guard: &mut Option<std::fs::File>) {
+        let too_big = guard
+            .as_ref()
+            .and_then(|f| f.metadata().ok())
+            .map(|m| m.len() >= MAX_LOG_BYTES)
+            .unwrap_or(false);
+        if !too_big {
+            return;
+        }
+        *guard = None;
+        let rot2 = log_path.with_extension("log.2");
+        let rot1 = log_path.with_extension("log.1");
+        let _ = std::fs::remove_file(&rot2);
+        if rot1.exists() {
+            let _ = std::fs::rename(&rot1, &rot2);
+        }
+        if log_path.exists() {
+            let _ = std::fs::rename(log_path, &rot1);
+        }
+        *guard = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_path)
+            .ok();
+    }
+}
+
+struct RollingFileGuard {
+    log_path: PathBuf,
+    lock: Arc<Mutex<Option<std::fs::File>>>,
+}
+
+impl std::io::Write for RollingFileGuard {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Ok(mut guard) = self.lock.lock() {
+            RollingFileMakeWriter::rotate_if_needed(&self.log_path, &mut guard);
+            if guard.is_none() {
+                *guard = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.log_path)
+                    .ok();
+            }
+            if let Some(ref mut f) = *guard {
+                let _ = f.write_all(buf);
+                let _ = f.flush();
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Ok(mut guard) = self.lock.lock() {
+            if let Some(ref mut f) = *guard {
+                let _ = f.flush();
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for RollingFileMakeWriter {
+    type Writer = RollingFileGuard;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        RollingFileGuard {
+            log_path: self.log_path.clone(),
+            lock: self.lock.clone(),
+        }
+    }
+}
+
 pub fn run() {
+    let data_dir = pick_data_dir();
+    let logs_dir = pick_logs_dir(&data_dir);
+    let web_dist_dir = pick_web_dist_dir();
+
+    let log_writer = RollingFileMakeWriter::new(&logs_dir);
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "asset_vault_desktop=info,av_server=info".into()),
         )
+        .with_ansi(false)
+        .with_writer(log_writer)
         .init();
 
-    let data_dir = pick_data_dir();
-    let logs_dir = pick_logs_dir(&data_dir);
-    let web_dist_dir = pick_web_dist_dir();
+    tracing::info!(
+        "AssetVault desktop starting v{} (data={}, logs={}, web_dist={})",
+        env!("CARGO_PKG_VERSION"),
+        data_dir.display(),
+        logs_dir.display(),
+        web_dist_dir.display()
+    );
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -763,6 +950,8 @@ pub fn run() {
             set_autostart,
             register_protocol,
             open_directory,
+            open_external_url,
+            set_always_on_top,
         ])
         .setup(move |app| {
             let show_item = MenuItem::with_id(app, "show", "打开 AssetVault 窗口", true, None::<&str>)?;

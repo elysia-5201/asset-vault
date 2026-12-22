@@ -526,6 +526,16 @@ async fn post_apply(
                 .with_details(json!({ "code": "UNITY_INSTALL_PREVIEW_USED" })),
         ));
     }
+    if let Some(exp_str) = preview.get("expiresAt").and_then(|v| v.as_str()) {
+        if let Ok(exp_dt) = chrono::DateTime::parse_from_rfc3339(exp_str) {
+            if chrono::Utc::now() > exp_dt.with_timezone(&chrono::Utc) {
+                return Err(ApiError(
+                    AppError::conflict("该预览已过期，请重新预览后再安装")
+                        .with_details(json!({ "code": "UNITY_INSTALL_PREVIEW_EXPIRED" })),
+                ));
+            }
+        }
+    }
     let manifest_path_str = preview
         .pointer("/project/manifestPath")
         .and_then(|v| v.as_str())
@@ -816,7 +826,37 @@ async fn post_rollback(
         ));
     }
     let bytes = std::fs::read(&backup_manifest)?;
+    let backup_sha = sha256_bytes(&bytes);
+    if let Some(before_hash) = op.get("beforeHash").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        if !backup_sha.eq_ignore_ascii_case(before_hash) {
+            return Err(ApiError(
+                AppError::conflict("备份 manifest.json 校验失败，内容与记录的 beforeHash 不一致")
+                    .with_details(json!({ "code": "UNITY_INSTALL_BACKUP_CORRUPT" })),
+            ));
+        }
+    }
     let target = FsPath::new(project_path).join("Packages").join("manifest.json");
+    if target.is_file() {
+        let live_bytes = std::fs::read(&target)?;
+        let live_sha = sha256_bytes(&live_bytes);
+        let allowed_hashes: Vec<&str> = [
+            op.get("afterHash").and_then(|v| v.as_str()),
+            op.get("plannedAfterHash").and_then(|v| v.as_str()),
+            op.get("beforeHash").and_then(|v| v.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|s| !s.is_empty())
+        .collect();
+        if !allowed_hashes.is_empty()
+            && !allowed_hashes.iter().any(|h| h.eq_ignore_ascii_case(&live_sha))
+        {
+            return Err(ApiError(
+                AppError::conflict("当前工程的 Packages/manifest.json 在安装后被其他操作修改过，已中止回滚以防覆盖你的改动")
+                    .with_details(json!({ "code": "UNITY_INSTALL_MANIFEST_MODIFIED" })),
+            ));
+        }
+    }
     let tmp = target.with_extension("json.av-rollback");
     std::fs::write(&tmp, &bytes)?;
     std::fs::rename(&tmp, &target)?;

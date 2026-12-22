@@ -24,8 +24,17 @@ function shortText(s: string, n = 40): string {
 }
 
 const LAST_DESTINATION = "av.localImportDestination";
+const LAST_DESTINATION_MODE = "av.localImportDestinationMode";
 function lastDestination(): string {
   try { return localStorage.getItem(LAST_DESTINATION) ?? ""; } catch { return ""; }
+}
+function lastDestinationMode(): "in-place" | "copy" | null {
+  try {
+    const v = localStorage.getItem(LAST_DESTINATION_MODE);
+    return v === "copy" || v === "in-place" ? v : null;
+  } catch {
+    return null;
+  }
 }
 
 function isAlreadyImportedRow(row: PrecheckResult): boolean {
@@ -182,9 +191,12 @@ export function ImportPanel(props: {
     if (fromDrop) {
       dropRequest.current++;
       const organization = readImportOrganization();
-      const previous = organization.destination || lastDestination();
+      const rememberedDir = lastDestination();
+      const previous = rememberedDir || organization.destination || "";
+      const rememberedMode = lastDestinationMode();
+      const nextMode = rememberedMode ?? (rememberedDir ? "copy" : organization.mode === "copy" ? "copy" : "in-place");
       setDestination(previous);
-      setDestinationMode(organization.mode === "copy" ? "copy" : "in-place");
+      setDestinationMode(nextMode);
       setBoothLink("");
       setDropError("");
     }
@@ -256,9 +268,12 @@ export function ImportPanel(props: {
           return;
         }
         if (dropDialog) {
-          if (destinationMode === "copy" && baseDestination) {
-            try { localStorage.setItem(LAST_DESTINATION, baseDestination); } catch { /* storage is optional */ }
-          }
+          try {
+            localStorage.setItem(LAST_DESTINATION_MODE, destinationMode);
+            if (destinationMode === "copy" && baseDestination) {
+              localStorage.setItem(LAST_DESTINATION, baseDestination);
+            }
+          } catch { /* storage is optional */ }
           setDropDialog(false);
         }
         props.onToast("ok", "已起 " + r.jobIds.length + " 个 import_file 作业" + (r.duplicates.length ? "（重复路径 " + r.duplicates.length + " 条已去重）" : ""));
@@ -336,6 +351,26 @@ export function ImportPanel(props: {
         props.onDataChanged();
       })
       .catch((e) => setAssoc((s) => (s ? { ...s, busy: false, err: describeError(e) } : s)));
+  };
+
+  const pickLocalFiles = async () => {
+    const choose = typeof window === "undefined" ? undefined : window.assetVaultDesktop?.chooseLocalFiles;
+    if (!choose) {
+      fileRef.current?.click();
+      return;
+    }
+    if (!shouldAcceptExternalBatch({ prechecking: gateRef.current.isBusy(), importing, pending: precheck !== null || dropDialog })) {
+      props.onToast("info", "正在预检/提交或有待确认的预检，已忽略本次选择（不覆盖当前批次）");
+      return;
+    }
+    try {
+      const picked = (await choose({ kind: "any" })).map((p) => p.trim()).filter(Boolean);
+      if (!picked.length) return;
+      updatePaths((p) => mergePathDraft(p, picked));
+      doPrecheck(picked.join("\n"), true);
+    } catch (e) {
+      props.onToast("bad", "选择本地文件失败：" + describeError(e));
+    }
   };
 
   /**
@@ -471,7 +506,7 @@ export function ImportPanel(props: {
             value={paths} onChange={(e) => updatePaths(() => e.target.value)} />
           <div className="row wrap" style={{ marginTop: "6px" }}>
             <input ref={fileRef} type="file" multiple style={{ display: "none" }} onChange={(e) => { handleFiles(e.target.files); e.target.value = ""; }} />
-            <button type="button" className="btn" onClick={() => fileRef.current?.click()}>选择文件</button>
+            <button type="button" className="btn" onClick={() => void pickLocalFiles()}>选择文件</button>
             <button type="button" className="btn ghost" onClick={props.onOpenScan}>扫描库…</button>
             <span className="spacer" />
             {!dropDialog && (precheck || prechecking) && <button type="button" className="btn ghost" onClick={cancelPrecheck}>取消预检</button>}

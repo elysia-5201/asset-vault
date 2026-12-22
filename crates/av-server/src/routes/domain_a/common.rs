@@ -92,7 +92,7 @@ pub fn record_undo(conn: &Connection, kind: &str, label: &str, changes: &[Value]
     if changes.is_empty() {
         return None;
     }
-    let payload = json!({ "changes": changes }).to_string();
+    let payload = json!({ "version": 1, "changes": changes }).to_string();
     conn.execute(
         "INSERT INTO undo_operations(kind, label, created_at, status, payload_json, applied_by) VALUES (?1, ?2, ?3, 'available', ?4, 'user')",
         params![kind, label, now_iso(), payload],
@@ -525,6 +525,7 @@ pub fn set_item_category_db(
         before,
         Some(json!({ "catId": cat_id, "subId": sub_id, "source": source })),
     );
+    mark_search_dirty(conn, item_id);
     item_row_json(conn, item_id)?.ok_or_else(|| AppError::not_found("条目不存在"))
 }
 
@@ -563,17 +564,37 @@ pub fn ensure_tag(conn: &Connection, name: &str, namespace: Option<&str>) -> rus
 }
 
 pub fn sync_items_fts(conn: &Connection, item_id: i64) {
-    let row: Option<(String, String, String, String, String)> = conn
+    let row: Option<(String, String, String, String, String, String, String)> = conn
         .query_row(
-            "SELECT COALESCE(title,''), COALESCE(shop_name,''), COALESCE(author,''), COALESCE(description,''), COALESCE(notes,'') FROM items WHERE id=?1",
+            "SELECT COALESCE(title,''), COALESCE(title_zh,''), COALESCE(shop_name,''), COALESCE(author,''), COALESCE(description,''), COALESCE(description_zh,''), COALESCE(notes,'') FROM items WHERE id=?1",
             [item_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
         )
         .optional()
         .ok()
         .flatten();
-    let Some((title, shop, author, desc, notes)) = row else {
+    let Some((title, title_zh, shop, author, desc, desc_zh, notes)) = row else {
         return;
+    };
+    let full_title = if title_zh.trim().is_empty() {
+        title
+    } else {
+        format!("{title}\n{title_zh}")
+    };
+    let full_desc = if desc_zh.trim().is_empty() {
+        desc
+    } else {
+        format!("{desc}\n{desc_zh}")
     };
     let tags = item_tags_for(conn, &[item_id])
         .remove(&item_id)
@@ -582,7 +603,15 @@ pub fn sync_items_fts(conn: &Connection, item_id: i64) {
     let _ = conn.execute("DELETE FROM items_fts WHERE rowid = ?1", [item_id]);
     let _ = conn.execute(
         "INSERT INTO items_fts(rowid, title, shop_name, author, description, notes, tags_text) VALUES (?1,?2,?3,?4,?5,?6,?7)",
-        params![item_id, title, shop, author, desc, notes, tags],
+        params![item_id, full_title, shop, author, full_desc, notes, tags],
+    );
+}
+
+pub fn mark_search_dirty(conn: &Connection, item_id: i64) {
+    let _ = conn.execute(
+        "INSERT INTO search_dirty(item_id, refresh_only, failures, error) VALUES (?1, 0, 0, NULL) \
+         ON CONFLICT(item_id) DO UPDATE SET failures = 0, error = NULL",
+        [item_id],
     );
 }
 
@@ -607,6 +636,7 @@ pub fn attach_tags(conn: &Connection, item_id: i64, names: &[String], source: &s
         )?;
     }
     sync_items_fts(conn, item_id);
+    mark_search_dirty(conn, item_id);
     Ok(())
 }
 
@@ -655,6 +685,7 @@ pub fn set_item_tags(conn: &Connection, item_id: i64, names: &[String], source: 
         )?;
     }
     sync_items_fts(conn, item_id);
+    mark_search_dirty(conn, item_id);
     Ok(())
 }
 
@@ -675,7 +706,142 @@ pub fn fts_phrase(input: &str) -> String {
     format!("\"{}\"", input.replace('"', "\"\""))
 }
 
-pub fn build_search_clause(raw_q: &str) -> Option<(String, Vec<SqlVal>)> {
+pub fn load_custom_synonyms(conn: &Connection) -> Vec<Vec<String>> {
+    let raw: String = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = 'search_synonyms_custom'",
+            [],
+            |r| r.get(0),
+        )
+        .ok()
+        .unwrap_or_default();
+    av_core::synonyms::parse_custom_synonyms(&raw)
+}
+
+pub fn load_translate_config(conn: &Connection) -> av_core::translate::TranslateConfig {
+    let get_s = |k: &str| -> String {
+        conn.query_row("SELECT value FROM settings WHERE key = ?1", [k], |r| r.get::<_, String>(0))
+            .ok()
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    };
+    let provider = match get_s("translate_provider").to_ascii_lowercase().as_str() {
+        "openai" => "openai".to_string(),
+        _ => "google".to_string(),
+    };
+    let mut api_base = get_s("translate_api_base");
+    let mut api_key = get_s("translate_api_key");
+    let mut model = get_s("translate_model");
+    if provider == "openai" && api_base.is_empty() {
+        let agent_base = get_s("agent_api_base");
+        if !agent_base.is_empty() {
+            api_base = agent_base;
+            if api_key.is_empty() {
+                api_key = get_s("agent_api_key");
+            }
+            if model.is_empty() {
+                model = get_s("agent_model");
+            }
+        }
+    }
+    av_core::translate::TranslateConfig {
+        provider,
+        api_base,
+        api_key,
+        model,
+    }
+}
+
+pub fn is_auto_translate_enabled(conn: &Connection) -> bool {
+    let val: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = 'translate_enabled'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    !matches!(val.as_deref().map(str::trim), Some("0") | Some("false"))
+}
+
+pub fn translate_stats(conn: &Connection) -> Value {
+    let total: i64 = conn
+        .query_row("SELECT COUNT(*) FROM items WHERE status <> 'trashed'", [], |r| r.get(0))
+        .unwrap_or(0);
+    let translated_titles: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM items WHERE status <> 'trashed' AND title_zh IS NOT NULL AND TRIM(title_zh) <> ''",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    json!({
+        "total": total,
+        "translatedTitles": translated_titles,
+        "untranslatedTitles": (total - translated_titles).max(0),
+    })
+}
+
+fn append_free_text_variant_clauses(
+    v: &str,
+    is_primary: bool,
+    ors: &mut Vec<String>,
+    pv: &mut Vec<SqlVal>,
+) {
+    let norm = normalize_search(v);
+    let like = format!("%{}%", escape_like(v));
+    ors.push("i.title LIKE ? ESCAPE '\\'".to_string());
+    pv.push(SqlVal::Text(like.clone()));
+    ors.push("COALESCE(i.title_ja,'') LIKE ? ESCAPE '\\'".to_string());
+    pv.push(SqlVal::Text(like.clone()));
+    ors.push("COALESCE(i.title_zh,'') LIKE ? ESCAPE '\\'".to_string());
+    pv.push(SqlVal::Text(like.clone()));
+    if is_primary {
+        ors.push("COALESCE(i.shop_name,'') LIKE ? ESCAPE '\\'".to_string());
+        pv.push(SqlVal::Text(like.clone()));
+        ors.push("COALESCE(i.author,'') LIKE ? ESCAPE '\\'".to_string());
+        pv.push(SqlVal::Text(like.clone()));
+    }
+    ors.push("COALESCE(i.description,'') LIKE ? ESCAPE '\\'".to_string());
+    pv.push(SqlVal::Text(like.clone()));
+    ors.push("COALESCE(i.description_zh,'') LIKE ? ESCAPE '\\'".to_string());
+    pv.push(SqlVal::Text(like.clone()));
+    ors.push("COALESCE(i.notes,'') LIKE ? ESCAPE '\\'".to_string());
+    pv.push(SqlVal::Text(like.clone()));
+    ors.push("EXISTS (SELECT 1 FROM item_tags it JOIN tags t ON t.id=it.tag_id WHERE it.item_id=i.id AND t.name LIKE ? ESCAPE '\\')".to_string());
+    pv.push(SqlVal::Text(like.clone()));
+    ors.push("EXISTS (SELECT 1 FROM categories c WHERE (c.id = i.cat_id OR c.id = i.cat_sub_id) AND c.name LIKE ? ESCAPE '\\')".to_string());
+    pv.push(SqlVal::Text(like.clone()));
+    ors.push("EXISTS (SELECT 1 FROM item_avatars ia JOIN avatars av ON av.id=ia.avatar_id WHERE ia.item_id=i.id AND ia.match<>'exclude' AND (av.name LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM avatar_aliases al WHERE al.avatar_id=av.id AND al.alias LIKE ? ESCAPE '\\')))".to_string());
+    pv.push(SqlVal::Text(like.clone()));
+    pv.push(SqlVal::Text(like.clone()));
+    if is_primary {
+        ors.push("EXISTS (SELECT 1 FROM assets a WHERE a.item_id=i.id AND a.status<>'trashed' AND a.path LIKE ? ESCAPE '\\')".to_string());
+        pv.push(SqlVal::Text(like));
+    }
+    if norm.chars().count() >= 3 {
+        ors.push("i.id IN (SELECT rowid FROM search_text_fts WHERE search_text_fts MATCH ?)".to_string());
+        pv.push(SqlVal::Text(fts_phrase(&norm)));
+        if is_primary {
+            ors.push("i.id IN (SELECT rowid FROM items_fts WHERE items_fts MATCH ?)".to_string());
+            pv.push(SqlVal::Text(fts_phrase(v)));
+            let typos = typo_keys(&norm);
+            if !typos.is_empty() {
+                ors.push("i.id IN (SELECT rowid FROM search_terms_fts WHERE search_terms_fts MATCH ?)".to_string());
+                pv.push(SqlVal::Text(format!("typos : ({})", typos.join(" OR "))));
+            }
+        }
+    } else if !norm.is_empty() {
+        let st = search_token(&norm);
+        ors.push("i.id IN (SELECT rowid FROM search_terms_fts WHERE search_terms_fts MATCH ?)".to_string());
+        pv.push(SqlVal::Text(st));
+    }
+}
+
+pub fn build_search_clause(
+    raw_q: &str,
+    custom_synonyms: &[Vec<String>],
+) -> Option<(String, Vec<SqlVal>, Vec<Value>)> {
     let trimmed = raw_q.trim();
     if trimmed.is_empty() {
         return None;
@@ -688,10 +854,12 @@ pub fn build_search_clause(raw_q: &str) -> Option<(String, Vec<SqlVal>)> {
                 SqlVal::Text(trimmed.to_string()),
                 SqlVal::Text(format!("%{}%", escape_like(trimmed))),
             ],
+            Vec::new(),
         ));
     }
     let mut clauses = Vec::new();
     let mut vals: Vec<SqlVal> = Vec::new();
+    let mut expanded_meta: Vec<Value> = Vec::new();
     for tok in trimmed.split_whitespace() {
         if let Some((k, v)) = tok.split_once(':') {
             let val = v.trim_matches('"');
@@ -726,15 +894,30 @@ pub fn build_search_clause(raw_q: &str) -> Option<(String, Vec<SqlVal>)> {
                     vec![SqlVal::Text(val.to_string()), SqlVal::Text(val.to_string())],
                 ),
                 "avatar" => {
-                    let nk = normalize_search(val);
+                    let variants = av_core::synonyms::expand_query_term(val, custom_synonyms);
+                    if variants.len() > 1 {
+                        expanded_meta.push(json!({
+                            "term": val,
+                            "synonyms": variants[1..].to_vec(),
+                        }));
+                    }
+                    let mut av_ors = Vec::new();
+                    let mut av_pv = Vec::new();
+                    for vv in &variants {
+                        let nk = normalize_search(vv);
+                        let nkey = norm_key(vv);
+                        av_ors.push("(lower(av.name)=? OR av.name_norm=? OR EXISTS(SELECT 1 FROM avatar_aliases al WHERE al.avatar_id=av.id AND (lower(al.alias)=? OR al.alias_norm=?)))".to_string());
+                        av_pv.push(SqlVal::Text(nk.clone()));
+                        av_pv.push(SqlVal::Text(nkey.clone()));
+                        av_pv.push(SqlVal::Text(nk));
+                        av_pv.push(SqlVal::Text(nkey));
+                    }
                     (
-                        "EXISTS (SELECT 1 FROM item_avatars ia JOIN avatars av ON av.id=ia.avatar_id WHERE ia.item_id=i.id AND ia.match<>'exclude' AND (lower(av.name)=? OR av.name_norm=? OR EXISTS(SELECT 1 FROM avatar_aliases al WHERE al.avatar_id=av.id AND (lower(al.alias)=? OR al.alias_norm=?))))".to_string(),
-                        vec![
-                            SqlVal::Text(nk.clone()),
-                            SqlVal::Text(norm_key(val)),
-                            SqlVal::Text(nk),
-                            SqlVal::Text(norm_key(val)),
-                        ],
+                        format!(
+                            "EXISTS (SELECT 1 FROM item_avatars ia JOIN avatars av ON av.id=ia.avatar_id WHERE ia.item_id=i.id AND ia.match<>'exclude' AND ({}))",
+                            av_ors.join(" OR ")
+                        ),
+                        av_pv,
                     )
                 }
                 "is" => match val.to_lowercase().as_str() {
@@ -760,27 +943,18 @@ pub fn build_search_clause(raw_q: &str) -> Option<(String, Vec<SqlVal>)> {
                 }
                 _ => {
                     // Treat as free text token
-                    let norm = normalize_search(tok.trim_matches('"'));
-                    let like = format!("%{}%", escape_like(tok.trim_matches('"')));
-                    let mut ors = vec![
-                        "i.title LIKE ? ESCAPE '\\'".to_string(),
-                        "COALESCE(i.title_ja,'') LIKE ? ESCAPE '\\'".to_string(),
-                        "COALESCE(i.shop_name,'') LIKE ? ESCAPE '\\'".to_string(),
-                        "COALESCE(i.author,'') LIKE ? ESCAPE '\\'".to_string(),
-                        "COALESCE(i.description,'') LIKE ? ESCAPE '\\'".to_string(),
-                        "COALESCE(i.notes,'') LIKE ? ESCAPE '\\'".to_string(),
-                        "EXISTS (SELECT 1 FROM item_tags it JOIN tags t ON t.id=it.tag_id WHERE it.item_id=i.id AND t.name LIKE ? ESCAPE '\\')".to_string(),
-                    ];
-                    let mut pv = vec![SqlVal::Text(like.clone()); 7];
-                    if norm.chars().count() >= 3 {
-                        ors.push("i.id IN (SELECT rowid FROM search_text_fts WHERE search_text_fts MATCH ?)".to_string());
-                        pv.push(SqlVal::Text(fts_phrase(&norm)));
-                        ors.push("i.id IN (SELECT rowid FROM items_fts WHERE items_fts MATCH ?)".to_string());
-                        pv.push(SqlVal::Text(fts_phrase(tok.trim_matches('"'))));
-                    } else if !norm.is_empty() {
-                        let st = search_token(&norm);
-                        ors.push("i.id IN (SELECT rowid FROM search_terms_fts WHERE search_terms_fts MATCH ?)".to_string());
-                        pv.push(SqlVal::Text(st));
+                    let clean = tok.trim_matches('"');
+                    let variants = av_core::synonyms::expand_query_term(clean, custom_synonyms);
+                    if variants.len() > 1 {
+                        expanded_meta.push(json!({
+                            "term": clean,
+                            "synonyms": variants[1..].to_vec(),
+                        }));
+                    }
+                    let mut ors = Vec::new();
+                    let mut pv = Vec::new();
+                    for (idx, vv) in variants.iter().enumerate() {
+                        append_free_text_variant_clauses(vv, idx == 0, &mut ors, &mut pv);
                     }
                     (format!("({})", ors.join(" OR ")), pv)
                 }
@@ -795,33 +969,17 @@ pub fn build_search_clause(raw_q: &str) -> Option<(String, Vec<SqlVal>)> {
             if clean.is_empty() {
                 continue;
             }
-            let norm = normalize_search(clean);
-            let like = format!("%{}%", escape_like(clean));
-            let mut ors = vec![
-                "i.title LIKE ? ESCAPE '\\'".to_string(),
-                "COALESCE(i.title_ja,'') LIKE ? ESCAPE '\\'".to_string(),
-                "COALESCE(i.shop_name,'') LIKE ? ESCAPE '\\'".to_string(),
-                "COALESCE(i.author,'') LIKE ? ESCAPE '\\'".to_string(),
-                "COALESCE(i.description,'') LIKE ? ESCAPE '\\'".to_string(),
-                "COALESCE(i.notes,'') LIKE ? ESCAPE '\\'".to_string(),
-                "EXISTS (SELECT 1 FROM item_tags it JOIN tags t ON t.id=it.tag_id WHERE it.item_id=i.id AND t.name LIKE ? ESCAPE '\\')".to_string(),
-                "EXISTS (SELECT 1 FROM assets a WHERE a.item_id=i.id AND a.status<>'trashed' AND a.path LIKE ? ESCAPE '\\')".to_string(),
-            ];
-            let mut pv = vec![SqlVal::Text(like.clone()); 8];
-            if norm.chars().count() >= 3 {
-                ors.push("i.id IN (SELECT rowid FROM search_text_fts WHERE search_text_fts MATCH ?)".to_string());
-                pv.push(SqlVal::Text(fts_phrase(&norm)));
-                ors.push("i.id IN (SELECT rowid FROM items_fts WHERE items_fts MATCH ?)".to_string());
-                pv.push(SqlVal::Text(fts_phrase(clean)));
-                let typos = typo_keys(&norm);
-                if !typos.is_empty() {
-                    ors.push("i.id IN (SELECT rowid FROM search_terms_fts WHERE search_terms_fts MATCH ?)".to_string());
-                    pv.push(SqlVal::Text(format!("typos : ({})", typos.join(" OR "))));
-                }
-            } else if !norm.is_empty() {
-                let st = search_token(&norm);
-                ors.push("i.id IN (SELECT rowid FROM search_terms_fts WHERE search_terms_fts MATCH ?)".to_string());
-                pv.push(SqlVal::Text(st));
+            let variants = av_core::synonyms::expand_query_term(clean, custom_synonyms);
+            if variants.len() > 1 {
+                expanded_meta.push(json!({
+                    "term": clean,
+                    "synonyms": variants[1..].to_vec(),
+                }));
+            }
+            let mut ors = Vec::new();
+            let mut pv = Vec::new();
+            for (idx, vv) in variants.iter().enumerate() {
+                append_free_text_variant_clauses(vv, idx == 0, &mut ors, &mut pv);
             }
             clauses.push(format!("({})", ors.join(" OR ")));
             vals.append(&mut pv);
@@ -830,13 +988,18 @@ pub fn build_search_clause(raw_q: &str) -> Option<(String, Vec<SqlVal>)> {
     if clauses.is_empty() {
         None
     } else {
-        Some((clauses.join(" AND "), vals))
+        Some((clauses.join(" AND "), vals, expanded_meta))
     }
 }
 
-pub fn build_where(q: &ItemQuery, include_search: bool) -> (String, Vec<SqlVal>) {
+pub fn build_where_with_meta(
+    conn: &Connection,
+    q: &ItemQuery,
+    include_search: bool,
+) -> (String, Vec<SqlVal>, Vec<Value>) {
     let mut w: Vec<String> = Vec::new();
     let mut params: Vec<SqlVal> = Vec::new();
+    let mut expanded_meta: Vec<Value> = Vec::new();
     let q_requests_trashed = q
         .q
         .as_deref()
@@ -855,9 +1018,11 @@ pub fn build_where(q: &ItemQuery, include_search: bool) -> (String, Vec<SqlVal>)
     }
     if include_search {
         if let Some(ref rq) = q.q {
-            if let Some((sql, mut sp)) = build_search_clause(rq) {
+            let custom = load_custom_synonyms(conn);
+            if let Some((sql, mut sp, mut exp)) = build_search_clause(rq, &custom) {
                 w.push(format!("({sql})"));
                 params.append(&mut sp);
+                expanded_meta.append(&mut exp);
             }
         }
     }
@@ -959,6 +1124,11 @@ pub fn build_where(q: &ItemQuery, include_search: bool) -> (String, Vec<SqlVal>)
     } else {
         format!(" WHERE {}", w.join(" AND "))
     };
+    (sql, params, expanded_meta)
+}
+
+pub fn build_where(conn: &Connection, q: &ItemQuery, include_search: bool) -> (String, Vec<SqlVal>) {
+    let (sql, params, _) = build_where_with_meta(conn, q, include_search);
     (sql, params)
 }
 
@@ -1041,6 +1211,7 @@ pub fn to_card(defs: &[CatDef], r: &Value, avatars: Vec<Value>, tags: Vec<String
     json!({
         "id": r.get("id").cloned().unwrap_or(Value::Null),
         "title": r.get("title").cloned().unwrap_or(json!("")),
+        "titleZh": r.get("title_zh").cloned().unwrap_or(Value::Null),
         "sourceSite": r.get("source_site").cloned().unwrap_or(json!("local")),
         "sourceItemId": r.get("source_item_id").cloned().unwrap_or(Value::Null),
         "sourceUrl": r.get("source_url").cloned().unwrap_or(Value::Null),
@@ -1064,7 +1235,7 @@ pub fn to_card(defs: &[CatDef], r: &Value, avatars: Vec<Value>, tags: Vec<String
 }
 
 pub fn list_items_impl(conn: &Connection, q: &ItemQuery) -> Result<Value, AppError> {
-    let (where_sql, params) = build_where(q, true);
+    let (where_sql, params, expanded_meta) = build_where_with_meta(conn, q, true);
     let limit = q.limit.clamp(1, 500);
     let offset = q.offset.max(0);
     let order = match q.sort.as_deref() {
@@ -1132,6 +1303,7 @@ pub fn list_items_impl(conn: &Connection, q: &ItemQuery) -> Result<Value, AppErr
             out["search"] = json!({
                 "filters": [],
                 "intents": [],
+                "expanded": expanded_meta,
             });
             out["query"] = json!(rq);
         }
@@ -1163,7 +1335,7 @@ pub fn list_images(conn: &Connection, item_id: i64) -> Vec<Value> {
 }
 
 pub fn list_assets(conn: &Connection, item_id: i64) -> Vec<Value> {
-    let Ok(mut stmt) = conn.prepare("SELECT * FROM assets WHERE item_id = ?1 ORDER BY id") else {
+    let Ok(mut stmt) = conn.prepare("SELECT * FROM assets WHERE item_id = ?1 AND status <> 'trashed' ORDER BY id") else {
         return Vec::new();
     };
     let cols = col_names_of(&stmt);
@@ -1240,6 +1412,8 @@ pub fn get_item_detail(conn: &Connection, id: i64) -> Result<Option<Value>, AppE
         m.insert("assets".into(), Value::Array(assets));
         m.insert("notes".into(), r.get("notes").cloned().unwrap_or(Value::Null));
         m.insert("description".into(), r.get("description").cloned().unwrap_or(Value::Null));
+        m.insert("titleZh".into(), r.get("title_zh").cloned().unwrap_or(Value::Null));
+        m.insert("descriptionZh".into(), r.get("description_zh").cloned().unwrap_or(Value::Null));
         m.insert("collections".into(), Value::Array(collections));
     }
     Ok(Some(card))
@@ -1372,14 +1546,25 @@ pub fn search_index_status(conn: &Connection) -> Value {
 
 /// Rebuild FTS5 (`search_text_fts`, `search_terms_fts`, `search_documents`) for a single item.
 pub fn reindex_item_search(conn: &Connection, item_id: i64) -> rusqlite::Result<()> {
-    let doc: Option<(String, String, String, String, String, String)> = conn
+    let doc: Option<(String, String, String, String, String, String, String, String)> = conn
         .query_row(
-            "SELECT COALESCE(title,''), COALESCE(title_ja,''), COALESCE(author,''), COALESCE(shop_name,''), COALESCE(description,''), COALESCE(notes,'') FROM items WHERE id=?1",
+            "SELECT COALESCE(title,''), COALESCE(title_ja,''), COALESCE(title_zh,''), COALESCE(author,''), COALESCE(shop_name,''), COALESCE(description,''), COALESCE(description_zh,''), COALESCE(notes,'') FROM items WHERE id=?1",
             [item_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            },
         )
         .optional()?;
-    let Some((title, title_ja, author, shop, desc, notes)) = doc else {
+    let Some((title, title_ja, title_zh, author, shop, desc, desc_zh, notes)) = doc else {
         let _ = conn.execute("DELETE FROM search_dirty WHERE item_id=?1", [item_id]);
         return Ok(());
     };
@@ -1425,7 +1610,7 @@ pub fn reindex_item_search(conn: &Connection, item_id: i64) -> rusqlite::Result<
         || outer_text.len() > 512_000
         || inner_text.len() > 512_000;
 
-    let title_combined = [title.as_str(), title_ja.as_str()]
+    let title_combined = [title.as_str(), title_ja.as_str(), title_zh.as_str()]
         .into_iter()
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
@@ -1435,7 +1620,7 @@ pub fn reindex_item_search(conn: &Connection, item_id: i64) -> rusqlite::Result<
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join("\n");
-    let desc_combined = [desc.as_str(), notes.as_str()]
+    let desc_combined = [desc.as_str(), desc_zh.as_str(), notes.as_str()]
         .into_iter()
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()

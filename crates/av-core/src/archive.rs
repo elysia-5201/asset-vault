@@ -109,6 +109,274 @@ fn is_zip_path(path: &Path) -> bool {
     ext_lower(path).as_deref() == Some("zip")
 }
 
+fn is_rar_path(path: &Path) -> bool {
+    ext_lower(path).as_deref() == Some("rar")
+}
+
+fn is_7z_path(path: &Path) -> bool {
+    ext_lower(path).as_deref() == Some("7z")
+}
+
+/// List entries in a `.rar` archive using native `unrar` (full Unicode RAR4/RAR5 support).
+pub fn list_rar_entries(path: &Path) -> AppResult<Vec<ArchiveEntryInfo>> {
+    let archive = unrar::Archive::new(path)
+        .open_for_listing()
+        .map_err(|e| AppError::invalid(format!("无法打开 RAR 压缩包: {e}")))?;
+    let mut out = Vec::new();
+    for entry_res in archive {
+        let header = entry_res.map_err(|e| AppError::invalid(format!("读取 RAR 目录失败: {e}")))?;
+        let norm = header.filename.to_string_lossy().replace('\\', "/");
+        if norm.is_empty() {
+            continue;
+        }
+        out.push(ArchiveEntryInfo {
+            is_dir: header.is_directory() || norm.ends_with('/'),
+            entry_path: norm,
+            bytes: header.unpacked_size,
+        });
+    }
+    Ok(out)
+}
+
+/// Extract a single entry from a `.rar` archive directly to `dest_path` using native `unrar`.
+pub fn extract_rar_entry_to_file(
+    archive_path: &Path,
+    entry_path: &str,
+    dest_path: &Path,
+    max_bytes: u64,
+) -> AppResult<u64> {
+    let target_key = norm_entry_key(entry_path);
+    let mut cursor = unrar::Archive::new(archive_path)
+        .open_for_processing()
+        .map_err(|e| AppError::invalid(format!("无法打开 RAR 压缩包: {e}")))?;
+    while let Some(header) = cursor
+        .read_header()
+        .map_err(|e| AppError::invalid(format!("读取 RAR 文件头失败: {e}")))?
+    {
+        let cur_name = header.entry().filename.to_string_lossy().replace('\\', "/");
+        if !header.entry().is_directory() && norm_entry_key(&cur_name) == target_key {
+            if header.entry().unpacked_size > max_bytes {
+                return Err(AppError::new("TOO_LARGE", "包内文件超过大小限制", 413));
+            }
+            if let Some(parent) = dest_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let _ = header
+                .extract_to(dest_path)
+                .map_err(|e| AppError::invalid(format!("解压 RAR 包内文件失败: {e}")))?;
+            let actual = fs::metadata(dest_path).map(|m| m.len()).unwrap_or(0);
+            if actual > max_bytes {
+                let _ = fs::remove_file(dest_path);
+                return Err(AppError::new("TOO_LARGE", "包内文件超过大小限制", 413));
+            }
+            return Ok(actual);
+        }
+        cursor = header
+            .skip()
+            .map_err(|e| AppError::invalid(format!("跳过 RAR 条目失败: {e}")))?;
+    }
+    Err(AppError::not_found(format!(
+        "archive entry not found: {entry_path}"
+    )))
+}
+
+fn extract_rar_to_dir(
+    archive_path: &Path,
+    prefix: &str,
+    dest_dir: &Path,
+    max_total_bytes: u64,
+) -> AppResult<(usize, u64)> {
+    let mut cursor = unrar::Archive::new(archive_path)
+        .open_for_processing()
+        .map_err(|e| AppError::invalid(format!("无法打开 RAR 压缩包: {e}")))?;
+    let mut extracted = 0usize;
+    let mut total_bytes = 0u64;
+    while let Some(header) = cursor
+        .read_header()
+        .map_err(|e| AppError::invalid(format!("读取 RAR 文件头失败: {e}")))?
+    {
+        let raw_name = header.entry().filename.to_string_lossy().replace('\\', "/");
+        let norm = raw_name.trim_start_matches('/').to_string();
+        let is_dir = header.entry().is_directory();
+        let declared_size = header.entry().unpacked_size;
+        let eligible = !is_dir
+            && !norm.is_empty()
+            && !has_path_traversal(&norm)
+            && (prefix.is_empty() || norm.starts_with(prefix));
+
+        if !eligible {
+            cursor = header
+                .skip()
+                .map_err(|e| AppError::invalid(format!("跳过 RAR 条目失败: {e}")))?;
+            continue;
+        }
+        let remaining = max_total_bytes.saturating_sub(total_bytes);
+        if remaining == 0 || declared_size > remaining.min(256 * 1024 * 1024) {
+            cursor = header
+                .skip()
+                .map_err(|e| AppError::invalid(format!("跳过 RAR 条目失败: {e}")))?;
+            continue;
+        }
+        let dest = dest_dir.join(&norm);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        cursor = header
+            .extract_to(&dest)
+            .map_err(|e| AppError::invalid(format!("解压 RAR 条目失败: {e}")))?;
+        let actual = fs::metadata(&dest).map(|m| m.len()).unwrap_or(declared_size);
+        if actual > remaining {
+            let _ = fs::remove_file(&dest);
+            break;
+        }
+        extracted += 1;
+        total_bytes = total_bytes.saturating_add(actual);
+    }
+    Ok((extracted, total_bytes))
+}
+
+/// List entries in a `.7z` archive using native `sevenz-rust2` (instant header read, full UTF-16 Unicode).
+pub fn list_7z_entries(path: &Path) -> AppResult<Vec<ArchiveEntryInfo>> {
+    let archive = sevenz_rust2::Archive::open(path)
+        .map_err(|e| AppError::invalid(format!("无法打开 7z 压缩包: {e}")))?;
+    let mut out = Vec::with_capacity(archive.files.len());
+    for entry in &archive.files {
+        if entry.is_anti_item {
+            continue;
+        }
+        let norm = entry.name.replace('\\', "/");
+        if norm.is_empty() {
+            continue;
+        }
+        out.push(ArchiveEntryInfo {
+            is_dir: entry.is_directory || norm.ends_with('/'),
+            entry_path: norm,
+            bytes: entry.size,
+        });
+    }
+    Ok(out)
+}
+
+/// Extract a single entry from a `.7z` archive directly to `dest_path` using native `sevenz-rust2`.
+pub fn extract_7z_entry_to_file(
+    archive_path: &Path,
+    entry_path: &str,
+    dest_path: &Path,
+    max_bytes: u64,
+) -> AppResult<u64> {
+    let target_key = norm_entry_key(entry_path);
+    let mut reader = sevenz_rust2::ArchiveReader::open(archive_path, sevenz_rust2::Password::empty())
+        .map_err(|e| AppError::invalid(format!("无法打开 7z 压缩包: {e}")))?;
+    let mut extracted_size: Option<u64> = None;
+    let mut app_err: Option<AppError> = None;
+
+    let iter_res = reader.for_each_entries_with_decision(|entry, stream| {
+        if entry.is_directory || entry.is_anti_item {
+            return Ok(sevenz_rust2::EntryDecision::Continue);
+        }
+        if norm_entry_key(&entry.name) == target_key {
+            if entry.size > max_bytes {
+                app_err = Some(AppError::new("TOO_LARGE", "包内文件超过大小限制", 413));
+                return Ok(sevenz_rust2::EntryDecision::Stop);
+            }
+            if let Some(parent) = dest_path.parent() {
+                if let Err(e) = fs::create_dir_all(parent) {
+                    app_err = Some(AppError::from(e));
+                    return Ok(sevenz_rust2::EntryDecision::Stop);
+                }
+            }
+            let mut out = match File::create(dest_path) {
+                Ok(f) => f,
+                Err(e) => {
+                    app_err = Some(AppError::from(e));
+                    return Ok(sevenz_rust2::EntryDecision::Stop);
+                }
+            };
+            let mut limited = stream.take(max_bytes.saturating_add(1));
+            match io::copy(&mut limited, &mut out) {
+                Ok(copied) => {
+                    if copied > max_bytes {
+                        let _ = fs::remove_file(dest_path);
+                        app_err = Some(AppError::new("TOO_LARGE", "包内文件超过大小限制", 413));
+                    } else {
+                        extracted_size = Some(copied);
+                    }
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(dest_path);
+                    app_err = Some(AppError::from(e));
+                }
+            }
+            return Ok(sevenz_rust2::EntryDecision::Stop);
+        }
+        Ok(sevenz_rust2::EntryDecision::Continue)
+    });
+
+    if let Some(err) = app_err {
+        return Err(err);
+    }
+    if let Err(e) = iter_res {
+        let _ = fs::remove_file(dest_path);
+        return Err(AppError::invalid(format!("解压 7z 包内文件失败: {e}")));
+    }
+    extracted_size.ok_or_else(|| AppError::not_found(format!("archive entry not found: {entry_path}")))
+}
+
+fn extract_7z_to_dir(
+    archive_path: &Path,
+    prefix: &str,
+    dest_dir: &Path,
+    max_total_bytes: u64,
+) -> AppResult<(usize, u64)> {
+    let mut reader = sevenz_rust2::ArchiveReader::open(archive_path, sevenz_rust2::Password::empty())
+        .map_err(|e| AppError::invalid(format!("无法打开 7z 压缩包: {e}")))?;
+    let mut extracted = 0usize;
+    let mut total_bytes = 0u64;
+
+    reader
+        .for_each_entries_with_decision(|entry, stream| {
+            if entry.is_directory || entry.is_anti_item {
+                return Ok(sevenz_rust2::EntryDecision::Continue);
+            }
+            let norm = entry
+                .name
+                .replace('\\', "/")
+                .trim_start_matches('/')
+                .to_string();
+            if norm.is_empty() || has_path_traversal(&norm) {
+                return Ok(sevenz_rust2::EntryDecision::Continue);
+            }
+            if !prefix.is_empty() && !norm.starts_with(prefix) {
+                return Ok(sevenz_rust2::EntryDecision::Continue);
+            }
+            let remaining = max_total_bytes.saturating_sub(total_bytes);
+            if remaining == 0 {
+                return Ok(sevenz_rust2::EntryDecision::Stop);
+            }
+            let cap = remaining.min(256 * 1024 * 1024);
+            if entry.size > cap {
+                return Ok(sevenz_rust2::EntryDecision::Continue);
+            }
+            let dest = dest_dir.join(&norm);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut out = File::create(&dest)?;
+            let mut limited = stream.take(cap.saturating_add(1));
+            let copied = io::copy(&mut limited, &mut out)?;
+            if copied > cap {
+                let _ = fs::remove_file(&dest);
+                return Ok(sevenz_rust2::EntryDecision::Stop);
+            }
+            extracted += 1;
+            total_bytes = total_bytes.saturating_add(copied);
+            Ok(sevenz_rust2::EntryDecision::Continue)
+        })
+        .map_err(|e| AppError::invalid(format!("解压 7z 压缩包失败: {e}")))?;
+
+    Ok((extracted, total_bytes))
+}
+
 fn tar_cmd() -> Command {
     #[cfg(target_os = "windows")]
     {
@@ -127,6 +395,69 @@ fn tar_cmd() -> Command {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn decode_bsdtar_bytes(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    if bytes.is_empty() {
+        return String::new();
+    }
+    const CP_ACP: u32 = 0;
+    extern "system" {
+        fn MultiByteToWideChar(
+            code_page: u32,
+            dw_flags: u32,
+            lp_multi_byte_str: *const u8,
+            cb_multi_byte: i32,
+            lp_wide_char_str: *mut u16,
+            cch_wide_char: i32,
+        ) -> i32;
+    }
+    if bytes.len() <= i32::MAX as usize {
+        unsafe {
+            let needed = MultiByteToWideChar(
+                CP_ACP,
+                0,
+                bytes.as_ptr(),
+                bytes.len() as i32,
+                std::ptr::null_mut(),
+                0,
+            );
+            if needed > 0 {
+                let mut wide = vec![0u16; needed as usize];
+                let written = MultiByteToWideChar(
+                    CP_ACP,
+                    0,
+                    bytes.as_ptr(),
+                    bytes.len() as i32,
+                    wide.as_mut_ptr(),
+                    needed,
+                );
+                if written > 0 {
+                    wide.truncate(written as usize);
+                    return String::from_utf16_lossy(&wide);
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn decode_bsdtar_bytes(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn decode_bsdtar_lines(bytes: &[u8]) -> Vec<String> {
+    bytes
+        .split(|&b| b == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+        .filter(|line| !line.is_empty())
+        .map(decode_bsdtar_bytes)
+        .collect()
+}
+
 fn list_bsdtar_raw_names(path: &Path) -> AppResult<Vec<String>> {
     let out = tar_cmd()
         .arg("-tf")
@@ -137,7 +468,7 @@ fn list_bsdtar_raw_names(path: &Path) -> AppResult<Vec<String>> {
         .output()
         .map_err(|e| AppError::internal(format!("执行 tar 失败: {e}")))?;
     if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stderr = decode_bsdtar_bytes(&out.stderr).trim().to_string();
         let msg = if stderr.is_empty() {
             format!("无法读取归档目录（退出码 {:?}）", out.status.code())
         } else {
@@ -145,13 +476,7 @@ fn list_bsdtar_raw_names(path: &Path) -> AppResult<Vec<String>> {
         };
         return Err(AppError::invalid(msg));
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let names = text
-        .lines()
-        .filter(|l| !l.is_empty())
-        .map(|l| l.to_string())
-        .collect();
-    Ok(names)
+    Ok(decode_bsdtar_lines(&out.stdout))
 }
 
 fn list_bsdtar_entries(path: &Path) -> AppResult<Vec<ArchiveEntryInfo>> {
@@ -165,13 +490,7 @@ fn list_bsdtar_entries(path: &Path) -> AppResult<Vec<ArchiveEntryInfo>> {
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .filter(|l| !l.is_empty())
-                .map(|l| l.to_string())
-                .collect()
-        })
+        .map(|o| decode_bsdtar_lines(&o.stdout))
         .unwrap_or_default();
 
     let mut out = Vec::with_capacity(names.len());
@@ -202,6 +521,14 @@ fn list_bsdtar_entries(path: &Path) -> AppResult<Vec<ArchiveEntryInfo>> {
 pub fn list_archive_entries(path: &Path) -> AppResult<Vec<ArchiveEntryInfo>> {
     if is_zip_path(path) {
         if let Ok(entries) = list_zip_entries(path) {
+            return Ok(entries);
+        }
+    } else if is_rar_path(path) {
+        if let Ok(entries) = list_rar_entries(path) {
+            return Ok(entries);
+        }
+    } else if is_7z_path(path) {
+        if let Ok(entries) = list_7z_entries(path) {
             return Ok(entries);
         }
     }
@@ -238,7 +565,7 @@ fn extract_with_bsdtar_once(
         std::thread::spawn(move || {
             let mut s = Vec::new();
             let _ = err.by_ref().take(64 * 1024).read_to_end(&mut s);
-            String::from_utf8_lossy(&s).trim().to_string()
+            decode_bsdtar_bytes(&s).trim().to_string()
         })
     });
 
@@ -286,8 +613,17 @@ fn extract_with_bsdtar_once(
         .unwrap_or_default();
 
     if !status.success() {
-        let _ = fs::remove_file(dest_path);
         let lower = stderr.to_ascii_lowercase();
+        let only_skipped_unreadable = copied > 0
+            && lower.contains("empty or unreadable filename")
+            && !lower.contains("not found")
+            && !lower.contains("error opening")
+            && !lower.contains("damaged")
+            && !lower.contains("truncated");
+        if only_skipped_unreadable {
+            return Ok(copied);
+        }
+        let _ = fs::remove_file(dest_path);
         let err = if lower.contains("not found") {
             AppError::not_found(format!("archive entry not found: {entry_arg}"))
         } else {
@@ -313,6 +649,18 @@ pub fn extract_archive_entry_to_file(
         match extract_zip_entry_to_file(archive_path, entry_path, dest_path, max_bytes) {
             Ok(n) => return Ok(n),
             Err(e) if e.code == "TOO_LARGE" => return Err(e),
+            Err(_) => {}
+        }
+    } else if is_rar_path(archive_path) {
+        match extract_rar_entry_to_file(archive_path, entry_path, dest_path, max_bytes) {
+            Ok(n) => return Ok(n),
+            Err(e) if e.code == "TOO_LARGE" || e.code == "NOT_FOUND" => return Err(e),
+            Err(_) => {}
+        }
+    } else if is_7z_path(archive_path) {
+        match extract_7z_entry_to_file(archive_path, entry_path, dest_path, max_bytes) {
+            Ok(n) => return Ok(n),
+            Err(e) if e.code == "TOO_LARGE" || e.code == "NOT_FOUND" => return Err(e),
             Err(_) => {}
         }
     }
@@ -399,6 +747,17 @@ pub fn extract_archive_to_dir(
     let prefix = entry_prefix
         .map(|s| s.replace('\\', "/").trim_start_matches('/').to_string())
         .unwrap_or_default();
+
+    // Native single-pass extraction for .rar and .7z (fast on solid archives, full Unicode support).
+    if is_rar_path(archive_path) {
+        if let Ok(stats) = extract_rar_to_dir(archive_path, &prefix, dest_dir, max_total_bytes) {
+            return Ok(stats);
+        }
+    } else if is_7z_path(archive_path) {
+        if let Ok(stats) = extract_7z_to_dir(archive_path, &prefix, dest_dir, max_total_bytes) {
+            return Ok(stats);
+        }
+    }
 
     let entries = list_archive_entries(archive_path)?;
     let mut all_safe = true;
@@ -524,4 +883,32 @@ pub fn list_unitypackage_assets(path: &Path) -> AppResult<Vec<UnityPackageAssetI
         .collect();
     out.sort_by(|a, b| a.asset_path.cmp(&b.asset_path));
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn verify_external_archive_read_only() {
+        let Ok(raw_path) = std::env::var("AV_TEST_ARCHIVE") else {
+            return;
+        };
+        let archive_path = Path::new(&raw_path);
+        let entries = list_archive_entries(archive_path).expect("list_archive_entries");
+        assert!(!entries.is_empty());
+        let tmp = std::env::temp_dir().join(format!("av_archive_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp);
+        for (i, e) in entries.iter().enumerate() {
+            println!("ENTRY dir={} bytes={} path={}", e.is_dir, e.bytes, e.entry_path);
+            if !e.is_dir && e.bytes <= 2 * 1024 * 1024 {
+                let dest = tmp.join(format!("out_{i}.bin"));
+                let n = extract_archive_entry_to_file(archive_path, &e.entry_path, &dest, 4 * 1024 * 1024)
+                    .unwrap_or_else(|err| panic!("extract {} failed: {err}", e.entry_path));
+                assert_eq!(n, e.bytes, "size mismatch for {}", e.entry_path);
+            }
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

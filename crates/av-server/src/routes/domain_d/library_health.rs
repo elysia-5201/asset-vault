@@ -473,8 +473,21 @@ async fn post_ownership_split(
         &format!("UPDATE asset_units SET item_id=? WHERE asset_id IN ({ph})"),
         rusqlite::params_from_iter(pv.iter()),
     )?;
+    let _ = tx.execute(
+        &format!("UPDATE project_imports SET item_id=? WHERE asset_id IN ({ph})"),
+        rusqlite::params_from_iter(pv.iter()),
+    );
+    let _ = tx.execute(
+        &format!("UPDATE project_refs SET item_id=? WHERE asset_id IN ({ph})"),
+        rusqlite::params_from_iter(pv.iter()),
+    );
+    let _ = tx.execute(
+        &format!("UPDATE asset_version_links SET item_id=? WHERE from_asset_id IN ({ph}) AND to_asset_id IN ({ph})"),
+        rusqlite::params_from_iter(pv.iter().chain(pv.iter().skip(1))),
+    );
 
     let undo_payload = json!({
+        "version": 1,
         "kind": "ownership_split",
         "label": format!("拆分素材归属（{} 个文件）", selected_ids.len()),
         "changes": selected_ids.iter().map(|id| json!({
@@ -501,6 +514,12 @@ async fn post_ownership_split(
         Some(json!({ "itemId": target_id, "undoId": undo_id })),
     );
     tx.commit()?;
+    let _ = crate::routes::domain_a::classify::match_item_avatars_db(&conn, item_id);
+    let _ = crate::routes::domain_a::classify::apply_category_evidence(&conn, item_id, true);
+    crate::routes::domain_a::common::mark_search_dirty(&conn, item_id);
+    let _ = crate::routes::domain_a::classify::match_item_avatars_db(&conn, target_id);
+    let _ = crate::routes::domain_a::classify::apply_category_evidence(&conn, target_id, true);
+    crate::routes::domain_a::common::mark_search_dirty(&conn, target_id);
     Ok(Json(json!({
         "itemId": target_id,
         "title": target_title,
@@ -714,6 +733,8 @@ fn relocate_asset_inner(
     expected_item_id: i64,
     expected_path: &str,
     candidate_id: Option<i64>,
+    expected_cand_path: Option<&str>,
+    expected_cand_item_id: Option<i64>,
     new_path_str: Option<&str>,
     allow_present_source: bool,
 ) -> ApiResult<()> {
@@ -749,26 +770,36 @@ fn relocate_asset_inner(
     let hash = source
         .5
         .as_deref()
-        .filter(|s| source.8 != "dir" && source.6 == "ok" && is_hex64(s))
+        .filter(|s| source.8 != "dir" && (source.6 == "ok" || source.6 == "done") && is_hex64(s))
         .map(|s| s.to_ascii_lowercase())
         .ok_or_else(|| AppError::conflict("旧记录没有可核对的 SHA-256，无法确认所选文件的内容。"))?;
 
     let target_path = if let Some(cid) = candidate_id {
-        let cand: (String, String, i64, Option<String>) = conn
+        let cand: (i64, String, String, i64, Option<String>) = conn
             .query_row(
-                "SELECT path, status, size, sha256 FROM assets WHERE id = ?1",
+                "SELECT item_id, path, status, size, sha256 FROM assets WHERE id = ?1",
                 [cid],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()?
             .ok_or_else(|| AppError::not_found("候选文件记录不存在。"))?;
-        if cand.1 != "present"
-            || cand.2 != source.4
-            || cand.3.as_deref().map(|s| s.to_ascii_lowercase()).as_deref() != Some(hash.as_str())
+        if let Some(exp_cp) = expected_cand_path {
+            if cand.1 != exp_cp {
+                return Err(ApiError(AppError::conflict("候选文件路径已变化，请重新查找。")));
+            }
+        }
+        if let Some(exp_ci) = expected_cand_item_id {
+            if cand.0 != exp_ci {
+                return Err(ApiError(AppError::conflict("候选文件所属条目已变化，请重新查找。")));
+            }
+        }
+        if cand.2 != "present"
+            || cand.3 != source.4
+            || cand.4.as_deref().map(|s| s.to_ascii_lowercase()).as_deref() != Some(hash.as_str())
         {
             return Err(ApiError(AppError::conflict("候选记录与缺失文件的内容不匹配，请重新查找。")));
         }
-        FsPath::new(&cand.0).to_path_buf()
+        FsPath::new(&cand.1).to_path_buf()
     } else {
         let np = checked_absolute_path(new_path_str.unwrap_or(""))?;
         let canon = std::fs::canonicalize(&np)
@@ -781,11 +812,28 @@ fn relocate_asset_inner(
     if actual_bytes as i64 != source.4 || actual_sha != hash {
         return Err(ApiError(AppError::conflict("候选文件的实际内容与旧记录不同，请重新索引候选文件。")));
     }
-    let meta = std::fs::metadata(&target_path)
+    let target_meta = std::fs::metadata(&target_path)
         .map_err(|_| AppError::conflict("无法读取候选文件元数据。"))?;
+    let target_mtime = target_meta.modified().ok().map(system_time_iso);
     let target_str = target_path.to_string_lossy().to_string();
     let target_norm = pathnorm::path_key(&target_str);
-    let mtime_iso = meta.modified().ok().map(system_time_iso);
+
+    // Check for path collision with another active asset (when not replacing `candidate_id`).
+    let colliding: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT id, item_id FROM assets WHERE path_norm = ?1 AND id <> ?2 AND status <> 'trashed'",
+            params![target_norm, asset_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((col_id, col_item_id)) = colliding {
+        if candidate_id != Some(col_id) {
+            return Err(ApiError(
+                AppError::conflict(format!("目标路径已被条目 #{col_item_id} 的资产 #{col_id} 登记。"))
+                    .with_details(json!({ "code": "PATH_CONFLICT", "assetId": col_id, "itemId": col_item_id })),
+            ));
+        }
+    }
 
     let tx = conn.transaction()?;
     if let Some(cid) = candidate_id {
@@ -805,14 +853,17 @@ fn relocate_asset_inner(
     }
     let root_id = ensure_root_for_path(&tx, &target_path)?;
     let at = now_iso();
-    tx.execute(
-        "UPDATE assets SET path=?1, path_norm=?2, root_id=?3, mtime=?4, status='present', last_verified_at=?5 WHERE id=?6",
-        params![target_str, target_norm, root_id, mtime_iso, at, asset_id],
-    )?;
-    tx.execute(
-        "UPDATE items SET updated_at=?1 WHERE id=?2",
-        params![at, source.1],
-    )?;
+    if allow_present_source {
+        tx.execute(
+            "UPDATE assets SET path=?1, path_norm=?2, root_id=?3, status='present', last_verified_at=?4 WHERE id=?5",
+            params![target_str, target_norm, root_id, at, asset_id],
+        )?;
+    } else {
+        tx.execute(
+            "UPDATE assets SET path=?1, path_norm=?2, root_id=?3, mtime=COALESCE(?4, mtime), status='present', last_verified_at=?5 WHERE id=?6",
+            params![target_str, target_norm, root_id, target_mtime, at, asset_id],
+        )?;
+    }
     write_audit_log(
         &tx,
         "user",
@@ -831,10 +882,13 @@ async fn post_recovery_apply(
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     let obj = as_object(&body, "请求 格式不正确。")?;
-    let _dir = obj
+    let dir = obj
         .get("directory")
         .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| AppError::invalid("文件或目录 格式不正确。"))?;
+    let dir_norm = pathnorm::normalize_path(dir);
     let selections = obj
         .get("selections")
         .and_then(|v| v.as_array())
@@ -849,12 +903,25 @@ async fn post_recovery_apply(
         let expected_path = sel.get("expectedPath").and_then(|v| v.as_str()).unwrap_or("");
         let target_path = sel.pointer("/target/path").and_then(|v| v.as_str()).unwrap_or("");
         let cand_id = sel.pointer("/target/registered/assetId").and_then(|v| v.as_i64());
+        if cand_id.is_none() {
+            let target_norm = pathnorm::normalize_path(target_path);
+            if !pathnorm::is_sub_path(&dir_norm, &target_norm) {
+                results.push(json!({
+                    "assetId": asset_id,
+                    "ok": false,
+                    "message": "目标文件不在预览指定的恢复目录内。",
+                }));
+                continue;
+            }
+        }
         match relocate_asset_inner(
             &mut conn,
             asset_id,
             expected_item_id,
             expected_path,
             cand_id,
+            None,
+            None,
             if cand_id.is_some() { None } else { Some(target_path) },
             false,
         ) {
@@ -895,13 +962,70 @@ async fn post_library_maintenance(
             r.get(0)
         })?;
     let eff_offset = if scope == "all" { offset } else { 0 };
-    let scanned: i64 = conn.query_row(
-        &format!(
-            "SELECT COUNT(*) FROM (SELECT id FROM items WHERE {where_sql} ORDER BY title COLLATE NOCASE ASC, id ASC LIMIT ?1 OFFSET ?2)"
-        ),
-        params![limit, eff_offset],
-        |r| r.get(0),
-    )?;
+    let item_ids: Vec<i64> = {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id FROM items WHERE {where_sql} ORDER BY title COLLATE NOCASE ASC, id ASC LIMIT ?1 OFFSET ?2"
+        ))?;
+        let rows: Vec<i64> = stmt
+            .query_map(params![limit, eff_offset], |r| r.get(0))?
+            .filter_map(|r| r.ok())
+            .collect();
+        rows
+    };
+    let scanned = item_ids.len() as i64;
+    let mut matched_items = 0usize;
+    let mut avatar_links_added = 0usize;
+    let mut category_applied = 0usize;
+    let mut category_suggested = 0usize;
+    let mut protected = 0usize;
+    let mut skipped = 0usize;
+    let mut errors: Vec<Value> = Vec::new();
+
+    for item_id in &item_ids {
+        let before_av: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM item_avatars WHERE item_id = ?1",
+                [item_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        match crate::routes::domain_a::classify::match_item_avatars_db(&conn, *item_id) {
+            Ok(_) => {
+                matched_items += 1;
+                let after_av: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM item_avatars WHERE item_id = ?1",
+                        [item_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(before_av);
+                if after_av > before_av {
+                    avatar_links_added += (after_av - before_av) as usize;
+                }
+            }
+            Err(e) => {
+                errors.push(json!({ "itemId": item_id, "step": "match_avatars", "message": e.message }));
+            }
+        }
+        match crate::routes::domain_a::classify::apply_category_evidence(&conn, *item_id, true) {
+            Ok(res) => {
+                if res.applied {
+                    category_applied += 1;
+                } else if res.suggested {
+                    category_suggested += 1;
+                } else if res.protected {
+                    protected += 1;
+                } else {
+                    skipped += 1;
+                }
+            }
+            Err(e) => {
+                errors.push(json!({ "itemId": item_id, "step": "classify", "message": e.message }));
+            }
+        }
+        crate::routes::domain_a::common::mark_search_dirty(&conn, *item_id);
+    }
+
     let next_offset = if eff_offset + scanned < total_in_scope && scanned > 0 {
         Some(eff_offset + scanned)
     } else {
@@ -911,13 +1035,13 @@ async fn post_library_maintenance(
     Ok(Json(json!({
         "scope": scope,
         "scanned": scanned,
-        "matched": scanned,
-        "avatarLinksAdded": 0,
-        "categoryApplied": 0,
-        "categorySuggested": 0,
-        "protected": 0,
-        "skipped": 0,
-        "errors": [],
+        "matched": matched_items,
+        "avatarLinksAdded": avatar_links_added,
+        "categoryApplied": category_applied,
+        "categorySuggested": category_suggested,
+        "protected": protected,
+        "skipped": skipped,
+        "errors": errors,
         "totalInScope": total_in_scope,
         "nextOffset": next_offset,
     })))
@@ -951,7 +1075,11 @@ fn migration_grants() -> &'static Mutex<HashMap<String, MigrationGrant>> {
 async fn get_migration_roots(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let conn = state.db.conn()?;
     let mut stmt = conn.prepare(
-        "SELECT id, path, path_norm, mode, enabled, created_at FROM library_roots ORDER BY id",
+        "SELECT r.id, r.path, r.path_norm, r.mode, r.enabled, r.created_at, \
+         (SELECT COUNT(*) FROM assets a JOIN items i ON i.id = a.item_id \
+          WHERE i.status <> 'trashed' AND a.status <> 'trashed' AND a.container <> 'dir' \
+          AND a.root_id = r.id) AS asset_count \
+         FROM library_roots r ORDER BY r.id",
     )?;
     let roots: Vec<Value> = stmt
         .query_map([], |r| {
@@ -962,6 +1090,7 @@ async fn get_migration_roots(State(state): State<AppState>) -> ApiResult<Json<Va
                 "mode": r.get::<_, String>(3)?,
                 "enabled": r.get::<_, i64>(4)?,
                 "created_at": r.get::<_, String>(5)?,
+                "assetCount": r.get::<_, i64>(6)?,
             }))
         })?
         .filter_map(|x| x.ok())
@@ -1175,6 +1304,8 @@ async fn post_migration_apply(
             c.item_id,
             &c.old_path,
             None,
+            None,
+            None,
             Some(&c.new_path),
             true,
         ) {
@@ -1357,23 +1488,28 @@ async fn post_relocate_asset(
             expected_item_id,
             expected_path,
             None,
+            None,
+            None,
             Some(new_path),
             false,
         )?;
     } else {
         let cand_id = parse_pos_i64_val(obj.get("candidateId"), "candidateId")?;
-        let _ = obj
+        let exp_cand_path = obj
             .get("expectedCandidatePath")
             .and_then(|v| v.as_str())
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| AppError::invalid("expectedCandidatePath 格式不正确。"))?;
-        let _ = parse_pos_i64_val(obj.get("expectedCandidateItemId"), "expectedCandidateItemId")?;
+        let exp_cand_item_id =
+            parse_pos_i64_val(obj.get("expectedCandidateItemId"), "expectedCandidateItemId")?;
         relocate_asset_inner(
             &mut conn,
             asset_id,
             expected_item_id,
             expected_path,
             Some(cand_id),
+            Some(exp_cand_path),
+            Some(exp_cand_item_id),
             None,
             false,
         )?;

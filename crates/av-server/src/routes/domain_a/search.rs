@@ -164,7 +164,7 @@ fn compute_facets(conn: &Connection, dimension: &str, q: &ItemQuery) -> Result<V
         "favorite" => scope.favorite_only = false,
         _ => {}
     }
-    let (where_sql, params) = build_where(&scope, true);
+    let (where_sql, params) = build_where(conn, &scope, true);
     let (val_expr, from_extra) = match dimension {
         "avatar" => (
             "v.name",
@@ -367,29 +367,33 @@ pub async fn post_index_action(
                 )?;
                 conn.last_insert_rowid()
             };
-            // Enqueue backfill and run synchronous rebuild for small libraries
+            // Enqueue backfill for all items and reset prior failures; let the background worker
+            // drain large libraries without truncating at 500, while still indexing small batches quickly.
             let sql_mode = if action == "rebuild" { 1 } else { 0 };
             let _ = conn.execute(
-                "INSERT INTO search_dirty(item_id, refresh_only) SELECT i.id, ?1 FROM items i \
+                "INSERT INTO search_dirty(item_id, refresh_only, failures, error) SELECT i.id, ?1, 0, NULL FROM items i \
                  WHERE ?1=1 OR NOT EXISTS (SELECT 1 FROM search_documents d WHERE d.item_id=i.id AND d.version=?2) \
-                 ON CONFLICT(item_id) DO NOTHING",
+                 ON CONFLICT(item_id) DO UPDATE SET failures=0, error=NULL",
                 params![sql_mode, SEARCH_INDEX_VERSION],
             );
-            if action == "rebuild" {
-                let _ = conn.execute("UPDATE search_dirty SET failures=0, error=NULL WHERE failures>0", []);
+            let _ = conn.execute("UPDATE search_dirty SET failures=0, error=NULL WHERE failures>0", []);
+            let total_dirty: i64 = conn
+                .query_row("SELECT COUNT(*) FROM search_dirty WHERE failures=0", [], |r| r.get(0))
+                .unwrap_or(0);
+            if total_dirty <= 200 {
+                let dirty_ids: Vec<i64> = conn
+                    .prepare("SELECT item_id FROM search_dirty WHERE failures=0 ORDER BY item_id")?
+                    .query_map([], |r| r.get(0))?
+                    .filter_map(|r| r.ok())
+                    .collect();
+                for iid in dirty_ids {
+                    let _ = reindex_item_search(&conn, iid);
+                }
+                let _ = conn.execute(
+                    "UPDATE jobs SET state='done', finished_at=?1 WHERE id=?2",
+                    params![now_iso(), job_id],
+                );
             }
-            let dirty_ids: Vec<i64> = conn
-                .prepare("SELECT item_id FROM search_dirty WHERE failures=0 ORDER BY item_id LIMIT 500")?
-                .query_map([], |r| r.get(0))?
-                .filter_map(|r| r.ok())
-                .collect();
-            for iid in dirty_ids {
-                let _ = reindex_item_search(&conn, iid);
-            }
-            let _ = conn.execute(
-                "UPDATE jobs SET state='done', finished_at=?1 WHERE id=?2",
-                params![now_iso(), job_id],
-            );
             Ok(Json(json!({ "jobId": job_id })))
         }
         _ => Err(ApiError(AppError::invalid("未知搜索维护操作"))),

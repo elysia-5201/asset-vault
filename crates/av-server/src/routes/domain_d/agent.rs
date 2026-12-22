@@ -1,0 +1,3787 @@
+use super::agent_skills;
+use super::common::{
+    base64_encode, base_name, unity_endpoint_plan, unity_project_guard, UnityMcpClient,
+};
+use crate::error::{ApiError, ApiResult};
+use crate::routes::domain_a::common::{get_item_detail, list_items_impl, parse_item_query};
+use crate::state::AppState;
+use av_core::error::AppError;
+use av_db::repo::now_iso;
+use axum::body::Body;
+use axum::extract::{Path, Query, State};
+use axum::http::{header, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::Response;
+use axum::routing::{delete, get, patch, post};
+use axum::{Json, Router};
+use futures_util::StreamExt;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap};
+use std::convert::Infallible;
+use std::path::Path as StdPath;
+use std::time::{Duration, Instant};
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/api/agent/test-connection", post(test_connection))
+        .route("/api/agent/quota", get(get_quota_handler))
+        .route(
+            "/api/agent/skills",
+            get(list_skills_handler).post(save_skill_handler),
+        )
+        .route("/api/agent/skills/{id}", delete(delete_skill_handler))
+        .route(
+            "/api/agent/attachments/{filename}",
+            get(get_attachment_handler),
+        )
+        .route("/api/agent/threads", get(list_threads).post(create_thread))
+        .route(
+            "/api/agent/threads/{id}",
+            patch(rename_thread).delete(delete_thread),
+        )
+        .route("/api/agent/threads/{id}/messages", get(list_messages))
+        .route(
+            "/api/agent/threads/{id}/compact",
+            post(compact_thread_handler),
+        )
+        .route("/api/agent/threads/{id}/chat", post(chat_in_thread))
+        .route(
+            "/api/agent/threads/{id}/chat/stream",
+            post(chat_in_thread_stream),
+        )
+}
+
+#[derive(Debug, Clone)]
+struct AgentConfig {
+    provider: String,
+    api_base: String,
+    api_key: String,
+    model: String,
+    allow_unity_write: bool,
+}
+
+impl AgentConfig {
+    fn is_ready(&self) -> bool {
+        !self.api_base.trim().is_empty()
+    }
+}
+
+fn normalize_project_key(raw: Option<&str>) -> String {
+    let trimmed = raw.unwrap_or("").trim();
+    if trimmed.is_empty() {
+        return "__global__".to_string();
+    }
+    trimmed
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+}
+
+fn load_setting(conn: &Connection, key: &str) -> String {
+    conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
+        r.get::<_, String>(0)
+    })
+    .ok()
+    .unwrap_or_default()
+    .trim()
+    .to_string()
+}
+
+fn load_agent_config(conn: &Connection) -> AgentConfig {
+    let provider = {
+        let p = load_setting(conn, "agent_provider").to_ascii_lowercase();
+        if p.is_empty() { "deepseek".to_string() } else { p }
+    };
+    let mut api_base = load_setting(conn, "agent_api_base");
+    let mut api_key = load_setting(conn, "agent_api_key");
+    let mut model = load_setting(conn, "agent_model");
+    let allow_unity_write = load_setting(conn, "agent_allow_unity_write") == "1";
+
+    // Also inspect ai_providers_json for active provider if flat keys are empty.
+    if api_base.is_empty() {
+        let raw_map = load_setting(conn, "ai_providers_json");
+        if let Some(obj) = serde_json::from_str::<Value>(&raw_map)
+            .ok()
+            .and_then(|v| v.get(&provider).and_then(|p| p.as_object().cloned()))
+        {
+            api_base = obj.get("apiBase").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            if api_key.is_empty() {
+                api_key = obj.get("apiKey").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            }
+            if model.is_empty() {
+                model = obj.get("model").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            }
+        }
+    }
+
+    // Smart fallback: if agent API isn't separately configured, reuse OpenAI translation settings if present.
+    if api_base.is_empty() {
+        let tx_base = load_setting(conn, "translate_api_base");
+        if !tx_base.is_empty() {
+            api_base = tx_base;
+            if api_key.is_empty() {
+                api_key = load_setting(conn, "translate_api_key");
+            }
+            if model.is_empty() {
+                model = load_setting(conn, "translate_model");
+            }
+        }
+    }
+
+    if model.is_empty() {
+        model = if api_base.to_ascii_lowercase().contains("deepseek") || provider == "deepseek" {
+            "deepseek-chat".to_string()
+        } else {
+            "gpt-4o-mini".to_string()
+        };
+    }
+
+    AgentConfig {
+        provider,
+        api_base,
+        api_key,
+        model,
+        allow_unity_write,
+    }
+}
+
+fn build_openai_endpoint(api_base: &str) -> String {
+    let base = api_base.trim().trim_end_matches('/');
+    if base.ends_with("/chat/completions") {
+        return base.to_string();
+    }
+    if let Ok(parsed) = url::Url::parse(base) {
+        let p = parsed.path().trim_matches('/');
+        if !p.is_empty() {
+            return format!("{base}/chat/completions");
+        }
+    }
+    format!("{base}/v1/chat/completions")
+}
+
+fn estimate_tokens(text: &str) -> u64 {
+    if text.trim().is_empty() {
+        return 0;
+    }
+    let mut sum = 0.0f64;
+    for ch in text.chars() {
+        if (ch as u32) >= 0x2E80 {
+            sum += 0.72;
+        } else {
+            sum += 0.28;
+        }
+    }
+    (sum.round() as u64).max(1)
+}
+
+fn base64_decode(input: &str) -> Result<Vec<u8>, AppError> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err(AppError::invalid("无效的图片 base64 编码")),
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn save_data_url_image(
+    data_dir: &StdPath,
+    data_url: &str,
+) -> Result<(String, String), AppError> {
+    let trimmed = data_url.trim();
+    let Some(rest) = trimmed.strip_prefix("data:") else {
+        return Err(AppError::invalid("仅支持 data:image/... base64 图片格式"));
+    };
+    let Some((meta, b64)) = rest.split_once(',') else {
+        return Err(AppError::invalid("图片 data URL 格式无效"));
+    };
+    let mime = meta
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if !mime.starts_with("image/") {
+        return Err(AppError::invalid("仅支持图片附件"));
+    }
+    let ext = match mime.as_str() {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        _ => "png",
+    };
+    let bytes = base64_decode(b64)?;
+    if bytes.is_empty() {
+        return Err(AppError::invalid("图片内容为空"));
+    }
+    if bytes.len() > 8 * 1024 * 1024 {
+        return Err(AppError::invalid("单张图片大小不能超过 8 MB"));
+    }
+    let dir = data_dir.join("agent-attachments");
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| AppError::internal(format!("创建附件目录失败：{e}")))?;
+    let filename = format!("{}.{ext}", uuid::Uuid::new_v4().simple());
+    let path = dir.join(&filename);
+    std::fs::write(&path, &bytes)
+        .map_err(|e| AppError::internal(format!("保存图片附件失败：{e}")))?;
+    Ok((filename, mime))
+}
+
+fn thread_json(conn: &Connection, id: i64) -> Result<Option<Value>, AppError> {
+    let row = conn
+        .query_row(
+            "SELECT t.id, t.project_key, t.project_name, t.title, t.created_at, t.updated_at, \
+             (SELECT COUNT(*) FROM agent_messages m WHERE m.thread_id = t.id) AS msg_cnt, \
+             COALESCE(t.title_locked, 0), t.context_summary, COALESCE(t.compacted_before_id, 0), \
+             COALESCE(t.last_prompt_tokens, 0), COALESCE(t.total_prompt_tokens, 0), \
+             COALESCE(t.total_completion_tokens, 0), COALESCE(t.total_reasoning_tokens, 0) \
+             FROM agent_threads t WHERE t.id = ?1",
+            [id],
+            |r| {
+                Ok(json!({
+                    "id": r.get::<_, i64>(0)?,
+                    "projectKey": r.get::<_, String>(1)?,
+                    "projectName": r.get::<_, String>(2)?,
+                    "title": r.get::<_, String>(3)?,
+                    "createdAt": r.get::<_, String>(4)?,
+                    "updatedAt": r.get::<_, String>(5)?,
+                    "messageCount": r.get::<_, i64>(6)?,
+                    "titleLocked": r.get::<_, i64>(7)? != 0,
+                    "contextSummary": r.get::<_, Option<String>>(8)?,
+                    "compactedBeforeId": r.get::<_, i64>(9)?,
+                    "lastPromptTokens": r.get::<_, i64>(10)?,
+                    "totalPromptTokens": r.get::<_, i64>(11)?,
+                    "totalCompletionTokens": r.get::<_, i64>(12)?,
+                    "totalReasoningTokens": r.get::<_, i64>(13)?,
+                }))
+            },
+        )
+        .optional()
+        .map_err(|e| AppError::internal(e.to_string()))?;
+    Ok(row)
+}
+
+async fn list_threads(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult<Json<Value>> {
+    let raw_path = q.get("projectPath").map(|s| s.as_str());
+    let project_key = normalize_project_key(raw_path);
+    let project_name = q
+        .get("projectName")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if project_key == "__global__" {
+                "全局会话".to_string()
+            } else {
+                base_name(raw_path.unwrap_or(""))
+            }
+        });
+
+    let conn = state.db.conn()?;
+    let cfg = load_agent_config(&conn);
+    let mut stmt = conn.prepare(
+        "SELECT t.id, t.project_key, t.project_name, t.title, t.created_at, t.updated_at, \
+         (SELECT COUNT(*) FROM agent_messages m WHERE m.thread_id = t.id) AS msg_cnt, \
+         COALESCE(t.title_locked, 0), t.context_summary, COALESCE(t.compacted_before_id, 0), \
+         COALESCE(t.last_prompt_tokens, 0), COALESCE(t.total_prompt_tokens, 0), \
+         COALESCE(t.total_completion_tokens, 0), COALESCE(t.total_reasoning_tokens, 0) \
+         FROM agent_threads t WHERE t.project_key = ?1 ORDER BY t.updated_at DESC, t.id DESC LIMIT 100",
+    )?;
+    let threads: Vec<Value> = stmt
+        .query_map([&project_key], |r| {
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "projectKey": r.get::<_, String>(1)?,
+                "projectName": r.get::<_, String>(2)?,
+                "title": r.get::<_, String>(3)?,
+                "createdAt": r.get::<_, String>(4)?,
+                "updatedAt": r.get::<_, String>(5)?,
+                "messageCount": r.get::<_, i64>(6)?,
+                "titleLocked": r.get::<_, i64>(7)? != 0,
+                "contextSummary": r.get::<_, Option<String>>(8)?,
+                "compactedBeforeId": r.get::<_, i64>(9)?,
+                "lastPromptTokens": r.get::<_, i64>(10)?,
+                "totalPromptTokens": r.get::<_, i64>(11)?,
+                "totalCompletionTokens": r.get::<_, i64>(12)?,
+                "totalReasoningTokens": r.get::<_, i64>(13)?,
+            }))
+        })?
+        .filter_map(|r| r.ok())
+        .collect();
+
+    Ok(Json(json!({
+        "projectKey": project_key,
+        "projectName": project_name,
+        "threads": threads,
+        "configReady": cfg.is_ready(),
+        "provider": cfg.provider,
+        "model": cfg.model,
+        "allowUnityWrite": cfg.allow_unity_write,
+    })))
+}
+
+async fn test_connection(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let req_provider = body
+        .get("provider")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let req_base = body
+        .get("apiBase")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let req_key = body
+        .get("apiKey")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let req_model = body
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let cfg = {
+        let conn = state.db.conn()?;
+        let saved = load_agent_config(&conn);
+        let pid = req_provider.clone().unwrap_or_else(|| saved.provider.clone());
+        // Look up saved credentials for the requested vendor if user left apiKey blank in the form.
+        let raw_map = load_setting(&conn, "ai_providers_json");
+        let saved_vendor = serde_json::from_str::<Value>(&raw_map)
+            .ok()
+            .and_then(|v| v.get(&pid).and_then(|p| p.as_object().cloned()));
+        let saved_vendor_base = saved_vendor
+            .as_ref()
+            .and_then(|o| o.get("apiBase"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let saved_vendor_key = saved_vendor
+            .as_ref()
+            .and_then(|o| o.get("apiKey"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let saved_vendor_model = saved_vendor
+            .as_ref()
+            .and_then(|o| o.get("model"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+
+        let api_base = req_base
+            .or_else(|| if !saved_vendor_base.is_empty() { Some(saved_vendor_base) } else { None })
+            .unwrap_or(saved.api_base);
+        let api_key = req_key
+            .or_else(|| if !saved_vendor_key.is_empty() { Some(saved_vendor_key) } else { None })
+            .unwrap_or_else(|| if pid == saved.provider { saved.api_key } else { String::new() });
+        let model = req_model
+            .or_else(|| if !saved_vendor_model.is_empty() { Some(saved_vendor_model) } else { None })
+            .unwrap_or(saved.model);
+
+        AgentConfig {
+            provider: pid,
+            api_base,
+            api_key,
+            model,
+            allow_unity_write: false,
+        }
+    };
+
+    if !cfg.is_ready() {
+        return Err(ApiError(AppError::invalid("请先填写 API 地址")));
+    }
+
+    let endpoint = build_openai_endpoint(&cfg.api_base);
+    let client = state.booth.client();
+    let started = std::time::Instant::now();
+    let test_body = json!({
+        "model": cfg.model,
+        "messages": [
+            { "role": "user", "content": "请回复 OK" }
+        ],
+        "max_tokens": 16,
+        "temperature": 0.0,
+    });
+    let mut req = client
+        .post(&endpoint)
+        .timeout(Duration::from_secs(25))
+        .json(&test_body);
+    if !cfg.api_key.trim().is_empty() {
+        req = req.bearer_auth(cfg.api_key.trim());
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| AppError::upstream(format!("连接失败：{e}")))?;
+    let latency_ms = started.elapsed().as_millis() as u64;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(ApiError(AppError::upstream(format!(
+            "HTTP {}：{}",
+            status.as_u16(),
+            truncate_str(text.trim(), 200)
+        ))));
+    }
+    let reply = serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|v| {
+            v.pointer("/choices/0/message/content")
+                .or_else(|| v.pointer("/choices/0/message/reasoning_content"))
+                .and_then(|s| s.as_str())
+                .map(|s| truncate_str(s.trim(), 60))
+        })
+        .unwrap_or_else(|| "OK".to_string());
+
+    Ok(Json(json!({
+        "ok": true,
+        "provider": cfg.provider,
+        "model": cfg.model,
+        "endpoint": endpoint,
+        "latencyMs": latency_ms,
+        "reply": reply,
+    })))
+}
+
+async fn create_thread(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let raw_path = body.get("projectPath").and_then(|v| v.as_str());
+    let project_key = normalize_project_key(raw_path);
+    let project_name = body
+        .get("projectName")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if project_key == "__global__" {
+                "全局会话".to_string()
+            } else {
+                base_name(raw_path.unwrap_or(""))
+            }
+        });
+    let title = body
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "新对话".to_string());
+
+    let now = now_iso();
+    let conn = state.db.conn()?;
+    conn.execute(
+        "INSERT INTO agent_threads(project_key, project_name, title, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)",
+        params![project_key, project_name, title, now],
+    )?;
+    let id = conn.last_insert_rowid();
+    let thread = thread_json(&conn, id)?
+        .ok_or_else(|| AppError::internal("创建对话失败"))?;
+    Ok(Json(json!({ "thread": thread })))
+}
+
+async fn rename_thread(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let title = body
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::invalid("title 必填"))?;
+    let conn = state.db.conn()?;
+    let changed = conn.execute(
+        "UPDATE agent_threads SET title = ?1, title_locked = 1, updated_at = ?2 WHERE id = ?3",
+        params![title, now_iso(), id],
+    )?;
+    if changed == 0 {
+        return Err(ApiError(AppError::not_found("对话不存在")));
+    }
+    let thread = thread_json(&conn, id)?
+        .ok_or_else(|| AppError::not_found("对话不存在"))?;
+    Ok(Json(json!({ "thread": thread })))
+}
+
+async fn delete_thread(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let conn = state.db.conn()?;
+    let _ = conn.execute("DELETE FROM agent_messages WHERE thread_id = ?1", [id]);
+    let changed = conn.execute("DELETE FROM agent_threads WHERE id = ?1", [id])?;
+    if changed == 0 {
+        return Err(ApiError(AppError::not_found("对话不存在")));
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn list_messages(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let conn = state.db.conn()?;
+    let thread = thread_json(&conn, id)?
+        .ok_or_else(|| AppError::not_found("对话不存在"))?;
+    let mut stmt = conn.prepare(
+        "SELECT id, thread_id, role, content, thinking, tool_calls_json, created_at, \
+         attachments_json, COALESCE(prompt_tokens, 0), COALESCE(completion_tokens, 0), COALESCE(reasoning_tokens, 0) \
+         FROM agent_messages WHERE thread_id = ?1 ORDER BY id ASC LIMIT 300",
+    )?;
+    let messages: Vec<Value> = stmt
+        .query_map([id], |r| {
+            let thinking: Option<String> = r.get(4)?;
+            let tc_raw: Option<String> = r.get(5)?;
+            let tc: Value = tc_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .unwrap_or_else(|| json!([]));
+            let att_raw: Option<String> = r.get(7)?;
+            let attachments: Value = att_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .unwrap_or_else(|| json!([]));
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "threadId": r.get::<_, i64>(1)?,
+                "role": r.get::<_, String>(2)?,
+                "content": r.get::<_, String>(3)?,
+                "thinking": thinking,
+                "toolCalls": tc,
+                "createdAt": r.get::<_, String>(6)?,
+                "attachments": attachments,
+                "promptTokens": r.get::<_, i64>(8)?,
+                "completionTokens": r.get::<_, i64>(9)?,
+                "reasoningTokens": r.get::<_, i64>(10)?,
+            }))
+        })?
+        .filter_map(|r| r.ok())
+        .collect();
+    Ok(Json(json!({
+        "thread": thread,
+        "messages": messages,
+    })))
+}
+
+fn agent_tool_definitions(allow_unity_write: bool) -> Vec<Value> {
+    let mut tools = vec![
+        json!({
+            "type": "function",
+            "function": {
+                "name": "get_unity_context",
+                "description": "读取当前连接的 Unity 编辑器状态、工程路径、活跃场景以及当前在 Unity 中选中的物体或资源路径。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "check_unity_console",
+                "description": "读取 Unity Console 控制台最新的报错（Errors），用于排查编译错误、Shader 报错或 VRChat SDK 上传报错。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "count": { "type": "integer", "description": "最多读取条数（默认 20）" }
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "inspect_unity_avatar",
+                "description": "只读诊断 Unity 当前场景中选中物体（或主 Avatar 根节点）的结构：列出 SkinnedMeshRenderer、材质与 Shader 名称、粉红/缺失 Shader、Missing Scripts 数量、PhysBone 与 Modular Avatar 组件数量、BlendShape 数量。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "rootName": { "type": "string", "description": "可选：指定场景中 Avatar 根物体名称；留空则自动检查当前选中物体或首个 Avatar" }
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "search_vault_items",
+                "description": "在本地 AssetVault 素材库中搜索素材（支持中文、日文、英文跨语言检索）。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "搜索关键词（支持中文/日文/英文）" },
+                        "limit": { "type": "integer", "description": "返回数量上限（1-15，默认 8）" }
+                    },
+                    "required": ["query"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "get_item_details",
+                "description": "读取指定素材 ID 的详细信息：原标题、中文译名、BOOTH 商品说明、适配素体、本地压缩包列表与包内文件/unitypackage 资源清单。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "itemId": { "type": "integer", "description": "素材库中的 itemId" }
+                    },
+                    "required": ["itemId"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "ping_unity_asset",
+                "description": "在 Unity Project 窗口中高亮并选中某个资源路径（如 Assets/...）。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "assetPath": { "type": "string", "description": "以 Assets/ 开头的资源路径" }
+                    },
+                    "required": ["assetPath"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "read_skill",
+                "description": "按需读取内置或用户自定义的 Unity / VRChat 改模技能文档（如 modular-avatar、vrc-physbone-optimize、liltoon-shader-setup、vrc-expressions-fx、vrcfury-and-tools、unity-mcp-csharp），获取精确组件名、排查清单与最佳实践。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "技能 ID（见系统提示词中的可用技能列表）" }
+                    },
+                    "required": ["id"]
+                }
+            }
+        }),
+    ];
+
+    if allow_unity_write {
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "execute_unity_csharp",
+                "description": "在当前 Unity 编辑器中直接执行一段编辑器 C# 代码来修复改模问题（如替换 Shader、修复材质、清理 Missing Script、调整 BlendShape、挂载 Prefab 等）。注意：常规体检直接用 inspect_unity_avatar 即可，无需手写长脚本重复诊断。代码运行在方法体内：禁止写 using 语句和顶级 class/struct 声明；除 UnityEngine/UnityEditor 常用类外，System.Collections.Generic.List/HashSet、System.Text.StringBuilder、System.Linq 等请一律写完整命名空间；禁止使用 out/ref/in/params 作为变量名；修改对象务必配合 Undo.RecordObject / EditorUtility.SetDirty，并以 return \"...\" 返回结果字符串。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "code": { "type": "string", "description": "方法体 C# 代码（无 using 语句、写全限定类型、以 return \"...\" 返回）" },
+                        "reason": { "type": "string", "description": "简述此段代码的目的" }
+                    },
+                    "required": ["code"]
+                }
+            }
+        }));
+    }
+
+    tools
+}
+
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars).collect();
+        out.push_str("…");
+        out
+    }
+}
+
+fn tool_display_label(name: &str, args: &Value) -> String {
+    match name {
+        "get_unity_context" => "读取 Unity 编辑器与当前选中上下文".to_string(),
+        "check_unity_console" => "检查 Unity 控制台报错".to_string(),
+        "inspect_unity_avatar" => {
+            let root = args
+                .get("rootName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if root.is_empty() {
+                "诊断当前场景 Avatar 结构与材质".to_string()
+            } else {
+                format!("诊断 Avatar「{}」结构与材质", truncate_str(root, 24))
+            }
+        }
+        "search_vault_items" => {
+            let q = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            format!("搜索素材库「{}」", truncate_str(q, 24))
+        }
+        "get_item_details" => {
+            let id = args.get("itemId").and_then(|v| v.as_i64()).unwrap_or(0);
+            format!("读取素材 #{id} 说明与文件清单")
+        }
+        "ping_unity_asset" => {
+            let p = args
+                .get("assetPath")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            format!("在 Unity 高亮定位「{}」", truncate_str(p, 36))
+        }
+        "read_skill" => {
+            let sid = args
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            format!("加载改模技能「{}」", truncate_str(sid, 32))
+        }
+        "execute_unity_csharp" => {
+            let r = args
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if r.is_empty() {
+                "执行 Unity 编辑器修复脚本".to_string()
+            } else {
+                format!("执行 Unity 操作：{}", truncate_str(r, 36))
+            }
+        }
+        other => format!("调用工具 {other}"),
+    }
+}
+
+struct ThinkTagSplitter {
+    in_think: bool,
+    pending: String,
+    trim_next_content_ws: bool,
+}
+
+impl ThinkTagSplitter {
+    fn new() -> Self {
+        Self {
+            in_think: false,
+            pending: String::new(),
+            trim_next_content_ws: false,
+        }
+    }
+
+    fn longest_tag_prefix_suffix(s: &str, tag: &str) -> usize {
+        let max_check = (tag.len() - 1).min(s.len());
+        for len in (1..=max_check).rev() {
+            if s.is_char_boundary(s.len() - len) && s.ends_with(&tag[..len]) {
+                return len;
+            }
+        }
+        0
+    }
+
+    fn push<FT, FC>(&mut self, chunk: &str, mut on_think: FT, mut on_content: FC)
+    where
+        FT: FnMut(&str),
+        FC: FnMut(&str),
+    {
+        self.pending.push_str(chunk);
+        loop {
+            if !self.in_think {
+                if let Some(pos) = self.pending.find("<think>") {
+                    let before = self.pending[..pos].to_string();
+                    self.pending.drain(..pos + "<think>".len());
+                    if !before.is_empty() {
+                        let slice = if self.trim_next_content_ws {
+                            let t = before.trim_start_matches(['\r', '\n']);
+                            if !t.is_empty() {
+                                self.trim_next_content_ws = false;
+                            }
+                            t
+                        } else {
+                            before.as_str()
+                        };
+                        if !slice.is_empty() {
+                            on_content(slice);
+                        }
+                    }
+                    self.in_think = true;
+                    continue;
+                }
+                let keep = Self::longest_tag_prefix_suffix(&self.pending, "<think>");
+                let emit_len = self.pending.len() - keep;
+                if emit_len > 0 {
+                    let out = self.pending[..emit_len].to_string();
+                    self.pending.drain(..emit_len);
+                    let slice = if self.trim_next_content_ws {
+                        let t = out.trim_start_matches(['\r', '\n']);
+                        if !t.is_empty() {
+                            self.trim_next_content_ws = false;
+                        }
+                        t
+                    } else {
+                        out.as_str()
+                    };
+                    if !slice.is_empty() {
+                        on_content(slice);
+                    }
+                }
+                break;
+            } else {
+                if let Some(pos) = self.pending.find("</think>") {
+                    let inside = self.pending[..pos].to_string();
+                    self.pending.drain(..pos + "</think>".len());
+                    if !inside.is_empty() {
+                        on_think(&inside);
+                    }
+                    self.in_think = false;
+                    self.trim_next_content_ws = true;
+                    continue;
+                }
+                let keep = Self::longest_tag_prefix_suffix(&self.pending, "</think>");
+                let emit_len = self.pending.len() - keep;
+                if emit_len > 0 {
+                    let out = self.pending[..emit_len].to_string();
+                    self.pending.drain(..emit_len);
+                    if !out.is_empty() {
+                        on_think(&out);
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    fn flush<FT, FC>(&mut self, mut on_think: FT, mut on_content: FC)
+    where
+        FT: FnMut(&str),
+        FC: FnMut(&str),
+    {
+        if self.pending.is_empty() {
+            return;
+        }
+        let rest = std::mem::take(&mut self.pending);
+        if self.in_think {
+            on_think(&rest);
+        } else {
+            let slice = if self.trim_next_content_ws {
+                rest.trim_start_matches(['\r', '\n'])
+            } else {
+                rest.as_str()
+            };
+            if !slice.is_empty() {
+                on_content(slice);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct TurnUsage {
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    reasoning_tokens: u64,
+    cached_tokens: u64,
+    has_usage: bool,
+    has_reasoning_exact: bool,
+}
+
+fn extract_usage_from_value(val: &Value) -> TurnUsage {
+    let Some(u) = val.get("usage").and_then(|x| x.as_object()) else {
+        return TurnUsage::default();
+    };
+    let prompt_tokens = u.get("prompt_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+    let completion_tokens = u
+        .get("completion_tokens")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    let reasoning_opt = u
+        .get("completion_tokens_details")
+        .and_then(|d| d.get("reasoning_tokens"))
+        .and_then(|x| x.as_u64())
+        .or_else(|| u.get("reasoning_tokens").and_then(|x| x.as_u64()));
+    let cached_tokens = u
+        .get("prompt_tokens_details")
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(|x| x.as_u64())
+        .or_else(|| u.get("prompt_cache_hit_tokens").and_then(|x| x.as_u64()))
+        .unwrap_or(0);
+    TurnUsage {
+        prompt_tokens,
+        completion_tokens,
+        reasoning_tokens: reasoning_opt.unwrap_or(0),
+        cached_tokens,
+        has_usage: prompt_tokens > 0 || completion_tokens > 0,
+        has_reasoning_exact: reasoning_opt.map(|n| n > 0).unwrap_or(false),
+    }
+}
+
+struct StreamedLlmTurn {
+    thinking: String,
+    content: String,
+    tool_calls: Vec<Value>,
+    usage: TurnUsage,
+}
+
+async fn call_llm_chat_stream<FT, FC>(
+    client: &reqwest::Client,
+    cfg: &AgentConfig,
+    messages: &[Value],
+    tools: Option<&[Value]>,
+    has_images: bool,
+    mut on_thinking: FT,
+    mut on_content: FC,
+) -> Result<StreamedLlmTurn, AppError>
+where
+    FT: FnMut(&str),
+    FC: FnMut(&str),
+{
+    let endpoint = build_openai_endpoint(&cfg.api_base);
+    let build_body = |include_stream_options: bool| {
+        let mut body = json!({
+            "model": cfg.model,
+            "messages": messages,
+            "temperature": 0.3,
+            "stream": true,
+        });
+        if include_stream_options {
+            body["stream_options"] = json!({ "include_usage": true });
+        }
+        if let Some(t) = tools {
+            if !t.is_empty() {
+                body["tools"] = Value::Array(t.to_vec());
+                body["tool_choice"] = json!("auto");
+            }
+        }
+        body
+    };
+
+    let send_once = |include_stream_options: bool| {
+        let mut req = client
+            .post(&endpoint)
+            .timeout(Duration::from_secs(120))
+            .json(&build_body(include_stream_options));
+        let key = cfg.api_key.trim();
+        if !key.is_empty() {
+            req = req.bearer_auth(key);
+        }
+        req.send()
+    };
+
+    let mut resp = send_once(true)
+        .await
+        .map_err(|e| AppError::upstream(format!("AI 接口请求失败：{e}")))?;
+
+    if resp.status() == reqwest::StatusCode::BAD_REQUEST {
+        let err_text = resp.text().await.unwrap_or_default();
+        let low = err_text.to_ascii_lowercase();
+        if low.contains("stream_options") || low.contains("include_usage") {
+            resp = send_once(false)
+                .await
+                .map_err(|e| AppError::upstream(format!("AI 接口请求失败：{e}")))?;
+        } else {
+            let preview = truncate_str(err_text.trim(), 240);
+            if has_images
+                && (low.contains("image")
+                    || low.contains("vision")
+                    || low.contains("multimodal")
+                    || low.contains("unknown variant")
+                    || low.contains("content")
+                    || low.contains("unsupported"))
+            {
+                return Err(AppError::new(
+                    "VISION_UNSUPPORTED",
+                    format!(
+                        "当前模型（{}）不支持图片输入，请点击右上角「⚙ API 设置」切换到支持视觉的模型（如 Gemini 2.5 / GPT-4o / Claude / Qwen-VL）后重试。原始错误：{}",
+                        cfg.model, preview
+                    ),
+                    400,
+                ));
+            }
+            return Err(AppError::new(
+                "UPSTREAM_ERROR",
+                format!("AI 接口返回 HTTP 400：{}", preview),
+                400,
+            ));
+        }
+    }
+
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if !status.is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        let preview = truncate_str(text.trim(), 240);
+        let low = text.to_ascii_lowercase();
+        if has_images
+            && status == reqwest::StatusCode::BAD_REQUEST
+            && (low.contains("image")
+                || low.contains("vision")
+                || low.contains("multimodal")
+                || low.contains("unknown variant")
+                || low.contains("unsupported"))
+        {
+            return Err(AppError::new(
+                "VISION_UNSUPPORTED",
+                format!(
+                    "当前模型（{}）不支持图片输入，请点击右上角「⚙ API 设置」切换到支持视觉的模型（如 Gemini 2.5 / GPT-4o / Claude / Qwen-VL）后重试。原始错误：{}",
+                    cfg.model, preview
+                ),
+                400,
+            ));
+        }
+        return Err(AppError::new(
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                "RATE_LIMITED"
+            } else {
+                "UPSTREAM_ERROR"
+            },
+            format!("AI 接口返回 HTTP {}：{}", status.as_u16(), preview),
+            status.as_u16(),
+        ));
+    }
+
+    // Fallback if a provider ignores stream:true and replies with plain application/json.
+    if content_type.contains("application/json") {
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| AppError::upstream(format!("读取 AI 响应失败：{e}")))?;
+        let val = serde_json::from_str::<Value>(&text)
+            .map_err(|e| AppError::upstream(format!("解析 AI 响应 JSON 失败：{e}")))?;
+        let usage = extract_usage_from_value(&val);
+        let msg = val
+            .pointer("/choices/0/message")
+            .cloned()
+            .ok_or_else(|| AppError::upstream("AI 响应缺少 choices[0].message"))?;
+        let mut thinking = String::new();
+        let mut content = String::new();
+        if let Some(rc) = msg.get("reasoning_content").and_then(|v| v.as_str()) {
+            if !rc.is_empty() {
+                thinking.push_str(rc);
+                on_thinking(rc);
+            }
+        }
+        if let Some(c) = msg.get("content").and_then(|v| v.as_str()) {
+            let mut splitter = ThinkTagSplitter::new();
+            splitter.push(
+                c,
+                |t| {
+                    thinking.push_str(t);
+                    on_thinking(t);
+                },
+                |s| {
+                    content.push_str(s);
+                    on_content(s);
+                },
+            );
+            splitter.flush(
+                |t| {
+                    thinking.push_str(t);
+                    on_thinking(t);
+                },
+                |s| {
+                    content.push_str(s);
+                    on_content(s);
+                },
+            );
+        }
+        let tool_calls = msg
+            .get("tool_calls")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        return Ok(StreamedLlmTurn {
+            thinking,
+            content,
+            tool_calls,
+            usage,
+        });
+    }
+
+    let mut thinking = String::new();
+    let mut content = String::new();
+    let mut splitter = ThinkTagSplitter::new();
+    let mut tc_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+    let mut usage = TurnUsage::default();
+    let mut buf = String::new();
+    let mut byte_stream = resp.bytes_stream();
+
+    while let Some(chunk_res) = byte_stream.next().await {
+        let bytes = chunk_res.map_err(|e| AppError::upstream(format!("AI 流读取失败：{e}")))?;
+        buf.push_str(&String::from_utf8_lossy(&bytes));
+        while let Some(nl) = buf.find('\n') {
+            let line = buf[..nl].trim().to_string();
+            buf.drain(..=nl);
+            if line.is_empty() || line.starts_with(':') {
+                continue;
+            }
+            let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+                continue;
+            };
+            if data == "[DONE]" {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(data) else {
+                continue;
+            };
+            // Parse usage even on final chunk where choices is empty!
+            let frame_usage = extract_usage_from_value(&v);
+            if frame_usage.has_usage || frame_usage.has_reasoning_exact {
+                usage = frame_usage;
+            }
+            let Some(delta) = v.pointer("/choices/0/delta") else {
+                continue;
+            };
+            if let Some(rc) = delta
+                .get("reasoning_content")
+                .or_else(|| delta.get("reasoning"))
+                .and_then(|x| x.as_str())
+            {
+                if !rc.is_empty() {
+                    thinking.push_str(rc);
+                    on_thinking(rc);
+                }
+            }
+            if let Some(c) = delta.get("content").and_then(|x| x.as_str()) {
+                if !c.is_empty() {
+                    splitter.push(
+                        c,
+                        |t| {
+                            thinking.push_str(t);
+                            on_thinking(t);
+                        },
+                        |s| {
+                            content.push_str(s);
+                            on_content(s);
+                        },
+                    );
+                }
+            }
+            if let Some(tcs) = delta.get("tool_calls").and_then(|x| x.as_array()) {
+                for tc in tcs {
+                    let idx = tc.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                    let entry = tc_acc
+                        .entry(idx)
+                        .or_insert_with(|| (String::new(), String::new(), String::new()));
+                    if let Some(id) = tc.get("id").and_then(|x| x.as_str()) {
+                        if !id.is_empty() {
+                            entry.0 = id.to_string();
+                        }
+                    }
+                    if let Some(name) = tc.pointer("/function/name").and_then(|x| x.as_str()) {
+                        entry.1.push_str(name);
+                    }
+                    if let Some(args) = tc.pointer("/function/arguments").and_then(|x| x.as_str()) {
+                        entry.2.push_str(args);
+                    }
+                }
+            }
+        }
+    }
+
+    splitter.flush(
+        |t| {
+            thinking.push_str(t);
+            on_thinking(t);
+        },
+        |s| {
+            content.push_str(s);
+            on_content(s);
+        },
+    );
+
+    let tool_calls: Vec<Value> = tc_acc
+        .into_iter()
+        .filter(|(_, (_, name, _))| !name.is_empty())
+        .map(|(idx, (id, name, arguments))| {
+            let call_id = if id.is_empty() {
+                format!("call_{idx}")
+            } else {
+                id
+            };
+            json!({
+                "id": call_id,
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "arguments": if arguments.is_empty() { "{}".to_string() } else { arguments },
+                }
+            })
+        })
+        .collect();
+
+    Ok(StreamedLlmTurn {
+        thinking,
+        content,
+        tool_calls,
+        usage,
+    })
+}
+
+async fn connect_mcp(state: &AppState) -> Result<UnityMcpClient, AppError> {
+    let plan = unity_endpoint_plan(&state.db);
+    let mut mcp = UnityMcpClient::new(plan.urls, 15_000);
+    mcp.connect().await?;
+    Ok(mcp)
+}
+
+async fn execute_agent_tool(
+    state: &AppState,
+    cfg: &AgentConfig,
+    tool_name: &str,
+    args: &Value,
+    ctx_project_path: Option<&str>,
+) -> (bool, String, Value) {
+    match tool_name {
+        "get_unity_context" => {
+            let mut mcp = match connect_mcp(state).await {
+                Ok(m) => m,
+                Err(e) => {
+                    return (
+                        false,
+                        format!("Unity MCP 未连接：{}", e.message),
+                        json!({ "connected": false, "error": e.message }),
+                    );
+                }
+            };
+            let info = match mcp.editor_info().await {
+                Ok(i) => i,
+                Err(e) => {
+                    return (
+                        false,
+                        format!("读取 Unity 状态失败：{}", e.message),
+                        json!({ "connected": false, "error": e.message }),
+                    );
+                }
+            };
+            let sel_code = r#"
+var sb = new System.Text.StringBuilder();
+var activeGo = Selection.activeGameObject;
+if (activeGo != null) sb.AppendLine("ACTIVE_GO:" + activeGo.name);
+foreach (var obj in Selection.objects) {
+    if (obj == null) continue;
+    var ap = AssetDatabase.GetAssetPath(obj);
+    sb.AppendLine("SEL:" + obj.GetType().Name + "|" + obj.name + "|" + (ap ?? ""));
+}
+var scene = UnityEngine.SceneManagement.SceneManager.GetActiveScene();
+foreach (var root in scene.GetRootGameObjects()) {
+    sb.AppendLine("ROOT:" + root.name + (root.activeSelf ? "" : " [inactive]"));
+}
+return sb.ToString();
+"#;
+            let sel_raw = mcp.csharp(sel_code).await.unwrap_or_default();
+            let summary = format!(
+                "已连接 Unity {}（工程：{}，场景：{}）",
+                info.unity_version,
+                info.project_name,
+                if info.scene_path.is_empty() {
+                    "未保存场景"
+                } else {
+                    &info.scene_path
+                }
+            );
+            (
+                true,
+                summary,
+                json!({
+                    "connected": true,
+                    "projectName": info.project_name,
+                    "projectPath": info.project_path,
+                    "unityVersion": info.unity_version,
+                    "scenePath": info.scene_path,
+                    "isPlaying": info.is_playing,
+                    "isCompiling": info.is_compiling,
+                    "selectionAndRoots": truncate_str(&sel_raw, 3000),
+                }),
+            )
+        }
+
+        "check_unity_console" => {
+            let count = args
+                .get("count")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(20)
+                .clamp(1, 50) as usize;
+            let mut mcp = match connect_mcp(state).await {
+                Ok(m) => m,
+                Err(e) => {
+                    return (
+                        false,
+                        format!("Unity MCP 未连接：{}", e.message),
+                        json!({ "error": e.message }),
+                    );
+                }
+            };
+            let errors = mcp.read_console_errors(count).await;
+            let summary = if errors.is_empty() {
+                "Unity 控制台当前无 Error 报错".to_string()
+            } else {
+                format!("读取到 {} 条 Unity 控制台 Error 报错", errors.len())
+            };
+            (
+                true,
+                summary,
+                json!({
+                    "errorCount": errors.len(),
+                    "errors": errors,
+                }),
+            )
+        }
+
+        "inspect_unity_avatar" => {
+            let root_name = args
+                .get("rootName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let root_b64 = base64_encode(root_name.as_bytes());
+            let mut mcp = match connect_mcp(state).await {
+                Ok(m) => m,
+                Err(e) => {
+                    return (
+                        false,
+                        format!("Unity MCP 未连接：{}", e.message),
+                        json!({ "error": e.message }),
+                    );
+                }
+            };
+            let diag_code = format!(
+                r#"
+var targetName = System.Text.Encoding.UTF8.GetString(System.Convert.FromBase64String("{root_b64}")).Trim();
+GameObject targetGo = null;
+var scene = UnityEngine.SceneManagement.SceneManager.GetActiveScene();
+if (!string.IsNullOrEmpty(targetName)) {{
+    foreach (var r in scene.GetRootGameObjects()) {{
+        if (string.Equals(r.name, targetName, System.StringComparison.OrdinalIgnoreCase)) {{ targetGo = r; break; }}
+    }}
+}}
+if (targetGo == null && Selection.activeGameObject != null && Selection.activeGameObject.scene.IsValid()) {{
+    targetGo = Selection.activeGameObject;
+}}
+if (targetGo == null) {{
+    foreach (var r in scene.GetRootGameObjects()) {{
+        if (!r.activeInHierarchy) continue;
+        foreach (var c in r.GetComponents<Component>()) {{
+            if (c != null && c.GetType().Name.Contains("VRCAvatarDescriptor")) {{ targetGo = r; break; }}
+        }}
+        if (targetGo != null) break;
+    }}
+}}
+if (targetGo == null) {{
+    foreach (var r in scene.GetRootGameObjects()) {{
+        if (r.activeInHierarchy && r.GetComponent<Animator>() != null) {{ targetGo = r; break; }}
+    }}
+}}
+if (targetGo == null) return "NO_AVATAR_FOUND";
+
+var sb = new System.Text.StringBuilder();
+sb.AppendLine("TARGET:" + targetGo.name + " (active=" + targetGo.activeInHierarchy + ")");
+
+int missingScripts = 0;
+int physBones = 0;
+int maComponents = 0;
+int vrcFuryComponents = 0;
+var missingScriptPaths = new System.Collections.Generic.List<string>();
+foreach (var tr in targetGo.GetComponentsInChildren<Transform>(true)) {{
+    var comps = tr.GetComponents<Component>();
+    foreach (var c in comps) {{
+        if (c == null) {{
+            missingScripts++;
+            if (missingScriptPaths.Count < 15) missingScriptPaths.Add(tr.name);
+        }} else {{
+            var tn = c.GetType().Name;
+            if (tn.Contains("VRCPhysBone") && !tn.Contains("Collider")) physBones++;
+            if (tn.StartsWith("ModularAvatar")) maComponents++;
+            if (tn.StartsWith("VRCFury")) vrcFuryComponents++;
+        }}
+    }}
+}}
+sb.AppendLine("MISSING_SCRIPTS:" + missingScripts + (missingScriptPaths.Count > 0 ? " [" + string.Join(", ", missingScriptPaths) + "]" : ""));
+sb.AppendLine("PHYSBONES:" + physBones + " | MODULAR_AVATAR:" + maComponents + " | VRCFURY:" + vrcFuryComponents);
+
+var smrs = targetGo.GetComponentsInChildren<SkinnedMeshRenderer>(true);
+var mrs = targetGo.GetComponentsInChildren<MeshRenderer>(true);
+int totalBlendShapes = 0;
+int brokenMaterials = 0;
+int missingMeshes = 0;
+int missingMainTex = 0;
+int activeSmr = 0;
+bool hasAvatarDesc = false;
+foreach (var c in targetGo.GetComponents<Component>()) {{
+    if (c != null && c.GetType().Name.Contains("VRCAvatarDescriptor")) hasAvatarDesc = true;
+}}
+sb.AppendLine("VRC_AVATAR_DESCRIPTOR:" + hasAvatarDesc + " | SMR_COUNT:" + smrs.Length + " | MR_COUNT:" + mrs.Length);
+int shownSmr = 0;
+foreach (var smr in smrs) {{
+    if (smr.gameObject.activeInHierarchy && smr.enabled) activeSmr++;
+    if (smr.sharedMesh == null) missingMeshes++;
+    int bs = smr.sharedMesh != null ? smr.sharedMesh.blendShapeCount : 0;
+    totalBlendShapes += bs;
+    var mats = smr.sharedMaterials;
+    var matDesc = new System.Collections.Generic.List<string>();
+    foreach (var mat in mats) {{
+        if (mat == null) {{
+            brokenMaterials++;
+            matDesc.Add("NULL_MAT");
+        }} else if (mat.shader == null || mat.shader.name == "Hidden/InternalErrorShader") {{
+            brokenMaterials++;
+            matDesc.Add(mat.name + "[ERROR_SHADER]");
+        }} else {{
+            string texTag = "";
+            if (mat.HasProperty("_MainTex") && mat.GetTexture("_MainTex") == null) {{
+                missingMainTex++;
+                texTag = ",noMainTex";
+            }}
+            matDesc.Add(mat.name + "(" + mat.shader.name + texTag + ")");
+        }}
+    }}
+    if (shownSmr < 30) {{
+        sb.AppendLine("  SMR:" + smr.name + " active=" + smr.gameObject.activeInHierarchy + (smr.sharedMesh == null ? " [NULL_MESH]" : "") + " bs=" + bs + " mats=" + string.Join(", ", matDesc));
+        shownSmr++;
+    }}
+}}
+int shownMr = 0;
+foreach (var mr in mrs) {{
+    var mf = mr.GetComponent<MeshFilter>();
+    if (mf == null || mf.sharedMesh == null) missingMeshes++;
+    var mats = mr.sharedMaterials;
+    var matDesc = new System.Collections.Generic.List<string>();
+    foreach (var mat in mats) {{
+        if (mat == null) {{
+            brokenMaterials++;
+            matDesc.Add("NULL_MAT");
+        }} else if (mat.shader == null || mat.shader.name == "Hidden/InternalErrorShader") {{
+            brokenMaterials++;
+            matDesc.Add(mat.name + "[ERROR_SHADER]");
+        }} else {{
+            matDesc.Add(mat.name + "(" + mat.shader.name + ")");
+        }}
+    }}
+    if (shownMr < 15) {{
+        sb.AppendLine("  MR:" + mr.name + " active=" + mr.gameObject.activeInHierarchy + " mats=" + string.Join(", ", matDesc));
+        shownMr++;
+    }}
+}}
+sb.AppendLine("SUMMARY: activeSMR=" + activeSmr + " | totalBlendShapes=" + totalBlendShapes + " | missingMeshes=" + missingMeshes + " | brokenOrPinkMaterials=" + brokenMaterials + " | matsWithoutMainTex=" + missingMainTex);
+return sb.ToString();
+"#
+            );
+            match mcp.csharp(&diag_code).await {
+                Ok(report) => {
+                    let first = report.lines().next().unwrap_or("完成 Avatar 结构诊断");
+                    (
+                        true,
+                        format!("已完成 Avatar 诊断（{}）", truncate_str(first, 60)),
+                        json!({ "report": truncate_str(&report, 5500) }),
+                    )
+                }
+                Err(e) => (
+                    false,
+                    format!("Avatar 诊断失败：{}", e.message),
+                    json!({ "error": e.message }),
+                ),
+            }
+        }
+
+        "search_vault_items" => {
+            let query = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(8)
+                .clamp(1, 15);
+            let mut raw = HashMap::new();
+            raw.insert("q".to_string(), query.to_string());
+            raw.insert("limit".to_string(), limit.to_string());
+            let iq = parse_item_query(&raw);
+            let res = state
+                .db
+                .conn()
+                .map_err(AppError::from)
+                .and_then(|conn| list_items_impl(&conn, &iq));
+            match res {
+                Ok(v) => {
+                    let total = v.get("total").and_then(|x| x.as_i64()).unwrap_or(0);
+                    let compact: Vec<Value> = v
+                        .get("items")
+                        .and_then(|x| x.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .map(|it| {
+                                    json!({
+                                        "id": it.get("id"),
+                                        "title": it.get("title"),
+                                        "titleZh": it.get("titleZh"),
+                                        "shopName": it.get("shopName"),
+                                        "category": it.pointer("/category/subCategoryName").or_else(|| it.pointer("/category/categoryName")),
+                                        "avatars": it.get("avatars"),
+                                        "assetCount": it.get("assetCount"),
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    (
+                        true,
+                        format!("搜索「{query}」命中 {total} 条（返回 {} 条）", compact.len()),
+                        json!({ "total": total, "items": compact }),
+                    )
+                }
+                Err(e) => (
+                    false,
+                    format!("搜索素材库失败：{}", e.message),
+                    json!({ "error": e.message }),
+                ),
+            }
+        }
+
+        "get_item_details" => {
+            let item_id = args.get("itemId").and_then(|v| v.as_i64()).unwrap_or(0);
+            if item_id <= 0 {
+                return (
+                    false,
+                    "itemId 无效".to_string(),
+                    json!({ "error": "itemId 必须是正整数" }),
+                );
+            }
+            let detail_res = state.db.conn().map_err(AppError::from).and_then(|conn| {
+                let d = get_item_detail(&conn, item_id)?;
+                let mut entries: Vec<String> = Vec::new();
+                if let Ok(mut stmt) = conn.prepare(
+                    "SELECT e.entry_path FROM assets a JOIN archive_entries e ON e.asset_id=a.id \
+                     WHERE a.item_id=?1 AND a.status<>'trashed' AND e.is_dir=0 ORDER BY e.id LIMIT 45",
+                ) {
+                    if let Ok(rows) = stmt.query_map([item_id], |r| r.get::<_, String>(0)) {
+                        entries.extend(rows.filter_map(|r| r.ok()));
+                    }
+                }
+                let mut upkg_paths: Vec<String> = Vec::new();
+                if let Ok(mut stmt) = conn.prepare(
+                    "SELECT u.asset_path FROM assets a JOIN unitypackage_assets u ON u.asset_id=a.id \
+                     WHERE a.item_id=?1 AND a.status<>'trashed' ORDER BY u.id LIMIT 45",
+                ) {
+                    if let Ok(rows) = stmt.query_map([item_id], |r| r.get::<_, String>(0)) {
+                        upkg_paths.extend(rows.filter_map(|r| r.ok()));
+                    }
+                }
+                Ok((d, entries, upkg_paths))
+            });
+            match detail_res {
+                Ok((Some(d), entries, upkg_paths)) => {
+                    let title = d
+                        .pointer("/item/title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let title_zh = d
+                        .pointer("/item/title_zh")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let desc = d
+                        .pointer("/item/description")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let desc_zh = d
+                        .pointer("/item/description_zh")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let assets: Vec<Value> = d
+                        .get("assets")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .map(|a| {
+                                    json!({
+                                        "id": a.get("id"),
+                                        "container": a.get("container"),
+                                        "path": a.get("path"),
+                                        "size": a.get("size"),
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    (
+                        true,
+                        format!("已读取素材 #{item_id}「{}」详情与文件列表", truncate_str(title, 32)),
+                        json!({
+                            "id": item_id,
+                            "title": title,
+                            "titleZh": title_zh,
+                            "shopName": d.pointer("/item/shop_name"),
+                            "sourceUrl": d.pointer("/item/source_url"),
+                            "category": d.get("category"),
+                            "avatars": d.get("avatars"),
+                            "description": truncate_str(desc, 2600),
+                            "descriptionZh": truncate_str(desc_zh, 2600),
+                            "assets": assets,
+                            "archiveEntriesSample": entries,
+                            "unitypackageAssetsSample": upkg_paths,
+                        }),
+                    )
+                }
+                Ok((None, _, _)) => (
+                    false,
+                    format!("未找到素材 #{item_id}"),
+                    json!({ "error": "素材不存在" }),
+                ),
+                Err(e) => (
+                    false,
+                    format!("读取素材详情失败：{}", e.message),
+                    json!({ "error": e.message }),
+                ),
+            }
+        }
+
+        "ping_unity_asset" => {
+            let asset_path = args
+                .get("assetPath")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if asset_path.is_empty() {
+                return (
+                    false,
+                    "assetPath 不能为空".to_string(),
+                    json!({ "error": "assetPath 必填" }),
+                );
+            }
+            let mut mcp = match connect_mcp(state).await {
+                Ok(m) => m,
+                Err(e) => {
+                    return (
+                        false,
+                        format!("Unity MCP 未连接：{}", e.message),
+                        json!({ "error": e.message }),
+                    );
+                }
+            };
+            let b64 = base64_encode(asset_path.as_bytes());
+            let code = format!(
+                "var p = System.Text.Encoding.UTF8.GetString(System.Convert.FromBase64String(\"{b64}\"));\n\
+                 var obj = AssetDatabase.LoadMainAssetAtPath(p);\n\
+                 if (obj == null) return \"NOT_FOUND\";\n\
+                 EditorGUIUtility.PingObject(obj);\n\
+                 Selection.activeObject = obj;\n\
+                 return \"OK:\" + p;"
+            );
+            match mcp.csharp(&code).await {
+                Ok(r) if r.starts_with("OK:") => (
+                    true,
+                    format!("已在 Unity Project 窗口定位：{asset_path}"),
+                    json!({ "ok": true, "path": asset_path }),
+                ),
+                Ok(r) => (
+                    false,
+                    format!("Unity 工程中未找到资源：{asset_path}"),
+                    json!({ "ok": false, "detail": r }),
+                ),
+                Err(e) => (
+                    false,
+                    format!("定位失败：{}", e.message),
+                    json!({ "error": e.message }),
+                ),
+            }
+        }
+
+        "execute_unity_csharp" => {
+            if !cfg.allow_unity_write {
+                return (
+                    false,
+                    "已拦截修改：当前未开启「允许修改 Unity」".to_string(),
+                    json!({
+                        "error": "只读安全模式：用户未开启「允许修改 Unity」。请给出清晰的手动操作步骤或提醒用户在助手顶部开启该开关。"
+                    }),
+                );
+            }
+            let code = args.get("code").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let reason = args
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("执行 Unity 修复脚本");
+            if code.is_empty() {
+                return (
+                    false,
+                    "code 不能为空".to_string(),
+                    json!({ "error": "code 必填" }),
+                );
+            }
+            let mut mcp = match connect_mcp(state).await {
+                Ok(m) => m,
+                Err(e) => {
+                    return (
+                        false,
+                        format!("Unity MCP 未连接：{}", e.message),
+                        json!({ "error": e.message }),
+                    );
+                }
+            };
+            let guarded = if let Some(pp) = ctx_project_path.filter(|s| !s.trim().is_empty()) {
+                format!("{}\n{code}", unity_project_guard(pp))
+            } else {
+                code.to_string()
+            };
+            match mcp.csharp(&guarded).await {
+                Ok(out) if out.trim() == "PROJECT_MISMATCH" => (
+                    false,
+                    "已拦截执行：当前打开的 Unity 工程与对话绑定的工程不一致".to_string(),
+                    json!({ "error": "PROJECT_MISMATCH" }),
+                ),
+                Ok(out) => (
+                    true,
+                    format!("已在 Unity 执行：{reason}"),
+                    json!({ "ok": true, "result": truncate_str(&out, 4000) }),
+                ),
+                Err(e) => (
+                    false,
+                    format!("Unity C# 执行失败：{}", e.message),
+                    json!({ "error": e.message }),
+                ),
+            }
+        }
+
+        "read_skill" => {
+            let sid = args
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if sid.is_empty() {
+                return (
+                    false,
+                    "缺少 skill id".to_string(),
+                    json!({ "error": "id is required" }),
+                );
+            }
+            match agent_skills::get_skill(&state.data_dir, sid) {
+                Some(sk) => (
+                    true,
+                    format!("已加载技能「{}」", sk.name),
+                    json!({
+                        "id": sk.id,
+                        "name": sk.name,
+                        "category": sk.category,
+                        "summary": sk.summary,
+                        "content": sk.content,
+                    }),
+                ),
+                None => {
+                    let avail: Vec<String> = agent_skills::list_skills(&state.data_dir)
+                        .into_iter()
+                        .map(|s| s.id)
+                        .collect();
+                    (
+                        false,
+                        format!("未找到技能 {sid}"),
+                        json!({ "error": "skill not found", "availableIds": avail }),
+                    )
+                }
+            }
+        }
+
+        other => (
+            false,
+            format!("未知工具：{other}"),
+            json!({ "error": format!("unknown tool: {other}") }),
+        ),
+    }
+}
+
+async fn list_skills_handler(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    let skills = agent_skills::list_skills(&state.data_dir);
+    Ok(Json(json!({ "skills": skills })))
+}
+
+async fn save_skill_handler(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let category = body
+        .get("category")
+        .and_then(|v| v.as_str())
+        .unwrap_or("自定义");
+    let summary = body.get("summary").and_then(|v| v.as_str()).unwrap_or("");
+    let content = body.get("content").and_then(|v| v.as_str()).unwrap_or("");
+    let triggers: Vec<String> = body
+        .get("triggers")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let skill = agent_skills::save_custom_skill(
+        &state.data_dir,
+        id,
+        name,
+        category,
+        summary,
+        &triggers,
+        content,
+    )?;
+    Ok(Json(json!({ "skill": skill })))
+}
+
+async fn delete_skill_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    agent_skills::delete_custom_skill(&state.data_dir, &id)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn get_attachment_handler(
+    State(state): State<AppState>,
+    Path(filename): Path<String>,
+) -> Result<Response, ApiError> {
+    if filename.is_empty()
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains("..")
+    {
+        return Err(ApiError(AppError::invalid("无效的附件文件名")));
+    }
+    let path = state.data_dir.join("agent-attachments").join(&filename);
+    let bytes = std::fs::read(&path)
+        .map_err(|_| ApiError(AppError::not_found("附件不存在")))?;
+    let mime = mime_guess::from_path(&path)
+        .first_or_octet_stream()
+        .to_string();
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+        .body(Body::from(bytes))
+        .map_err(|e| ApiError(AppError::internal(e.to_string())))
+}
+
+fn record_usage_log(
+    conn: &Connection,
+    thread_id: Option<i64>,
+    cfg: &AgentConfig,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    reasoning_tokens: u64,
+    cached_tokens: u64,
+) {
+    if prompt_tokens == 0 && completion_tokens == 0 && reasoning_tokens == 0 {
+        return;
+    }
+    let _ = conn.execute(
+        "INSERT INTO agent_usage_logs(thread_id, provider, model, prompt_tokens, completion_tokens, reasoning_tokens, cached_tokens, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            thread_id,
+            cfg.provider,
+            cfg.model,
+            prompt_tokens as i64,
+            completion_tokens as i64,
+            reasoning_tokens as i64,
+            cached_tokens as i64,
+            now_iso(),
+        ],
+    );
+}
+
+fn query_usage_totals(conn: &Connection, since_prefix: Option<&str>) -> Value {
+    let row: (i64, i64, i64, i64, i64) = if let Some(prefix) = since_prefix {
+        conn.query_row(
+            "SELECT COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0), \
+             COALESCE(SUM(reasoning_tokens),0), COALESCE(SUM(cached_tokens),0), COUNT(*) \
+             FROM agent_usage_logs WHERE created_at >= ?1",
+            [prefix],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap_or((0, 0, 0, 0, 0))
+    } else {
+        conn.query_row(
+            "SELECT COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0), \
+             COALESCE(SUM(reasoning_tokens),0), COALESCE(SUM(cached_tokens),0), COUNT(*) \
+             FROM agent_usage_logs",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap_or((0, 0, 0, 0, 0))
+    };
+    json!({
+        "promptTokens": row.0,
+        "completionTokens": row.1,
+        "reasoningTokens": row.2,
+        "cachedTokens": row.3,
+        "requests": row.4,
+    })
+}
+
+fn origin_of(api_base: &str) -> Option<String> {
+    let parsed = url::Url::parse(api_base.trim()).ok()?;
+    let host = parsed.host_str()?;
+    let mut origin = format!("{}://{host}", parsed.scheme());
+    if let Some(port) = parsed.port() {
+        origin.push_str(&format!(":{port}"));
+    }
+    Some(origin)
+}
+
+async fn query_provider_balance(client: &reqwest::Client, cfg: &AgentConfig) -> Value {
+    let now = now_iso();
+    let provider = cfg.provider.to_ascii_lowercase();
+    let key = cfg.api_key.trim();
+    if !cfg.is_ready() {
+        return json!({
+            "supported": false,
+            "note": "尚未配置 AI API",
+            "checkedAt": now,
+        });
+    }
+    let origin = origin_of(&cfg.api_base).unwrap_or_default();
+
+    match provider.as_str() {
+        "deepseek" => {
+            if key.is_empty() {
+                return json!({ "supported": true, "available": false, "error": "未填写 DeepSeek API Key", "checkedAt": now });
+            }
+            let url = if origin.is_empty() {
+                "https://api.deepseek.com/user/balance".to_string()
+            } else {
+                format!("{origin}/user/balance")
+            };
+            match client
+                .get(&url)
+                .bearer_auth(key)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    let v: Value = resp.json().await.unwrap_or(Value::Null);
+                    let avail = v.get("is_available").and_then(|x| x.as_bool()).unwrap_or(true);
+                    let info = v
+                        .get("balance_infos")
+                        .and_then(|x| x.as_array())
+                        .and_then(|arr| {
+                            arr.iter()
+                                .find(|i| i.get("currency").and_then(|c| c.as_str()) == Some("CNY"))
+                                .or_else(|| arr.first())
+                        });
+                    if let Some(b) = info {
+                        json!({
+                            "supported": true,
+                            "available": avail,
+                            "currency": b.get("currency").and_then(|x| x.as_str()).unwrap_or("CNY"),
+                            "totalBalance": b.get("total_balance").and_then(|x| x.as_str()).unwrap_or("0"),
+                            "grantedBalance": b.get("granted_balance").and_then(|x| x.as_str()),
+                            "toppedUpBalance": b.get("topped_up_balance").and_then(|x| x.as_str()),
+                            "checkedAt": now,
+                        })
+                    } else {
+                        json!({ "supported": true, "available": avail, "note": "余额信息为空", "checkedAt": now })
+                    }
+                }
+                Ok(resp) => json!({
+                    "supported": true,
+                    "available": false,
+                    "error": format!("余额接口返回 HTTP {}", resp.status().as_u16()),
+                    "checkedAt": now,
+                }),
+                Err(e) => json!({
+                    "supported": true,
+                    "available": false,
+                    "error": format!("查询余额失败：{e}"),
+                    "checkedAt": now,
+                }),
+            }
+        }
+        "siliconflow" => {
+            if key.is_empty() {
+                return json!({ "supported": true, "available": false, "error": "未填写硅基流动 API Key", "checkedAt": now });
+            }
+            let url = if origin.is_empty() {
+                "https://api.siliconflow.cn/v1/user/info".to_string()
+            } else {
+                format!("{origin}/v1/user/info")
+            };
+            match client
+                .get(&url)
+                .bearer_auth(key)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    let v: Value = resp.json().await.unwrap_or(Value::Null);
+                    let total = v
+                        .pointer("/data/totalBalance")
+                        .or_else(|| v.pointer("/data/balance"))
+                        .and_then(|x| x.as_str().map(|s| s.to_string()).or_else(|| x.as_f64().map(|n| format!("{n:.2}"))))
+                        .unwrap_or_else(|| "0".to_string());
+                    let granted = v
+                        .pointer("/data/balance")
+                        .and_then(|x| x.as_str().map(|s| s.to_string()).or_else(|| x.as_f64().map(|n| format!("{n:.2}"))));
+                    let topped = v
+                        .pointer("/data/chargeBalance")
+                        .and_then(|x| x.as_str().map(|s| s.to_string()).or_else(|| x.as_f64().map(|n| format!("{n:.2}"))));
+                    json!({
+                        "supported": true,
+                        "available": true,
+                        "currency": "CNY",
+                        "totalBalance": total,
+                        "grantedBalance": granted,
+                        "toppedUpBalance": topped,
+                        "checkedAt": now,
+                    })
+                }
+                Ok(resp) => json!({
+                    "supported": true,
+                    "available": false,
+                    "error": format!("余额接口返回 HTTP {}", resp.status().as_u16()),
+                    "checkedAt": now,
+                }),
+                Err(e) => json!({
+                    "supported": true,
+                    "available": false,
+                    "error": format!("查询余额失败：{e}"),
+                    "checkedAt": now,
+                }),
+            }
+        }
+        "openrouter" => {
+            if key.is_empty() {
+                return json!({ "supported": true, "available": false, "error": "未填写 OpenRouter API Key", "checkedAt": now });
+            }
+            match client
+                .get("https://openrouter.ai/api/v1/credits")
+                .bearer_auth(key)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    let v: Value = resp.json().await.unwrap_or(Value::Null);
+                    let total = v.pointer("/data/total_credits").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                    let used = v.pointer("/data/total_usage").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                    let remain = (total - used).max(0.0);
+                    json!({
+                        "supported": true,
+                        "available": remain > 0.0,
+                        "currency": "USD",
+                        "totalBalance": format!("{remain:.4}"),
+                        "note": format!("已用 ${used:.4} / 总额 ${total:.4}"),
+                        "checkedAt": now,
+                    })
+                }
+                Ok(resp) => json!({
+                    "supported": true,
+                    "available": false,
+                    "error": format!("余额接口返回 HTTP {}", resp.status().as_u16()),
+                    "checkedAt": now,
+                }),
+                Err(e) => json!({
+                    "supported": true,
+                    "available": false,
+                    "error": format!("查询余额失败：{e}"),
+                    "checkedAt": now,
+                }),
+            }
+        }
+        "moonshot" => {
+            if key.is_empty() {
+                return json!({ "supported": true, "available": false, "error": "未填写 Moonshot API Key", "checkedAt": now });
+            }
+            let url = if origin.is_empty() {
+                "https://api.moonshot.cn/v1/users/me/balance".to_string()
+            } else {
+                format!("{origin}/v1/users/me/balance")
+            };
+            match client
+                .get(&url)
+                .bearer_auth(key)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    let v: Value = resp.json().await.unwrap_or(Value::Null);
+                    let avail_bal = v
+                        .pointer("/data/available_balance")
+                        .and_then(|x| x.as_f64().map(|n| format!("{n:.2}")).or_else(|| x.as_str().map(|s| s.to_string())))
+                        .unwrap_or_else(|| "0".to_string());
+                    let cash = v
+                        .pointer("/data/cash_balance")
+                        .and_then(|x| x.as_f64().map(|n| format!("{n:.2}")));
+                    let voucher = v
+                        .pointer("/data/voucher_balance")
+                        .and_then(|x| x.as_f64().map(|n| format!("{n:.2}")));
+                    json!({
+                        "supported": true,
+                        "available": true,
+                        "currency": "CNY",
+                        "totalBalance": avail_bal,
+                        "toppedUpBalance": cash,
+                        "grantedBalance": voucher,
+                        "checkedAt": now,
+                    })
+                }
+                Ok(resp) => json!({
+                    "supported": true,
+                    "available": false,
+                    "error": format!("余额接口返回 HTTP {}", resp.status().as_u16()),
+                    "checkedAt": now,
+                }),
+                Err(e) => json!({
+                    "supported": true,
+                    "available": false,
+                    "error": format!("查询余额失败：{e}"),
+                    "checkedAt": now,
+                }),
+            }
+        }
+        "custom" => {
+            if key.is_empty() || origin.is_empty() || origin.contains("127.0.0.1") || origin.contains("localhost") {
+                return json!({
+                    "supported": false,
+                    "note": "当前自定义接口未提供标准余额查询，已显示本地 Token 统计",
+                    "checkedAt": now,
+                });
+            }
+            // Best-effort OneAPI / NewAPI compatible billing probe
+            let sub_url = format!("{origin}/v1/dashboard/billing/subscription");
+            let sub_res = client
+                .get(&sub_url)
+                .bearer_auth(key)
+                .timeout(Duration::from_secs(6))
+                .send()
+                .await;
+            if let Ok(resp) = sub_res {
+                if resp.status().is_success() {
+                    if let Ok(sub_val) = resp.json::<Value>().await {
+                        if let Some(limit) = sub_val.get("hard_limit_usd").and_then(|x| x.as_f64()) {
+                            let usage_url = format!("{origin}/v1/dashboard/billing/usage");
+                            let used_usd = match client
+                                .get(&usage_url)
+                                .bearer_auth(key)
+                                .timeout(Duration::from_secs(6))
+                                .send()
+                                .await
+                            {
+                                Ok(ur) if ur.status().is_success() => ur
+                                    .json::<Value>()
+                                    .await
+                                    .ok()
+                                    .and_then(|uv| uv.get("total_usage").and_then(|x| x.as_f64()))
+                                    .map(|cents| cents / 100.0)
+                                    .unwrap_or(0.0),
+                                _ => 0.0,
+                            };
+                            let remain = (limit - used_usd).max(0.0);
+                            return json!({
+                                "supported": true,
+                                "available": remain > 0.0,
+                                "currency": "USD",
+                                "totalBalance": format!("{remain:.2}"),
+                                "note": format!("已用 ${used_usd:.2} / 总额 ${limit:.2}"),
+                                "checkedAt": now,
+                            });
+                        }
+                    }
+                }
+            }
+            json!({
+                "supported": false,
+                "note": "当前自定义接口未开放余额接口，已显示本地 Token 统计",
+                "checkedAt": now,
+            })
+        }
+        "ollama" => json!({
+            "supported": false,
+            "note": "本地 Ollama 免费运行，无云端额度消耗",
+            "checkedAt": now,
+        }),
+        _ => json!({
+            "supported": false,
+            "note": "该厂商不提供 API Key 余额查询，已显示本地 Token 统计",
+            "checkedAt": now,
+        }),
+    }
+}
+
+async fn get_quota_handler(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult<Json<Value>> {
+    let thread_id = q.get("threadId").and_then(|s| s.parse::<i64>().ok());
+    let refresh_balance = q
+        .get("refreshBalance")
+        .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+        .unwrap_or(true);
+
+    let (cfg, today, all_time, thread_stats) = {
+        let conn = state.db.conn()?;
+        let cfg = load_agent_config(&conn);
+        let today_prefix = format!("{}T00:00:00", chrono::Local::now().format("%Y-%m-%d"));
+        let today = query_usage_totals(&conn, Some(&today_prefix));
+        let all_time = query_usage_totals(&conn, None);
+        let t_stats = thread_id.and_then(|tid| {
+            conn.query_row(
+                "SELECT id, COALESCE(last_prompt_tokens,0), COALESCE(total_prompt_tokens,0), \
+                 COALESCE(total_completion_tokens,0), COALESCE(total_reasoning_tokens,0), \
+                 COALESCE(compacted_before_id,0), context_summary \
+                 FROM agent_threads WHERE id = ?1",
+                [tid],
+                |r| {
+                    let summary: Option<String> = r.get(6)?;
+                    let has_summary = summary.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false);
+                    Ok(json!({
+                        "id": r.get::<_, i64>(0)?,
+                        "lastPromptTokens": r.get::<_, i64>(1)?,
+                        "totalPromptTokens": r.get::<_, i64>(2)?,
+                        "totalCompletionTokens": r.get::<_, i64>(3)?,
+                        "totalReasoningTokens": r.get::<_, i64>(4)?,
+                        "compactedBeforeId": r.get::<_, i64>(5)?,
+                        "hasSummary": has_summary,
+                        "contextSummary": summary,
+                    }))
+                },
+            )
+            .ok()
+        });
+        (cfg, today, all_time, t_stats)
+    };
+
+    let balance = if refresh_balance {
+        let client = state.booth.client();
+        query_provider_balance(&client, &cfg).await
+    } else {
+        json!({ "supported": false, "note": "点击刷新可查询实时余额" })
+    };
+
+    Ok(Json(json!({
+        "provider": cfg.provider,
+        "model": cfg.model,
+        "balance": balance,
+        "today": today,
+        "allTime": all_time,
+        "thread": thread_stats,
+    })))
+}
+
+async fn call_llm_simple(
+    client: &reqwest::Client,
+    cfg: &AgentConfig,
+    messages: &[Value],
+    max_tokens: u32,
+    timeout_secs: u64,
+) -> Result<(String, TurnUsage), AppError> {
+    let endpoint = build_openai_endpoint(&cfg.api_base);
+    let body = json!({
+        "model": cfg.model,
+        "messages": messages,
+        "temperature": 0.2,
+        "max_tokens": max_tokens,
+    });
+    let mut req = client
+        .post(&endpoint)
+        .timeout(Duration::from_secs(timeout_secs))
+        .json(&body);
+    let key = cfg.api_key.trim();
+    if !key.is_empty() {
+        req = req.bearer_auth(key);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| AppError::upstream(format!("AI 请求失败：{e}")))?;
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| AppError::upstream(format!("读取 AI 响应失败：{e}")))?;
+    if !status.is_success() {
+        return Err(AppError::upstream(format!(
+            "AI 接口返回 HTTP {}：{}",
+            status.as_u16(),
+            truncate_str(text.trim(), 200)
+        )));
+    }
+    let val = serde_json::from_str::<Value>(&text)
+        .map_err(|e| AppError::upstream(format!("解析 AI 响应 JSON 失败：{e}")))?;
+    let usage = extract_usage_from_value(&val);
+    let raw_content = val
+        .pointer("/choices/0/message/content")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    // Strip any <think>...</think> wrapper if a reasoning model emits inline tags
+    let mut clean = String::new();
+    let mut splitter = ThinkTagSplitter::new();
+    splitter.push(&raw_content, |_| {}, |s| clean.push_str(s));
+    splitter.flush(|_| {}, |s| clean.push_str(s));
+    Ok((clean.trim().to_string(), usage))
+}
+
+async fn generate_short_title(
+    client: &reqwest::Client,
+    cfg: &AgentConfig,
+    user_text: &str,
+    assistant_reply: &str,
+) -> Option<String> {
+    let prompt = format!(
+        "请根据下面这轮 Unity/VRChat 改模对话，提炼一个简洁的中文主题标题（6~14字，不要引号、不要句号、不要编号、直接输出标题本身）：\n\n用户：{}\n\n助手摘要：{}",
+        truncate_str(user_text, 240),
+        truncate_str(assistant_reply, 360)
+    );
+    let msgs = vec![
+        json!({ "role": "system", "content": "你是对话标题生成助手，只输出简短中文标题本身。" }),
+        json!({ "role": "user", "content": prompt }),
+    ];
+    let (raw, _) = call_llm_simple(client, cfg, &msgs, 48, 12).await.ok()?;
+    let first_line = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let cleaned = first_line
+        .trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\'' | '“' | '”' | '‘' | '’' | '《' | '》' | '「' | '」' | '。' | '.' | ':' | '：' | '-' | '*' | '#'
+            )
+        })
+        .trim();
+    if cleaned.chars().count() < 2 {
+        return None;
+    }
+    Some(truncate_str(cleaned, 24))
+}
+
+async fn compact_thread_handler(
+    State(state): State<AppState>,
+    Path(thread_id): Path<i64>,
+    body: Option<Json<Value>>,
+) -> ApiResult<Json<Value>> {
+    let compact_all = body
+        .as_ref()
+        .and_then(|b| b.get("compactAll"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let (cfg, prev_summary, prev_compacted_id, uncompacted) = {
+        let conn = state.db.conn()?;
+        let cfg = load_agent_config(&conn);
+        if !cfg.is_ready() {
+            return Err(ApiError(AppError::invalid("尚未配置 AI 模型 API，无法执行上下文压缩")));
+        }
+        let row: Option<(Option<String>, i64)> = conn
+            .query_row(
+                "SELECT context_summary, COALESCE(compacted_before_id, 0) FROM agent_threads WHERE id = ?1",
+                [thread_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((prev_sum, prev_cid)) = row else {
+            return Err(ApiError(AppError::not_found("对话不存在")));
+        };
+        let mut stmt = conn.prepare(
+            "SELECT id, role, content FROM agent_messages WHERE thread_id = ?1 AND id > ?2 ORDER BY id ASC",
+        )?;
+        let rows: Vec<(i64, String, String)> = stmt
+            .query_map(params![thread_id, prev_cid], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+        (cfg, prev_sum.unwrap_or_default(), prev_cid, rows)
+    };
+
+    if uncompacted.len() < 2 {
+        return Err(ApiError(AppError::invalid(
+            "当前未压缩的消息少于 2 条，暂无需压缩",
+        )));
+    }
+
+    let split_idx = if !compact_all && uncompacted.len() >= 4 {
+        uncompacted.len() - 2
+    } else {
+        uncompacted.len()
+    };
+    let to_compact = &uncompacted[..split_idx];
+    let kept = &uncompacted[split_idx..];
+    let new_compacted_before_id = to_compact
+        .last()
+        .map(|(id, _, _)| *id)
+        .unwrap_or(prev_compacted_id);
+
+    let mut transcript = String::new();
+    if !prev_summary.trim().is_empty() {
+        transcript.push_str("【此前已压缩的上下文摘要】\n");
+        transcript.push_str(prev_summary.trim());
+        transcript.push_str("\n\n");
+    }
+    transcript.push_str("【本次需要合并压缩的对话记录】\n");
+    for (_, role, content) in to_compact {
+        let who = if role == "user" { "用户" } else { "AI助手" };
+        transcript.push_str(&format!("{who}：{}\n\n", truncate_str(content, 1600)));
+    }
+
+    let msgs = vec![
+        json!({
+            "role": "system",
+            "content": "你是 VRChat/Unity 改模 AI 助手的上下文压缩引擎。请将历史对话提炼成精炼、结构化的简体中文工作记忆摘要（不超过 900 字），必须保留：\n1. 当前 Unity 工程/场景/Avatar 素体与核心配置状态\n2. 已发现的问题（如粉红材质、PhysBone 超限、Missing Script、Shader/MA 组件等）及具体物体/路径名\n3. 已经执行过的修改或用户做出的决定\n4. 引用过的 AssetVault 素材 ID/名称与待办事项\n直接输出摘要正文，不要寒暄。"
+        }),
+        json!({
+            "role": "user",
+            "content": transcript,
+        }),
+    ];
+
+    let client = state.booth.client();
+    let (summary, usage) = call_llm_simple(&client, &cfg, &msgs, 1200, 60).await?;
+    if summary.trim().is_empty() {
+        return Err(ApiError(AppError::upstream("上下文压缩返回了空摘要")));
+    }
+
+    let mut est_after = estimate_tokens(&summary) + 600;
+    for (_, _, c) in kept {
+        est_after += estimate_tokens(c);
+    }
+
+    let updated_thread = {
+        let conn = state.db.conn()?;
+        let now = now_iso();
+        conn.execute(
+            "UPDATE agent_threads SET context_summary = ?1, compacted_before_id = ?2, \
+             last_prompt_tokens = ?3, total_prompt_tokens = COALESCE(total_prompt_tokens,0) + ?4, \
+             total_completion_tokens = COALESCE(total_completion_tokens,0) + ?5, \
+             updated_at = ?6 WHERE id = ?7",
+            params![
+                summary,
+                new_compacted_before_id,
+                est_after as i64,
+                usage.prompt_tokens as i64,
+                usage.completion_tokens as i64,
+                now,
+                thread_id,
+            ],
+        )?;
+        record_usage_log(
+            &conn,
+            Some(thread_id),
+            &cfg,
+            usage.prompt_tokens,
+            usage.completion_tokens,
+            usage.reasoning_tokens,
+            usage.cached_tokens,
+        );
+        thread_json(&conn, thread_id)?.ok_or_else(|| AppError::not_found("对话不存在"))?
+    };
+
+    Ok(Json(json!({
+        "ok": true,
+        "thread": updated_thread,
+        "compactedCount": to_compact.len(),
+        "summary": summary,
+        "estimatedTokensAfter": est_after,
+    })))
+}
+
+fn build_attached_items_context(conn: &Connection, item_ids: &[i64]) -> String {
+    let mut blocks = Vec::new();
+    for &iid in item_ids {
+        let row: Option<(String, String, String, String, String, String)> = conn
+            .query_row(
+                "SELECT COALESCE(i.title,''), COALESCE(i.title_zh,''), COALESCE(i.shop_name,''), \
+                 COALESCE(i.source_url,''), COALESCE(c.name,''), COALESCE(i.description,'') \
+                 FROM items i LEFT JOIN categories c ON c.id = i.cat_id WHERE i.id = ?1",
+                [iid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .ok();
+        let Some((title, title_zh, shop, url, cat, desc)) = row else {
+            continue;
+        };
+        let mut files = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT path, kind FROM assets WHERE item_id = ?1 ORDER BY id ASC LIMIT 8",
+        ) {
+            if let Ok(iter) = stmt.query_map([iid], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                for f in iter.flatten() {
+                    files.push(format!("{} ({})", base_name(&f.0), f.1));
+                }
+            }
+        }
+        let mut b = format!("- 素材 #{iid}：《{title}》");
+        if !title_zh.trim().is_empty() && title_zh.trim() != title.trim() {
+            b.push_str(&format!("（中文译名：{title_zh}）"));
+        }
+        if !cat.trim().is_empty() {
+            b.push_str(&format!(" | 分类：{cat}"));
+        }
+        if !shop.trim().is_empty() {
+            b.push_str(&format!(" | 店铺：{shop}"));
+        }
+        if !url.trim().is_empty() {
+            b.push_str(&format!(" | 链接：{url}"));
+        }
+        if !files.is_empty() {
+            b.push_str(&format!("\n  本地文件：{}", files.join("、")));
+        }
+        if !desc.trim().is_empty() {
+            b.push_str(&format!("\n  商品说明摘录：{}", truncate_str(desc.trim(), 700)));
+        }
+        blocks.push(b);
+    }
+    if blocks.is_empty() {
+        String::new()
+    } else {
+        format!("\n\n【用户本次拖入附带的素材】\n{}", blocks.join("\n"))
+    }
+}
+
+async fn chat_in_thread(
+    State(state): State<AppState>,
+    Path(thread_id): Path<i64>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let user_text = body
+        .get("message")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::invalid("message 必填"))?;
+
+    let ctx = body.get("context");
+    let ctx_item_id = ctx.and_then(|c| c.get("selectedItemId")).and_then(|v| v.as_i64());
+    let ctx_avatar = ctx.and_then(|c| c.get("avatarName")).and_then(|v| v.as_str()).map(|s| s.to_string());
+    let ctx_project_path = ctx
+        .and_then(|c| c.get("projectPath"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let (cfg, thread_proj_name, history_msgs, user_msg_id, user_msg_at, selected_item_hint) = {
+        let conn = state.db.conn()?;
+        let cfg = load_agent_config(&conn);
+        if !cfg.is_ready() {
+            return Err(ApiError(AppError::invalid(
+                "尚未配置 AI 模型接口：请点击右上角「⚙ 配置模型」填写 OpenAI 兼容 API 地址（如 DeepSeek / 硅基流动 / 本地 Ollama）与模型名称。",
+            )));
+        }
+        let thread_row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT project_name, title FROM agent_threads WHERE id = ?1",
+                [thread_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((proj_name, cur_title)) = thread_row else {
+            return Err(ApiError(AppError::not_found("对话不存在")));
+        };
+
+        let mut stmt = conn.prepare(
+            "SELECT role, content FROM agent_messages WHERE thread_id = ?1 ORDER BY id DESC LIMIT 20",
+        )?;
+        let mut hist: Vec<(String, String)> = stmt
+            .query_map([thread_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .filter_map(|r| r.ok())
+            .collect();
+        hist.reverse();
+
+        let now = now_iso();
+        conn.execute(
+            "INSERT INTO agent_messages(thread_id, role, content, tool_calls_json, created_at) VALUES (?1, 'user', ?2, NULL, ?3)",
+            params![thread_id, user_text, now],
+        )?;
+        let uid = conn.last_insert_rowid();
+
+        if cur_title == "新对话" || cur_title.trim().is_empty() {
+            let auto_title = truncate_str(user_text.lines().next().unwrap_or(user_text).trim(), 26);
+            let _ = conn.execute(
+                "UPDATE agent_threads SET title = ?1, updated_at = ?2 WHERE id = ?3",
+                params![auto_title, now, thread_id],
+            );
+        } else {
+            let _ = conn.execute(
+                "UPDATE agent_threads SET updated_at = ?1 WHERE id = ?2",
+                params![now, thread_id],
+            );
+        }
+
+        let item_hint: Option<String> = ctx_item_id.and_then(|iid| {
+            conn.query_row(
+                "SELECT COALESCE(title,''), COALESCE(title_zh,'') FROM items WHERE id=?1",
+                [iid],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .ok()
+            .map(|(t, tz)| {
+                if tz.trim().is_empty() || tz.trim() == t.trim() {
+                    format!("itemId={iid}「{t}」")
+                } else {
+                    format!("itemId={iid}「{t} / {tz}」")
+                }
+            })
+        });
+
+        (cfg, proj_name, hist, uid, now, item_hint)
+    };
+
+    let mut sys_lines = vec![
+        "你是内置在 AssetVault 改模模式中的 VRChat / Unity 3D 改模专家 AI Agent。".to_string(),
+        "你精通 VRChat SDK3、Unity 2022、lilToon / Poiyomi 着色器、Modular Avatar (MA)、VRCFury、PhysBone 动骨、BlendShape 穿模修形、FX/Gesture 表情层、BOOTH 素材导入与常见报错排查。".to_string(),
+        "工作原则：".to_string(),
+        "1. 尽量先调用内置工具（get_unity_context / inspect_unity_avatar / check_unity_console / search_vault_items / get_item_details）获取真实的 Unity 场景、控制台报错与 BOOTH 素材说明。常规体检在拿到 inspect_unity_avatar 与 check_unity_console 结果后即可直接总结结论，不要再用 execute_unity_csharp 反复写探测脚本浪费轮次。".to_string(),
+        "2. 思考过程保持简明扼要（2~5 行关键判断即可，避免冗长重复）；非原生推理模型可将简短思路放在 `<think>...</think>` 中，再输出清晰简体中文结论与可落地步骤（保留 Unity/VRChat 专有名词如 lilToon、BlendShape、PhysBone、Modular Avatar、Prefab）。".to_string(),
+        format!(
+            "3. 当前 Unity 写入权限：{}。",
+            if cfg.allow_unity_write {
+                "已开启（可调用 execute_unity_csharp 直接修改场景/资产；修改前请提醒用户或先确认安全，务必配合 Undo）"
+            } else {
+                "只读诊断模式（只能读取诊断，不能直接改动 Unity；如需修改请给出明确步骤，或提示用户在右上角开启「允许修改 Unity」）"
+            }
+        ),
+    ];
+    if !thread_proj_name.is_empty() {
+        sys_lines.push(format!("当前对话绑定工程：{thread_proj_name}"));
+    }
+    if let Some(ref pp) = ctx_project_path {
+        sys_lines.push(format!("当前 Unity 工程路径：{pp}"));
+    }
+    if let Some(ref av) = ctx_avatar {
+        if !av.trim().is_empty() {
+            sys_lines.push(format!("当前改模目标素体：{av}"));
+        }
+    }
+    if let Some(ref ih) = selected_item_hint {
+        sys_lines.push(format!(
+            "用户在 AssetVault 右侧速览区当前选中的素材：{ih}（可用 get_item_details 查看其完整说明与文件）"
+        ));
+    }
+
+    let mut llm_messages: Vec<Value> = Vec::with_capacity(history_msgs.len() + 2);
+    llm_messages.push(json!({ "role": "system", "content": sys_lines.join("\n") }));
+    for (r, c) in history_msgs {
+        if r == "user" || r == "assistant" {
+            llm_messages.push(json!({ "role": r, "content": truncate_str(&c, 2500) }));
+        }
+    }
+    llm_messages.push(json!({ "role": "user", "content": user_text }));
+
+    let client = state.booth.client();
+    let tools = agent_tool_definitions(cfg.allow_unity_write);
+    let mut tool_log: Vec<Value> = Vec::new();
+    let mut thinking_all = String::new();
+    let mut final_reply = String::new();
+    let mut use_tools = true;
+
+    for _round in 0..8 {
+        let mut round_thinking = String::new();
+        let mut round_content = String::new();
+        let turn = match call_llm_chat_stream(
+            &client,
+            &cfg,
+            &llm_messages,
+            if use_tools { Some(&tools) } else { None },
+            false,
+            |t| round_thinking.push_str(t),
+            |c| round_content.push_str(c),
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(e)
+                if use_tools
+                    && e.status == 400
+                    && (e.message.to_ascii_lowercase().contains("tool")
+                        || e.message.to_ascii_lowercase().contains("function")) =>
+            {
+                use_tools = false;
+                round_thinking.clear();
+                round_content.clear();
+                call_llm_chat_stream(
+                    &client,
+                    &cfg,
+                    &llm_messages,
+                    None,
+                    false,
+                    |t| round_thinking.push_str(t),
+                    |c| round_content.push_str(c),
+                )
+                .await?
+            }
+            Err(e) => return Err(ApiError(e)),
+        };
+
+        if !turn.thinking.trim().is_empty() {
+            if !thinking_all.is_empty() {
+                thinking_all.push_str("\n\n");
+            }
+            thinking_all.push_str(turn.thinking.trim());
+        }
+
+        if !turn.tool_calls.is_empty() {
+            let mut assistant_msg = json!({
+                "role": "assistant",
+                "content": if turn.content.is_empty() { Value::Null } else { json!(turn.content) },
+                "tool_calls": turn.tool_calls,
+            });
+            if !turn.thinking.trim().is_empty() {
+                assistant_msg["reasoning_content"] = json!(turn.thinking.trim());
+            }
+            llm_messages.push(assistant_msg);
+            for tc in turn.tool_calls {
+                let tc_id = tc
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("call_0")
+                    .to_string();
+                let fn_name = tc
+                    .pointer("/function/name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let raw_args = tc
+                    .pointer("/function/arguments")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("{}");
+                let parsed_args =
+                    serde_json::from_str::<Value>(raw_args).unwrap_or_else(|_| json!({}));
+                let label = tool_display_label(&fn_name, &parsed_args);
+                let t0 = Instant::now();
+                let (ok, summary, result_json) = execute_agent_tool(
+                    &state,
+                    &cfg,
+                    &fn_name,
+                    &parsed_args,
+                    ctx_project_path.as_deref(),
+                )
+                .await;
+                let duration_ms = t0.elapsed().as_millis() as u64;
+                let preview = truncate_str(&result_json.to_string(), 600);
+
+                tool_log.push(json!({
+                    "name": fn_name,
+                    "label": label,
+                    "args": parsed_args,
+                    "ok": ok,
+                    "status": if ok { "done" } else { "error" },
+                    "summary": summary,
+                    "durationMs": duration_ms,
+                    "preview": preview,
+                }));
+
+                let tool_content = truncate_str(&result_json.to_string(), 6000);
+                llm_messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": tc_id,
+                    "content": tool_content,
+                }));
+            }
+            continue;
+        }
+
+        final_reply = if turn.content.trim().is_empty() {
+            "（AI 返回了空内容）".to_string()
+        } else {
+            turn.content.trim().to_string()
+        };
+        break;
+    }
+
+    if final_reply.is_empty() {
+        llm_messages.push(json!({
+            "role": "user",
+            "content": "工具调用轮次已达上限。请不要再调用工具，直接基于上面已获得的诊断结果，给出清晰的简体中文总结与排查建议。"
+        }));
+        if let Ok(summary_turn) = call_llm_chat_stream(
+            &client,
+            &cfg,
+            &llm_messages,
+            None,
+            false,
+            |_| {},
+            |_| {},
+        )
+        .await
+        {
+            if !summary_turn.thinking.trim().is_empty() {
+                if !thinking_all.is_empty() {
+                    thinking_all.push_str("\n\n");
+                }
+                thinking_all.push_str(summary_turn.thinking.trim());
+            }
+            if !summary_turn.content.trim().is_empty() {
+                final_reply = summary_turn.content.trim().to_string();
+            }
+        }
+    }
+    if final_reply.is_empty() {
+        final_reply = "已执行完多轮工具诊断，但模型未生成最终总结，请再追问一句以继续。".to_string();
+    }
+
+    let thinking_opt = if thinking_all.trim().is_empty() {
+        None
+    } else {
+        Some(thinking_all.trim().to_string())
+    };
+
+    let (assistant_id, assistant_at, updated_thread) = {
+        let conn = state.db.conn()?;
+        let now = now_iso();
+        let tc_json = if tool_log.is_empty() {
+            None
+        } else {
+            Some(Value::Array(tool_log.clone()).to_string())
+        };
+        conn.execute(
+            "INSERT INTO agent_messages(thread_id, role, content, thinking, tool_calls_json, created_at) VALUES (?1, 'assistant', ?2, ?3, ?4, ?5)",
+            params![thread_id, final_reply, thinking_opt, tc_json, now],
+        )?;
+        let aid = conn.last_insert_rowid();
+        let _ = conn.execute(
+            "UPDATE agent_threads SET updated_at = ?1 WHERE id = ?2",
+            params![now, thread_id],
+        );
+        let th = thread_json(&conn, thread_id)?
+            .ok_or_else(|| AppError::internal("读取对话失败"))?;
+        (aid, now, th)
+    };
+
+    Ok(Json(json!({
+        "ok": true,
+        "thread": updated_thread,
+        "userMessage": {
+            "id": user_msg_id,
+            "threadId": thread_id,
+            "role": "user",
+            "content": user_text,
+            "thinking": Value::Null,
+            "toolCalls": [],
+            "createdAt": user_msg_at,
+        },
+        "assistantMessage": {
+            "id": assistant_id,
+            "threadId": thread_id,
+            "role": "assistant",
+            "content": final_reply,
+            "thinking": thinking_opt,
+            "toolCalls": tool_log,
+            "createdAt": assistant_at,
+        },
+    })))
+}
+
+fn sse_json(event_name: &str, payload: &Value) -> Result<Event, Infallible> {
+    Ok(Event::default()
+        .event(event_name)
+        .data(payload.to_string()))
+}
+
+async fn chat_in_thread_stream(
+    State(state): State<AppState>,
+    Path(thread_id): Path<i64>,
+    Json(body): Json<Value>,
+) -> Result<Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let raw_message = body
+        .get("message")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+
+    let raw_attachments: Vec<Value> = body
+        .get("attachments")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let skill_ids: Vec<String> = body
+        .get("skillIds")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if raw_message.is_empty() && raw_attachments.is_empty() {
+        return Err(ApiError(AppError::invalid("请输入问题或附带素材/图片")));
+    }
+    let user_text = if raw_message.is_empty() {
+        "请帮我查看并分析我附带的素材或图片。".to_string()
+    } else {
+        raw_message
+    };
+
+    // Process attachments: persist pasted images to disk, keep dataUrls for this LLM turn, collect itemIds.
+    let mut stored_attachments: Vec<Value> = Vec::new();
+    let mut turn_image_data_urls: Vec<String> = Vec::new();
+    let mut attached_item_ids: Vec<i64> = Vec::new();
+    for att in raw_attachments.into_iter().take(8) {
+        let kind = att.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+        if kind == "image" {
+            let data_url = att
+                .get("dataUrl")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if data_url.is_empty() {
+                continue;
+            }
+            let name = att
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("image.png")
+                .trim()
+                .to_string();
+            let (filename, mime) = save_data_url_image(&state.data_dir, data_url)?;
+            stored_attachments.push(json!({
+                "kind": "image",
+                "name": name,
+                "mime": mime,
+                "filename": filename,
+                "url": format!("/api/agent/attachments/{filename}"),
+            }));
+            turn_image_data_urls.push(data_url.to_string());
+        } else if kind == "item" {
+            if let Some(iid) = att.get("itemId").and_then(|v| v.as_i64()) {
+                if iid > 0 && !attached_item_ids.contains(&iid) {
+                    attached_item_ids.push(iid);
+                    stored_attachments.push(json!({
+                        "kind": "item",
+                        "itemId": iid,
+                        "title": att.get("title").and_then(|v| v.as_str()).unwrap_or(""),
+                        "titleZh": att.get("titleZh").and_then(|v| v.as_str()),
+                        "coverUrl": att.get("coverUrl").and_then(|v| v.as_str()),
+                    }));
+                }
+            }
+        }
+    }
+    let has_images = !turn_image_data_urls.is_empty();
+
+    let ctx = body.get("context");
+    let ctx_item_id = ctx.and_then(|c| c.get("selectedItemId")).and_then(|v| v.as_i64());
+    let ctx_avatar = ctx
+        .and_then(|c| c.get("avatarName"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let ctx_project_path = ctx
+        .and_then(|c| c.get("projectPath"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let (
+        cfg,
+        thread_proj_name,
+        title_locked,
+        prior_assistant_count,
+        context_summary,
+        history_msgs,
+        user_msg_id,
+        user_msg_at,
+        initial_thread,
+        selected_item_hint,
+        attached_items_context,
+    ) = {
+        let conn = state.db.conn()?;
+        let cfg = load_agent_config(&conn);
+        if !cfg.is_ready() {
+            return Err(ApiError(AppError::invalid(
+                "尚未配置 AI 模型 API：请前往「设置 → AI 模型与多厂商 API」选择厂商并填写 API Key。",
+            )));
+        }
+        let thread_row: Option<(String, String, i64, Option<String>, i64)> = conn
+            .query_row(
+                "SELECT project_name, title, COALESCE(title_locked, 0), context_summary, COALESCE(compacted_before_id, 0) \
+                 FROM agent_threads WHERE id = ?1",
+                [thread_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        let Some((proj_name, cur_title, t_locked, ctx_summary, compacted_before_id)) = thread_row else {
+            return Err(ApiError(AppError::not_found("对话不存在")));
+        };
+
+        let prior_asst_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM agent_messages WHERE thread_id = ?1 AND role = 'assistant'",
+                [thread_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+
+        let mut stmt = conn.prepare(
+            "SELECT role, content, attachments_json FROM agent_messages \
+             WHERE thread_id = ?1 AND id > ?2 ORDER BY id DESC LIMIT 30",
+        )?;
+        let mut hist: Vec<(String, String, Option<String>)> = stmt
+            .query_map(params![thread_id, compacted_before_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+        hist.reverse();
+
+        let att_json = if stored_attachments.is_empty() {
+            None
+        } else {
+            Some(Value::Array(stored_attachments.clone()).to_string())
+        };
+
+        let now = now_iso();
+        conn.execute(
+            "INSERT INTO agent_messages(thread_id, role, content, thinking, tool_calls_json, attachments_json, created_at) \
+             VALUES (?1, 'user', ?2, NULL, NULL, ?3, ?4)",
+            params![thread_id, user_text, att_json, now],
+        )?;
+        let uid = conn.last_insert_rowid();
+
+        if t_locked == 0 && (cur_title == "新对话" || cur_title.trim().is_empty()) {
+            let auto_title = truncate_str(user_text.lines().next().unwrap_or(&user_text).trim(), 24);
+            let _ = conn.execute(
+                "UPDATE agent_threads SET title = ?1, updated_at = ?2 WHERE id = ?3",
+                params![auto_title, now, thread_id],
+            );
+        } else {
+            let _ = conn.execute(
+                "UPDATE agent_threads SET updated_at = ?1 WHERE id = ?2",
+                params![now, thread_id],
+            );
+        }
+        let th = thread_json(&conn, thread_id)?
+            .ok_or_else(|| AppError::not_found("对话不存在"))?;
+
+        let item_hint: Option<String> = ctx_item_id.and_then(|iid| {
+            conn.query_row(
+                "SELECT COALESCE(title,''), COALESCE(title_zh,'') FROM items WHERE id=?1",
+                [iid],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .ok()
+            .map(|(t, tz)| {
+                if tz.trim().is_empty() || tz.trim() == t.trim() {
+                    format!("itemId={iid}「{t}」")
+                } else {
+                    format!("itemId={iid}「{t} / {tz}」")
+                }
+            })
+        });
+
+        let attached_ctx = build_attached_items_context(&conn, &attached_item_ids);
+
+        (
+            cfg,
+            proj_name,
+            t_locked != 0,
+            prior_asst_cnt,
+            ctx_summary.unwrap_or_default(),
+            hist,
+            uid,
+            now,
+            th,
+            item_hint,
+            attached_ctx,
+        )
+    };
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(128);
+
+    tokio::spawn(async move {
+        let user_msg_json = json!({
+            "id": user_msg_id,
+            "threadId": thread_id,
+            "role": "user",
+            "content": user_text,
+            "thinking": Value::Null,
+            "toolCalls": [],
+            "attachments": stored_attachments,
+            "createdAt": user_msg_at,
+        });
+        if tx
+            .send(sse_json(
+                "start",
+                &json!({ "thread": initial_thread, "userMessage": user_msg_json }),
+            ))
+            .await
+            .is_err()
+        {
+            return;
+        }
+
+        let mut sys_lines = vec![
+            "你是内置在 AssetVault 改模模式中的 VRChat / Unity 3D 改模专家 AI Agent。".to_string(),
+            "你精通 VRChat SDK3、Unity 2022、lilToon / Poiyomi 着色器、Modular Avatar (MA)、VRCFury、AAO (Avatar Optimizer)、PhysBone 动骨、BlendShape 穿模修形、FX/Gesture 表情层、BOOTH 素材导入与常见报错排查。".to_string(),
+            "工作原则：".to_string(),
+            "1. 尽量先调用内置工具（get_unity_context / inspect_unity_avatar / check_unity_console / search_vault_items / get_item_details / read_skill）获取真实的 Unity 场景、控制台报错、改模技能文档与 BOOTH 素材说明。常规体检在拿到 inspect_unity_avatar 与 check_unity_console 结果后即可直接总结结论，不要再用 execute_unity_csharp 反复写探测脚本浪费轮次。".to_string(),
+            "2. 思考过程保持简明扼要（2~5 行关键判断即可，避免冗长重复）；非原生推理模型可将简短思路放在 `<think>...</think>` 中，再输出清晰简体中文结论与可落地步骤（保留 Unity/VRChat 专有名词如 lilToon、BlendShape、PhysBone、Modular Avatar、Prefab）。".to_string(),
+            format!(
+                "3. 当前 Unity 写入权限：{}。",
+                if cfg.allow_unity_write {
+                    "已开启（可调用 execute_unity_csharp 直接修改场景/资产；修改前请提醒用户或先确认安全，务必配合 Undo）"
+                } else {
+                    "只读诊断模式（只能读取诊断，不能直接改动 Unity；如需修改请给出明确步骤，或提示用户在右上角开启「允许修改 Unity」）"
+                }
+            ),
+        ];
+        if !thread_proj_name.is_empty() {
+            sys_lines.push(format!("当前对话绑定工程：{thread_proj_name}"));
+        }
+        if let Some(ref pp) = ctx_project_path {
+            sys_lines.push(format!("当前 Unity 工程路径：{pp}"));
+        }
+        if let Some(ref av) = ctx_avatar {
+            if !av.trim().is_empty() {
+                sys_lines.push(format!("当前改模目标素体：{av}"));
+            }
+        }
+        if let Some(ref ih) = selected_item_hint {
+            sys_lines.push(format!(
+                "用户在 AssetVault 右侧速览区当前选中的素材：{ih}（可用 get_item_details 查看其完整说明与文件）"
+            ));
+        }
+
+        let skills_section = agent_skills::skills_prompt_section(&state.data_dir, &skill_ids);
+        if !skills_section.trim().is_empty() {
+            sys_lines.push(String::new());
+            sys_lines.push(skills_section);
+        }
+
+        if !context_summary.trim().is_empty() {
+            sys_lines.push(String::new());
+            sys_lines.push("【此前对话的压缩记忆摘要（请延续其中上下文）】".to_string());
+            sys_lines.push(context_summary.trim().to_string());
+        }
+
+        let mut llm_messages: Vec<Value> = Vec::with_capacity(history_msgs.len() + 2);
+        llm_messages.push(json!({ "role": "system", "content": sys_lines.join("\n") }));
+        for (r, c, att_raw) in history_msgs {
+            if r == "user" || r == "assistant" {
+                let mut msg_txt = truncate_str(&c, 2500);
+                if r == "user" {
+                    if let Some(ar) = att_raw.as_deref() {
+                        if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(ar) {
+                            let notes: Vec<String> = arr
+                                .iter()
+                                .filter_map(|a| match a.get("kind").and_then(|k| k.as_str()) {
+                                    Some("item") => Some(format!(
+                                        "[附带素材 #{} 《{}》]",
+                                        a.get("itemId").and_then(|v| v.as_i64()).unwrap_or(0),
+                                        a.get("title").and_then(|v| v.as_str()).unwrap_or("")
+                                    )),
+                                    Some("image") => Some(format!(
+                                        "[附带历史图片：{}]",
+                                        a.get("name").and_then(|v| v.as_str()).unwrap_or("image")
+                                    )),
+                                    _ => None,
+                                })
+                                .collect();
+                            if !notes.is_empty() {
+                                msg_txt.push_str(&format!("\n{}", notes.join(" ")));
+                            }
+                        }
+                    }
+                }
+                llm_messages.push(json!({ "role": r, "content": msg_txt }));
+            }
+        }
+
+        let enriched_user_text = format!("{user_text}{attached_items_context}");
+        if has_images {
+            let mut parts = vec![json!({ "type": "text", "text": enriched_user_text })];
+            for data_url in &turn_image_data_urls {
+                parts.push(json!({
+                    "type": "image_url",
+                    "image_url": { "url": data_url }
+                }));
+            }
+            llm_messages.push(json!({ "role": "user", "content": parts }));
+        } else {
+            llm_messages.push(json!({ "role": "user", "content": enriched_user_text }));
+        }
+
+        let client = state.booth.client();
+        let tools = agent_tool_definitions(cfg.allow_unity_write);
+        let mut tool_log: Vec<Value> = Vec::new();
+        let mut thinking_all = String::new();
+        let mut final_reply = String::new();
+        let mut use_tools = true;
+        let mut step_seq = 0usize;
+
+        let mut last_prompt_tokens: u64 = 0;
+        let mut sum_prompt_tokens: u64 = 0;
+        let mut sum_completion_tokens: u64 = 0;
+        let mut sum_reasoning_tokens: u64 = 0;
+        let mut sum_cached_tokens: u64 = 0;
+        let mut any_reasoning_exact = false;
+
+        let accumulate_usage = |u: &TurnUsage,
+                                last_p: &mut u64,
+                                sum_p: &mut u64,
+                                sum_c: &mut u64,
+                                sum_r: &mut u64,
+                                sum_ca: &mut u64,
+                                any_rx: &mut bool| {
+            if u.prompt_tokens > 0 {
+                *last_p = u.prompt_tokens;
+                *sum_p += u.prompt_tokens;
+            }
+            *sum_c += u.completion_tokens;
+            *sum_r += u.reasoning_tokens;
+            *sum_ca += u.cached_tokens;
+            if u.has_reasoning_exact {
+                *any_rx = true;
+            }
+        };
+
+        for round in 0..8 {
+            if tx.is_closed() {
+                return;
+            }
+            step_seq += 1;
+            let llm_step_id = format!("llm-{step_seq}");
+            let llm_label = if round == 0 {
+                format!("第 {} 步 · 分析问题与规划思路", round + 1)
+            } else {
+                format!("第 {} 步 · 汇总工具结果并推理", round + 1)
+            };
+            let _ = tx
+                .send(sse_json(
+                    "step",
+                    &json!({
+                        "id": llm_step_id,
+                        "kind": "llm",
+                        "label": llm_label,
+                        "status": "running",
+                    }),
+                ))
+                .await;
+
+            let round_start = Instant::now();
+            let tx_think = tx.clone();
+            let tx_content = tx.clone();
+            let mut need_think_sep = !thinking_all.is_empty();
+            let call_res = call_llm_chat_stream(
+                &client,
+                &cfg,
+                &llm_messages,
+                if use_tools { Some(&tools) } else { None },
+                has_images,
+                |t| {
+                    if need_think_sep && !t.trim().is_empty() {
+                        need_think_sep = false;
+                        let _ = tx_think.try_send(sse_json("thinking", &json!({ "delta": "\n\n" })));
+                    }
+                    let _ = tx_think.try_send(sse_json("thinking", &json!({ "delta": t })));
+                },
+                |c| {
+                    let _ = tx_content.try_send(sse_json("content", &json!({ "delta": c })));
+                },
+            )
+            .await;
+
+            let turn = match call_res {
+                Ok(v) => v,
+                Err(e)
+                    if use_tools
+                        && e.status == 400
+                        && e.code != "VISION_UNSUPPORTED"
+                        && (e.message.to_ascii_lowercase().contains("tool")
+                            || e.message.to_ascii_lowercase().contains("function")) =>
+                {
+                    use_tools = false;
+                    let tx_t2 = tx.clone();
+                    let tx_c2 = tx.clone();
+                    match call_llm_chat_stream(
+                        &client,
+                        &cfg,
+                        &llm_messages,
+                        None,
+                        has_images,
+                        |t| {
+                            let _ = tx_t2.try_send(sse_json("thinking", &json!({ "delta": t })));
+                        },
+                        |c| {
+                            let _ = tx_c2.try_send(sse_json("content", &json!({ "delta": c })));
+                        },
+                    )
+                    .await
+                    {
+                        Ok(v) => v,
+                        Err(err2) => {
+                            let _ = tx
+                                .send(sse_json(
+                                    "step",
+                                    &json!({
+                                        "id": llm_step_id,
+                                        "kind": "llm",
+                                        "label": llm_label,
+                                        "status": "error",
+                                        "summary": err2.message,
+                                        "durationMs": round_start.elapsed().as_millis() as u64,
+                                    }),
+                                ))
+                                .await;
+                            let _ = tx
+                                .send(sse_json("error", &json!({ "message": err2.message })))
+                                .await;
+                            return;
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = tx
+                        .send(sse_json(
+                            "step",
+                            &json!({
+                                "id": llm_step_id,
+                                "kind": "llm",
+                                "label": llm_label,
+                                "status": "error",
+                                "summary": e.message,
+                                "durationMs": round_start.elapsed().as_millis() as u64,
+                            }),
+                        ))
+                        .await;
+                    let _ = tx
+                        .send(sse_json("error", &json!({ "message": e.message })))
+                        .await;
+                    return;
+                }
+            };
+
+            accumulate_usage(
+                &turn.usage,
+                &mut last_prompt_tokens,
+                &mut sum_prompt_tokens,
+                &mut sum_completion_tokens,
+                &mut sum_reasoning_tokens,
+                &mut sum_cached_tokens,
+                &mut any_reasoning_exact,
+            );
+
+            let round_ms = round_start.elapsed().as_millis() as u64;
+            if !turn.thinking.trim().is_empty() {
+                if !thinking_all.is_empty() {
+                    thinking_all.push_str("\n\n");
+                }
+                thinking_all.push_str(turn.thinking.trim());
+            }
+
+            let round_summary = if !turn.tool_calls.is_empty() {
+                format!("决定调用 {} 个工具继续排查", turn.tool_calls.len())
+            } else {
+                "已生成回答".to_string()
+            };
+            let _ = tx
+                .send(sse_json(
+                    "step",
+                    &json!({
+                        "id": llm_step_id,
+                        "kind": "llm",
+                        "label": llm_label,
+                        "status": "done",
+                        "summary": round_summary,
+                        "durationMs": round_ms,
+                    }),
+                ))
+                .await;
+
+            if !turn.tool_calls.is_empty() {
+                let mut assistant_msg = json!({
+                    "role": "assistant",
+                    "content": if turn.content.is_empty() { Value::Null } else { json!(turn.content) },
+                    "tool_calls": turn.tool_calls,
+                });
+                if !turn.thinking.trim().is_empty() {
+                    assistant_msg["reasoning_content"] = json!(turn.thinking.trim());
+                }
+                llm_messages.push(assistant_msg);
+                for tc in turn.tool_calls {
+                    if tx.is_closed() {
+                        return;
+                    }
+                    step_seq += 1;
+                    let tool_step_id = format!("tool-{step_seq}");
+                    let tc_id = tc
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("call_0")
+                        .to_string();
+                    let fn_name = tc
+                        .pointer("/function/name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let raw_args = tc
+                        .pointer("/function/arguments")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("{}");
+                    let parsed_args =
+                        serde_json::from_str::<Value>(raw_args).unwrap_or_else(|_| json!({}));
+                    let label = tool_display_label(&fn_name, &parsed_args);
+
+                    let _ = tx
+                        .send(sse_json(
+                            "step",
+                            &json!({
+                                "id": tool_step_id,
+                                "kind": "tool",
+                                "name": fn_name,
+                                "label": label,
+                                "args": parsed_args,
+                                "status": "running",
+                            }),
+                        ))
+                        .await;
+
+                    let t0 = Instant::now();
+                    let (ok, summary, result_json) = execute_agent_tool(
+                        &state,
+                        &cfg,
+                        &fn_name,
+                        &parsed_args,
+                        ctx_project_path.as_deref(),
+                    )
+                    .await;
+                    let duration_ms = t0.elapsed().as_millis() as u64;
+                    let preview = truncate_str(&result_json.to_string(), 600);
+
+                    let step_record = json!({
+                        "id": tool_step_id,
+                        "kind": "tool",
+                        "name": fn_name,
+                        "label": label,
+                        "args": parsed_args,
+                        "ok": ok,
+                        "status": if ok { "done" } else { "error" },
+                        "summary": summary,
+                        "durationMs": duration_ms,
+                        "preview": preview,
+                    });
+                    let _ = tx.send(sse_json("step", &step_record)).await;
+                    tool_log.push(step_record);
+
+                    let tool_content = truncate_str(&result_json.to_string(), 6000);
+                    llm_messages.push(json!({
+                        "role": "tool",
+                        "tool_call_id": tc_id,
+                        "content": tool_content,
+                    }));
+                }
+                continue;
+            }
+
+            final_reply = if turn.content.trim().is_empty() {
+                "（AI 返回了空内容）".to_string()
+            } else {
+                turn.content.trim().to_string()
+            };
+            break;
+        }
+
+        if final_reply.is_empty() && !tx.is_closed() {
+            step_seq += 1;
+            let sum_step_id = format!("llm-summary-{step_seq}");
+            let sum_label = "汇总已获取结果并生成最终结论";
+            let _ = tx
+                .send(sse_json(
+                    "step",
+                    &json!({
+                        "id": sum_step_id,
+                        "kind": "llm",
+                        "label": sum_label,
+                        "status": "running",
+                    }),
+                ))
+                .await;
+            llm_messages.push(json!({
+                "role": "user",
+                "content": "工具调用轮次已达上限。请不要再调用工具，直接基于上面已获得的诊断结果，给出清晰的简体中文总结与排查建议。"
+            }));
+            let t_sum = Instant::now();
+            let tx_t = tx.clone();
+            let tx_c = tx.clone();
+            let mut need_sep = !thinking_all.is_empty();
+            match call_llm_chat_stream(
+                &client,
+                &cfg,
+                &llm_messages,
+                None,
+                has_images,
+                |t| {
+                    if need_sep && !t.trim().is_empty() {
+                        need_sep = false;
+                        let _ = tx_t.try_send(sse_json("thinking", &json!({ "delta": "\n\n" })));
+                    }
+                    let _ = tx_t.try_send(sse_json("thinking", &json!({ "delta": t })));
+                },
+                |c| {
+                    let _ = tx_c.try_send(sse_json("content", &json!({ "delta": c })));
+                },
+            )
+            .await
+            {
+                Ok(sum_turn) => {
+                    accumulate_usage(
+                        &sum_turn.usage,
+                        &mut last_prompt_tokens,
+                        &mut sum_prompt_tokens,
+                        &mut sum_completion_tokens,
+                        &mut sum_reasoning_tokens,
+                        &mut sum_cached_tokens,
+                        &mut any_reasoning_exact,
+                    );
+                    if !sum_turn.thinking.trim().is_empty() {
+                        if !thinking_all.is_empty() {
+                            thinking_all.push_str("\n\n");
+                        }
+                        thinking_all.push_str(sum_turn.thinking.trim());
+                    }
+                    if !sum_turn.content.trim().is_empty() {
+                        final_reply = sum_turn.content.trim().to_string();
+                    }
+                    let _ = tx
+                        .send(sse_json(
+                            "step",
+                            &json!({
+                                "id": sum_step_id,
+                                "kind": "llm",
+                                "label": sum_label,
+                                "status": "done",
+                                "summary": "已输出最终总结",
+                                "durationMs": t_sum.elapsed().as_millis() as u64,
+                            }),
+                        ))
+                        .await;
+                }
+                Err(e) => {
+                    let _ = tx
+                        .send(sse_json(
+                            "step",
+                            &json!({
+                                "id": sum_step_id,
+                                "kind": "llm",
+                                "label": sum_label,
+                                "status": "error",
+                                "summary": e.message,
+                                "durationMs": t_sum.elapsed().as_millis() as u64,
+                            }),
+                        ))
+                        .await;
+                }
+            }
+        }
+
+        if final_reply.is_empty() {
+            final_reply = "已执行完多轮工具诊断，但模型未生成最终总结，请再追问一句以继续。".to_string();
+        }
+        let thinking_opt = if thinking_all.trim().is_empty() {
+            None
+        } else {
+            Some(thinking_all.trim().to_string())
+        };
+
+        // Fallback token estimates when upstream omits usage or reasoning_tokens
+        if last_prompt_tokens == 0 {
+            let mut est = 0u64;
+            for m in &llm_messages {
+                if let Some(s) = m.get("content").and_then(|v| v.as_str()) {
+                    est += estimate_tokens(s);
+                } else if let Some(arr) = m.get("content").and_then(|v| v.as_array()) {
+                    for part in arr {
+                        if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+                            est += estimate_tokens(t);
+                        } else if part.get("type").and_then(|v| v.as_str()) == Some("image_url") {
+                            est += 1024;
+                        }
+                    }
+                }
+            }
+            last_prompt_tokens = est;
+            if sum_prompt_tokens == 0 {
+                sum_prompt_tokens = est;
+            }
+        }
+        if sum_reasoning_tokens == 0 && thinking_opt.is_some() {
+            sum_reasoning_tokens = estimate_tokens(thinking_opt.as_deref().unwrap_or(""));
+        }
+        if sum_completion_tokens == 0 {
+            sum_completion_tokens = estimate_tokens(&final_reply) + sum_reasoning_tokens;
+        }
+        let next_context_tokens = last_prompt_tokens + estimate_tokens(&final_reply);
+
+        let usage_json = json!({
+            "promptTokens": sum_prompt_tokens,
+            "completionTokens": sum_completion_tokens,
+            "reasoningTokens": sum_reasoning_tokens,
+            "reasoningExact": any_reasoning_exact,
+            "cachedTokens": sum_cached_tokens,
+            "totalTokens": sum_prompt_tokens + sum_completion_tokens,
+        });
+        let _ = tx.send(sse_json("usage", &usage_json)).await;
+
+        let saved = state.db.conn().map_err(AppError::from).and_then(|conn| {
+            let now = now_iso();
+            let tc_json = if tool_log.is_empty() {
+                None
+            } else {
+                Some(Value::Array(tool_log.clone()).to_string())
+            };
+            conn.execute(
+                "INSERT INTO agent_messages(thread_id, role, content, thinking, tool_calls_json, prompt_tokens, completion_tokens, reasoning_tokens, created_at) \
+                 VALUES (?1, 'assistant', ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    thread_id,
+                    final_reply,
+                    thinking_opt,
+                    tc_json,
+                    sum_prompt_tokens as i64,
+                    sum_completion_tokens as i64,
+                    sum_reasoning_tokens as i64,
+                    now
+                ],
+            )
+            .map_err(|e| AppError::internal(e.to_string()))?;
+            let aid = conn.last_insert_rowid();
+            let _ = conn.execute(
+                "UPDATE agent_threads SET updated_at = ?1, last_prompt_tokens = ?2, \
+                 total_prompt_tokens = COALESCE(total_prompt_tokens, 0) + ?3, \
+                 total_completion_tokens = COALESCE(total_completion_tokens, 0) + ?4, \
+                 total_reasoning_tokens = COALESCE(total_reasoning_tokens, 0) + ?5 \
+                 WHERE id = ?6",
+                params![
+                    now,
+                    next_context_tokens as i64,
+                    sum_prompt_tokens as i64,
+                    sum_completion_tokens as i64,
+                    sum_reasoning_tokens as i64,
+                    thread_id
+                ],
+            );
+            record_usage_log(
+                &conn,
+                Some(thread_id),
+                &cfg,
+                sum_prompt_tokens,
+                sum_completion_tokens,
+                sum_reasoning_tokens,
+                sum_cached_tokens,
+            );
+            let th = thread_json(&conn, thread_id)?
+                .ok_or_else(|| AppError::internal("读取对话失败"))?;
+            Ok((aid, now, th))
+        });
+
+        match saved {
+            Ok((assistant_id, assistant_at, updated_thread)) => {
+                let _ = tx
+                    .send(sse_json(
+                        "done",
+                        &json!({
+                            "thread": updated_thread,
+                            "usage": usage_json,
+                            "assistantMessage": {
+                                "id": assistant_id,
+                                "threadId": thread_id,
+                                "role": "assistant",
+                                "content": final_reply,
+                                "thinking": thinking_opt,
+                                "toolCalls": tool_log,
+                                "promptTokens": sum_prompt_tokens,
+                                "completionTokens": sum_completion_tokens,
+                                "reasoningTokens": sum_reasoning_tokens,
+                                "createdAt": assistant_at,
+                            },
+                        }),
+                    ))
+                    .await;
+
+                // Auto-name the thread after the first assistant reply if user hasn't manually renamed it.
+                if !title_locked && prior_assistant_count == 0 && !tx.is_closed() {
+                    if let Some(auto_title) =
+                        generate_short_title(&client, &cfg, &user_text, &final_reply).await
+                    {
+                        if let Ok(conn) = state.db.conn() {
+                            let still_unlocked: bool = conn
+                                .query_row(
+                                    "SELECT COALESCE(title_locked, 0) FROM agent_threads WHERE id = ?1",
+                                    [thread_id],
+                                    |r| r.get::<_, i64>(0),
+                                )
+                                .map(|v| v == 0)
+                                .unwrap_or(false);
+                            if still_unlocked {
+                                let _ = conn.execute(
+                                    "UPDATE agent_threads SET title = ?1 WHERE id = ?2",
+                                    params![auto_title, thread_id],
+                                );
+                                if let Ok(Some(titled_thread)) = thread_json(&conn, thread_id) {
+                                    let _ = tx
+                                        .send(sse_json("title", &json!({ "thread": titled_thread })))
+                                        .await;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = tx
+                    .send(sse_json("error", &json!({ "message": e.message })))
+                    .await;
+            }
+        }
+    });
+
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|ev| (ev, rx))
+    });
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}

@@ -89,6 +89,7 @@ pub async fn create_item(
     })?;
     let id = conn.last_insert_rowid();
     sync_items_fts(&conn, id);
+    let _ = super::classify::apply_category_evidence(&conn, id, true);
     let _ = reindex_item_search(&conn, id);
     let item = get_item_detail(&conn, id)?
         .ok_or_else(|| AppError::internal("failed to load created item"))?;
@@ -252,6 +253,7 @@ pub async fn batch_restore_items(
                     params![now_iso(), id],
                 )?;
                 sync_items_fts(&conn, *id);
+                mark_search_dirty(&conn, *id);
                 restored += 1;
             }
             Some(_) => failed.push(json!({
@@ -341,6 +343,15 @@ pub async fn patch_item(
     if let Some(ref tags) = tags_in {
         set_item_tags(&conn, id, tags, "manual")?;
     }
+    let cat_trigger = obj.keys().any(|k| {
+        matches!(
+            k.as_str(),
+            "title" | "title_ja" | "description" | "shop_name" | "author" | "category_name" | "category_parent" | "tags"
+        )
+    });
+    if cat_trigger {
+        let _ = super::classify::apply_category_evidence(&conn, id, true);
+    }
     let _ = reindex_item_search(&conn, id);
     let item = get_item_detail(&conn, id)?
         .ok_or_else(|| AppError::not_found("条目不存在"))?;
@@ -389,6 +400,7 @@ pub async fn restore_item(
         params![now_iso(), id],
     )?;
     sync_items_fts(&conn, id);
+    mark_search_dirty(&conn, id);
     let row = item_row_json(&conn, id)?.ok_or_else(|| AppError::not_found("条目不存在"))?;
     Ok(Json(row))
 }
@@ -605,6 +617,10 @@ pub async fn merge_items(
     tx.commit()?;
     sync_items_fts(&conn, target_id);
     sync_items_fts(&conn, source_id);
+    let _ = super::classify::match_item_avatars_db(&conn, target_id);
+    let _ = super::classify::apply_category_evidence(&conn, target_id, true);
+    mark_search_dirty(&conn, target_id);
+    mark_search_dirty(&conn, source_id);
     let target = get_item_detail(&conn, target_id)?;
     Ok(Json(json!({
         "movedAssets": moved_assets,
@@ -650,6 +666,7 @@ pub async fn delete_item_tag(
         params![id, tag_id],
     )?;
     sync_items_fts(&conn, id);
+    mark_search_dirty(&conn, id);
     let item = get_item_detail(&conn, id)?
         .ok_or_else(|| AppError::not_found("条目不存在"))?;
     Ok(Json(item))
@@ -664,22 +681,32 @@ fn save_media_image(
     ext: &str,
 ) -> Result<(String, Option<String>, Option<u32>, Option<u32>, usize, String), AppError> {
     let sha = hex::encode(Sha256::digest(bytes));
-    let safe_ext = if ext.is_empty() { "png" } else { ext };
-    let item_dir = media_dir.join(format!("items/{item_id}"));
+    let (mut w, mut h) = (None, None);
+    let mut detected_ext: Option<&str> = None;
+    if let Ok(probe) = av_core::images::probe_image(bytes, Some(64_000_000)) {
+        w = Some(probe.width);
+        h = Some(probe.height);
+        detected_ext = match probe.format.as_str() {
+            "jpeg" | "jpg" => Some("jpg"),
+            "png" => Some("png"),
+            "webp" => Some("webp"),
+            "gif" => Some("gif"),
+            _ => None,
+        };
+    }
+    let safe_ext = detected_ext
+        .or_else(|| if ext.is_empty() { None } else { Some(ext) })
+        .unwrap_or("png");
+    let item_dir = media_dir.join(item_id.to_string());
     std::fs::create_dir_all(&item_dir)?;
-    let rel_file = format!("items/{item_id}/{}.{}", &sha[..16], safe_ext);
+    let rel_file = format!("{item_id}/{}.{}", &sha[..16], safe_ext);
     let abs_file = media_dir.join(&rel_file);
     if !abs_file.exists() {
         std::fs::write(&abs_file, bytes)?;
     }
-    let (mut w, mut h) = (None, None);
     let mut thumb_rel = None;
-    if let Ok(probe) = av_core::images::probe_image(bytes, Some(64_000_000)) {
-        w = Some(probe.width);
-        h = Some(probe.height);
-    }
     if let Ok(th) = av_core::images::make_thumbnail(bytes, 480, "webp", Some(82), Some(64_000_000)) {
-        let rel_th = format!("items/{item_id}/{}_480.webp", &sha[..16]);
+        let rel_th = format!("{item_id}/{}.thumb.webp", &sha[..16]);
         let abs_th = media_dir.join(&rel_th);
         if std::fs::write(&abs_th, &th.data).is_ok() {
             thumb_rel = Some(rel_th);
@@ -807,6 +834,186 @@ pub async fn reorder_item_images(
     Ok(Json(item))
 }
 
+pub struct BoothImageDownloadStats {
+    pub downloaded: usize,
+    pub added: usize,
+    pub reused: usize,
+    pub duplicates: usize,
+    pub failed: usize,
+}
+
+fn infer_image_ext(url: &str, content_type: Option<&str>) -> &'static str {
+    if let Some(ct) = content_type {
+        let low = ct.to_ascii_lowercase();
+        if low.contains("png") {
+            return "png";
+        }
+        if low.contains("webp") {
+            return "webp";
+        }
+        if low.contains("gif") {
+            return "gif";
+        }
+        if low.contains("jpeg") || low.contains("jpg") {
+            return "jpg";
+        }
+    }
+    let path_part = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
+    if path_part.ends_with(".png") {
+        "png"
+    } else if path_part.ends_with(".webp") {
+        "webp"
+    } else if path_part.ends_with(".gif") {
+        "gif"
+    } else {
+        "jpg"
+    }
+}
+
+pub async fn download_booth_images_for_item(
+    state: &AppState,
+    item_id: i64,
+    image_urls: &[String],
+) -> BoothImageDownloadStats {
+    let mut stats = BoothImageDownloadStats {
+        downloaded: 0,
+        added: 0,
+        reused: 0,
+        duplicates: 0,
+        failed: 0,
+    };
+    if image_urls.is_empty() {
+        return stats;
+    }
+
+    let (mut existing_urls, mut existing_shas, mut next_pos) = {
+        let Ok(conn) = state.db.conn() else {
+            return stats;
+        };
+        let mut urls = std::collections::HashSet::<String>::new();
+        let mut shas = std::collections::HashSet::<String>::new();
+        if let Ok(mut stmt) =
+            conn.prepare("SELECT source_url, sha256 FROM item_images WHERE item_id=?1")
+        {
+            if let Ok(rows) = stmt.query_map([item_id], |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                ))
+            }) {
+                for (u, s) in rows.flatten() {
+                    if let Some(u) = u.filter(|x| !x.is_empty()) {
+                        urls.insert(u);
+                    }
+                    if let Some(s) = s.filter(|x| !x.is_empty()) {
+                        shas.insert(s);
+                    }
+                }
+            }
+        }
+        let pos: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(position), -1) + 1 FROM item_images WHERE item_id=?1",
+                [item_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        (urls, shas, pos)
+    };
+
+    let media_dir = state.media_dir();
+    for (idx, img_url) in image_urls.iter().enumerate() {
+        if existing_urls.contains(img_url) {
+            stats.reused += 1;
+            continue;
+        }
+        let resp = match state.booth.http().get(img_url).send().await {
+            Ok(r) if r.status().is_success() => r,
+            _ => {
+                stats.failed += 1;
+                continue;
+            }
+        };
+        let ct = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let bytes = match resp.bytes().await {
+            Ok(b) if !b.is_empty() => b,
+            _ => {
+                stats.failed += 1;
+                continue;
+            }
+        };
+        stats.downloaded += 1;
+        let ext = infer_image_ext(img_url, ct.as_deref());
+        let saved = {
+            let media_dir_c = media_dir.clone();
+            let bytes_vec = bytes.to_vec();
+            tokio::task::spawn_blocking(move || {
+                save_media_image(&media_dir_c, item_id, &bytes_vec, ext)
+            })
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+        };
+        let Some((fp, tp, w, h, nbytes, sha)) = saved else {
+            stats.failed += 1;
+            continue;
+        };
+        if existing_shas.contains(&sha) {
+            stats.duplicates += 1;
+            continue;
+        }
+        let role = if idx == 0 && existing_urls.is_empty() && stats.added == 0 {
+            "cover"
+        } else {
+            "gallery"
+        };
+        if let Ok(conn) = state.db.conn() {
+            let ch = conn
+                .execute(
+                    "INSERT OR IGNORE INTO item_images(item_id, role, origin, source_url, file_path, thumb_path, width, height, bytes, sha256, position, created_at) \
+                     VALUES (?1, ?2, 'booth', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    params![
+                        item_id,
+                        role,
+                        img_url,
+                        fp,
+                        tp,
+                        w.map(|x| x as i64),
+                        h.map(|x| x as i64),
+                        nbytes as i64,
+                        sha,
+                        next_pos,
+                        now_iso()
+                    ],
+                )
+                .unwrap_or(0);
+            if ch > 0 {
+                stats.added += 1;
+                next_pos += 1;
+                existing_urls.insert(img_url.clone());
+                existing_shas.insert(sha);
+            } else {
+                stats.duplicates += 1;
+            }
+        }
+    }
+
+    if let Ok(conn) = state.db.conn() {
+        let _ = conn.execute(
+            "UPDATE items SET cover_image_id = ( \
+                SELECT id FROM item_images WHERE item_id = ?1 ORDER BY position ASC, id ASC LIMIT 1 \
+             ), updated_at = ?2 WHERE id = ?1 AND cover_image_id IS NULL",
+            params![item_id, now_iso()],
+        );
+    }
+
+    stats
+}
+
 pub async fn refresh_item_images(
     State(state): State<AppState>,
     Path(id): Path<i64>,
@@ -829,38 +1036,17 @@ pub async fn refresh_item_images(
         return Err(ApiError(AppError::invalid("条目未关联 BOOTH 商品 ID")));
     };
     let meta = state.booth.fetch_item(&bid).await?;
-    let media_dir = state.media_dir();
-    let mut added = 0usize;
-    let conn = state.db.conn()?;
-    let mut next_pos: i64 = conn
-        .query_row(
-            "SELECT COALESCE(MAX(position), -1) + 1 FROM item_images WHERE item_id=?1",
-            [id],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    for (idx, img_url) in meta.images.iter().enumerate() {
-        let Ok(resp) = state.booth.http().get(img_url).send().await else {
-            continue;
-        };
-        if !resp.status().is_success() {
-            continue;
-        }
-        let Ok(bytes) = resp.bytes().await else { continue; };
-        if let Ok((fp, tp, w, h, nbytes, sha)) = save_media_image(&media_dir, id, &bytes, "jpg") {
-            let role = if idx == 0 { "cover" } else { "gallery" };
-            let ch = conn.execute(
-                "INSERT OR IGNORE INTO item_images(item_id, role, origin, source_url, file_path, thumb_path, width, height, bytes, sha256, position, created_at) \
-                 VALUES (?1, ?2, 'booth', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                params![id, role, img_url, fp, tp, w.map(|x| x as i64), h.map(|x| x as i64), nbytes as i64, sha, next_pos, now_iso()],
-            ).unwrap_or(0);
-            if ch > 0 {
-                added += 1;
-                next_pos += 1;
-            }
-        }
-    }
-    Ok(Json(json!({ "ok": true, "itemId": id, "added": added, "total": meta.images.len() })))
+    let stats = download_booth_images_for_item(&state, id, &meta.images).await;
+    Ok(Json(json!({
+        "ok": true,
+        "itemId": id,
+        "downloaded": stats.downloaded,
+        "added": stats.added,
+        "reused": stats.reused,
+        "duplicates": stats.duplicates,
+        "failed": stats.failed,
+        "total": meta.images.len(),
+    })))
 }
 
 pub async fn delete_item_image(
@@ -944,9 +1130,68 @@ pub async fn post_item_assets(
     if !p.exists() {
         return Err(ApiError(AppError::not_found("路径不存在")));
     }
+    if let Some(exp) = body.get("expected").and_then(|v| v.as_object()) {
+        if !p.is_file() {
+            return Err(ApiError(
+                AppError::conflict("预检后源文件发生变化，请重新预检")
+                    .with_details(json!({ "code": "PRECHECK_STALE" })),
+            ));
+        }
+        let meta = std::fs::metadata(p).map_err(|_| {
+            ApiError(
+                AppError::conflict("预检后源文件发生变化，请重新预检")
+                    .with_details(json!({ "code": "PRECHECK_STALE" })),
+            )
+        })?;
+        if let Some(exp_size) = exp.get("size").and_then(|v| v.as_u64()) {
+            if meta.len() != exp_size {
+                return Err(ApiError(
+                    AppError::conflict("预检后源文件大小已变化，请重新预检")
+                        .with_details(json!({ "code": "PRECHECK_STALE" })),
+                ));
+            }
+        }
+        if let Some(exp_sha) = exp.get("sha256").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            let (actual_sha, _) = crate::routes::domain_c::common::sha256_file_bounded(p, None, None)
+                .map_err(|_| {
+                    ApiError(
+                        AppError::conflict("校验源文件哈希失败，请重新预检")
+                            .with_details(json!({ "code": "PRECHECK_STALE" })),
+                    )
+                })?;
+            if !actual_sha.eq_ignore_ascii_case(exp_sha) {
+                return Err(ApiError(
+                    AppError::conflict("预检后源文件内容已变化，请重新预检")
+                        .with_details(json!({ "code": "PRECHECK_STALE" })),
+                ));
+            }
+        }
+    }
     let conn = state.db.conn()?;
     if item_row_json(&conn, item_id)?.is_none() {
         return Err(ApiError(AppError::not_found("条目不存在")));
+    }
+    if body.get("expected").is_some() {
+        let pn = normalize_path(path_str);
+        if let Some((owner_item_id, owner_asset_id)) = conn
+            .query_row(
+                "SELECT item_id, id FROM assets WHERE path_norm = ?1 AND status <> 'trashed'",
+                [&pn],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .optional()?
+        {
+            if owner_item_id != item_id {
+                return Err(ApiError(
+                    AppError::conflict(format!("该路径已归属条目 #{owner_item_id}"))
+                        .with_details(json!({
+                            "code": "PATH_OWNED_BY_OTHER_ITEM",
+                            "itemId": owner_item_id,
+                            "assetId": owner_asset_id,
+                        })),
+                ));
+            }
+        }
     }
     let root_id = ensure_default_root(&conn, path_str)?;
     let mut added = Vec::new();
@@ -1225,6 +1470,7 @@ pub async fn post_item_avatars(
             }
         }
     }
+    mark_search_dirty(&conn, item_id);
     Ok(Json(Value::Array(list_item_avatars(&conn, item_id))))
 }
 
@@ -1289,54 +1535,12 @@ pub async fn delete_item_avatar(
         "DELETE FROM item_avatars WHERE item_id=?1 AND avatar_id=?2",
         params![item_id, avatar_id],
     )?;
+    mark_search_dirty(&conn, item_id);
     Ok(Json(json!({ "ok": true })))
 }
 
 fn run_match_item(conn: &Connection, item_id: i64) -> Result<Value, AppError> {
-    let item = item_row_json(conn, item_id)?
-        .ok_or_else(|| AppError::not_found("条目不存在"))?;
-    let mut haystack = String::new();
-    for k in ["title", "title_ja", "description"] {
-        if let Some(s) = item.get(k).and_then(|v| v.as_str()) {
-            haystack.push_str(s);
-            haystack.push('\n');
-        }
-    }
-    let assets = list_assets(conn, item_id);
-    for a in &assets {
-        if let Some(p) = a.get("path").and_then(|v| v.as_str()) {
-            haystack.push_str(p);
-            haystack.push('\n');
-        }
-    }
-    let hay_norm = norm_key(&haystack);
-    let mut stmt = conn
-        .prepare("SELECT id, name, name_norm FROM avatars")
-        .map_err(|e| AppError::internal(e.to_string()))?;
-    let avatars: Vec<(i64, String, String)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .map_err(|e| AppError::internal(e.to_string()))?
-        .filter_map(|r| r.ok())
-        .collect();
-    let mut added_item = 0usize;
-    for (aid, _name, nn) in avatars {
-        if nn.chars().count() < 2 {
-            continue;
-        }
-        if hay_norm.contains(&nn) {
-            let ev = json!({ "sources": ["title"] }).to_string();
-            let ch = conn
-                .execute(
-                    "INSERT OR IGNORE INTO item_avatars(item_id, avatar_id, match, confidence, evidence, source) VALUES (?1, ?2, 'any', 0.8, ?3, 'auto')",
-                    params![item_id, aid, ev],
-                )
-                .unwrap_or(0);
-            if ch > 0 {
-                added_item += 1;
-            }
-        }
-    }
-    Ok(json!({ "itemId": item_id, "addedItem": added_item }))
+    super::classify::match_item_avatars_db(conn, item_id)
 }
 
 pub async fn match_item_avatars(
@@ -1361,52 +1565,118 @@ pub async fn link_booth(
     let bid = extract_booth_id(url)
         .ok_or_else(|| AppError::invalid("不是有效的 BOOTH 链接"))?;
     let meta = state.booth.fetch_item(&bid).await?;
-    let conn = state.db.conn()?;
-    if item_row_json(&conn, id)?.is_none() {
-        return Err(ApiError(AppError::not_found("条目不存在")));
-    }
-    let conflict: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM items WHERE source_site='booth' AND source_item_id=?1 AND id<>?2",
-            params![bid, id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if let Some(cid) = conflict {
-        if body.get("merge").and_then(|v| v.as_bool()) != Some(true) {
-            return Err(ApiError(
-                AppError::conflict(format!("该 BOOTH 商品已绑定到条目 #{cid}"))
-                    .with_details(json!({ "conflictItemId": cid })),
-            ));
+    let matched = {
+        let conn = state.db.conn()?;
+        if item_row_json(&conn, id)?.is_none() {
+            return Err(ApiError(AppError::not_found("条目不存在")));
+        }
+        let conflict: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM items WHERE source_site='booth' AND source_item_id=?1 AND id<>?2",
+                params![bid, id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(cid) = conflict {
+            if body.get("merge").and_then(|v| v.as_bool()) != Some(true) {
+                return Err(ApiError(
+                    AppError::conflict(format!("该 BOOTH 商品已绑定到条目 #{cid}"))
+                        .with_details(json!({ "conflictItemId": cid })),
+                ));
+            }
+            // Merge conflicting BOOTH item `cid` into `id` and detach its source_item_id before updating `id`.
+            let t = now_iso();
+            conn.execute("UPDATE assets SET item_id=?1 WHERE item_id=?2", params![id, cid])?;
+            let _ = conn.execute("UPDATE asset_units SET item_id=?1 WHERE item_id=?2", params![id, cid]);
+            let _ = conn.execute("UPDATE OR IGNORE item_tags SET item_id=?1 WHERE item_id=?2", params![id, cid]);
+            let _ = conn.execute("DELETE FROM item_tags WHERE item_id=?1", [cid]);
+            let _ = conn.execute("UPDATE OR IGNORE item_avatars SET item_id=?1 WHERE item_id=?2", params![id, cid]);
+            let _ = conn.execute("DELETE FROM item_avatars WHERE item_id=?1", [cid]);
+            let _ = conn.execute("UPDATE OR IGNORE collection_items SET item_id=?1 WHERE item_id=?2", params![id, cid]);
+            let _ = conn.execute("DELETE FROM collection_items WHERE item_id=?1", [cid]);
+            let _ = conn.execute("UPDATE OR IGNORE loadout_items SET item_id=?1 WHERE item_id=?2", params![id, cid]);
+            let _ = conn.execute("UPDATE project_imports SET item_id=?1 WHERE item_id=?2", params![id, cid]);
+            let _ = conn.execute("UPDATE project_refs SET item_id=?1 WHERE item_id=?2", params![id, cid]);
+            let _ = conn.execute("UPDATE asset_version_links SET item_id=?1 WHERE item_id=?2", params![id, cid]);
+            let _ = conn.execute("UPDATE item_images SET item_id=?1 WHERE item_id=?2", params![id, cid]);
+            conn.execute(
+                "UPDATE items SET source_site='local', source_item_id=NULL, status='trashed', \
+                 notes=TRIM(COALESCE(notes,'') || char(10) || ?1), updated_at=?2 WHERE id=?3",
+                params![format!("已通过 BOOTH 链接合并到 #{id}"), t, cid],
+            )?;
+            sync_items_fts(&conn, cid);
+            mark_search_dirty(&conn, cid);
+        }
+        conn.execute(
+            "UPDATE items SET source_site='booth', source_item_id=?1, source_url=?2, canonical_url=?2, \
+             title=CASE WHEN title='' OR source_site='local' THEN ?3 ELSE title END, \
+             shop_name=COALESCE(?4, shop_name), \
+             author=COALESCE(?5, author), category_name=COALESCE(?6, category_name), \
+             price_text=COALESCE(?7, price_text), description=COALESCE(?8, description), updated_at=?9 WHERE id=?10",
+            params![
+                meta.item_id,
+                meta.canonical_url,
+                meta.title,
+                meta.shop_name,
+                meta.author,
+                meta.category_name,
+                meta.price,
+                meta.description,
+                now_iso(),
+                id
+            ],
+        )?;
+        if !meta.tags.is_empty() {
+            attach_tags(&conn, id, &meta.tags, "auto")?;
+        }
+        let matched = run_match_item(&conn, id)?;
+        let _ = super::classify::apply_category_evidence(&conn, id, true);
+        let _ = reindex_item_search(&conn, id);
+        matched
+    };
+
+    // Automatically download BOOTH cover & gallery images and set cover if missing.
+    let img_stats = download_booth_images_for_item(&state, id, &meta.images).await;
+
+    // Optional Layer-2 auto-translate title into Chinese when enabled.
+    let auto_tx_cfg = {
+        state.db.conn().ok().and_then(|conn| {
+            if !is_auto_translate_enabled(&conn) {
+                return None;
+            }
+            Some(load_translate_config(&conn))
+        })
+    };
+    if let Some(tx_cfg) = auto_tx_cfg {
+        if av_core::translate::needs_zh_translation(&meta.title) {
+            let client = state.booth.client();
+            if let Ok(zh) =
+                av_core::translate::translate_to_zh(&client, &tx_cfg, &meta.title, false).await
+            {
+                if !zh.trim().is_empty() {
+                    if let Ok(conn) = state.db.conn() {
+                        let _ = conn.execute(
+                            "UPDATE items SET title_zh = ?1 WHERE id = ?2 AND (title_zh IS NULL OR TRIM(title_zh) = '')",
+                            params![zh, id],
+                        );
+                        sync_items_fts(&conn, id);
+                    }
+                }
+            }
         }
     }
-    conn.execute(
-        "UPDATE items SET source_site='booth', source_item_id=?1, source_url=?2, canonical_url=?2, \
-         title=CASE WHEN title='' THEN ?3 ELSE title END, shop_name=COALESCE(?4, shop_name), \
-         author=COALESCE(?5, author), category_name=COALESCE(?6, category_name), \
-         price_text=COALESCE(?7, price_text), description=COALESCE(?8, description), updated_at=?9 WHERE id=?10",
-        params![
-            meta.item_id,
-            meta.canonical_url,
-            meta.title,
-            meta.shop_name,
-            meta.author,
-            meta.category_name,
-            meta.price,
-            meta.description,
-            now_iso(),
-            id
-        ],
-    )?;
-    if !meta.tags.is_empty() {
-        attach_tags(&conn, id, &meta.tags, "auto")?;
-    }
-    let matched = run_match_item(&conn, id)?;
-    let _ = reindex_item_search(&conn, id);
+
     Ok(Json(json!({
         "itemId": id,
         "meta": meta,
-        "images": meta.images.len(),
+        "images": img_stats.added,
+        "imageStats": {
+            "downloaded": img_stats.downloaded,
+            "added": img_stats.added,
+            "reused": img_stats.reused,
+            "duplicates": img_stats.duplicates,
+            "failed": img_stats.failed,
+        },
         "matched": matched,
     })))
 }
@@ -1777,4 +2047,179 @@ pub async fn recompute_duplicates(State(state): State<AppState>) -> ApiResult<Js
         }
     }
     Ok(Json(json!({ "scanned": scanned, "updated": updated })))
+}
+
+pub async fn translate_item_handler(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    body: Option<Json<Value>>,
+) -> ApiResult<Json<Value>> {
+    let payload = body.map(|b| b.0).unwrap_or_else(|| json!({}));
+    let force = payload.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+    let fields: Vec<String> = payload
+        .get("fields")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_ascii_lowercase()))
+                .collect()
+        })
+        .filter(|v: &Vec<String>| !v.is_empty())
+        .unwrap_or_else(|| vec!["title".to_string(), "description".to_string()]);
+    let want_title = fields.iter().any(|f| f == "title");
+    let want_desc = fields.iter().any(|f| f == "description");
+
+    let (title, desc, cur_title_zh, cur_desc_zh, cfg) = {
+        let conn = state.db.conn()?;
+        let row: Option<(String, String, Option<String>, Option<String>)> = conn
+            .query_row(
+                "SELECT COALESCE(title,''), COALESCE(description,''), title_zh, description_zh FROM items WHERE id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((t, d, tz, dz)) = row else {
+            return Err(ApiError(AppError::not_found("条目不存在")));
+        };
+        let cfg = load_translate_config(&conn);
+        (t, d, tz, dz, cfg)
+    };
+
+    let client = state.booth.client();
+    let mut next_title_zh = cur_title_zh;
+    let mut next_desc_zh = cur_desc_zh;
+    let mut translated_fields: Vec<&str> = Vec::new();
+
+    if want_title && !title.trim().is_empty() && (force || next_title_zh.as_deref().map(str::trim).unwrap_or("").is_empty()) {
+        if av_core::translate::needs_zh_translation(&title) {
+            let zh = av_core::translate::translate_to_zh(&client, &cfg, &title, false).await?;
+            if !zh.trim().is_empty() {
+                next_title_zh = Some(zh);
+                translated_fields.push("title");
+            }
+        } else {
+            next_title_zh = Some(title.trim().to_string());
+        }
+    }
+
+    if want_desc && !desc.trim().is_empty() && (force || next_desc_zh.as_deref().map(str::trim).unwrap_or("").is_empty()) {
+        if av_core::translate::needs_zh_translation(&desc) {
+            let zh = av_core::translate::translate_to_zh(&client, &cfg, &desc, true).await?;
+            if !zh.trim().is_empty() {
+                next_desc_zh = Some(zh);
+                translated_fields.push("description");
+            }
+        } else {
+            next_desc_zh = Some(desc.trim().to_string());
+        }
+    }
+
+    {
+        let conn = state.db.conn()?;
+        let now = now_iso();
+        conn.execute(
+            "UPDATE items SET title_zh=?1, description_zh=?2, updated_at=?3 WHERE id=?4",
+            params![next_title_zh, next_desc_zh, now, id],
+        )?;
+        sync_items_fts(&conn, id);
+        let _ = reindex_item_search(&conn, id);
+    }
+
+    Ok(Json(json!({
+        "ok": true,
+        "itemId": id,
+        "titleZh": next_title_zh,
+        "descriptionZh": next_desc_zh,
+        "translated": translated_fields,
+    })))
+}
+
+pub async fn start_translate_library(
+    State(state): State<AppState>,
+    body: Option<Json<Value>>,
+) -> ApiResult<Json<Value>> {
+    let payload = body.map(|b| b.0).unwrap_or_else(|| json!({}));
+    let force = payload.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+    let include_description = payload
+        .get("includeDescription")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let conn = state.db.conn()?;
+    let pending: i64 = if force {
+        conn.query_row("SELECT COUNT(*) FROM items WHERE status <> 'trashed'", [], |r| r.get(0))
+            .unwrap_or(0)
+    } else {
+        conn.query_row(
+            "SELECT COUNT(*) FROM items WHERE status <> 'trashed' AND (title_zh IS NULL OR TRIM(title_zh) = '')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+    };
+
+    let existing: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM jobs WHERE kind = 'translate_library' AND state IN ('queued','resolving','fetching','indexing') ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(job_id) = existing {
+        return Ok(Json(json!({
+            "ok": true,
+            "jobId": job_id,
+            "pendingCount": pending,
+            "reused": true,
+        })));
+    }
+
+    let now = now_iso();
+    let job_payload = json!({
+        "force": force,
+        "includeDescription": include_description,
+        "total": pending,
+        "done": 0,
+    })
+    .to_string();
+    conn.execute(
+        "INSERT INTO jobs(kind, item_id, payload, state, attempts, priority, created_at) VALUES ('translate_library', NULL, ?1, 'queued', 0, 3, ?2)",
+        params![job_payload, now],
+    )?;
+    let job_id = conn.last_insert_rowid();
+    Ok(Json(json!({
+        "ok": true,
+        "jobId": job_id,
+        "pendingCount": pending,
+    })))
+}
+
+pub async fn translate_text_handler(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let raw_text = body
+        .get("text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if raw_text.is_empty() {
+        return Err(ApiError(AppError::invalid("text 必填")));
+    }
+    let clipped: String = raw_text.chars().take(20_000).collect();
+    let is_desc = body
+        .get("isDescription")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let cfg = {
+        let conn = state.db.conn()?;
+        load_translate_config(&conn)
+    };
+    let client = state.booth.client();
+    let translated = av_core::translate::translate_to_zh(&client, &cfg, &clipped, is_desc).await?;
+    Ok(Json(json!({
+        "ok": true,
+        "translated": translated,
+        "truncated": raw_text.chars().count() > 20_000,
+    })))
 }

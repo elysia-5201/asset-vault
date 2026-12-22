@@ -36,6 +36,7 @@ export interface CompatAvatar {
 
 export interface ItemCardWeb extends Omit<ItemCard, "avatars"> {
   avatars: CompatAvatar[];
+  titleZh?: string | null;
 }
 
 /** /items/:id —— ItemDetail（item/images/assets/avatars/tags/updates），images 额外带可用的媒体 URL。 */
@@ -54,7 +55,9 @@ export interface UpdateRow {
 }
 
 export interface ItemDetailWeb extends ItemCardWeb { collections?: { id: number; name: string }[];
-  item: ItemRow;
+  item: ItemRow & { title_zh?: string | null; description_zh?: string | null };
+  titleZh?: string | null;
+  descriptionZh?: string | null;
   images: ImageRowWeb[];
   assets: AssetRow[];
   notes: string | null;
@@ -94,12 +97,18 @@ export interface DesktopBuildInfo {
   update?: string;
 }
 
+export interface SearchExpandedTerm {
+  term: string;
+  synonyms: string[];
+}
+
 export interface ItemsResponse {
   total: number;
   items: ItemCardWeb[];
   search?: {
     filters: import("@core/search-query").SearchFilter[];
     intents: { text: string; label: string; start: number; end: number; field: string }[];
+    expanded?: SearchExpandedTerm[];
   };
 }
 export interface AvatarsResponse {
@@ -113,6 +122,11 @@ export interface RootsResponse {
 }
 /** 收件箱监听的一条（GET/POST/DELETE /api/watch）。 */
 export interface WatchEntry { path: string; enabled: boolean }
+export interface AiProviderSavedProfile {
+  apiBase: string;
+  model: string;
+  apiKeySet: boolean;
+}
 /** GET/PUT /api/settings（token 只回「有没有配」，不回值）。 */
 export interface SettingsResponse {
   downloadRoot: string;
@@ -138,6 +152,20 @@ export interface SettingsResponse {
   serverPort?: number;
   logsDir?: string;
   backupsDir?: string;
+  searchSynonymsCustom?: string;
+  searchSynonymsBuiltinCount?: number;
+  translateEnabled?: boolean;
+  translateProvider?: "google" | "openai";
+  translateApiBase?: string;
+  translateApiKeySet?: boolean;
+  translateModel?: string;
+  translateStats?: { total: number; translatedTitles: number; untranslatedTitles: number };
+  agentProvider?: string;
+  aiProviders?: Record<string, AiProviderSavedProfile>;
+  agentApiBase?: string;
+  agentApiKeySet?: boolean;
+  agentModel?: string;
+  agentAllowUnityWrite?: boolean;
 }
 export interface TagsResponse {
   tags: TagRow[];
@@ -1235,5 +1263,114 @@ export interface UnityInstallProbe {
   tool: "compatible" | "incompatible" | "unknown";
   server: "connected" | "unreachable" | "unknown";
   warnings: string[];
+}
+
+// ---------------- 改模 AI Agent 会话 ----------------
+export interface AgentSkill {
+  id: string;
+  name: string;
+  category: string;
+  summary: string;
+  triggers: string[];
+  builtin: boolean;
+  content: string;
+}
+export interface AgentAttachmentItem {
+  kind: "item";
+  itemId: number;
+  title: string;
+  titleZh?: string | null;
+  coverUrl?: string | null;
+}
+export interface AgentAttachmentImage {
+  kind: "image";
+  name: string;
+  mime: string;
+  url?: string;
+  filename?: string;
+  dataUrl?: string;
+}
+export type AgentAttachment = AgentAttachmentItem | AgentAttachmentImage;
+export interface AgentTokenUsage {
+  promptTokens: number;
+  completionTokens: number;
+  reasoningTokens: number;
+  reasoningExact?: boolean;
+  cachedTokens?: number;
+  totalTokens?: number;
+}
+export interface AgentToolCallRecord {
+  name: string;
+  label?: string;
+  args?: unknown;
+  ok: boolean;
+  status?: "running" | "done" | "error";
+  summary: string;
+  durationMs?: number;
+  preview?: string;
+}
+export interface AgentThread {
+  id: number;
+  projectKey: string;
+  projectName: string;
+  title: string;
+  titleLocked?: boolean;
+  contextSummary?: string | null;
+  compactedBeforeId?: number;
+  lastPromptTokens?: number;
+  totalPromptTokens?: number;
+  totalCompletionTokens?: number;
+  totalReasoningTokens?: number;
+  messageCount?: number;
+  createdAt: string;
+  updatedAt: string;
+}
+export interface AgentMessage {
+  id: number;
+  threadId: number;
+  role: "user" | "assistant" | "tool";
+  content: string;
+  thinking?: string | null;
+  toolCalls?: AgentToolCallRecord[];
+  attachments?: AgentAttachment[];
+  promptTokens?: number;
+  completionTokens?: number;
+  reasoningTokens?: number;
+  createdAt: string;
+}
+export interface AgentUsageTotals {
+  promptTokens: number;
+  completionTokens: number;
+  reasoningTokens: number;
+  cachedTokens: number;
+  requests: number;
+}
+export interface AgentBalanceInfo {
+  supported: boolean;
+  available?: boolean;
+  currency?: string;
+  totalBalance?: string;
+  grantedBalance?: string;
+  toppedUpBalance?: string;
+  note?: string;
+  error?: string;
+  checkedAt?: string;
+}
+export interface AgentQuotaResponse {
+  provider: string;
+  model: string;
+  balance: AgentBalanceInfo;
+  today: AgentUsageTotals;
+  allTime: AgentUsageTotals;
+  thread?: {
+    id: number;
+    lastPromptTokens: number;
+    totalPromptTokens: number;
+    totalCompletionTokens: number;
+    totalReasoningTokens: number;
+    compactedBeforeId: number;
+    hasSummary: boolean;
+    contextSummary?: string | null;
+  } | null;
 }
 

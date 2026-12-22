@@ -902,7 +902,7 @@ impl UnityMcpClient {
             )
             .await?;
         if is_error || structured.get("success").and_then(|v| v.as_bool()) == Some(false) {
-            let msg = structured
+            let mut msg = structured
                 .get("message")
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
@@ -910,8 +910,30 @@ impl UnityMcpClient {
                     "Unity 执行 C# 失败"
                 } else {
                     &text
-                });
-            return Err(AppError::upstream(msg.to_string()));
+                })
+                .to_string();
+            // Append detailed compiler/runtime diagnostics when available (e.g. CS0246 errors).
+            let detail = structured
+                .pointer("/data/errors")
+                .or_else(|| structured.pointer("/data/diagnostics"))
+                .or_else(|| structured.pointer("/data/error"))
+                .or_else(|| structured.get("error"))
+                .or_else(|| structured.get("data"));
+            if let Some(d) = detail {
+                let ds = match d {
+                    Value::String(s) => s.trim().to_string(),
+                    Value::Null => String::new(),
+                    other => other.to_string(),
+                };
+                if !ds.is_empty() && ds != "{}" && ds != "[]" && !msg.contains(&ds) {
+                    let clipped: String = ds.chars().take(1200).collect();
+                    msg = format!("{msg} | 详情: {clipped}");
+                }
+            } else if !text.trim().is_empty() && !msg.contains(text.trim()) {
+                let clipped: String = text.trim().chars().take(1200).collect();
+                msg = format!("{msg} | 详情: {clipped}");
+            }
+            return Err(AppError::upstream(msg));
         }
         if let Some(val) = structured.pointer("/data/result") {
             return Ok(match val {

@@ -8,6 +8,8 @@ const EVIDENCE_LABEL: Record<UnitySelectionSource["evidence"], string> = {
   package_index: "包索引命中",
   project_reference: "工程引用命中",
   imported_package: "导入记录命中",
+  archive_file: "压缩包文件命中",
+  loose_file: "本地文件命中",
 };
 
 export function UnitySelectionLookup({ onClose, onChoose }: {

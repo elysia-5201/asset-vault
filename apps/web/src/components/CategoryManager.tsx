@@ -254,7 +254,7 @@ export function CategoryManager(props: {
                       <button className="btn tiny danger" disabled={busy || sel.builtin} title={sel.builtin ? "系统分类不可删除（删了下次启动会按 ID 播种复活，而且会影响已归属素材）" : "先 GET impact，再选择转移目标"} onClick={() => openImpact(sel, "delete")}>删除分类…</button>
                       <button className="btn tiny danger" disabled={busy || sel.builtin} title={sel.builtin ? "系统分类不能作为合并源（可以合并到系统分类）" : "把本分类的素材与建议迁到同级分类，然后删除本分类"} onClick={() => openImpact(sel, "merge")}>合并到…</button>
                     </div>
-                    {sel.builtin && <div className="hint" style={{ marginTop: "3px" }}>系统分类（builtin=true）不可删除、不可停用；如需隐藏请改用「停用」—— 它也必须永远可访问。</div>}
+                    {sel.builtin && <div className="hint" style={{ marginTop: "3px" }}>系统分类（builtin=true）为内置兜底分类，不可删除、合并或停用（必须始终可访问），但可改名与排序。</div>}
                   </div>
 
                   {/* 影响面确认面板：子分类行上的「删除」按钮也会走到这里（impact.id 未必等于当前选中的 sel.id） */}

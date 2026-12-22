@@ -1325,19 +1325,25 @@ async fn post_safe_cleanup_execute(
             }
         }
         let tx = conn.transaction()?;
-        let keeper_ok: Option<i64> = tx
+        let keeper_path: Option<String> = tx
             .query_row(
-                "SELECT 1 FROM assets a JOIN items i ON i.id = a.item_id \
+                "SELECT a.path FROM assets a JOIN items i ON i.id = a.item_id \
                  WHERE a.id = ?1 AND a.status = 'present' AND i.status <> 'trashed' \
                    AND a.size = ?2 AND LOWER(a.sha256) = ?3",
                 params![snap.keeper_id, snap.size, snap.sha256],
                 |r| r.get(0),
             )
             .optional()?;
-        if keeper_ok.is_none() {
+        let keeper_verified = keeper_path.as_deref().is_some_and(|kp| {
+            matches!(
+                sha256_file(std::path::Path::new(kp)),
+                Ok((k_sha, k_bytes)) if k_bytes as i64 == snap.size && k_sha == snap.sha256
+            )
+        });
+        if !keeper_verified {
             results.push(json!({
                 "assetId": id, "ok": false, "reasonCode": "duplicate_evidence_changed",
-                "reason": "要保留的副本或重复证据已变化，请重新检查"
+                "reason": "要保留的副本在磁盘上不存在、已变更或内容不符，已中止清理以防丢失唯一副本"
             }));
             continue;
         }
@@ -1361,6 +1367,7 @@ async fn post_safe_cleanup_execute(
             continue;
         }
         let payload = json!({
+            "version": 1,
             "kind": "safe_cleanup",
             "label": "移入回收站：重复文件记录",
             "changes": [{

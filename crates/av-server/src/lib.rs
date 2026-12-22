@@ -62,6 +62,15 @@ pub async fn start_server(opts: StartOptions) -> AppResult<ServerHandle> {
     std::fs::create_dir_all(&opts.data_dir)?;
     std::fs::create_dir_all(&opts.logs_dir)?;
 
+    match routes::domain_b::backups::apply_pending_restore(&opts.data_dir) {
+        Ok(true) => tracing::info!("Applied queued backup restore before opening vault.db"),
+        Ok(false) => {}
+        Err(e) => {
+            tracing::error!("Failed to apply queued backup restore: {}", e.message);
+            return Err(e);
+        }
+    }
+
     let db_path = opts.data_dir.join("vault.db");
     let db = DbPool::open(&db_path)?;
 

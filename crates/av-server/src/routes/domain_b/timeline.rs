@@ -30,7 +30,11 @@ const MAX_ENTRIES: usize = 1_000_000;
 const MANIFEST_LIMIT: u64 = 128 * 1024 * 1024;
 const HEADER_LIMIT: usize = 16 * 1024;
 const DIFF_LIMIT: usize = 5000;
-const MAX_TEXT_BYTES: u64 = 256 * 1024;
+const MAX_TEXT_BYTES: u64 = 32 * 1024 * 1024;
+const DIFF_CONTEXT_LINES: usize = 3;
+const MAX_MYERS_D: usize = 1500;
+const MAX_OUTPUT_HUNKS: usize = 150;
+const MAX_OUTPUT_LINES: usize = 1500;
 const MIN_COMPRESS_BYTES: u64 = 512;
 const COMPRESS_RATIO_THRESHOLD: f64 = 0.95;
 const CONFIRM_TTL_SECS: u64 = 15 * 60;
@@ -931,6 +935,8 @@ fn recover_interrupted_restore(project_path: &Path, mut progress: impl FnMut(&st
     if let Some(roots) = j.get("roots").and_then(|v| v.as_array()).cloned() {
         for (idx, state) in roots.iter().enumerate().rev() {
             let root = state.get("root").and_then(|v| v.as_str()).unwrap_or("");
+            let had_original = state.get("hadOriginal").and_then(|v| v.as_bool()).unwrap_or(true);
+            let original_moved = state.get("originalMoved").and_then(|v| v.as_bool()).unwrap_or(false);
             let live = project_path.join(root);
             let backup = staging.join("old").join(root);
             if backup.exists() {
@@ -938,6 +944,10 @@ fn recover_interrupted_restore(project_path: &Path, mut progress: impl FnMut(&st
                     std::fs::rename(&live, displaced_dir.join(root))?;
                 }
                 std::fs::rename(&backup, &live)?;
+            } else if had_original && original_moved && !live.exists() {
+                return Err(AppError::invalid(format!(
+                    "恢复日志中缺失原目录备份 ({root})，为避免数据丢失已中止自动清理，请人工核对 {staging_name}"
+                )));
             }
             progress("recovery_rollback", roots.len() - idx);
         }
@@ -1092,6 +1102,329 @@ fn restore_snapshot(
         }
     }
     work
+}
+
+// ---------- Compact hunk-only line diff ----------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiffOp {
+    Eq,
+    Del,
+    Add,
+}
+
+#[derive(Clone)]
+struct RawDiffLine {
+    kind: &'static str, // "ctx" | "add" | "del"
+    text: String,
+    old_line: Option<usize>,
+    new_line: Option<usize>,
+}
+
+fn split_diff_lines(text: Option<&str>) -> Vec<&str> {
+    let Some(s) = text else { return Vec::new() };
+    if s.is_empty() {
+        return Vec::new();
+    }
+    let mut lines: Vec<&str> = s.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+    if lines.len() > 1 && lines.last() == Some(&"") {
+        lines.pop();
+    }
+    lines
+}
+
+fn myers_diff_ops(a: &[&str], b: &[&str]) -> Option<Vec<DiffOp>> {
+    let n = a.len();
+    let m = b.len();
+    if n == 0 {
+        return Some(vec![DiffOp::Add; m]);
+    }
+    if m == 0 {
+        return Some(vec![DiffOp::Del; n]);
+    }
+    let max_d = (n + m).min(MAX_MYERS_D);
+    let offset = max_d as isize;
+    let mut v = vec![0usize; 2 * max_d + 1];
+    // Store only the active slice [-d..=d] per step d so large files with few edits use tiny memory.
+    let mut trace: Vec<Vec<usize>> = Vec::new();
+
+    for d in 0..=max_d {
+        let di = d as isize;
+        trace.push(v[(offset - di) as usize..=(offset + di) as usize].to_vec());
+        let mut k = -di;
+        while k <= di {
+            let ki = (offset + k) as usize;
+            let mut x = if k == -di || (k != di && v[ki - 1] < v[ki + 1]) {
+                v[ki + 1]
+            } else {
+                v[ki - 1] + 1
+            };
+            let mut y = (x as isize - k) as usize;
+            while x < n && y < m && a[x] == b[y] {
+                x += 1;
+                y += 1;
+            }
+            v[ki] = x;
+            if x >= n && y >= m {
+                let mut ops = Vec::with_capacity(n + m);
+                let mut cx = n;
+                let mut cy = m;
+                for step in (1..=d).rev() {
+                    let prev = &trace[step];
+                    let si = step as isize;
+                    let ck = cx as isize - cy as isize;
+                    let prev_k = if ck == -si
+                        || (ck != si
+                            && prev[(ck - 1 + si) as usize] < prev[(ck + 1 + si) as usize])
+                    {
+                        ck + 1
+                    } else {
+                        ck - 1
+                    };
+                    let prev_x = prev[(prev_k + si) as usize];
+                    let prev_y = (prev_x as isize - prev_k) as usize;
+                    while cx > prev_x && cy > prev_y {
+                        ops.push(DiffOp::Eq);
+                        cx -= 1;
+                        cy -= 1;
+                    }
+                    if cx == prev_x {
+                        ops.push(DiffOp::Add);
+                        cy -= 1;
+                    } else {
+                        ops.push(DiffOp::Del);
+                        cx -= 1;
+                    }
+                }
+                while cx > 0 && cy > 0 {
+                    ops.push(DiffOp::Eq);
+                    cx -= 1;
+                    cy -= 1;
+                }
+                ops.reverse();
+                return Some(ops);
+            }
+            k += 2;
+        }
+    }
+    None
+}
+
+fn compute_compact_diff_json(before: Option<&str>, after: Option<&str>, context: usize) -> Value {
+    let a = split_diff_lines(before);
+    let b = split_diff_lines(after);
+    let total_old = a.len();
+    let total_new = b.len();
+
+    let mut head = 0usize;
+    let max_head = total_old.min(total_new);
+    while head < max_head && a[head] == b[head] {
+        head += 1;
+    }
+
+    let mut tail = 0usize;
+    let max_tail = (total_old - head).min(total_new - head);
+    while tail < max_tail && a[total_old - 1 - tail] == b[total_new - 1 - tail] {
+        tail += 1;
+    }
+
+    let mid_a = &a[head..total_old - tail];
+    let mid_b = &b[head..total_new - tail];
+
+    if mid_a.is_empty() && mid_b.is_empty() {
+        return json!({
+            "hunks": [],
+            "added": 0,
+            "removed": 0,
+            "unchanged": total_old,
+            "totalOldLines": total_old,
+            "totalNewLines": total_new,
+            "truncatedDiff": false,
+            "truncatedHunks": false,
+        });
+    }
+
+    // Build only the window around the changed middle section: up to `context` lines before head
+    // and up to `context` lines after tail, avoiding allocating unchanged head/tail lines.
+    let head_keep = head.min(context);
+    let tail_keep = tail.min(context);
+    let head_start = head - head_keep;
+
+    let mut window: Vec<RawDiffLine> = Vec::with_capacity(head_keep + mid_a.len() + mid_b.len() + tail_keep);
+    let mut old_no = head_start + 1;
+    let mut new_no = head_start + 1;
+    for &line in &a[head_start..head] {
+        window.push(RawDiffLine {
+            kind: "ctx",
+            text: line.to_string(),
+            old_line: Some(old_no),
+            new_line: Some(new_no),
+        });
+        old_no += 1;
+        new_no += 1;
+    }
+
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    let mut unchanged = head + tail;
+    let mut truncated_diff = false;
+
+    if let Some(ops) = myers_diff_ops(mid_a, mid_b) {
+        let mut ai = 0usize;
+        let mut bi = 0usize;
+        for op in ops {
+            match op {
+                DiffOp::Eq => {
+                    window.push(RawDiffLine {
+                        kind: "ctx",
+                        text: mid_a[ai].to_string(),
+                        old_line: Some(old_no),
+                        new_line: Some(new_no),
+                    });
+                    ai += 1;
+                    bi += 1;
+                    old_no += 1;
+                    new_no += 1;
+                    unchanged += 1;
+                }
+                DiffOp::Del => {
+                    window.push(RawDiffLine {
+                        kind: "del",
+                        text: mid_a[ai].to_string(),
+                        old_line: Some(old_no),
+                        new_line: None,
+                    });
+                    ai += 1;
+                    old_no += 1;
+                    removed += 1;
+                }
+                DiffOp::Add => {
+                    window.push(RawDiffLine {
+                        kind: "add",
+                        text: mid_b[bi].to_string(),
+                        old_line: None,
+                        new_line: Some(new_no),
+                    });
+                    bi += 1;
+                    new_no += 1;
+                    added += 1;
+                }
+            }
+        }
+    } else {
+        truncated_diff = true;
+        for &line in mid_a {
+            window.push(RawDiffLine {
+                kind: "del",
+                text: line.to_string(),
+                old_line: Some(old_no),
+                new_line: None,
+            });
+            old_no += 1;
+            removed += 1;
+        }
+        for &line in mid_b {
+            window.push(RawDiffLine {
+                kind: "add",
+                text: line.to_string(),
+                old_line: None,
+                new_line: Some(new_no),
+            });
+            new_no += 1;
+            added += 1;
+        }
+    }
+
+    let tail_start = total_old - tail;
+    for &line in &a[tail_start..tail_start + tail_keep] {
+        window.push(RawDiffLine {
+            kind: "ctx",
+            text: line.to_string(),
+            old_line: Some(old_no),
+            new_line: Some(new_no),
+        });
+        old_no += 1;
+        new_no += 1;
+    }
+
+    // Group changed indices in `window` into compact context hunks.
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for (idx, line) in window.iter().enumerate() {
+        if line.kind == "ctx" {
+            continue;
+        }
+        let s = idx.saturating_sub(context);
+        let e = (idx + context).min(window.len() - 1);
+        if let Some(last) = ranges.last_mut() {
+            if s <= last.1 + 1 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        ranges.push((s, e));
+    }
+
+    let mut hunks_json: Vec<Value> = Vec::new();
+    let mut truncated_hunks = false;
+    let mut emitted_lines = 0usize;
+    let mut prev_end_global: Option<usize> = None;
+
+    for (start, end) in ranges {
+        if hunks_json.len() >= MAX_OUTPUT_HUNKS || emitted_lines >= MAX_OUTPUT_LINES {
+            truncated_hunks = true;
+            break;
+        }
+        let max_take = MAX_OUTPUT_LINES.saturating_sub(emitted_lines);
+        let slice_len = (end - start + 1).min(max_take);
+        if slice_len < (end - start + 1) {
+            truncated_hunks = true;
+        }
+        let slice = &window[start..start + slice_len];
+        let old_start = slice.iter().find_map(|l| l.old_line).unwrap_or(0);
+        let old_count = slice.iter().filter(|l| l.old_line.is_some()).count();
+        let new_start = slice.iter().find_map(|l| l.new_line).unwrap_or(0);
+        let new_count = slice.iter().filter(|l| l.new_line.is_some()).count();
+        let global_start = head_start + start;
+        let skipped_before = match prev_end_global {
+            Some(pe) => global_start.saturating_sub(pe + 1),
+            None => global_start,
+        };
+        prev_end_global = Some(head_start + start + slice_len - 1);
+        emitted_lines += slice_len;
+
+        let lines_val: Vec<Value> = slice
+            .iter()
+            .map(|l| {
+                json!({
+                    "kind": l.kind,
+                    "text": l.text,
+                    "oldLine": l.old_line,
+                    "newLine": l.new_line,
+                })
+            })
+            .collect();
+
+        hunks_json.push(json!({
+            "header": format!("@@ -{old_start},{old_count} +{new_start},{new_count} @@"),
+            "oldStart": old_start,
+            "oldCount": old_count,
+            "newStart": new_start,
+            "newCount": new_count,
+            "skippedBefore": skipped_before,
+            "lines": lines_val,
+        }));
+    }
+
+    json!({
+        "hunks": hunks_json,
+        "added": added,
+        "removed": removed,
+        "unchanged": unchanged,
+        "totalOldLines": total_old,
+        "totalNewLines": total_new,
+        "truncatedDiff": truncated_diff,
+        "truncatedHunks": truncated_hunks,
+    })
 }
 
 // ---------- File preview ----------
@@ -1269,14 +1602,24 @@ async fn get_job_file(
                 "path": path,
                 "before": null,
                 "after": null,
-                "unavailable": "单个版本超过 256 KB，仅显示文件变化。",
+                "unavailable": "单个版本超过 32 MB，仅显示文件变化。",
             });
         }
         let store = SnapshotStore::new(&data_dir);
         let before = read_preview_version(&store, &project_path, &path, pair.before.as_ref(), from_live);
         let after = read_preview_version(&store, &project_path, &path, pair.after.as_ref(), to_live);
         match (before, after) {
-            (Ok(b), Ok(a)) => json!({ "path": path, "before": b, "after": a }),
+            (Ok(b), Ok(a)) => {
+                let diff = compute_compact_diff_json(b.as_deref(), a.as_deref(), DIFF_CONTEXT_LINES);
+                json!({
+                    "path": path,
+                    "before": null,
+                    "after": null,
+                    "hasBefore": b.is_some(),
+                    "hasAfter": a.is_some(),
+                    "diff": diff,
+                })
+            }
             (Err(e), _) | (_, Err(e)) => json!({
                 "path": path,
                 "before": null,

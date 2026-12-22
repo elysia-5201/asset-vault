@@ -8,16 +8,23 @@ import {
   registerTimelineProject, startProjectTimelineJob,
   type ProjectSnapshot, type ProjectTimelineDiff, type ProjectTimelineJob, type ProjectTimelineFilePreview,
 } from "../project-timeline-api";
-import { buildSplitRows, computeTextDiff, type DiffLine } from "../text-diff";
+import { attachInlineHighlights, buildSplitRows, computeTextDiff, type DiffHunk, type DiffLine } from "../text-diff";
 import "./project-timeline.css";
 
-export function ProjectTimeline({ projects, onClose, onRegisterCurrentProject, onProjectsChanged }: {
+export function ProjectTimeline({ projects, onClose, onRegisterCurrentProject, onProjectsChanged, preferredProjectPath, refreshSignal }: {
   projects: ProjectRow[];
   onClose: () => void;
   onRegisterCurrentProject: () => Promise<number>;
   onProjectsChanged: () => Promise<void>;
+  preferredProjectPath?: string | null;
+  refreshSignal?: number;
 }) {
-  const [projectId, setProjectId] = useState(projects[0]?.id ?? 0);
+  const matchedPreferredId = useMemo(() => {
+    const target = preferredProjectPath?.trim().replace(/[\\/]+/g, "/").replace(/\/+$/u, "").toLowerCase();
+    if (!target) return 0;
+    return projects.find((row) => row.path.trim().replace(/[\\/]+/g, "/").replace(/\/+$/u, "").toLowerCase() === target)?.id ?? 0;
+  }, [projects, preferredProjectPath]);
+  const [projectId, setProjectId] = useState(matchedPreferredId || projects[0]?.id || 0);
   const project = projects.find((row) => row.id === projectId);
   const [snapshots, setSnapshots] = useState<ProjectSnapshot[]>([]);
   const [loading, setLoading] = useState(true);
@@ -67,8 +74,17 @@ export function ProjectTimeline({ projects, onClose, onRegisterCurrentProject, o
   }, [projectId]);
 
   useEffect(() => {
-    if (projectId === 0 && projects.length > 0) setProjectId(projects[0]!.id);
-  }, [projectId, projects]);
+    if (matchedPreferredId && projectId === 0) {
+      setProjectId(matchedPreferredId);
+    } else if (projectId === 0 && projects.length > 0) {
+      setProjectId(projects[0]!.id);
+    }
+  }, [projectId, projects, matchedPreferredId]);
+
+  useEffect(() => {
+    if (!refreshSignal) return;
+    void refresh();
+  }, [refreshSignal, refresh]);
 
   useEffect(() => { active.current = true; closeRef.current?.focus(); const c = new AbortController(); void refresh(c.signal); return () => { active.current = false; c.abort(); }; }, [refresh]);
   useEffect(() => {
@@ -294,7 +310,6 @@ function TimelineTextPreview({ projectId, jobId, path }: { projectId: number; jo
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [viewMode, setViewMode] = useState<"unified" | "split">("unified");
-  const [showFull, setShowFull] = useState(false);
 
   useEffect(() => {
     if (!open || preview) return;
@@ -307,19 +322,41 @@ function TimelineTextPreview({ projectId, jobId, path }: { projectId: number; jo
     return () => controller.abort();
   }, [open, preview, projectId, jobId, path]);
 
-  const diff = useMemo(
-    () => (preview && !preview.unavailable ? computeTextDiff(preview.before, preview.after, 3) : null),
-    [preview],
-  );
-  const hasChanges = !!diff && (diff.added > 0 || diff.removed > 0);
-  const compactPossible = !!diff && hasChanges && diff.unchanged > 12;
-  const displayHunks = useMemo(() => {
-    if (!diff) return [];
-    if (!compactPossible || showFull) {
-      return [{ header: "", lines: diff.lines, skippedBefore: 0 }];
+  const diff = useMemo(() => {
+    if (!preview || preview.unavailable) return null;
+    if (preview.diff) {
+      const hunks: DiffHunk[] = preview.diff.hunks.map((h) => {
+        const lines: DiffLine[] = h.lines.map((l) => ({
+          kind: l.kind,
+          text: l.text,
+          oldLine: l.oldLine,
+          newLine: l.newLine,
+        }));
+        attachInlineHighlights(lines);
+        return { ...h, lines };
+      });
+      return {
+        hunks,
+        added: preview.diff.added,
+        removed: preview.diff.removed,
+        unchanged: preview.diff.unchanged,
+        truncatedDiff: preview.diff.truncatedDiff,
+        truncatedHunks: !!preview.diff.truncatedHunks,
+      };
     }
-    return diff.hunks;
-  }, [diff, compactPossible, showFull]);
+    const local = computeTextDiff(preview.before, preview.after, 3);
+    return {
+      hunks: local.hunks,
+      added: local.added,
+      removed: local.removed,
+      unchanged: local.unchanged,
+      truncatedDiff: local.truncatedDiff,
+      truncatedHunks: false,
+    };
+  }, [preview]);
+  const hasChanges = !!diff && (diff.added > 0 || diff.removed > 0);
+  const hasBefore = preview?.hasBefore ?? (preview?.before != null);
+  const hasAfter = preview?.hasAfter ?? (preview?.after != null);
 
   return (
     <div className="timeline-text-preview">
@@ -343,15 +380,10 @@ function TimelineTextPreview({ projectId, jobId, path }: { projectId: number; jo
                   <span className="hint">
                     {!hasChanges
                       ? "文本内容完全一致"
-                      : `${diff.hunks.length} 处改动${diff.truncatedDiff ? "（差异较大，按块对比）" : ""}`}
+                      : `${diff.hunks.length} 处改动片段（仅显示修改上下 3 行）${diff.truncatedDiff ? " · 差异较大，按块对比" : ""}${diff.truncatedHunks ? " · 改动过多，已截断后续片段" : ""}`}
                   </span>
                 </div>
                 <div className="gd-controls">
-                  {compactPossible && (
-                    <button type="button" className="btn tiny ghost" onClick={() => setShowFull((v) => !v)}>
-                      {showFull ? "仅看差异" : `显示全文 (${diff.lines.length} 行)`}
-                    </button>
-                  )}
                   <div className="seg" role="group" aria-label="对比视图">
                     <button type="button" className={viewMode === "unified" ? "on" : ""} onClick={() => setViewMode("unified")}>Git 统一</button>
                     <button type="button" className={viewMode === "split" ? "on" : ""} onClick={() => setViewMode("split")}>左右分栏</button>
@@ -359,11 +391,13 @@ function TimelineTextPreview({ projectId, jobId, path }: { projectId: number; jo
                 </div>
               </div>
 
-              {viewMode === "unified" ? (
+              {!hasChanges ? (
+                <div className="hint" style={{ padding: "8px 10px" }}>文本内容无行级改动。</div>
+              ) : viewMode === "unified" ? (
                 <div className="gd-scroll">
                   <table className="gd-table gd-unified">
                     <tbody>
-                      {displayHunks.map((hunk, hi) => (
+                      {diff.hunks.map((hunk, hi) => (
                         <FragmentHunkUnified key={hi} header={hunk.header} lines={hunk.lines} />
                       ))}
                     </tbody>
@@ -374,12 +408,12 @@ function TimelineTextPreview({ projectId, jobId, path }: { projectId: number; jo
                   <table className="gd-table gd-split">
                     <thead>
                       <tr>
-                        <th colSpan={3}>起点版本{preview?.before == null ? "（不存在）" : ""}</th>
-                        <th colSpan={3}>终点版本{preview?.after == null ? "（不存在）" : ""}</th>
+                        <th colSpan={3}>起点版本{!hasBefore ? "（不存在）" : ""}</th>
+                        <th colSpan={3}>终点版本{!hasAfter ? "（不存在）" : ""}</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {displayHunks.map((hunk, hi) => (
+                      {diff.hunks.map((hunk, hi) => (
                         <FragmentHunkSplit key={hi} header={hunk.header} lines={hunk.lines} />
                       ))}
                     </tbody>

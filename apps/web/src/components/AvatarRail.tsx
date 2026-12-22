@@ -25,8 +25,6 @@ export function AvatarRail(props: {
   match: AvatarMatch;
   onMatch: (m: AvatarMatch) => void;
   hits: number;
-  /** 打开搭配清单，未传时禁用。 */
-  onOpenLoadouts?: () => void;
   onAliasesChanged?: () => void;
 }) {
   const sel = new Set(props.selected);
@@ -83,13 +81,6 @@ export function AvatarRail(props: {
       <div className="pane-head">
         <h2>头像轨</h2>
         <span className="hint">{shown.length}</span>
-        <span className="spacer" />
-        <button
-          className="btn tiny"
-          disabled={!props.onOpenLoadouts}
-          onClick={props.onOpenLoadouts}
-          title="打开搭配清单并选择模型"
-        >搭配</button>
       </div>
       <div className="pane-body avatar-rail-controls">
         <div className="avatar-search-wrap">

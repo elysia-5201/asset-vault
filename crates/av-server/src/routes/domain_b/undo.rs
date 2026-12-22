@@ -264,6 +264,63 @@ async fn apply_undo(
         }
     }
 
+    // Safety guard for ownership_split undo: block if moved assets have active tasks/plans or structure jobs.
+    if kind == "ownership_split" {
+        let mut split_asset_ids: Vec<i64> = Vec::new();
+        let mut dest_item_id: Option<i64> = None;
+        for c in &changes {
+            if c.get("table").and_then(|v| v.as_str()) == Some("assets") {
+                if let Some(aid) = c.pointer("/key/id").and_then(|v| v.as_i64()) {
+                    split_asset_ids.push(aid);
+                }
+                if dest_item_id.is_none() {
+                    dest_item_id = c.pointer("/after/item_id").and_then(|v| v.as_i64());
+                }
+            }
+        }
+        for aid in &split_asset_ids {
+            let active_idx: bool = tx
+                .query_row(
+                    "SELECT 1 FROM index_tasks WHERE asset_id = ?1 AND state IN ('queued','running','waiting_retry') LIMIT 1",
+                    params![aid],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            let active_plan: bool = tx
+                .query_row(
+                    "SELECT 1 FROM import_plans WHERE asset_id = ?1 AND status IN ('planned','ready','needs_confirmation','executing') LIMIT 1",
+                    params![aid],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            if active_idx || active_plan {
+                return Err(ApiError(
+                    AppError::conflict("关联资产存在进行中的索引或导入计划，无法撤销拆分")
+                        .with_details(json!({ "code": "UNDO_STALE", "assetId": aid })),
+                ));
+            }
+        }
+        if let Some(dest_id) = dest_item_id {
+            let active_struct: bool = tx
+                .query_row(
+                    "SELECT 1 FROM jobs WHERE kind = 'structure' AND state NOT IN ('done','failed','cancelled','abandoned') \
+                     AND (item_id IS NULL OR item_id = ?1) LIMIT 1",
+                    params![dest_id],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            if active_struct {
+                return Err(ApiError(
+                    AppError::conflict("目标条目正在进行结构扫描，请稍后再撤销")
+                        .with_details(json!({ "code": "UNDO_STALE", "itemId": dest_id })),
+                ));
+            }
+        }
+    }
+
     let mut retagged: HashSet<i64> = HashSet::new();
     let mut moved_assets: Vec<i64> = Vec::new();
     for c in &changes {

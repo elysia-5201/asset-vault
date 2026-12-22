@@ -39,8 +39,8 @@ pub async fn get_category_counts(
     scope.category_ids.clear();
     scope.uncategorized = false;
     scope.pending_category = false;
-    let (where_sql, params_v) = build_where(&scope, true);
     let conn = state.db.conn()?;
+    let (where_sql, params_v) = build_where(&conn, &scope, true);
     let sql = format!(
         "SELECT i.cat_id AS top, i.cat_sub_id AS sub, COUNT(*) AS count FROM items i{where_sql} GROUP BY i.cat_id, i.cat_sub_id"
     );
@@ -614,6 +614,47 @@ pub async fn get_category_review(
     })))
 }
 
+const CAT_UNDO_COLS: &[&str] = &[
+    "cat_id",
+    "cat_sub_id",
+    "cat_source",
+    "cat_confidence",
+    "cat_reason",
+    "cat_evidence",
+    "cat_suggest_id",
+    "cat_suggest_sub_id",
+    "cat_suggest_confidence",
+    "cat_suggest_reason",
+    "cat_suggest_evidence",
+];
+
+fn snapshot_item_category(conn: &Connection, item_id: i64) -> Option<Value> {
+    conn.query_row(
+        "SELECT cat_id, cat_sub_id, cat_source, cat_confidence, cat_reason, cat_evidence, \
+         cat_suggest_id, cat_suggest_sub_id, cat_suggest_confidence, cat_suggest_reason, cat_suggest_evidence \
+         FROM items WHERE id = ?1",
+        [item_id],
+        |r| {
+            Ok(json!({
+                "cat_id": r.get::<_, Option<String>>(0)?,
+                "cat_sub_id": r.get::<_, Option<String>>(1)?,
+                "cat_source": r.get::<_, Option<String>>(2)?,
+                "cat_confidence": r.get::<_, Option<f64>>(3)?,
+                "cat_reason": r.get::<_, Option<String>>(4)?,
+                "cat_evidence": r.get::<_, Option<String>>(5)?,
+                "cat_suggest_id": r.get::<_, Option<String>>(6)?,
+                "cat_suggest_sub_id": r.get::<_, Option<String>>(7)?,
+                "cat_suggest_confidence": r.get::<_, Option<f64>>(8)?,
+                "cat_suggest_reason": r.get::<_, Option<String>>(9)?,
+                "cat_suggest_evidence": r.get::<_, Option<String>>(10)?,
+            }))
+        },
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
 pub async fn post_category_review(
     State(state): State<AppState>,
     Json(body): Json<Value>,
@@ -636,6 +677,27 @@ pub async fn post_category_review(
             .and_then(|v| v.as_array())
             .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
             .unwrap_or_default();
+        let before_snap = snapshot_item_category(&tx, item_id);
+        if let Some(expected_rev) = ch.get("revision").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            let cur_cat = before_snap
+                .as_ref()
+                .and_then(|s| s.get("cat_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let cur_sug = before_snap
+                .as_ref()
+                .and_then(|s| s.get("cat_suggest_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let cur_rev = format!("{item_id}:{cur_cat}:{cur_sug}");
+            if cur_rev != expected_rev {
+                return Err(ApiError(
+                    AppError::conflict("分类预览已过期，请刷新后重新应用")
+                        .with_details(json!({ "code": "REVIEW_STALE", "itemId": item_id })),
+                ));
+            }
+        }
+        let mut changed = false;
         if apply_cat {
             let sug: Option<(Option<String>, Option<String>, Option<f64>, Option<String>, Option<String>)> = tx
                 .query_row(
@@ -655,20 +717,37 @@ pub async fn post_category_review(
                     sreason.as_deref(),
                     sev.as_deref(),
                 )?;
-                undo_changes.push(json!({ "table": "items", "key": { "id": item_id } }));
+                let after_snap = snapshot_item_category(&tx, item_id);
+                if let (Some(b), Some(a)) = (before_snap.clone(), after_snap) {
+                    undo_changes.push(json!({
+                        "table": "items",
+                        "key": { "id": item_id },
+                        "columns": CAT_UNDO_COLS,
+                        "before": b,
+                        "after": a,
+                    }));
+                }
+                changed = true;
             }
         }
         if !tags.is_empty() {
             attach_tags(&tx, item_id, &tags, "manual")?;
+            changed = true;
         }
-        updated += 1;
+        if changed {
+            updated += 1;
+        }
     }
-    let undo_id = record_undo(
-        &tx,
-        "category_batch",
-        &format!("应用分类预览（{updated} 件）"),
-        &undo_changes,
-    );
+    let undo_id = if !undo_changes.is_empty() {
+        record_undo(
+            &tx,
+            "category_batch",
+            &format!("应用分类预览（{updated} 件）"),
+            &undo_changes,
+        )
+    } else {
+        None
+    };
     tx.commit()?;
     Ok(Json(json!({ "updated": updated, "undoId": undo_id })))
 }
@@ -700,43 +779,108 @@ pub async fn reclassify_categories(
     let conn = state.db.conn()?;
     let b = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
     let only_uncat = is_true_val(b.get("onlyUncategorized"));
+    let all_flag = is_true_val(b.get("all"));
+    let apply = is_true_val(b.get("apply"));
     let limit = to_i64_val(b.get("limit")).unwrap_or(500).clamp(1, 5000);
-    let mut sql = "SELECT id, cat_source FROM items WHERE status<>'trashed'".to_string();
-    if only_uncat {
-        sql.push_str(" AND (cat_id IS NULL OR cat_id='uncategorized')");
-    }
-    sql.push_str(&format!(" LIMIT {limit}"));
-    let mut stmt = conn.prepare(&sql)?;
-    let rows: Vec<(i64, Option<String>)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .filter_map(|r| r.ok())
-        .collect();
-    let mut protected = 0usize;
-    let mut skipped = 0usize;
-    let mut results = Vec::new();
-    for (item_id, src) in &rows {
-        let is_prot = matches!(src.as_deref(), Some("manual") | Some("confirmed"));
-        if is_prot {
-            protected += 1;
-        } else {
-            skipped += 1;
+
+    let explicit_ids: Vec<i64> = b
+        .get("itemIds")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            let mut seen = HashSet::new();
+            let mut out = Vec::new();
+            for v in arr {
+                if let Some(id) = to_pos_i64_val(Some(v)) {
+                    if seen.insert(id) {
+                        out.push(id);
+                    }
+                }
+            }
+            out
+        })
+        .unwrap_or_default();
+
+    let ids: Vec<i64> = if !explicit_ids.is_empty() {
+        explicit_ids.into_iter().take(limit as usize).collect()
+    } else if only_uncat || all_flag {
+        let mut sql = "SELECT id FROM items WHERE status<>'trashed'".to_string();
+        if only_uncat {
+            sql.push_str(" AND (cat_id IS NULL OR cat_id='uncategorized')");
         }
-        results.push(json!({
-            "itemId": item_id,
-            "categoryId": Value::Null,
-            "subCategoryId": Value::Null,
-            "confidence": 0.0,
-            "level": "none",
-            "applied": false,
-            "protected": is_prot,
-            "reason": "",
-        }));
+        sql.push_str(&format!(" ORDER BY id DESC LIMIT {limit}"));
+        let mut stmt = conn.prepare(&sql)?;
+        let rows: Vec<i64> = stmt
+            .query_map([], |r| r.get::<_, i64>(0))?
+            .filter_map(|r| r.ok())
+            .collect();
+        rows
+    } else {
+        // Backward-safe default if caller sends empty body: scan uncategorized
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id FROM items WHERE status<>'trashed' AND (cat_id IS NULL OR cat_id='uncategorized') ORDER BY id DESC LIMIT {limit}"
+        ))?;
+        let rows: Vec<i64> = stmt
+            .query_map([], |r| r.get::<_, i64>(0))?
+            .filter_map(|r| r.ok())
+            .collect();
+        rows
+    };
+
+    let mut applied = 0usize;
+    let mut suggested = 0usize;
+    let mut cleared = 0usize;
+    let mut skipped = 0usize;
+    let mut protected = 0usize;
+    let mut results = Vec::with_capacity(ids.len());
+
+    for item_id in &ids {
+        match super::classify::apply_category_evidence(&conn, *item_id, apply) {
+            Ok(out) => {
+                if out.applied {
+                    applied += 1;
+                    sync_items_fts(&conn, *item_id);
+                } else if out.suggested {
+                    suggested += 1;
+                } else if out.cleared {
+                    cleared += 1;
+                } else {
+                    skipped += 1;
+                }
+                if out.protected {
+                    protected += 1;
+                }
+                results.push(json!({
+                    "itemId": out.item_id,
+                    "categoryId": out.category_id,
+                    "subCategoryId": out.sub_category_id,
+                    "confidence": out.confidence,
+                    "level": out.level,
+                    "applied": out.applied,
+                    "protected": out.protected,
+                    "reason": out.reason,
+                }));
+            }
+            Err(e) => {
+                skipped += 1;
+                results.push(json!({
+                    "itemId": item_id,
+                    "categoryId": Value::Null,
+                    "subCategoryId": Value::Null,
+                    "confidence": 0.0,
+                    "level": "none",
+                    "applied": false,
+                    "protected": false,
+                    "reason": e.message,
+                }));
+            }
+        }
     }
+
     Ok(Json(json!({
-        "scanned": rows.len(),
-        "applied": 0,
-        "suggested": 0,
-        "cleared": 0,
+        "scanned": ids.len(),
+        "applied": applied,
+        "suggested": suggested,
+        "cleared": cleared,
         "skipped": skipped,
         "protected": protected,
         "results": results,
@@ -790,6 +934,7 @@ pub async fn batch_item_category(
             failed.push(json!({ "itemId": item_id, "reason": "条目不存在" }));
             continue;
         };
+        let before_snap = snapshot_item_category(&tx, item_id);
         let res = match mode {
             "set" => set_item_category_db(
                 &tx,
@@ -819,33 +964,45 @@ pub async fn batch_item_category(
                 }
             }
             "resuggest" => {
-                let _ = tx.execute(
-                    "UPDATE items SET cat_suggest_id=NULL, cat_suggest_sub_id=NULL, cat_suggest_confidence=NULL, cat_suggest_reason=NULL, cat_suggest_evidence=NULL, cat_suggest_at=NULL WHERE id=?1",
-                    [item_id],
-                );
-                Ok(Value::Null)
+                super::classify::apply_category_evidence(&tx, item_id, false).map(|_| Value::Null)
             }
             _ => unreachable!(),
         };
         match res {
             Ok(_) => {
-                undo_changes.push(json!({ "table": "items", "key": { "id": item_id } }));
+                let after_snap = snapshot_item_category(&tx, item_id);
+                if let (Some(b), Some(a)) = (before_snap, after_snap) {
+                    if b != a {
+                        undo_changes.push(json!({
+                            "table": "items",
+                            "key": { "id": item_id },
+                            "columns": CAT_UNDO_COLS,
+                            "before": b,
+                            "after": a,
+                        }));
+                    }
+                }
                 updated += 1;
             }
             Err(e) => failed.push(json!({ "itemId": item_id, "reason": e.message })),
         }
     }
-    let _ = record_undo(
-        &tx,
-        "category_batch",
-        &format!("批量调整分类（{updated} 项）"),
-        &undo_changes,
-    );
+    let undo_id = if !undo_changes.is_empty() {
+        record_undo(
+            &tx,
+            "category_batch",
+            &format!("批量调整分类（{updated} 项）"),
+            &undo_changes,
+        )
+    } else {
+        None
+    };
     tx.commit()?;
     Ok(Json(json!({
         "updated": updated,
         "failed": failed,
         "requested": raw_ids.len(),
+        "undoId": undo_id,
     })))
 }
 

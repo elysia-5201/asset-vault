@@ -879,4 +879,10 @@ pub fn attach_booth_meta_best_effort(conn: &Connection, item_id: i64, meta: &av_
             img_json,
         ],
     );
+    if !meta.tags.is_empty() {
+        let _ = crate::routes::domain_a::common::attach_tags(conn, item_id, &meta.tags, "auto");
+    }
+    let _ = crate::routes::domain_a::classify::match_item_avatars_db(conn, item_id);
+    let _ = crate::routes::domain_a::classify::apply_category_evidence(conn, item_id, true);
+    crate::routes::domain_a::common::mark_search_dirty(conn, item_id);
 }

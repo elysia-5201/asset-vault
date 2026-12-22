@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { AvatarMatch, CategoryNode, ContainerKind, ItemStatus, SourceSite } from "@core/contracts";
 import { COMPONENTS, COMPOSITIONS } from "@core/categories/facets";
-import type { CategoryCounts } from "../types";
+import type { CategoryCounts, SearchExpandedTerm } from "../types";
 import { CategoryBars } from "./CategoryBars";
 import { CONTAINERS, CONTAINER_LABEL, SITES, SITE_LABEL, STATUSES, STATUS_LABEL, useDebounced } from "./ui";
 import { getSearchSuggestions } from "../api";
@@ -12,6 +12,23 @@ import {
 
 export { EMPTY_FILTERS } from "../ui-state";
 export type { FilterState } from "../ui-state";
+
+export function SearchExpandedHint(props: { expanded?: SearchExpandedTerm[]; query: string }) {
+  const list = props.expanded ?? [];
+  if (!list.length || !props.query.trim()) return null;
+  const shortText = list.map((item) => {
+    const shown = item.synonyms.slice(0, 4);
+    const more = item.synonyms.length > 4 ? " …" : "";
+    return `${item.term} → ${shown.join(" / ")}${more}`;
+  }).join("；");
+  const fullTitle = list.map((item) => `${item.term} → ${item.synonyms.join(" / ")}`).join("\n");
+  return (
+    <div className="search-expanded-hint" title={fullTitle} role="status" aria-live="polite">
+      <span className="search-expanded-label">🌐 跨语言搜索：</span>
+      {shortText}
+    </div>
+  );
+}
 
 export function SearchBar(props: {
   text: string;
@@ -33,6 +50,7 @@ export function SearchBar(props: {
   onClearAll: () => void;
   homeSearchActions?: ReactNode;
   searchSuggestions?: boolean;
+  expanded?: SearchExpandedTerm[];
 }) {
   const f = props.filters;
   const [advOpen, setAdvOpen] = useState(false);
@@ -137,6 +155,8 @@ export function SearchBar(props: {
         </button>
       </div>
 
+      <SearchExpandedHint expanded={props.expanded} query={props.text} />
+
       {(props.atAvatars.length > 0 || props.unresolved.length > 0) && (
         <div className="chips">
           {props.atAvatars.map((n) => (
@@ -236,18 +256,20 @@ export function SearchBar(props: {
               <option value="no">未导入</option>
             </select>
           </label>
-          <label>收藏
+          <div className="filter-field">
+            <span>收藏</span>
             <label className="chk">
               <input type="checkbox" checked={f.favoriteOnly} onChange={(e) => set({ favoriteOnly: e.target.checked })} />
               只看收藏
             </label>
-          </label>
-          <label>待确认
+          </div>
+          <div className="filter-field">
+            <span>待确认</span>
             <label className="chk" title="只看有未确认自动分类建议的条目">
               <input type="checkbox" checked={f.pendingCategory} onChange={(e) => set({ pendingCategory: e.target.checked })} />
               只看待确认
             </label>
-          </label>
+          </div>
         </div>
       )}
 

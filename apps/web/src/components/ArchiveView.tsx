@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type HTMLAttributes } from "react";
 import type { ArchiveEntry, AssetRow, UnityPackageAsset } from "@core/contracts";
-import { extractAssetTemp, getAsset, getAssetTree, getUnityPackage, readEntry, reindexAsset, describeError, type EntryPreview } from "../api";
+import { extractAssetTemp, getAsset, getAssetTree, getUnityPackage, readEntry, reindexAsset, sendFilesToUnity, translateText, describeError, type EntryPreview } from "../api";
 import { useArchiveFileDrag } from "../archive-file-drag";
 import { buildTree, extOf, filterTree, formatBytes, isImageish, isTextish, type TreeNode } from "../util";
 import { Badge, Collapsible, EvidenceLine, Section } from "./ui";
@@ -10,14 +10,14 @@ const INITIAL_CHILDREN = 200;
 const ROOT_ENTRIES = "";
 
 /** 压缩包里解析出来的 .unitypackage 资产多带一个"来自哪个包"。 */
-type UpAssetRow = UnityPackageAsset & { package?: string };
+type UpAssetRow = UnityPackageAsset & { package?: string; packageSource?: string };
 type PkgRow = { label: string; source: string; size: number; assets: number; note?: string };
 
 /** 这些内层包可以直接点开看目录（zip 进程内直读；7z/rar 走各自后端）。 */
 const NESTABLE = /\.(zip|7z|rar)$/i;
 
 function TreeNodeView(props: {
-  node: TreeNode; depth: number; expanded: Set<string>; toggle: (p: string) => void; onFile: (p: string) => void;
+  node: TreeNode; depth: number; expanded: Set<string>; toggle: (p: string) => void; onFile: (p: string, opts?: { nested?: string }) => void;
   needle: string;
   visibleCounts: ReadonlyMap<string, number>; showMore: (p: string) => void;
   canNest: boolean; nestedOpen: Set<string>; nested: Record<string, ArchiveEntry[]>; nestedBusy: string | null; onNested: (p: string) => void;
@@ -25,6 +25,10 @@ function TreeNodeView(props: {
   extractingKey?: string | null;
   onExtractDir?: (path: string, label: string) => void;
   onExtractNested?: (path: string, label: string) => void;
+  selectedForUnity?: ReadonlySet<string>;
+  onToggleUnityFile?: (path: string) => void;
+  sendingToUnity?: boolean;
+  onSendSingleToUnity?: (path: string, nested?: string) => void;
 }) {
   const { node } = props;
   const open = node.isDir ? props.expanded.has(node.path) || !!props.needle.trim() : false;
@@ -40,12 +44,34 @@ function TreeNodeView(props: {
   return (
     <>
       <div className={"tree-node " + (node.isDir ? "dir" : "file")} style={pad(props.depth)}>
+        {!node.isDir && !nestable && props.onToggleUnityFile && (
+          <input
+            type="checkbox"
+            checked={!!props.selectedForUnity?.has(node.path)}
+            disabled={props.sendingToUnity}
+            onClick={(e) => e.stopPropagation()}
+            onChange={() => props.onToggleUnityFile?.(node.path)}
+            title="勾选后批量发送到 Unity 当前选中的目录"
+            style={{ marginRight: "4px", flex: "none" }}
+          />
+        )}
         {node.isDir
           ? <span className="nm" onClick={() => props.toggle(node.path)}>{open ? "▾" : "▸"} 📁 {node.name}</span>
           : nestable
             ? <span className="nm" {...fileDrag} onClick={() => props.onNested(node.path)} title={fileDrag ? "点开目录，或拖出整个内层压缩包" : "点开看这个内层压缩包的目录"}>{nOpen ? "▾" : "▸"} 📦 {node.name}</span>
             : <span className="nm" {...fileDrag} onClick={() => props.onFile(node.path)} title={fileDrag ? "单击预览，拖动到 Unity 的 Project 面板" : "读取包内文件预览"}>📄 {node.name}</span>}
         <span className="sz">{node.isDir ? node.fileCount + " 项 · " + formatBytes(node.totalSize) : formatBytes(node.size)}</span>
+        {!node.isDir && !nestable && props.onSendSingleToUnity && (
+          <button
+            type="button"
+            className="tree-act"
+            disabled={props.sendingToUnity}
+            onClick={(e) => { e.stopPropagation(); props.onSendSingleToUnity?.(node.path); }}
+            title={`直接将「${node.name}」发送到 Unity 当前选中的文件夹`}
+          >
+            发到 Unity
+          </button>
+        )}
         {node.isDir && props.onExtractDir && (
           <button
             type="button"
@@ -76,9 +102,24 @@ function TreeNodeView(props: {
           : kids.length === 0
             ? <div className="tree-node file" style={pad(props.depth + 1)}><span className="hint">（内层包读不出条目）</span></div>
             : kids.slice(0, visible).map((e) => (
-                <div className={"tree-node " + (e.isDir ? "dir" : "file")} key={node.path + "/" + e.path} style={pad(props.depth + 1)} title="内层包内容（预览请先解出来再看）">
-                  <span className="nm" {...(!e.isDir ? props.dragFile?.(e.path, node.path) : undefined)}>{e.isDir ? "📁 " : "📄 "}{e.path}</span>
+                <div className={"tree-node " + (e.isDir ? "dir" : "file")} key={node.path + "/" + e.path} style={pad(props.depth + 1)} title={e.isDir ? e.path : "单击预览，或拖动到 Unity 的 Project 面板"}>
+                  <span
+                    className="nm"
+                    {...(!e.isDir ? props.dragFile?.(e.path, node.path) : undefined)}
+                    onClick={!e.isDir ? () => props.onFile(e.path, { nested: node.path }) : undefined}
+                  >{e.isDir ? "📁 " : "📄 "}{e.path}</span>
                   {!e.isDir && <span className="sz">{formatBytes(e.size)}</span>}
+                  {!e.isDir && props.onSendSingleToUnity && (
+                    <button
+                      type="button"
+                      className="tree-act"
+                      disabled={props.sendingToUnity}
+                      onClick={(ev) => { ev.stopPropagation(); props.onSendSingleToUnity?.(e.path, node.path); }}
+                      title="直接发送到 Unity 当前选中的文件夹"
+                    >
+                      发到 Unity
+                    </button>
+                  )}
                 </div>
               ))
       )}
@@ -91,7 +132,11 @@ function TreeNodeView(props: {
   );
 }
 
-export function ArchiveView(props: { asset: AssetRow; onToast: (kind: "ok" | "bad" | "info", text: string) => void }) {
+export function ArchiveView(props: {
+  asset: AssetRow;
+  onToast: (kind: "ok" | "bad" | "info", text: string) => void;
+  unityConnected?: boolean;
+}) {
   const { asset } = props;
   const isUp = asset.container === "unitypackage";
   const [tab, setTab] = useState<"tree" | "unitypackage">(isUp ? "unitypackage" : "tree");
@@ -134,8 +179,44 @@ export function ArchiveView(props: { asset: AssetRow; onToast: (kind: "ok" | "ba
   const [nestedOpen, setNestedOpen] = useState<Set<string>>(new Set());
   const [nestedBusy, setNestedBusy] = useState<string | null>(null);
   const [preview, setPreview] = useState<{ path: string; data: EntryPreview } | null>(null);
-  const [assetAvatars, setAssetAvatars] = useState<{ avatar_id: number; entry_prefix: string | null; confidence: number; evidence: string | null }[]>([]);
+  const [previewTranslations, setPreviewTranslations] = useState<Record<string, string>>({});
+  const [previewShowZh, setPreviewShowZh] = useState(false);
+  const [previewTranslating, setPreviewTranslating] = useState(false);
+  const [assetAvatars, setAssetAvatars] = useState<{ avatar_id: number; name?: string | null; source?: string | null; entry_prefix: string | null; confidence: number; evidence: string | null }[]>([]);
   const [extractingKey, setExtractingKey] = useState<string | null>(null);
+  const [unitySelected, setUnitySelected] = useState<Set<string>>(() => new Set());
+  const [sendingToUnity, setSendingToUnity] = useState(false);
+  const sendableArchiveEntries = useMemo(
+    () => entries.filter((e) => !e.isDir && !NESTABLE.test(e.path)).map((e) => e.path),
+    [entries],
+  );
+  const toggleUnityFile = useCallback((p: string) => {
+    setUnitySelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(p)) next.delete(p);
+      else next.add(p);
+      return next;
+    });
+  }, []);
+  const doSendToUnity = useCallback(async (paths?: string[], nested?: string) => {
+    if (sendingToUnity) return;
+    setSendingToUnity(true);
+    try {
+      const res = await sendFilesToUnity({ assetId: asset.id, entries: paths, nested: nested ?? null });
+      props.onToast("ok", `已发送 ${res.count} 个文件到 Unity：${res.targetFolder}`);
+      if (paths?.length && !nested) {
+        setUnitySelected((prev) => {
+          const next = new Set(prev);
+          for (const p of paths) next.delete(p);
+          return next;
+        });
+      }
+    } catch (e) {
+      props.onToast("bad", "发送到 Unity 失败：" + describeError(e));
+    } finally {
+      setSendingToUnity(false);
+    }
+  }, [asset.id, props, sendingToUnity]);
   const looseDragAllowed = asset.container === "file" && /\.(png|jpe?g|tga|tiff?|bmp|psd|psb|fbx)$/i.test(asset.path);
   const archiveDragAllowed = /^(zip|7z|rar)$/.test(asset.container ?? "") && !meta.passwordProtected;
   const canExtractArchive = asset.status === "present" && archiveDragAllowed;
@@ -150,7 +231,7 @@ export function ArchiveView(props: { asset: AssetRow; onToast: (kind: "ok" | "ba
     previewSeq.current++;
     revokePreviewUrl();
     nestedInFlight.current.clear();
-    setErr(""); setPreview(null); setEntries([]);
+    setErr(""); setPreview(null); setPreviewShowZh(false); setPreviewTranslating(false); setEntries([]);
     setNested({}); setNestedOpen(new Set()); setNestedBusy(null); setNeedle(""); setTypeFilter(null);
     setExpanded(new Set()); setVisibleCounts(new Map());
     setTab(isUp ? "unitypackage" : "tree");
@@ -270,12 +351,14 @@ export function ArchiveView(props: { asset: AssetRow; onToast: (kind: "ok" | "ba
       });
   }, [asset.id, nested, props]);
 
-  const openFile = (p: string) => {
+  const openFile = (p: string, opts?: { package?: string; guid?: string; nested?: string }) => {
     const id = asset.id;
     const seq = ++previewSeq.current;
     revokePreviewUrl();
+    setPreviewShowZh(false);
+    setPreviewTranslating(false);
     setPreview({ path: p, data: { contentType: "…", url: null, text: "载入中…" } });
-    readEntry(id, p)
+    readEntry(id, p, opts)
       .then((d) => {
         if (!mountedRef.current || currentAssetId.current !== id || previewSeq.current !== seq) {
           if (d.url) URL.revokeObjectURL(d.url);
@@ -290,6 +373,46 @@ export function ArchiveView(props: { asset: AssetRow; onToast: (kind: "ok" | "ba
         setPreview(null);
         props.onToast("bad", describeError(e));
       });
+  };
+
+  const previewKey = preview ? `${asset.id}:${preview.path}` : "";
+  const cachedZh = previewKey ? previewTranslations[previewKey] : undefined;
+  const canTranslatePreview = !!(
+    preview
+    && preview.data.url == null
+    && preview.data.contentType !== "application/octet-stream"
+    && preview.data.text
+    && preview.data.text !== "载入中…"
+  );
+
+  const togglePreviewTranslate = async () => {
+    if (!preview || !canTranslatePreview || previewTranslating) return;
+    if (previewShowZh) {
+      setPreviewShowZh(false);
+      return;
+    }
+    const key = `${asset.id}:${preview.path}`;
+    if (previewTranslations[key]) {
+      setPreviewShowZh(true);
+      return;
+    }
+    const seq = previewSeq.current;
+    const id = asset.id;
+    const text = preview.data.text ?? "";
+    setPreviewTranslating(true);
+    try {
+      const res = await translateText(text, true);
+      if (!mountedRef.current || currentAssetId.current !== id || previewSeq.current !== seq) return;
+      setPreviewTranslations((prev) => ({ ...prev, [key]: res.translated }));
+      setPreviewShowZh(true);
+    } catch (e) {
+      if (!mountedRef.current || currentAssetId.current !== id || previewSeq.current !== seq) return;
+      props.onToast("bad", describeError(e));
+    } finally {
+      if (mountedRef.current && currentAssetId.current === id && previewSeq.current === seq) {
+        setPreviewTranslating(false);
+      }
+    }
   };
 
   const doReindex = () => {
@@ -353,7 +476,12 @@ export function ArchiveView(props: { asset: AssetRow; onToast: (kind: "ok" | "ba
       <div className="evidence" style={{ marginBottom: "6px" }} title="assets.path">{asset.path}</div>
       {looseDragProps && <div className="row wrap archive-drag-hint" style={{ marginBottom: "6px" }}>
         <span className="btn tiny" {...looseDragProps}>按住拖到 Unity Project</span>
-        <span className="hint">放到 Unity Project 窗口中的目标文件夹；文件先复制到临时拖放区，原库文件不会移动。同名文件由 Unity 提示处理。</span>
+        {props.unityConnected && (
+          <button type="button" className="btn tiny primary" disabled={sendingToUnity} onClick={() => void doSendToUnity(undefined)}>
+            {sendingToUnity ? "发送中…" : "📤 发送到 Unity 选中目录"}
+          </button>
+        )}
+        <span className="hint">放到 Unity Project 窗口中的目标文件夹；原库文件不会移动。</span>
       </div>}
       <AssetIndexProgress assetId={asset.id} active={asset.status === "present"} onArchiveReady={isUp ? undefined : refreshCachedTree} />
       {assetAvatars.length > 0 && (
@@ -361,7 +489,7 @@ export function ArchiveView(props: { asset: AssetRow; onToast: (kind: "ok" | "ba
           <Collapsible label="该资产的适配模型证据（GET /assets/:id → avatars）" count={assetAvatars.length} defaultOpen={assetAvatars.length <= 3}>
             {assetAvatars.map((x, i) => (
               <EvidenceLine
-                key={i} name={"avatar#" + x.avatar_id} prefix={x.entry_prefix} confidence={x.confidence} evidence={x.evidence} source={null}
+                key={i} name={x.name || ("avatar#" + x.avatar_id)} prefix={x.entry_prefix} confidence={x.confidence} evidence={x.evidence} source={x.source ?? "auto"}
               />
             ))}
           </Collapsible>
@@ -398,7 +526,33 @@ export function ArchiveView(props: { asset: AssetRow; onToast: (kind: "ok" | "ba
 
       {tab === "tree" && !loading && !err && (
         <>
-          {dragFile && tree.length > 0 && <div className="hint archive-drag-hint">按住文件名拖到 Unity 的 Project 面板</div>}
+          {props.unityConnected && canExtractArchive && !isUp && sendableArchiveEntries.length > 0 && (
+            <div className="row wrap" style={{ gap: "6px", marginBottom: "6px", padding: "6px 8px", borderRadius: "8px", background: "var(--surface-inset)", border: "1px solid var(--line-soft)" }}>
+              <button
+                type="button"
+                className="btn tiny primary"
+                disabled={sendingToUnity || unitySelected.size === 0}
+                onClick={() => void doSendToUnity([...unitySelected])}
+                title="将勾选的包内文件直接解压发送到 Unity Project 面板当前选中的目录并自动刷新"
+              >
+                {sendingToUnity ? "发送中…" : `📤 发送选中到 Unity 目录 (${unitySelected.size})`}
+              </button>
+              <button
+                type="button"
+                className="btn tiny"
+                disabled={sendingToUnity}
+                onClick={() => setUnitySelected(new Set(sendableArchiveEntries.slice(0, 100)))}
+              >
+                全选文件 ({sendableArchiveEntries.length})
+              </button>
+              {unitySelected.size > 0 && (
+                <button type="button" className="btn tiny ghost" disabled={sendingToUnity} onClick={() => setUnitySelected(new Set())}>
+                  清空勾选
+                </button>
+              )}
+            </div>
+          )}
+          {dragFile && tree.length > 0 && <div className="hint archive-drag-hint">按住文件名拖到 Unity 的 Project 面板，或勾选后一键发送到 Unity 选中目录</div>}
           {!isUp && entries.some((e) => NESTABLE.test(e.path)) && (
             <div className="hint" style={{ marginBottom: "4px" }}>📦 的行是内层压缩包，点一下展开它的目录</div>
           )}
@@ -411,6 +565,10 @@ export function ArchiveView(props: { asset: AssetRow; onToast: (kind: "ok" | "ba
                   extractingKey={extractingKey}
                   onExtractDir={canExtractArchive && !isUp ? (p, name) => void extractAndOpen({ key: "dir:" + p, label: name, entryPrefix: p }) : undefined}
                   onExtractNested={canExtractArchive && !isUp ? (p, name) => void extractAndOpen({ key: "nested:" + p, label: name, nested: p }) : undefined}
+                  selectedForUnity={props.unityConnected && canExtractArchive && !isUp ? unitySelected : undefined}
+                  onToggleUnityFile={props.unityConnected && canExtractArchive && !isUp ? toggleUnityFile : undefined}
+                  sendingToUnity={sendingToUnity}
+                  onSendSingleToUnity={props.unityConnected && canExtractArchive && !isUp ? (p, nestedPath) => void doSendToUnity([p], nestedPath) : undefined}
                 />
               ))}{tree.length > visibleRoots && <button className="btn tiny" onClick={() => showMore(ROOT_ENTRIES)}>再显示 {Math.min(INITIAL_CHILDREN, tree.length - visibleRoots)} 项</button>}</div>
             : <div className="hint">无条目</div>}
@@ -449,7 +607,7 @@ export function ArchiveView(props: { asset: AssetRow; onToast: (kind: "ok" | "ba
                 className="tree-node file" key={(a.package ?? "") + a.guid}
                 title={a.guid + " · 点一下看能否预览（Unity 的 .asset/.mat/.prefab/.anim 都是文本，很多能直接读）"}
                 style={{ cursor: "pointer" }}
-                onClick={() => openFile(a.assetPath)}
+                onClick={() => openFile(a.assetPath, { package: a.packageSource, guid: a.guid })}
               >
                 <span className="nm">{a.hasPreview ? "🖼" : "📄"} {a.assetPath}</span>
                 <span className="sz">{multiPkg && a.package ? a.package + " · " : ""}{a.type ?? "?"} · {formatBytes(a.size)} · {a.guid.slice(0, 8)}</span>
@@ -466,13 +624,23 @@ export function ArchiveView(props: { asset: AssetRow; onToast: (kind: "ok" | "ba
             <span className="hint mono">{preview.path}</span>
             <span className="spacer" />
             <span className="hint">{preview.data.contentType}</span>
-            <button className="btn tiny" onClick={() => { previewSeq.current++; revokePreviewUrl(); setPreview(null); }}>关闭预览</button>
+            {canTranslatePreview && (
+              <button
+                type="button"
+                className="btn tiny"
+                disabled={previewTranslating}
+                onClick={() => void togglePreviewTranslate()}
+              >
+                {previewTranslating ? "翻译中…" : previewShowZh ? "显示原文" : cachedZh ? "查看译文" : "🌐 译成中文"}
+              </button>
+            )}
+            <button className="btn tiny" onClick={() => { previewSeq.current++; revokePreviewUrl(); setPreviewShowZh(false); setPreviewTranslating(false); setPreview(null); }}>关闭预览</button>
           </div>
           {preview.data.url
             ? <img src={preview.data.url} alt="" style={{ maxWidth: "100%", maxHeight: "300px", borderRadius: "8px", marginTop: "5px" }} />
             : preview.data.contentType === "application/octet-stream"
               ? <div className="hint" style={{ marginTop: "5px" }}>二进制文件（{formatBytes(preview.data.bytes ?? 0)}），不预览。</div>
-              : <div className="pre" style={{ marginTop: "5px" }}>{preview.data.text ?? "（空）"}</div>}
+              : <div className="pre" style={{ marginTop: "5px" }}>{previewShowZh && cachedZh ? cachedZh : (preview.data.text ?? "（空）")}</div>}
           {preview.data.url == null && preview.data.contentType !== "application/octet-stream" && preview.data.text && !isTextish(extOf(preview.path)) && !isImageish(extOf(preview.path)) && (
             <div className="hint">非文本/图片扩展名，按文本前 64KB 预览</div>
           )}

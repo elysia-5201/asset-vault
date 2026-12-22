@@ -4,7 +4,7 @@ import type { AvatarMatch, ItemAssetScanResult, UnitySelectionSource } from "@co
 import { COMPONENTS, COMPOSITION, COMPOSITIONS, CONTENTS, FEATURE } from "@core/categories/facets";
 import {
   addAsset, addImages, addItemAvatars, addItemTags, addToCollection, apiMode, boothPeek, checkUpdate, createCollection, deleteImage, deleteItem, describeError,
-  deleteCollection, getCollection, getItem, getItemDuplicates, getRelatedItems, linkBooth, listItems, matchAvatars, mediaUrl, mergeItems, patchItem, pruneItemAvatars, refreshItemImages, removeFromCollection, removeItemAvatar, reorderImages, restoreItem, setCover,
+  deleteCollection, getCollection, getItem, getItemDuplicates, getRelatedItems, linkBooth, listItems, matchAvatars, mediaUrl, mergeItems, patchItem, pruneItemAvatars, refreshItemImages, removeFromCollection, removeItemAvatar, reorderImages, restoreItem, setCover, translateItem,
   type CollectionMember,
   itemUsage, listImportPlans, request, scanItemFiles, scanProjectUsage,
   type EntryPreview,
@@ -268,7 +268,17 @@ export function ItemDetail(props: {
   const [relatedBusy, setRelatedBusy] = useState(false);
   const [locateBusy, setLocateBusy] = useState(false);
   const [descExpanded, setDescExpanded] = useState(false);
-  useEffect(() => { setDescExpanded(false); }, [itemId]);
+  const [localTitleZh, setLocalTitleZh] = useState<string | null>(null);
+  const [localDescZh, setLocalDescZh] = useState<string | null>(null);
+  const [showDescZh, setShowDescZh] = useState(false);
+  const [translating, setTranslating] = useState(false);
+  useEffect(() => {
+    setDescExpanded(false);
+    setLocalTitleZh(null);
+    setLocalDescZh(null);
+    setShowDescZh(false);
+    setTranslating(false);
+  }, [itemId]);
 
   const findRelated = useCallback((loose: boolean) => {
     setRelatedBusy(true);
@@ -666,6 +676,35 @@ export function ItemDetail(props: {
   const hasNav = props.prevItemId != null || props.nextItemId != null || props.itemPosition != null;
 
   const coverIndex = Math.max(0, images.findIndex((image) => image.id === detail.coverImageId));
+  const resolvedTitleZh = (localTitleZh ?? detail.titleZh ?? it.title_zh ?? "").trim();
+  const displayTitleZh = resolvedTitleZh && resolvedTitleZh !== detail.title.trim() ? resolvedTitleZh : "";
+  const resolvedDescZh = (localDescZh ?? detail.descriptionZh ?? it.description_zh ?? "").trim();
+  const toggleTranslateDesc = async () => {
+    if (translating) return;
+    if (showDescZh) {
+      setShowDescZh(false);
+      return;
+    }
+    if (resolvedDescZh) {
+      setShowDescZh(true);
+      return;
+    }
+    setTranslating(true);
+    try {
+      const res = await translateItem(itemId, { fields: ["title", "description"] });
+      if (res.titleZh !== undefined) setLocalTitleZh(res.titleZh);
+      if (res.descriptionZh !== undefined) setLocalDescZh(res.descriptionZh);
+      if ((res.descriptionZh ?? "").trim()) {
+        setShowDescZh(true);
+      } else {
+        props.onToast("info", "未能生成中文译文，请检查翻译设置或网络代理");
+      }
+    } catch (e) {
+      props.onToast("bad", "翻译失败：" + describeError(e));
+    } finally {
+      setTranslating(false);
+    }
+  };
   const lightboxSlides: LightboxSlide[] = images.length
     ? images.map((im, i) => ({
         id: im.id,
@@ -680,7 +719,10 @@ export function ItemDetail(props: {
     <div {...backdropProps} onClick={requestClose}>
       <div className="drawer" role="dialog" aria-labelledby="item-detail-title" onClick={(e) => e.stopPropagation()}>
         <div className="drawer-head item-detail-head">
-          <h3 id="item-detail-title" title={detail.title}>{detail.title}</h3>
+          <div className="item-detail-head-title">
+            <h3 id="item-detail-title" title={detail.title}>{detail.title}</h3>
+            {displayTitleZh && <div className="detail-title-zh" title={displayTitleZh}>{displayTitleZh}</div>}
+          </div>
           <Badge tone={detail.status === "inbox" ? "warn" : "muted"}>{STATUS_LABEL[detail.status]}</Badge>
           {imported && <Badge tone="ok">已导入</Badge>}
           {busy && <Spinner />}
@@ -715,7 +757,8 @@ export function ItemDetail(props: {
           {err && <div className="err" role="status">刷新失败：{err}</div>}
           {(() => {
             const descText = (detail.description ?? "").trim();
-            const descLong = descText.length > 260 || descText.split(/\r?\n/).length > 7;
+            const shownDesc = showDescZh && resolvedDescZh ? resolvedDescZh : descText;
+            const descLong = shownDesc.length > 260 || shownDesc.split(/\r?\n/).length > 7;
             return (
               <div className={"item-detail-top" + (descText ? " has-desc" : "")}>
                 <div className="item-detail-top-main">
@@ -834,17 +877,27 @@ export function ItemDetail(props: {
                 {descText && (
                   <aside className={"item-detail-desc-card" + (descExpanded ? " expanded" : "")} aria-label="商品说明">
                     <div className="item-detail-desc-head">
-                      <span>商品说明</span>
-                      {descLong && (
+                      <span>商品说明{showDescZh && resolvedDescZh ? "（中文译文）" : ""}</span>
+                      <div className="item-detail-desc-actions">
                         <button
                           type="button"
-                          className="btn tiny"
-                          onClick={() => setDescExpanded((v) => !v)}
-                        >{descExpanded ? "收起" : "展开全部"}</button>
-                      )}
+                          className={"btn tiny" + (showDescZh ? " primary" : "")}
+                          disabled={translating}
+                          onClick={() => void toggleTranslateDesc()}
+                        >
+                          {translating ? "翻译中…" : showDescZh ? "显示原文" : resolvedDescZh ? "查看译文" : "🌐 译成中文"}
+                        </button>
+                        {descLong && (
+                          <button
+                            type="button"
+                            className="btn tiny"
+                            onClick={() => setDescExpanded((v) => !v)}
+                          >{descExpanded ? "收起" : "展开全部"}</button>
+                        )}
+                      </div>
                     </div>
                     <div className="item-detail-desc-scroll">
-                      <div className="item-detail-description">{renderLinkedDescription(descText)}</div>
+                      <div className="item-detail-description">{renderLinkedDescription(shownDesc)}</div>
                     </div>
                   </aside>
                 )}

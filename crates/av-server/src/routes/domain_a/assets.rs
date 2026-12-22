@@ -79,6 +79,9 @@ fn content_type_for(p: &str) -> String {
             | "playable"
             | "signal"
             | "overridecontroller"
+            | "url"
+            | "ini"
+            | "cfg"
     ) {
         return "text/plain; charset=utf-8".into();
     }
@@ -240,12 +243,50 @@ pub async fn get_asset_tree(
             "mode": Value::Null,
         })));
     }
-    let entries = get_archive_entries_db(&conn, id);
-    let listing: Option<Value> = a
+    let mut entries = get_archive_entries_db(&conn, id);
+    let mut listing: Option<Value> = a
         .get("archive_listing")
         .and_then(|v| v.as_str())
         .and_then(|s| serde_json::from_str::<Value>(s).ok())
         .filter(|v| v.is_object() && v.get("complete").and_then(|c| c.as_bool()).is_some());
+
+    // Self-heal legacy garbled archive entry names (e.g. Windows CP936 bsdtar output saved as U+FFFD).
+    let has_garbled = entries.iter().any(|e| {
+        e.get("path")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.contains('\u{FFFD}'))
+    });
+    if has_garbled && is_archive_container(container) && StdPath::new(path).is_file() {
+        if let Ok(healed) = list_archive_entries(StdPath::new(path)) {
+            if !healed.is_empty() && !healed.iter().any(|e| e.entry_path.contains('\u{FFFD}')) {
+                let _ = conn.execute("DELETE FROM archive_entries WHERE asset_id=?1", [id]);
+                for e in &healed {
+                    let ext = StdPath::new(&e.entry_path)
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .map(|s| format!(".{}", s.to_ascii_lowercase()));
+                    let _ = conn.execute(
+                        "INSERT OR IGNORE INTO archive_entries(asset_id, entry_path, entry_size, is_dir, ext) VALUES (?1,?2,?3,?4,?5)",
+                        params![id, e.entry_path, e.bytes as i64, if e.is_dir { 1 } else { 0 }, ext],
+                    );
+                }
+                let qlist = json!({
+                    "mode": "metadata",
+                    "complete": true,
+                    "contentReadLimited": false,
+                    "stoppedReason": Value::Null,
+                    "flags": [],
+                    "listedEntries": healed.len(),
+                });
+                let _ = conn.execute(
+                    "UPDATE assets SET archive_listing=?1 WHERE id=?2",
+                    params![qlist.to_string(), id],
+                );
+                entries = get_archive_entries_db(&conn, id);
+                listing = Some(qlist);
+            }
+        }
+    }
 
     if q.get("quick").map(|s| s.as_str()) == Some("1")
         && entries.is_empty()
@@ -403,6 +444,87 @@ pub async fn post_asset_tree(
     })))
 }
 
+fn ensure_cached_nested_entry(
+    state: &AppState,
+    asset_id: i64,
+    archive_path: &StdPath,
+    nested_entry: &str,
+    max_bytes: u64,
+) -> Result<std::path::PathBuf, AppError> {
+    let meta = std::fs::metadata(archive_path)?;
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut hasher = Sha256::new();
+    hasher.update(asset_id.to_le_bytes());
+    hasher.update(meta.len().to_le_bytes());
+    hasher.update(modified.to_le_bytes());
+    hasher.update(nested_entry.as_bytes());
+    let key = hex::encode(hasher.finalize());
+    let short_key = &key[..16];
+    let ext = StdPath::new(nested_entry)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| {
+            let clean: String = s
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(16)
+                .collect();
+            if clean.is_empty() {
+                String::new()
+            } else {
+                format!(".{}", clean.to_ascii_lowercase())
+            }
+        })
+        .unwrap_or_default();
+    let cache_dir = state.staging_dir().join("preview-cache");
+    std::fs::create_dir_all(&cache_dir)?;
+    let cached = cache_dir.join(format!("a{asset_id}-{short_key}{ext}"));
+    if cached.is_file() && std::fs::metadata(&cached).map(|m| m.len() > 0).unwrap_or(false) {
+        return Ok(cached);
+    }
+    let tmp = cache_dir.join(format!("a{asset_id}-{short_key}-{}.tmp", uuid::Uuid::new_v4().simple()));
+    if let Err(e) = extract_archive_entry_to_file(archive_path, nested_entry, &tmp, max_bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if std::fs::rename(&tmp, &cached).is_err() {
+        if cached.is_file() {
+            let _ = std::fs::remove_file(&tmp);
+            return Ok(cached);
+        }
+        return Ok(tmp);
+    }
+    Ok(cached)
+}
+
+fn read_nested_unitypackage_entry(
+    upkg_path: &StdPath,
+    entry_path: &str,
+    guid_hint: Option<&str>,
+) -> Result<Option<Vec<u8>>, AppError> {
+    if let Some(g) = guid_hint.filter(|s| !s.is_empty()) {
+        if let Some(buf) = read_unitypackage_entry_bytes(upkg_path, g, 64 * 1024 * 1024)? {
+            return Ok(Some(buf));
+        }
+    }
+    let target_guid = list_unitypackage_assets(upkg_path)
+        .ok()
+        .and_then(|list| {
+            list.into_iter()
+                .find(|u| u.asset_path == entry_path)
+                .map(|u| u.guid)
+        });
+    let Some(g) = target_guid else {
+        return Ok(None);
+    };
+    read_unitypackage_entry_bytes(upkg_path, &g, 64 * 1024 * 1024)
+}
+
 pub async fn get_asset_unitypackage(
     State(state): State<AppState>,
     Path(id): Path<i64>,
@@ -454,24 +576,22 @@ pub async fn get_asset_unitypackage(
                     .unwrap_or(&e.entry_path)
                     .to_string();
                 let mut count = 0usize;
-                if let Ok(td) = tempfile::tempdir() {
-                    let dest = td.path().join("pkg.unitypackage");
-                    if extract_archive_entry_to_file(StdPath::new(path), &e.entry_path, &dest, 256 * 1024 * 1024).is_ok() {
-                        if let Ok(listing) = list_unitypackage_assets(&dest) {
-                            count = listing.len();
-                            for u in listing {
-                                if assets.len() >= 20_000 {
-                                    break;
-                                }
-                                assets.push(json!({
-                                    "guid": u.guid,
-                                    "assetPath": u.asset_path,
-                                    "type": unity_asset_type(&u.asset_path),
-                                    "size": u.bytes,
-                                    "hasPreview": false,
-                                    "package": label,
-                                }));
+                if let Ok(dest) = ensure_cached_nested_entry(&state, id, StdPath::new(path), &e.entry_path, 256 * 1024 * 1024) {
+                    if let Ok(listing) = list_unitypackage_assets(&dest) {
+                        count = listing.len();
+                        for u in listing {
+                            if assets.len() >= 20_000 {
+                                break;
                             }
+                            assets.push(json!({
+                                "guid": u.guid,
+                                "assetPath": u.asset_path,
+                                "type": unity_asset_type(&u.asset_path),
+                                "size": u.bytes,
+                                "hasPreview": false,
+                                "package": label,
+                                "packageSource": e.entry_path,
+                            }));
                         }
                     }
                 }
@@ -554,11 +674,57 @@ pub async fn get_asset_entry(
     }
 
     if is_archive_container(container) {
+        let nested_param = q.get("nested").map(|s| s.as_str()).filter(|s| !s.is_empty());
+        let package_param = q.get("package").map(|s| s.as_str()).filter(|s| !s.is_empty());
+        let guid_param = q.get("guid").map(|s| s.as_str()).filter(|s| !s.is_empty());
+
+        if let Some(nested) = nested_param {
+            let nested_file = ensure_cached_nested_entry(&state, id, StdPath::new(file_path), nested, 512 * 1024 * 1024)?;
+            if nested.to_ascii_lowercase().ends_with(".unitypackage") {
+                let buf = read_nested_unitypackage_entry(&nested_file, entry_path, guid_param)?
+                    .ok_or_else(|| AppError::not_found(format!("内层 unitypackage 未找到文件：{entry_path}")))?;
+                return Ok((StatusCode::OK, [(header::CONTENT_TYPE, ct)], buf).into_response());
+            }
+            let td = tempfile::tempdir()?;
+            let dest = td.path().join("entry.bin");
+            extract_archive_entry_to_file(&nested_file, entry_path, &dest, 16 * 1024 * 1024)?;
+            let buf = std::fs::read(&dest)?;
+            return Ok((StatusCode::OK, [(header::CONTENT_TYPE, ct)], buf).into_response());
+        }
+
+        if let Some(pkg_entry) = package_param {
+            let upkg_file = ensure_cached_nested_entry(&state, id, StdPath::new(file_path), pkg_entry, 512 * 1024 * 1024)?;
+            let buf = read_nested_unitypackage_entry(&upkg_file, entry_path, guid_param)?
+                .ok_or_else(|| AppError::not_found(format!("包里没有这个文件：{entry_path}")))?;
+            return Ok((StatusCode::OK, [(header::CONTENT_TYPE, ct)], buf).into_response());
+        }
+
         let td = tempfile::tempdir()?;
         let dest = td.path().join("entry.bin");
-        extract_archive_entry_to_file(StdPath::new(file_path), entry_path, &dest, 16 * 1024 * 1024)?;
-        let buf = std::fs::read(&dest)?;
-        return Ok((StatusCode::OK, [(header::CONTENT_TYPE, ct)], buf).into_response());
+        match extract_archive_entry_to_file(StdPath::new(file_path), entry_path, &dest, 16 * 1024 * 1024) {
+            Ok(_) => {
+                let buf = std::fs::read(&dest)?;
+                return Ok((StatusCode::OK, [(header::CONTENT_TYPE, ct)], buf).into_response());
+            }
+            Err(first_err) if first_err.code == "NOT_FOUND" => {
+                // Fallback: entry may belong to a .unitypackage embedded inside this archive.
+                if let Ok(entries) = list_archive_entries(StdPath::new(file_path)) {
+                    for e in entries
+                        .into_iter()
+                        .filter(|e| !e.is_dir && e.entry_path.to_ascii_lowercase().ends_with(".unitypackage"))
+                        .take(6)
+                    {
+                        if let Ok(upkg_file) = ensure_cached_nested_entry(&state, id, StdPath::new(file_path), &e.entry_path, 512 * 1024 * 1024) {
+                            if let Ok(Some(buf)) = read_nested_unitypackage_entry(&upkg_file, entry_path, guid_param) {
+                                return Ok((StatusCode::OK, [(header::CONTENT_TYPE, ct)], buf).into_response());
+                            }
+                        }
+                    }
+                }
+                return Err(ApiError(first_err));
+            }
+            Err(e) => return Err(ApiError(e)),
+        }
     }
 
     Err(ApiError(AppError::invalid(format!(
@@ -742,6 +908,8 @@ pub async fn reindex_asset(
         params![size, mtime, sha_hex, index_state, now, listing_json, id],
     )?;
     if item_id > 0 {
+        let _ = super::classify::match_item_avatars_db(&conn, item_id);
+        let _ = super::classify::apply_category_evidence(&conn, item_id, true);
         let _ = reindex_item_search(&conn, item_id);
     }
     Ok(Json(json!({

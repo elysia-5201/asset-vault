@@ -1006,16 +1006,32 @@ async fn import_paths(
 
     if let Some(files) = obj.and_then(|o| o.get("files")).and_then(|v| v.as_array()) {
         let destination = match obj.and_then(|o| o.get("destination")) {
-            None => None,
+            None | Some(Value::Null) => None,
             Some(v) => {
                 let p = v.as_str().map(|s| s.trim()).unwrap_or("");
-                if !is_absolute_path(p) || !StdPath::new(p).is_dir() {
+                if p.is_empty() {
+                    None
+                } else if !is_absolute_path(p) {
                     return Err(ApiError(
                         AppError::invalid("请选择绝对路径作为导入目录")
                             .with_details(json!({ "code": "INVALID_DESTINATION" })),
                     ));
+                } else {
+                    let dp = StdPath::new(p);
+                    if dp.is_dir() {
+                        Some(p.to_string())
+                    } else if !dp.exists()
+                        && dp.parent().is_some_and(|parent| parent.is_dir())
+                        && std::fs::create_dir_all(dp).is_ok()
+                    {
+                        Some(p.to_string())
+                    } else {
+                        return Err(ApiError(
+                            AppError::invalid("导入目录不存在或无法访问")
+                                .with_details(json!({ "code": "INVALID_DESTINATION" })),
+                        ));
+                    }
                 }
-                Some(p.to_string())
             }
         };
         let booth_parsed = match obj.and_then(|o| o.get("boothUrl")) {
@@ -1596,52 +1612,71 @@ async fn import_download(
         None
     };
 
-    let conn = state.db.conn()?;
-    let mut images_count: usize = 0;
-    let target_item_id = if let Some(ref iid) = validated_item_id {
-        if let Some(existing) = get_item_by_source(&conn, "booth", iid)? {
-            if let Some(ref m) = fetched_meta {
-                attach_booth_meta_best_effort(&conn, existing.id, m);
-                images_count = m.images.len();
+    let (target_item_id, asset_id, job_id) = {
+        let conn = state.db.conn()?;
+        let target_item_id = if let Some(ref iid) = validated_item_id {
+            if let Some(existing) = get_item_by_source(&conn, "booth", iid)? {
+                if let Some(ref m) = fetched_meta {
+                    attach_booth_meta_best_effort(&conn, existing.id, m);
+                }
+                existing.id
+            } else {
+                let url_str = format!("https://booth.pm/ja/items/{iid}");
+                let title = fetched_meta
+                    .as_ref()
+                    .map(|m| m.title.clone())
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| stem_str(&final_name));
+                let id = create_item(&conn, None, &title, "booth", Some(iid), Some(&url_str), Some(&url_str), "active")?;
+                if let Some(ref m) = fetched_meta {
+                    attach_booth_meta_best_effort(&conn, id, m);
+                }
+                id
             }
-            existing.id
         } else {
-            let url_str = format!("https://booth.pm/ja/items/{iid}");
-            let title = fetched_meta
-                .as_ref()
-                .map(|m| m.title.clone())
-                .filter(|t| !t.is_empty())
-                .unwrap_or_else(|| stem_str(&final_name));
-            let id = create_item(&conn, None, &title, "booth", Some(iid), Some(&url_str), Some(&url_str), "active")?;
-            if let Some(ref m) = fetched_meta {
-                attach_booth_meta_best_effort(&conn, id, m);
-                images_count = m.images.len();
-            }
-            id
-        }
-    } else {
-        create_item(&conn, None, &stem_str(&final_name), "local", None, None, None, "inbox")?
+            create_item(&conn, None, &stem_str(&final_name), "local", None, None, None, "inbox")?
+        };
+
+        let ext = ext_lowercase(&final_name);
+        let container = if ext.is_empty() { "file" } else { ext.as_str() };
+        let kind = if container == "unitypackage" { "unitypackage" } else { "archive" };
+        let path_norm = normalize_path(&dl_path_str);
+        let root_id = resolve_root_id(&conn, &path_norm, Some(&dest_dir.to_string_lossy()))?;
+        let (asset_id, _) = upsert_asset(
+            &conn,
+            target_item_id,
+            kind,
+            container,
+            &dl_path_str,
+            &path_norm,
+            root_id,
+            dl_meta.len() as i64,
+            Some(&mtime),
+            "download",
+        )?;
+        let _ = crate::routes::domain_a::classify::match_item_avatars_db(&conn, target_item_id);
+        let _ = crate::routes::domain_a::classify::apply_category_evidence(&conn, target_item_id, true);
+        crate::routes::domain_a::common::mark_search_dirty(&conn, target_item_id);
+        let job_payload = json!({ "assetId": asset_id });
+        let job = create_job(&conn, "reindex", Some(target_item_id), Some(&job_payload), 5)?;
+        (target_item_id, asset_id, job["id"].clone())
     };
 
-    let ext = ext_lowercase(&final_name);
-    let container = if ext.is_empty() { "file" } else { ext.as_str() };
-    let kind = if container == "unitypackage" { "unitypackage" } else { "archive" };
-    let path_norm = normalize_path(&dl_path_str);
-    let root_id = resolve_root_id(&conn, &path_norm, Some(&dest_dir.to_string_lossy()))?;
-    let (asset_id, _) = upsert_asset(
-        &conn,
-        target_item_id,
-        kind,
-        container,
-        &dl_path_str,
-        &path_norm,
-        root_id,
-        dl_meta.len() as i64,
-        Some(&mtime),
-        "download",
-    )?;
-    let job_payload = json!({ "assetId": asset_id });
-    let job = create_job(&conn, "reindex", Some(target_item_id), Some(&job_payload), 5)?;
+    let images_count: usize = if let Some(ref m) = fetched_meta {
+        if !m.images.is_empty() {
+            let stats = crate::routes::domain_a::items::download_booth_images_for_item(
+                &state,
+                target_item_id,
+                &m.images,
+            )
+            .await;
+            stats.added
+        } else {
+            0
+        }
+    } else {
+        0
+    };
 
     Ok(Json(json!({
         "itemId": target_item_id,
@@ -1650,7 +1685,7 @@ async fn import_download(
         "fileName": final_name,
         "images": images_count,
         "assetId": asset_id,
-        "jobId": job["id"],
+        "jobId": job_id,
     })))
 }
 
@@ -1922,6 +1957,11 @@ async fn import_download_commit(
             "UPDATE import_stage_commits SET item_id = ?1, asset_id = ?2 WHERE nonce = ?3",
             params![item_id, asset_id, nonce],
         )?;
+        let _ = crate::routes::domain_a::classify::match_item_avatars_db(&tx, item_id);
+        let _ = crate::routes::domain_a::classify::apply_category_evidence(&tx, item_id, true);
+        crate::routes::domain_a::common::mark_search_dirty(&tx, item_id);
+        let reindex_payload = json!({ "assetId": asset_id });
+        let _ = create_job(&tx, "reindex", Some(item_id), Some(&reindex_payload), 5);
         tx.commit()?;
         (
             json!({
@@ -1934,11 +1974,21 @@ async fn import_download_commit(
         )
     };
 
-    // Best-effort BOOTH metadata attach outside transaction
+    // Best-effort BOOTH metadata + images attach outside transaction
     if let (Some(iid), Some(bid)) = (created_item_id, booth_item_id.as_deref()) {
         if let Ok(meta) = state.booth.fetch_item(bid).await {
-            if let Ok(conn) = state.db.conn() {
-                attach_booth_meta_best_effort(&conn, iid, &meta);
+            {
+                if let Ok(conn) = state.db.conn() {
+                    attach_booth_meta_best_effort(&conn, iid, &meta);
+                }
+            }
+            if !meta.images.is_empty() {
+                let _ = crate::routes::domain_a::items::download_booth_images_for_item(
+                    &state,
+                    iid,
+                    &meta.images,
+                )
+                .await;
             }
         }
     }

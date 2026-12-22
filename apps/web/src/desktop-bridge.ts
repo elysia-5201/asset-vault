@@ -57,7 +57,31 @@ export function installTauriDesktopBridge(): void {
       invoke<{ ok: boolean; autostart: boolean }>("set_autostart", { enabled, startMinimized }),
     registerProtocol: () => invoke<{ ok: boolean; exe: string }>("register_protocol"),
     openDirectory: (path: string) => invoke<boolean>("open_directory", { path }),
+    setAlwaysOnTop: (enabled: boolean) => invoke<boolean>("set_always_on_top", { enabled }),
   };
+
+  // Intercept external http(s) link clicks (e.g., BOOTH links, Release links, description links)
+  // so they always open in the user's default system browser instead of being blocked by WebView2.
+  document.addEventListener("click", (event) => {
+    if (event.defaultPrevented || event.button !== 0) return;
+    const target = event.target instanceof Element ? event.target.closest("a[href]") : null;
+    if (!(target instanceof HTMLAnchorElement)) return;
+    const rawHref = target.getAttribute("href")?.trim() ?? "";
+    if (!rawHref || rawHref.startsWith("#")) return;
+    let parsed: URL;
+    try {
+      parsed = new URL(target.href, window.location.href);
+    } catch {
+      return;
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return;
+    const isExternal = parsed.origin !== window.location.origin;
+    if (!isExternal && target.target !== "_blank") return;
+    event.preventDefault();
+    void invoke<boolean>("open_external_url", { url: parsed.href }).catch(() => {
+      window.open(parsed.href, "_blank", "noopener,noreferrer");
+    });
+  });
 }
 
 export function subscribeTauriFileDrop(opts: {

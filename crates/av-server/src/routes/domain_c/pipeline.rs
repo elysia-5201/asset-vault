@@ -243,10 +243,14 @@ async fn job_resume(State(state): State<AppState>, Path(id_raw): Path<String>) -
     Ok(Json(transition_job(&conn, id, "resume", None)?))
 }
 
-async fn job_run(State(state): State<AppState>, Path(_id_raw): Path<String>) -> ApiResult<Json<Value>> {
+async fn job_run(State(state): State<AppState>, Path(id_raw): Path<String>) -> ApiResult<Json<Value>> {
+    let id = parse_positive_id(&id_raw, "job id")?;
+    let ran = crate::worker::run_job_by_id(&state, id)
+        .await
+        .map_err(AppError::internal)?;
     let conn = state.db.conn()?;
     let jobs = list_jobs_rows(&conn, None, 10)?;
-    Ok(Json(json!({ "processed": 0, "jobs": jobs })))
+    Ok(Json(json!({ "processed": if ran { 1 } else { 0 }, "jobs": jobs })))
 }
 
 async fn pipeline_stats(State(state): State<AppState>) -> ApiResult<Json<Value>> {

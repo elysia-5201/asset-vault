@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-choose-missing-asset-file"
+description = "Enables the choose_missing_asset_file command without any pre-configured scope."
+commands.allow = ["choose_missing_asset_file"]
+
+[[permission]]
+identifier = "deny-choose-missing-asset-file"
+description = "Denies the choose_missing_asset_file command without any pre-configured scope."
+commands.deny = ["choose_missing_asset_file"]

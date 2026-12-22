@@ -27,6 +27,7 @@ export function CategoryBatchBar(props: {
   onExitSelectMode: () => void;
   onToast: (kind: "ok" | "bad" | "info", text: string, action?: ToastAction) => void;
   onUndoLatest?: () => void;
+  onUndone?: () => void;
   onOpenLoadout?: (avatarId: number) => void;
   /** 当前是否处于回收站筛选视图 */
   isTrashView?: boolean;
@@ -259,7 +260,7 @@ export function CategoryBatchBar(props: {
 
   return (
     <div className="batch-bar">
-      <UndoBar onToast={props.onToast} refreshKey={historyVersion} />
+      <UndoBar onToast={props.onToast} onUndone={props.onUndone} refreshKey={historyVersion} />
       <div className="row wrap" style={{ gap: "6px", alignItems: "center" }}>
         <b>批量整理</b>
         <span className="hint">已选 {props.selectedIds.length} 条{props.uncategorizedIds.length ? "（其中未分类 " + props.uncategorizedIds.length + " 条）" : ""}</span>

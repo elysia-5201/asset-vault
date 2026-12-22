@@ -2,11 +2,12 @@ use crate::routes::domain_a::common::{
     attach_tags, get_setting, reindex_item_search, SEARCH_INDEX_VERSION, SEARCH_PAUSE_KEY,
 };
 use crate::routes::domain_c::common::{
-    basename_str, create_item, ext_lowercase, get_item_by_source, iso_from_system_time,
-    parse_price_yen, resolve_root_id, sha256_file_bounded, sha256_text, stem_str, upsert_asset,
+    basename_str, create_item, ensure_root, ext_lowercase, find_matching_root_id,
+    get_item_by_source, iso_from_system_time, parse_price_yen, resolve_root_id,
+    sha256_file_bounded, sha256_text, stem_str, upsert_asset,
 };
 use crate::routes::domain_d::common::{
-    base_name, match_avatar_by_text, safe_json_opt, unity_endpoint_plan, unity_project_guard,
+    base_name, safe_json_opt, unity_endpoint_plan, unity_project_guard,
     UnityMcpClient,
 };
 use crate::state::AppState;
@@ -22,10 +23,10 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -36,7 +37,7 @@ const SEARCH_BATCH_SIZE: i64 = 12;
 const JOB_IDLE_MS: u64 = 1000;
 const JOB_BUSY_MS: u64 = 100;
 
-const MAX_GALLERY_IMAGES: usize = 12;
+const MAX_GALLERY_IMAGES: usize = 40;
 const MAX_IMAGE_PIXELS: u64 = 64_000_000;
 const LARGE_IMAGE_BYTES: usize = 128 * 1024;
 const WORKER_HOLDER: &str = "rust-worker";
@@ -148,6 +149,12 @@ async fn run_job_loop(state: AppState, mut shutdown_rx: watch::Receiver<bool>) {
         if *shutdown_rx.borrow() {
             break;
         }
+        if state.pipeline_paused.load(Ordering::Relaxed) {
+            if wait_or_shutdown(&mut shutdown_rx, Duration::from_millis(JOB_IDLE_MS)).await {
+                break;
+            }
+            continue;
+        }
         let db = state.db.clone();
         let claimed = match tokio::task::spawn_blocking(move || claim_next_job(&db)).await {
             Ok(opt) => opt,
@@ -182,6 +189,72 @@ async fn run_job_loop(state: AppState, mut shutdown_rx: watch::Receiver<bool>) {
             break;
         }
     }
+}
+
+fn claim_specific_job(db: &av_db::pool::DbPool, target_id: i64) -> Option<ClaimedJob> {
+    let conn = db.conn().ok()?;
+    let row: Option<(i64, String, Option<i64>, Option<String>)> = conn
+        .query_row(
+            "SELECT id, kind, item_id, payload FROM jobs WHERE id = ?1 AND state = 'queued'",
+            [target_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let (id, kind, item_id, payload_str) = row?;
+    let t = now_iso();
+    let changed = conn
+        .execute(
+            "UPDATE jobs SET state = 'resolving', started_at = COALESCE(started_at, ?1), \
+             heartbeat_at = ?1, holder = ?2, lease_token = lease_token + 1, attempts = attempts + 1 \
+             WHERE id = ?3 AND state = 'queued'",
+            params![t, WORKER_HOLDER, id],
+        )
+        .ok()?;
+    if changed != 1 {
+        return None;
+    }
+    let _ = conn.execute(
+        "INSERT INTO job_events(job_id, at, from_state, to_state, event, detail) \
+         VALUES (?1, ?2, 'queued', 'resolving', 'start', NULL)",
+        params![id, t],
+    );
+    let payload = payload_str
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .unwrap_or(Value::Null);
+    Some(ClaimedJob {
+        id,
+        kind,
+        item_id,
+        payload,
+    })
+}
+
+/// Immediately claim and execute a specific queued job (used by `POST /api/jobs/{id}/run` and tests).
+pub async fn run_job_by_id(state: &AppState, job_id: i64) -> Result<bool, String> {
+    let db = state.db.clone();
+    let claimed = tokio::task::spawn_blocking(move || claim_specific_job(&db, job_id))
+        .await
+        .map_err(|e| e.to_string())?;
+    let Some(job) = claimed else {
+        return Ok(false);
+    };
+    let (_tx, rx) = watch::channel(false);
+    let outcome = execute_job(state, &job, &rx).await;
+    let db_done = state.db.clone();
+    let job_kind = job.kind.clone();
+    tokio::task::spawn_blocking(move || match outcome {
+        Ok(detail) => finish_job_done(&db_done, job_id, &detail),
+        Err(err_msg) => {
+            tracing::warn!("job #{job_id} ({job_kind}) failed: {err_msg}");
+            finish_job_failed(&db_done, job_id, &err_msg);
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 fn claim_next_job(db: &av_db::pool::DbPool) -> Option<ClaimedJob> {
@@ -273,10 +346,8 @@ async fn execute_job(
         "import" => handle_unity_import_job(state, job).await,
         "scan" => handle_scan_job(state, job).await,
         "match_avatars" => handle_match_avatars_job(state, job).await,
-        other => Ok(json!({
-            "skipped": true,
-            "note": format!("unhandled job kind: {other}"),
-        })),
+        "translate_library" => handle_translate_library_job(state, job, shutdown_rx).await,
+        other => Err(format!("unhandled job kind: {other}")),
     }
 }
 
@@ -296,13 +367,17 @@ async fn handle_search_job(state: &AppState, job: &ClaimedJob) -> Result<Value, 
         if kind == "repair_search" || maint == "repair" {
             let queued = conn
                 .execute(
-                    "INSERT INTO search_dirty(item_id, refresh_only) \
-                     SELECT i.id, 0 FROM items i WHERE i.status <> 'trashed' \
+                    "INSERT INTO search_dirty(item_id, failures, error, refresh_only) \
+                     SELECT i.id, 0, NULL, 0 FROM items i WHERE i.status <> 'trashed' \
                      AND NOT EXISTS (SELECT 1 FROM search_documents d WHERE d.item_id = i.id AND d.version = ?1) \
-                     ON CONFLICT(item_id) DO NOTHING",
+                     ON CONFLICT(item_id) DO UPDATE SET failures = 0, error = NULL",
                     [SEARCH_INDEX_VERSION],
                 )
                 .map_err(|e| e.to_string())?;
+            let _ = conn.execute(
+                "UPDATE search_dirty SET failures = 0, error = NULL WHERE failures > 0",
+                [],
+            );
             return Ok(json!({ "action": "repair_search", "queued": queued }));
         }
         if kind == "rebuild_search" || maint == "rebuild" || item_id.is_none() {
@@ -423,6 +498,8 @@ async fn handle_import_url_job(
             let _ = attach_tags(&conn, item_id, &meta_for_db.tags, "auto");
         }
         record_booth_snapshot(&conn, item_id, &meta_for_db, &t);
+        let _ = crate::routes::domain_a::classify::match_item_avatars_db(&conn, item_id);
+        let _ = crate::routes::domain_a::classify::apply_category_evidence(&conn, item_id, true);
         Ok(item_id)
     })
     .await
@@ -467,6 +544,19 @@ async fn handle_import_url_job(
                 return false;
             };
             let Ok(conn) = db.conn() else { return false };
+            let dup_sha: bool = conn
+                .query_row(
+                    "SELECT 1 FROM item_images WHERE item_id = ?1 AND sha256 = ?2 LIMIT 1",
+                    params![item_id, sha],
+                    |_| Ok(true),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .unwrap_or(false);
+            if dup_sha {
+                return false;
+            }
             conn.execute(
                 "INSERT OR IGNORE INTO item_images(item_id, role, origin, source_url, file_path, thumb_path, width, height, bytes, sha256, position, created_at) \
                  VALUES (?1, ?2, 'booth', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
@@ -495,6 +585,32 @@ async fn handle_import_url_job(
         }
     }
 
+    // Optional Layer-2 auto-translate title into Chinese on BOOTH import
+    let auto_tx = {
+        let db_cfg = state.db.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = db_cfg.conn().ok()?;
+            if !crate::routes::domain_a::common::is_auto_translate_enabled(&conn) {
+                return None;
+            }
+            Some(crate::routes::domain_a::common::load_translate_config(&conn))
+        })
+        .await
+        .ok()
+        .flatten()
+    };
+    let mut translated_title_zh: Option<String> = None;
+    if let Some(cfg) = auto_tx {
+        if av_core::translate::needs_zh_translation(&meta.title) {
+            let client = state.booth.client();
+            if let Ok(zh) = av_core::translate::translate_to_zh(&client, &cfg, &meta.title, false).await {
+                if !zh.trim().is_empty() {
+                    translated_title_zh = Some(zh);
+                }
+            }
+        }
+    }
+
     let db = state.db.clone();
     tokio::task::spawn_blocking(move || {
         if let Ok(conn) = db.conn() {
@@ -504,6 +620,13 @@ async fn handle_import_url_job(
                  ) WHERE id = ?1 AND cover_image_id IS NULL",
                 [item_id],
             );
+            if let Some(ref zh) = translated_title_zh {
+                let _ = conn.execute(
+                    "UPDATE items SET title_zh = ?1 WHERE id = ?2 AND (title_zh IS NULL OR TRIM(title_zh) = '')",
+                    params![zh, item_id],
+                );
+                crate::routes::domain_a::common::sync_items_fts(&conn, item_id);
+            }
             mark_search_dirty(&conn, item_id);
         }
     })
@@ -515,6 +638,201 @@ async fn handle_import_url_job(
         "boothId": meta.item_id,
         "title": meta.title,
         "imagesAdded": images_added,
+    }))
+}
+
+async fn handle_translate_library_job(
+    state: &AppState,
+    job: &ClaimedJob,
+    shutdown_rx: &watch::Receiver<bool>,
+) -> Result<Value, String> {
+    let force = job.payload.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+    let include_desc = job
+        .payload
+        .get("includeDescription")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let (cfg, targets) = {
+        let db = state.db.clone();
+        tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let conn = db.conn().map_err(|e| e.to_string())?;
+            let cfg = crate::routes::domain_a::common::load_translate_config(&conn);
+            let sql = if force {
+                "SELECT id, COALESCE(title,''), COALESCE(description,''), title_zh, description_zh FROM items WHERE status <> 'trashed' ORDER BY id ASC"
+            } else {
+                "SELECT id, COALESCE(title,''), COALESCE(description,''), title_zh, description_zh FROM items WHERE status <> 'trashed' AND (title_zh IS NULL OR TRIM(title_zh) = '') ORDER BY id ASC"
+            };
+            let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+            let rows: Vec<(i64, String, String, Option<String>, Option<String>)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+                .map_err(|e| e.to_string())?
+                .filter_map(|r| r.ok())
+                .collect();
+            Ok((cfg, rows))
+        })
+        .await
+        .map_err(|e| e.to_string())??
+    };
+
+    let total = targets.len();
+    let client = state.booth.client();
+    let mut done = 0usize;
+    let mut translated = 0usize;
+    let mut skipped = 0usize;
+    let mut failed = 0usize;
+    let mut consecutive_errors = 0usize;
+
+    // Partition into already-Chinese/skipped vs needing title translation.
+    let mut to_translate: Vec<(i64, String, String, Option<String>, Option<String>)> = Vec::new();
+    let mut direct_updates: Vec<(i64, Option<String>, Option<String>)> = Vec::new();
+
+    for (iid, title, desc, cur_tz, cur_dz) in targets {
+        if !title.trim().is_empty()
+            && (force || cur_tz.as_deref().map(str::trim).unwrap_or("").is_empty())
+        {
+            if av_core::translate::needs_zh_translation(&title) {
+                to_translate.push((iid, title, desc, cur_tz, cur_dz));
+            } else {
+                direct_updates.push((iid, Some(title.trim().to_string()), cur_dz));
+                skipped += 1;
+                done += 1;
+            }
+        } else {
+            skipped += 1;
+            done += 1;
+        }
+    }
+
+    if !direct_updates.is_empty() {
+        let db = state.db.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(conn) = db.conn() {
+                for (iid, tz, dz) in direct_updates {
+                    let _ = conn.execute(
+                        "UPDATE items SET title_zh = ?1, description_zh = ?2 WHERE id = ?3",
+                        params![tz, dz, iid],
+                    );
+                    crate::routes::domain_a::common::sync_items_fts(&conn, iid);
+                    let _ = crate::routes::domain_a::common::reindex_item_search(&conn, iid);
+                }
+            }
+        })
+        .await;
+    }
+
+    // Group title translations into URL-safe batches (<= 8 items and <= 420 chars per HTTP call).
+    let mut idx = 0usize;
+    while idx < to_translate.len() {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        let mut batch_end = idx;
+        let mut batch_chars = 0usize;
+        while batch_end < to_translate.len() && (batch_end - idx) < 8 {
+            let len = to_translate[batch_end].1.chars().count();
+            if batch_end > idx && batch_chars + len > 420 {
+                break;
+            }
+            batch_chars += len;
+            batch_end += 1;
+        }
+        let slice = &to_translate[idx..batch_end];
+        let batch_titles: Vec<String> = slice.iter().map(|x| x.1.clone()).collect();
+
+        let mut batch_res = av_core::translate::translate_batch_to_zh(&client, &cfg, &batch_titles).await;
+        if let Err(ref e) = batch_res {
+            if e.code == "RATE_LIMITED" {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                batch_res = av_core::translate::translate_batch_to_zh(&client, &cfg, &batch_titles).await;
+            }
+        }
+
+        let mut updates: Vec<(i64, Option<String>, Option<String>)> = Vec::new();
+        match batch_res {
+            Ok(zh_list) => {
+                consecutive_errors = 0;
+                for (row, zh) in slice.iter().zip(zh_list.into_iter()) {
+                    let (iid, _, desc, cur_tz, cur_dz) = row;
+                    let next_tz = if zh.trim().is_empty() {
+                        skipped += 1;
+                        cur_tz.clone()
+                    } else {
+                        translated += 1;
+                        Some(zh.trim().to_string())
+                    };
+                    let mut next_dz = cur_dz.clone();
+                    if include_desc
+                        && !desc.trim().is_empty()
+                        && (force || next_dz.as_deref().map(str::trim).unwrap_or("").is_empty())
+                        && av_core::translate::needs_zh_translation(desc)
+                    {
+                        if let Ok(dz) = av_core::translate::translate_to_zh(&client, &cfg, desc, true).await {
+                            if !dz.trim().is_empty() {
+                                next_dz = Some(dz);
+                            }
+                        }
+                    }
+                    updates.push((*iid, next_tz, next_dz));
+                    done += 1;
+                }
+            }
+            Err(e) => {
+                failed += slice.len();
+                done += slice.len();
+                consecutive_errors += 1;
+                tracing::warn!("translate_library batch ({} items) failed: {}", slice.len(), e.message);
+                if consecutive_errors >= 3 {
+                    return Err(format!(
+                        "翻译连续失败（已翻译 {translated}/{total}）：{}",
+                        e.message
+                    ));
+                }
+            }
+        }
+
+        let db = state.db.clone();
+        let job_id = job.id;
+        let progress_payload = json!({
+            "force": force,
+            "includeDescription": include_desc,
+            "total": total,
+            "done": done,
+            "translated": translated,
+            "skipped": skipped,
+            "failed": failed,
+        })
+        .to_string();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(conn) = db.conn() {
+                for (iid, next_tz, next_dz) in updates {
+                    let _ = conn.execute(
+                        "UPDATE items SET title_zh = ?1, description_zh = ?2 WHERE id = ?3",
+                        params![next_tz, next_dz, iid],
+                    );
+                    crate::routes::domain_a::common::sync_items_fts(&conn, iid);
+                    let _ = crate::routes::domain_a::common::reindex_item_search(&conn, iid);
+                }
+                let _ = conn.execute(
+                    "UPDATE jobs SET heartbeat_at = ?1, payload = ?2 WHERE id = ?3",
+                    params![now_iso(), progress_payload, job_id],
+                );
+            }
+        })
+        .await;
+
+        idx = batch_end;
+        if idx < to_translate.len() {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    Ok(json!({
+        "total": total,
+        "done": done,
+        "translated": translated,
+        "skipped": skipped,
+        "failed": failed,
     }))
 }
 
@@ -576,46 +894,42 @@ fn save_worker_image(
         None
     };
 
-    let (main_path, main_len) = if let Some(ref webp) = converted_webp {
-        let p = item_dir.join(format!("{prefix}.webp"));
+    let (main_rel, main_len) = if let Some(ref webp) = converted_webp {
+        let rel = format!("{item_id}/{prefix}.webp");
+        let p = media_dir.join(&rel);
         if !p.exists() {
             std::fs::write(&p, &webp.data).map_err(|e| e.to_string())?;
         }
         width = Some(webp.width);
         height = Some(webp.height);
-        (p, webp.data.len())
+        (rel, webp.data.len())
     } else {
-        let p = item_dir.join(format!("{prefix}.{orig_ext}"));
+        let rel = format!("{item_id}/{prefix}.{orig_ext}");
+        let p = media_dir.join(&rel);
         if !p.exists() {
             std::fs::write(&p, bytes).map_err(|e| e.to_string())?;
         }
-        (p, bytes.len())
+        (rel, bytes.len())
     };
 
     let thumb_path = match make_thumbnail(bytes, 512, "webp", Some(82), Some(MAX_IMAGE_PIXELS)) {
         Ok(th) => {
-            let tp = item_dir.join(format!("{prefix}.thumb.webp"));
+            let rel_tp = format!("{item_id}/{prefix}.thumb.webp");
+            let tp = media_dir.join(&rel_tp);
             if !tp.exists() {
                 if std::fs::write(&tp, &th.data).is_ok() {
-                    Some(tp.to_string_lossy().into_owned())
+                    Some(rel_tp)
                 } else {
                     None
                 }
             } else {
-                Some(tp.to_string_lossy().into_owned())
+                Some(rel_tp)
             }
         }
         Err(_) => None,
     };
 
-    Ok((
-        main_path.to_string_lossy().into_owned(),
-        thumb_path,
-        width,
-        height,
-        main_len,
-        sha,
-    ))
+    Ok((main_rel, thumb_path, width, height, main_len, sha))
 }
 
 fn booth_projection(meta: &BoothItemMeta) -> Value {
@@ -651,6 +965,115 @@ fn record_booth_snapshot(conn: &Connection, item_id: i64, meta: &BoothItemMeta, 
 
 // ---------- import_file ----------
 
+/// Stream-copy a local file into `dest_dir` safely:
+/// - Reuses an already-identical target file (idempotent retry)
+/// - Never overwrites a different-content file with the same name
+/// - Copies via sibling temp file, verifies byte count & SHA-256, preserves original mtime, then atomically renames.
+fn copy_file_to_destination(
+    src_path: &Path,
+    src_size: u64,
+    src_sha256: &str,
+    src_mtime: Option<SystemTime>,
+    dest_dir: &Path,
+    job_id: i64,
+) -> Result<(PathBuf, bool), String> {
+    if !dest_dir.exists() {
+        std::fs::create_dir_all(dest_dir)
+            .map_err(|e| format!("无法创建导入目标目录 ({}): {e}", dest_dir.display()))?;
+    }
+    if !dest_dir.is_dir() {
+        return Err(format!("导入目标不是有效目录：{}", dest_dir.display()));
+    }
+    let file_name = src_path
+        .file_name()
+        .ok_or_else(|| format!("无法解析源文件名：{}", src_path.display()))?;
+    let target_path = dest_dir.join(file_name);
+
+    let src_norm = normalize_path(&src_path.to_string_lossy());
+    let target_norm = normalize_path(&target_path.to_string_lossy());
+    if src_norm == target_norm {
+        return Ok((target_path, false));
+    }
+
+    if let Ok(existing_meta) = std::fs::symlink_metadata(&target_path) {
+        if !existing_meta.is_file() {
+            return Err(format!(
+                "导入目录已有同名目录或非普通文件：{}",
+                file_name.to_string_lossy()
+            ));
+        }
+        let (existing_sha, existing_size) = sha256_file_bounded(&target_path, None, None)
+            .map_err(|code| format!("校验目标目录同名文件失败 ({}): {code}", target_path.display()))?;
+        if existing_size == src_size && existing_sha.eq_ignore_ascii_case(src_sha256) {
+            return Ok((target_path, false));
+        }
+        return Err(format!(
+            "导入目录已有不同内容的同名文件：{}",
+            file_name.to_string_lossy()
+        ));
+    }
+
+    let tmp_name = format!(".av-import-{}-{}.tmp", std::process::id(), job_id);
+    let tmp_path = dest_dir.join(tmp_name);
+    let copy_res: Result<(), String> = (|| {
+        let mut reader = std::fs::File::open(src_path)
+            .map_err(|e| format!("打开源文件失败 ({}): {e}", src_path.display()))?;
+        let mut writer = std::fs::File::create(&tmp_path)
+            .map_err(|e| format!("创建目标临时文件失败 ({}): {e}", tmp_path.display()))?;
+        let mut buf = vec![0u8; 1024 * 1024];
+        let mut hasher = Sha256::new();
+        let mut copied_bytes: u64 = 0;
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| format!("读取源文件失败 ({}): {e}", src_path.display()))?;
+            if n == 0 {
+                break;
+            }
+            writer
+                .write_all(&buf[..n])
+                .map_err(|e| format!("写入目标目录失败 ({}): {e}", tmp_path.display()))?;
+            hasher.update(&buf[..n]);
+            copied_bytes += n as u64;
+        }
+        writer
+            .sync_all()
+            .map_err(|e| format!("落盘同步失败 ({}): {e}", tmp_path.display()))?;
+        if let Some(mt) = src_mtime {
+            let _ = writer.set_modified(mt);
+        }
+        drop(writer);
+
+        let copied_sha = hex::encode(hasher.finalize());
+        if copied_bytes != src_size || !copied_sha.eq_ignore_ascii_case(src_sha256) {
+            return Err("复制校验失败：源文件在复制过程中发生变化或内容不一致".to_string());
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = copy_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(rename_err) = std::fs::rename(&tmp_path, &target_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        if target_path.is_file() {
+            if let Ok((existing_sha, existing_size)) = sha256_file_bounded(&target_path, None, None) {
+                if existing_size == src_size && existing_sha.eq_ignore_ascii_case(src_sha256) {
+                    return Ok((target_path, false));
+                }
+            }
+        }
+        return Err(format!(
+            "将文件落位到目标目录失败 ({}): {rename_err}",
+            target_path.display()
+        ));
+    }
+
+    Ok((target_path, true))
+}
+
 async fn handle_import_file_job(state: &AppState, job: &ClaimedJob) -> Result<Value, String> {
     let raw_path = job
         .payload
@@ -659,23 +1082,66 @@ async fn handle_import_file_job(state: &AppState, job: &ClaimedJob) -> Result<Va
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "import_file missing payload.path".to_string())?;
+    let destination = job
+        .payload
+        .get("destination")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let job_id = job.id;
     let job_item_id = job.item_id;
     let payload = job.payload.clone();
     let db = state.db.clone();
 
     tokio::task::spawn_blocking(move || -> Result<Value, String> {
-        let p = Path::new(&raw_path);
-        let meta = std::fs::metadata(p).map_err(|e| format!("file not accessible ({raw_path}): {e}"))?;
+        let src_path = Path::new(&raw_path);
+        let meta = std::fs::metadata(src_path)
+            .map_err(|e| format!("file not accessible ({raw_path}): {e}"))?;
         if !meta.is_file() {
             return Err(format!("path is not a regular file: {raw_path}"));
         }
-        let (sha256, size) = sha256_file_bounded(p, None, None)
+        let (sha256, size) = sha256_file_bounded(src_path, None, None)
             .map_err(|code| format!("failed to hash file ({raw_path}): {code}"))?;
-        let mtime = meta.modified().ok().map(iso_from_system_time);
-        let path_norm = normalize_path(&raw_path);
-        let ext = ext_lowercase(&raw_path);
+        if let Some(exp) = payload.get("expected").and_then(|v| v.as_object()) {
+            if let Some(exp_size) = exp.get("size").and_then(|v| v.as_u64()) {
+                if size != exp_size {
+                    return Err(format!(
+                        "PRECHECK_STALE: 预检后源文件大小已变化 ({raw_path}: expected {exp_size}, actual {size})"
+                    ));
+                }
+            }
+            if let Some(exp_sha) = exp.get("sha256").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                if !sha256.eq_ignore_ascii_case(exp_sha) {
+                    return Err(format!(
+                        "PRECHECK_STALE: 预检后源文件内容已变化 ({raw_path})"
+                    ));
+                }
+            }
+        }
+        let src_mtime_sys = meta.modified().ok();
+
+        let (effective_path, copied) = if let Some(ref dest_dir_str) = destination {
+            copy_file_to_destination(
+                src_path,
+                size,
+                &sha256,
+                src_mtime_sys,
+                Path::new(dest_dir_str),
+                job_id,
+            )?
+        } else {
+            (PathBuf::from(&raw_path), false)
+        };
+
+        let effective_path_str = effective_path.to_string_lossy().into_owned();
+        let eff_meta = std::fs::metadata(&effective_path).unwrap_or(meta);
+        let mtime = eff_meta.modified().ok().or(src_mtime_sys).map(iso_from_system_time);
+        let path_norm = normalize_path(&effective_path_str);
+        let ext = ext_lowercase(&effective_path_str);
         let (container, kind) = classify_file_ext(&ext);
-        let parent_dir = p.parent().map(|d| d.to_string_lossy().into_owned());
+        let parent_dir = effective_path
+            .parent()
+            .map(|d| d.to_string_lossy().into_owned());
 
         let conn = db.conn().map_err(|e| e.to_string())?;
         let existing_asset: Option<(i64, i64)> = conn
@@ -697,8 +1163,23 @@ async fn handle_import_file_job(state: &AppState, job: &ClaimedJob) -> Result<Va
             .map_err(|e| e.to_string())?;
             (iid, aid)
         } else {
-            let root_id = resolve_root_id(&conn, &path_norm, parent_dir.as_deref())
-                .map_err(|e| e.0.to_string())?;
+            let root_id = if let Some(ref dest_dir_str) = destination {
+                match find_matching_root_id(&conn, &path_norm) {
+                    Some(rid) => rid,
+                    None => ensure_root(&conn, dest_dir_str, "managed")
+                        .map_err(|e| e.0.to_string())?,
+                }
+            } else if let Some(gid) = payload.pointer("/group/rootId").and_then(|v| v.as_i64()).filter(|&n| n > 0) {
+                gid
+            } else {
+                let fallback_root = payload
+                    .pointer("/group/rootPath")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .or(parent_dir.as_deref());
+                resolve_root_id(&conn, &path_norm, fallback_root)
+                    .map_err(|e| e.0.to_string())?
+            };
             let iid = if let Some(hint) = job_item_id {
                 hint
             } else if let Some(bid) = payload
@@ -709,7 +1190,7 @@ async fn handle_import_file_job(state: &AppState, job: &ClaimedJob) -> Result<Va
                 if let Some(found) = get_item_by_source(&conn, "booth", bid).map_err(|e| e.0.to_string())? {
                     found.id
                 } else {
-                    let title = stem_str(&raw_path);
+                    let title = stem_str(&effective_path_str);
                     create_item(
                         &conn,
                         None,
@@ -723,7 +1204,7 @@ async fn handle_import_file_job(state: &AppState, job: &ClaimedJob) -> Result<Va
                     .map_err(|e| e.0.to_string())?
                 }
             } else {
-                let title = stem_str(&raw_path);
+                let title = stem_str(&effective_path_str);
                 create_item(&conn, None, &title, "local", None, None, None, "inbox")
                     .map_err(|e| e.0.to_string())?
             };
@@ -732,7 +1213,7 @@ async fn handle_import_file_job(state: &AppState, job: &ClaimedJob) -> Result<Va
                 iid,
                 kind,
                 container,
-                &raw_path,
+                &effective_path_str,
                 &path_norm,
                 root_id,
                 size as i64,
@@ -748,15 +1229,74 @@ async fn handle_import_file_job(state: &AppState, job: &ClaimedJob) -> Result<Va
             (iid, aid)
         };
 
-        let indexed_entries = index_asset_contents(&conn, asset_id, p, container);
+        let indexed_entries = index_asset_contents(&conn, asset_id, &effective_path, container);
+        let _ = crate::routes::domain_a::classify::match_item_avatars_db(&conn, item_id);
+        let _ = crate::routes::domain_a::classify::apply_category_evidence(&conn, item_id, true);
         mark_search_dirty(&conn, item_id);
+
+        // If user pasted a BOOTH link during local file import, automatically enqueue
+        // an import_url job to fetch full BOOTH metadata, description, tags, and images.
+        let mut booth_fetch_job_id: Option<i64> = None;
+        if let Some(bid) = payload
+            .pointer("/booth/itemId")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            let img_cnt: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM item_images WHERE item_id = ?1",
+                    [item_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let has_desc: bool = conn
+                .query_row(
+                    "SELECT COALESCE(TRIM(description), '') <> '' FROM items WHERE id = ?1",
+                    [item_id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map(|v| v != 0)
+                .unwrap_or(false);
+            let already_queued: bool = conn
+                .query_row(
+                    "SELECT 1 FROM jobs WHERE kind = 'import_url' AND item_id = ?1 \
+                     AND state IN ('queued', 'running', 'fetching') LIMIT 1",
+                    [item_id],
+                    |_| Ok(true),
+                )
+                .optional()
+                .unwrap_or(None)
+                .unwrap_or(false);
+            if (!has_desc || img_cnt == 0) && !already_queued {
+                let booth_url = payload
+                    .pointer("/booth/canonicalUrl")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("https://booth.pm/ja/items/{bid}"));
+                let url_payload = json!({ "url": booth_url }).to_string();
+                if conn
+                    .execute(
+                        "INSERT INTO jobs(kind, item_id, payload, state, attempts, priority, created_at) \
+                         VALUES ('import_url', ?1, ?2, 'queued', 0, 10, ?3)",
+                        params![item_id, url_payload, now_iso()],
+                    )
+                    .is_ok()
+                {
+                    booth_fetch_job_id = Some(conn.last_insert_rowid());
+                }
+            }
+        }
 
         Ok(json!({
             "itemId": item_id,
             "assetId": asset_id,
+            "path": effective_path_str,
+            "copied": copied,
             "container": container,
             "sha256": sha256,
             "indexedEntries": indexed_entries,
+            "boothFetchJobId": booth_fetch_job_id,
         }))
     })
     .await
@@ -797,9 +1337,18 @@ fn index_asset_contents(conn: &Connection, asset_id: i64, path: &Path, container
                         params![asset_id, e.entry_path, e.bytes as i64, if e.is_dir { 1 } else { 0 }, e_ext],
                     );
                 }
+                let listing_json = serde_json::json!({
+                    "mode": "metadata",
+                    "complete": true,
+                    "contentReadLimited": false,
+                    "stoppedReason": serde_json::Value::Null,
+                    "flags": [],
+                    "listedEntries": count,
+                })
+                .to_string();
                 let _ = conn.execute(
-                    "UPDATE assets SET index_state = 'done', index_error = NULL, indexed_at = ?1 WHERE id = ?2",
-                    params![now, asset_id],
+                    "UPDATE assets SET index_state = 'done', index_error = NULL, indexed_at = ?1, archive_listing = ?2 WHERE id = ?3",
+                    params![now, listing_json, asset_id],
                 );
                 count
             }
@@ -896,20 +1445,31 @@ async fn handle_check_update_job(state: &AppState, job: &ClaimedJob) -> Result<V
                     .map_err(|e| e.to_string())?;
                 let (new_hash, new_files_json, new_price) =
                     record_booth_snapshot(&conn, item_id, &meta, &t);
+                let new_price_yen = parse_price_yen(new_price.as_deref());
                 let _ = conn.execute(
-                    "UPDATE items SET source_gone = 0, last_checked_at = ?1 WHERE id = ?2",
-                    params![t, item_id],
+                    "UPDATE items SET source_gone = 0, last_checked_at = ?1, \
+                     price_text = COALESCE(?2, price_text), price_yen = COALESCE(?3, price_yen) WHERE id = ?4",
+                    params![t, new_price, new_price_yen, item_id],
                 );
                 let mut changed = false;
                 if let Some((prev_hash, prev_files, prev_price)) = prev {
                     if prev_hash.as_deref() != Some(new_hash.as_str()) {
                         changed = true;
                         let update_kind = if prev_files.as_deref() != Some(new_files_json.as_str()) {
-                            "files_changed"
+                            let prev_len = prev_files
+                                .as_deref()
+                                .and_then(|s| serde_json::from_str::<Vec<Value>>(s).ok())
+                                .map(|v| v.len())
+                                .unwrap_or(0);
+                            if meta.files.len() > prev_len {
+                                "new_file"
+                            } else {
+                                "file_changed"
+                            }
                         } else if prev_price.as_deref() != new_price.as_deref() {
                             "price_changed"
                         } else {
-                            "content_changed"
+                            "file_changed"
                         };
                         let detail = json!({
                             "boothId": booth_id,
@@ -960,13 +1520,71 @@ async fn handle_check_update_job(state: &AppState, job: &ClaimedJob) -> Result<V
 
 // ---------- workbench_scan / workbench_scan_all / structure ----------
 
+fn summarize_non_upkg_entries(entries: &[av_core::archive::ArchiveEntryInfo]) -> String {
+    let mut file_count = 0usize;
+    let mut ext_counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for e in entries {
+        if e.is_dir {
+            continue;
+        }
+        file_count += 1;
+        let ext = ext_lowercase(&e.entry_path);
+        let key = if ext.is_empty() {
+            "无扩展名".to_string()
+        } else {
+            format!(".{ext}")
+        };
+        *ext_counts.entry(key).or_insert(0) += 1;
+    }
+    if file_count == 0 {
+        return "压缩包为空（未找到 .unitypackage 文件）".to_string();
+    }
+    let mut top: Vec<(String, usize)> = ext_counts.into_iter().collect();
+    top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let kinds: Vec<String> = top
+        .into_iter()
+        .take(4)
+        .map(|(k, c)| format!("{k}×{c}"))
+        .collect();
+    format!(
+        "压缩包内不含 .unitypackage（共 {file_count} 个文件：{}），无法通过 UnityPackage 直接导入；请到素材详情页解压或直接将包内文件拖入 Unity Project",
+        kinds.join("、")
+    )
+}
+
+fn cleanup_stale_asset_units(conn: &Connection, asset_id: i64, keep_rel_paths: &[String]) {
+    if keep_rel_paths.is_empty() {
+        let _ = conn.execute("DELETE FROM asset_units WHERE asset_id = ?1", [asset_id]);
+        return;
+    }
+    let ph = std::iter::repeat("?")
+        .take(keep_rel_paths.len())
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!("DELETE FROM asset_units WHERE asset_id = ? AND rel_path NOT IN ({ph})");
+    let mut params_v: Vec<rusqlite::types::Value> = Vec::with_capacity(keep_rel_paths.len() + 1);
+    params_v.push(rusqlite::types::Value::Integer(asset_id));
+    for rp in keep_rel_paths {
+        params_v.push(rusqlite::types::Value::Text(rp.clone()));
+    }
+    let _ = conn.execute(&sql, rusqlite::params_from_iter(params_v.iter()));
+}
+
 async fn handle_workbench_scan_job(state: &AppState, job: &ClaimedJob) -> Result<Value, String> {
     let db = state.db.clone();
     let kind = job.kind.clone();
-    let item_id = job.item_id;
-    let scan_all = kind == "workbench_scan_all"
-        || job.payload.get("all").and_then(|v| v.as_bool()).unwrap_or(false)
-        || item_id.is_none();
+    let item_id = job.item_id.or_else(|| {
+        job.payload
+            .get("itemId")
+            .and_then(|v| v.as_i64())
+            .filter(|&n| n > 0)
+    });
+    let explicit_all = kind == "workbench_scan_all"
+        || job.payload.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+    let scan_all = explicit_all || (kind != "structure" && item_id.is_none());
+    if !scan_all && item_id.is_none() {
+        return Err("structure job missing itemId".to_string());
+    }
     let only_missing = job
         .payload
         .get("onlyMissing")
@@ -978,12 +1596,12 @@ async fn handle_workbench_scan_job(state: &AppState, job: &ClaimedJob) -> Result
         let assets: Vec<(i64, i64, String, String, i64)> = if scan_all {
             let sql = if only_missing {
                 "SELECT id, item_id, path, container, size FROM assets \
-                 WHERE status <> 'trashed' AND container IN ('unitypackage', 'zip') \
+                 WHERE status <> 'trashed' \
                  AND NOT EXISTS (SELECT 1 FROM asset_units u WHERE u.asset_id = assets.id) \
                  ORDER BY id ASC"
             } else {
                 "SELECT id, item_id, path, container, size FROM assets \
-                 WHERE status <> 'trashed' AND container IN ('unitypackage', 'zip') \
+                 WHERE status <> 'trashed' \
                  ORDER BY id ASC"
             };
             let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
@@ -1000,8 +1618,7 @@ async fn handle_workbench_scan_job(state: &AppState, job: &ClaimedJob) -> Result
             let mut stmt = conn
                 .prepare(
                     "SELECT id, item_id, path, container, size FROM assets \
-                     WHERE item_id = ?1 AND status <> 'trashed' \
-                     AND container IN ('unitypackage', 'zip') ORDER BY id ASC",
+                     WHERE item_id = ?1 AND status <> 'trashed' ORDER BY id ASC",
                 )
                 .map_err(|e| e.to_string())?;
             let rows = stmt
@@ -1020,20 +1637,50 @@ async fn handle_workbench_scan_job(state: &AppState, job: &ClaimedJob) -> Result
 
         for (asset_id, iid, asset_path, container, size) in assets {
             let p = Path::new(&asset_path);
-            if !p.is_file() {
+            let now = now_iso();
+            let name = basename_str(&asset_path);
+            let ext = ext_lowercase(&asset_path);
+            assets_scanned += 1;
+
+            if !p.exists() {
+                let reason = "本地源文件缺失或已被移动，无法分析结构";
+                let ev = json!({ "reason": reason, "summary": reason }).to_string();
+                let fmt = if container.trim().is_empty() { "unknown" } else { container.as_str() };
+                let _ = conn.execute(
+                    "INSERT INTO asset_units(asset_id, item_id, rel_path, format, kind, name, size, policy, importable, parse_state, parse_error, evidence_json, created_at, updated_at) \
+                     VALUES (?1, ?2, '', ?3, 'container', ?4, ?5, 'unknown_structure', 0, 'failed', ?6, ?7, ?8, ?8) \
+                     ON CONFLICT(asset_id, rel_path) DO UPDATE SET item_id = excluded.item_id, format = excluded.format, kind = 'container', name = excluded.name, size = excluded.size, policy = 'unknown_structure', importable = 0, parse_state = 'failed', parse_error = excluded.parse_error, evidence_json = excluded.evidence_json, updated_at = excluded.updated_at",
+                    params![asset_id, iid, fmt, name, size, reason, ev, now],
+                );
+                cleanup_stale_asset_units(&conn, asset_id, &[String::new()]);
+                units_upserted += 1;
+                dirty_items.insert(iid);
                 continue;
             }
-            assets_scanned += 1;
-            let now = now_iso();
-            let ext = ext_lowercase(&asset_path);
-            if container == "unitypackage" || ext == "unitypackage" {
-                let name = basename_str(&asset_path);
+
+            if !p.is_file() {
+                let reason = "该资产是本地目录而非单个 .unitypackage，请直接打开目录或在素材详情页定位文件";
+                let ev = json!({ "reason": reason, "summary": reason }).to_string();
                 let _ = conn.execute(
-                    "INSERT INTO asset_units(asset_id, item_id, rel_path, format, kind, name, size, policy, importable, parse_state, created_at, updated_at) \
-                     VALUES (?1, ?2, '', 'unitypackage', 'unitypackage', ?3, ?4, 'single_unitypackage', 1, 'ok', ?5, ?5) \
-                     ON CONFLICT(asset_id, rel_path) DO UPDATE SET item_id = excluded.item_id, name = excluded.name, size = excluded.size, parse_state = 'ok', updated_at = excluded.updated_at",
+                    "INSERT INTO asset_units(asset_id, item_id, rel_path, format, kind, name, size, policy, importable, parse_state, parse_error, evidence_json, created_at, updated_at) \
+                     VALUES (?1, ?2, '', 'folder', 'container', ?3, ?4, 'unknown_structure', 0, 'ok', NULL, ?5, ?6, ?6) \
+                     ON CONFLICT(asset_id, rel_path) DO UPDATE SET item_id = excluded.item_id, format = 'folder', kind = 'container', name = excluded.name, size = excluded.size, policy = 'unknown_structure', importable = 0, parse_state = 'ok', parse_error = NULL, evidence_json = excluded.evidence_json, updated_at = excluded.updated_at",
+                    params![asset_id, iid, name, size, ev, now],
+                );
+                cleanup_stale_asset_units(&conn, asset_id, &[String::new()]);
+                units_upserted += 1;
+                dirty_items.insert(iid);
+                continue;
+            }
+
+            if container == "unitypackage" || ext == "unitypackage" {
+                let _ = conn.execute(
+                    "INSERT INTO asset_units(asset_id, item_id, rel_path, format, kind, name, size, policy, importable, parse_state, parse_error, created_at, updated_at) \
+                     VALUES (?1, ?2, '', 'unitypackage', 'unitypackage', ?3, ?4, 'single_unitypackage', 1, 'ok', NULL, ?5, ?5) \
+                     ON CONFLICT(asset_id, rel_path) DO UPDATE SET item_id = excluded.item_id, name = excluded.name, size = excluded.size, policy = 'single_unitypackage', importable = 1, parse_state = 'ok', parse_error = NULL, updated_at = excluded.updated_at",
                     params![asset_id, iid, name, size, now],
                 );
+                cleanup_stale_asset_units(&conn, asset_id, &[String::new()]);
                 units_upserted += 1;
                 let has_upkg: i64 = conn
                     .query_row(
@@ -1047,37 +1694,144 @@ async fn handle_workbench_scan_job(state: &AppState, job: &ClaimedJob) -> Result
                 }
                 dirty_items.insert(iid);
             } else if is_archive_container(&container) || matches!(ext.as_str(), "zip" | "rar" | "7z") {
-                if let Ok(entries) = list_archive_entries(p) {
-                    let has_arch: i64 = conn
-                        .query_row(
-                            "SELECT COUNT(*) FROM archive_entries WHERE asset_id = ?1",
-                            [asset_id],
-                            |r| r.get(0),
-                        )
-                        .unwrap_or(0);
-                    if has_arch == 0 {
-                        let target_container = if is_archive_container(&container) {
-                            container.as_str()
-                        } else {
-                            ext.as_str()
-                        };
-                        let _ = index_asset_contents(&conn, asset_id, p, target_container);
-                    }
-                    for e in entries {
-                        if e.is_dir || !e.entry_path.to_ascii_lowercase().ends_with(".unitypackage") {
-                            continue;
+                let target_container = if is_archive_container(&container) {
+                    container.as_str()
+                } else {
+                    ext.as_str()
+                };
+                match list_archive_entries(p) {
+                    Ok(entries) => {
+                        let has_arch: i64 = conn
+                            .query_row(
+                                "SELECT COUNT(*) FROM archive_entries WHERE asset_id = ?1",
+                                [asset_id],
+                                |r| r.get(0),
+                            )
+                            .unwrap_or(0);
+                        if has_arch == 0 {
+                            let _ = index_asset_contents(&conn, asset_id, p, target_container);
                         }
-                        let name = basename_str(&e.entry_path);
-                        let _ = conn.execute(
-                            "INSERT INTO asset_units(asset_id, item_id, rel_path, format, kind, name, size, policy, importable, parse_state, created_at, updated_at) \
-                             VALUES (?1, ?2, ?3, 'unitypackage', 'unitypackage', ?4, ?5, 'nested_unitypackage', 1, 'ok', ?6, ?6) \
-                             ON CONFLICT(asset_id, rel_path) DO UPDATE SET item_id = excluded.item_id, name = excluded.name, size = excluded.size, parse_state = 'ok', updated_at = excluded.updated_at",
-                            params![asset_id, iid, e.entry_path, name, e.bytes as i64, now],
-                        );
-                        units_upserted += 1;
+
+                        let mut found_pkgs: Vec<(String, String, i64, bool)> = Vec::new();
+                        let mut nested_archives: Vec<(String, u64)> = Vec::new();
+                        for e in &entries {
+                            if e.is_dir {
+                                continue;
+                            }
+                            let low = e.entry_path.to_ascii_lowercase();
+                            if low.ends_with(".unitypackage") {
+                                found_pkgs.push((
+                                    e.entry_path.clone(),
+                                    basename_str(&e.entry_path),
+                                    e.bytes as i64,
+                                    false,
+                                ));
+                            } else if (low.ends_with(".zip") || low.ends_with(".rar") || low.ends_with(".7z"))
+                                && e.bytes <= 512 * 1024 * 1024
+                                && nested_archives.len() < 8
+                            {
+                                nested_archives.push((e.entry_path.clone(), e.bytes));
+                            }
+                        }
+
+                        if !nested_archives.is_empty() {
+                            if let Ok(td) = tempfile::tempdir() {
+                                for (idx, (nested_path, _)) in nested_archives.iter().enumerate() {
+                                    let nested_ext = ext_lowercase(nested_path);
+                                    let tmp_file = td.path().join(format!(
+                                        "nested-{idx}.{}",
+                                        if nested_ext.is_empty() { "zip" } else { nested_ext.as_str() }
+                                    ));
+                                    if extract_archive_entry_to_file(p, nested_path, &tmp_file, 512 * 1024 * 1024).is_ok() {
+                                        if let Ok(inner_entries) = list_archive_entries(&tmp_file) {
+                                            for ie in inner_entries {
+                                                if !ie.is_dir && ie.entry_path.to_ascii_lowercase().ends_with(".unitypackage") {
+                                                    found_pkgs.push((
+                                                        format!("{nested_path}::{}", ie.entry_path),
+                                                        basename_str(&ie.entry_path),
+                                                        ie.bytes as i64,
+                                                        true,
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        let _ = std::fs::remove_file(&tmp_file);
+                                    }
+                                }
+                            }
+                        }
+
+                        if found_pkgs.is_empty() {
+                            let reason = summarize_non_upkg_entries(&entries);
+                            let ev = json!({ "reason": reason, "summary": reason }).to_string();
+                            let _ = conn.execute(
+                                "INSERT INTO asset_units(asset_id, item_id, rel_path, format, kind, name, size, policy, importable, parse_state, parse_error, evidence_json, created_at, updated_at) \
+                                 VALUES (?1, ?2, '', ?3, 'container', ?4, ?5, 'unknown_structure', 0, 'ok', NULL, ?6, ?7, ?7) \
+                                 ON CONFLICT(asset_id, rel_path) DO UPDATE SET item_id = excluded.item_id, format = excluded.format, kind = 'container', name = excluded.name, size = excluded.size, policy = 'unknown_structure', importable = 0, parse_state = 'ok', parse_error = NULL, evidence_json = excluded.evidence_json, updated_at = excluded.updated_at",
+                                params![asset_id, iid, target_container, name, size, ev, now],
+                            );
+                            cleanup_stale_asset_units(&conn, asset_id, &[String::new()]);
+                            units_upserted += 1;
+                        } else {
+                            let pkg_policy = if found_pkgs.len() == 1 {
+                                "single_unitypackage"
+                            } else {
+                                "nested_unitypackage"
+                            };
+                            let mut keep_paths: Vec<String> = Vec::with_capacity(found_pkgs.len());
+                            for (rel_path, pkg_name, pkg_size, is_nested) in found_pkgs {
+                                let ev = json!({
+                                    "nested": is_nested,
+                                    "reason": if is_nested { "从内层压缩包发现的 .unitypackage" } else { "从压缩包内发现的 .unitypackage" }
+                                })
+                                .to_string();
+                                let _ = conn.execute(
+                                    "INSERT INTO asset_units(asset_id, item_id, rel_path, format, kind, name, size, policy, importable, parse_state, parse_error, evidence_json, created_at, updated_at) \
+                                     VALUES (?1, ?2, ?3, 'unitypackage', 'unitypackage', ?4, ?5, ?6, 1, 'ok', NULL, ?7, ?8, ?8) \
+                                     ON CONFLICT(asset_id, rel_path) DO UPDATE SET item_id = excluded.item_id, format = 'unitypackage', kind = 'unitypackage', name = excluded.name, size = excluded.size, policy = excluded.policy, importable = 1, parse_state = 'ok', parse_error = NULL, evidence_json = excluded.evidence_json, updated_at = excluded.updated_at",
+                                    params![asset_id, iid, rel_path, pkg_name, pkg_size, pkg_policy, ev, now],
+                                );
+                                keep_paths.push(rel_path);
+                                units_upserted += 1;
+                            }
+                            cleanup_stale_asset_units(&conn, asset_id, &keep_paths);
+                        }
+                        dirty_items.insert(iid);
                     }
-                    dirty_items.insert(iid);
+                    Err(e) => {
+                        let reason = format!("读取压缩包目录失败：{e}");
+                        let ev = json!({ "reason": reason, "summary": reason }).to_string();
+                        let _ = conn.execute(
+                            "INSERT INTO asset_units(asset_id, item_id, rel_path, format, kind, name, size, policy, importable, parse_state, parse_error, evidence_json, created_at, updated_at) \
+                             VALUES (?1, ?2, '', ?3, 'container', ?4, ?5, 'unknown_structure', 0, 'failed', ?6, ?7, ?8, ?8) \
+                             ON CONFLICT(asset_id, rel_path) DO UPDATE SET item_id = excluded.item_id, format = excluded.format, kind = 'container', name = excluded.name, size = excluded.size, policy = 'unknown_structure', importable = 0, parse_state = 'failed', parse_error = excluded.parse_error, evidence_json = excluded.evidence_json, updated_at = excluded.updated_at",
+                            params![asset_id, iid, target_container, name, size, reason, ev, now],
+                        );
+                        cleanup_stale_asset_units(&conn, asset_id, &[String::new()]);
+                        units_upserted += 1;
+                        dirty_items.insert(iid);
+                    }
                 }
+            } else {
+                let label = if ext.is_empty() {
+                    if container.trim().is_empty() { "文件" } else { container.as_str() }
+                } else {
+                    ext.as_str()
+                };
+                let reason = format!(
+                    "该资产为 {label} 散装文件（非 .unitypackage），无法通过 UnityPackage 直接导入；请前往素材详情页「按住拖到 Unity Project」或定位源文件后手动拖入"
+                );
+                let ev = json!({ "reason": reason, "summary": reason }).to_string();
+                let fmt = if ext.is_empty() { container.as_str() } else { ext.as_str() };
+                let _ = conn.execute(
+                    "INSERT INTO asset_units(asset_id, item_id, rel_path, format, kind, name, size, policy, importable, parse_state, parse_error, evidence_json, created_at, updated_at) \
+                     VALUES (?1, ?2, '', ?3, 'container', ?4, ?5, 'unknown_structure', 0, 'ok', NULL, ?6, ?7, ?7) \
+                     ON CONFLICT(asset_id, rel_path) DO UPDATE SET item_id = excluded.item_id, format = excluded.format, kind = 'container', name = excluded.name, size = excluded.size, policy = 'unknown_structure', importable = 0, parse_state = 'ok', parse_error = NULL, evidence_json = excluded.evidence_json, updated_at = excluded.updated_at",
+                    params![asset_id, iid, fmt, name, size, ev, now],
+                );
+                cleanup_stale_asset_units(&conn, asset_id, &[String::new()]);
+                units_upserted += 1;
+                dirty_items.insert(iid);
             }
         }
 
@@ -2222,36 +2976,15 @@ async fn handle_match_avatars_job(state: &AppState, job: &ClaimedJob) -> Result<
 
         let mut processed = 0usize;
         let mut matched = 0usize;
-        for (iid, title) in items {
+        for (iid, _title) in items {
             processed += 1;
-            let mut parts = vec![title];
-            if let Ok(mut stmt) = conn.prepare(
-                "SELECT t.name FROM item_tags it JOIN tags t ON t.id = it.tag_id WHERE it.item_id = ?1",
-            ) {
-                if let Ok(rows) = stmt.query_map([iid], |r| r.get::<_, String>(0)) {
-                    parts.extend(rows.flatten());
-                }
-            }
-            if let Ok(mut stmt) = conn.prepare(
-                "SELECT path FROM assets WHERE item_id = ?1 AND status <> 'trashed'",
-            ) {
-                if let Ok(rows) = stmt.query_map([iid], |r| r.get::<_, String>(0)) {
-                    parts.extend(rows.flatten());
-                }
-            }
-            let hay = parts.join(" ");
-            if let Some(hit) = match_avatar_by_text(&conn, &hay) {
-                let avatar_id = hit.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-                let via = hit.get("via").and_then(|v| v.as_str()).unwrap_or("");
-                if avatar_id > 0 {
-                    let _ = conn.execute(
-                        "INSERT INTO item_avatars(item_id, avatar_id, match, confidence, evidence, source) \
-                         VALUES (?1, ?2, 'auto', 0.8, ?3, 'auto') \
-                         ON CONFLICT(item_id, avatar_id) DO UPDATE SET \
-                           evidence = COALESCE(excluded.evidence, item_avatars.evidence)",
-                        params![iid, avatar_id, via],
-                    );
+            if let Ok(res) = crate::routes::domain_a::classify::match_item_avatars_db(&conn, iid) {
+                let added = res.get("addedItem").and_then(|v| v.as_u64()).unwrap_or(0);
+                let removed = res.get("removedItem").and_then(|v| v.as_u64()).unwrap_or(0);
+                if added > 0 || removed > 0 {
                     mark_search_dirty(&conn, iid);
+                }
+                if added > 0 {
                     matched += 1;
                 }
             }
@@ -2328,7 +3061,23 @@ async fn handle_scan_job(state: &AppState, job: &ClaimedJob) -> Result<Value, St
         let mode = payload.get("mode").and_then(|v| v.as_str()).unwrap_or("");
         let preview_id = payload.get("previewId").and_then(|v| v.as_i64()).filter(|&n| n > 0);
         let deep = payload.get("deep").and_then(|v| v.as_bool()).unwrap_or(false);
-        let max_depth = if deep { 16 } else { 6 };
+        let part_root_only = payload
+            .pointer("/partition/rootFilesOnly")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let part_max_depth = payload
+            .pointer("/partition/maxDepth")
+            .and_then(|v| v.as_u64())
+            .map(|d| d.clamp(1, 32) as usize);
+        let max_depth = if part_root_only {
+            1
+        } else if let Some(d) = part_max_depth {
+            d
+        } else if deep {
+            16
+        } else {
+            6
+        };
 
         if let Some(pid) = preview_id {
             if mode == "apply" {
@@ -2336,14 +3085,27 @@ async fn handle_scan_job(state: &AppState, job: &ClaimedJob) -> Result<Value, St
                 let root_id_hint = payload.get("rootId").and_then(|v| v.as_i64());
                 let mut applied = 0usize;
                 let mut missing = 0usize;
+                let mut stale = 0usize;
+                let mut failed = 0usize;
                 if let Some(files) = payload.get("files").and_then(|v| v.as_array()) {
                     for f in files {
-                        let Some(fpath) = f.get("path").and_then(|v| v.as_str()) else { continue };
+                        let Some(fpath) = f
+                            .as_str()
+                            .or_else(|| f.get("path").and_then(|v| v.as_str()))
+                        else {
+                            continue;
+                        };
                         let p = Path::new(fpath);
+                        let p_norm = normalize_path(fpath);
                         if !p.is_file() {
+                            stale += 1;
+                            let _ = conn.execute(
+                                "UPDATE scan_preview_items SET error = '文件在应用前已不存在' \
+                                 WHERE preview_id = ?1 AND path_norm = ?2",
+                                params![pid, p_norm],
+                            );
                             continue;
                         }
-                        let p_norm = normalize_path(fpath);
                         let ext = ext_lowercase(fpath);
                         let (container, kind) = classify_file_ext(&ext);
                         let meta = std::fs::metadata(p).ok();
@@ -2357,72 +3119,118 @@ async fn handle_scan_job(state: &AppState, job: &ClaimedJob) -> Result<Value, St
                             )
                             .optional()
                             .map_err(|e| e.to_string())?;
-                        let (aid, iid) = if let Some((aid, iid)) = existing {
+                        let res: Result<(i64, i64), String> = if let Some((aid, iid)) = existing {
                             let _ = conn.execute(
                                 "UPDATE assets SET size = ?1, mtime = ?2, status = 'present', last_verified_at = ?3 WHERE id = ?4",
                                 params![size, mtime, now_iso(), aid],
                             );
-                            (aid, iid)
+                            Ok((aid, iid))
                         } else {
                             let root_id = root_id_hint.or_else(|| {
                                 let parent = p.parent().map(|d| d.to_string_lossy().into_owned());
                                 resolve_root_id(&conn, &p_norm, parent.as_deref()).ok()
                             });
-                            let root_id = match root_id {
-                                Some(r) => r,
-                                None => continue,
-                            };
-                            let title = stem_str(fpath);
-                            let iid = create_item(&conn, None, &title, "local", None, None, None, "inbox")
-                                .map_err(|e| e.0.to_string())?;
-                            let (aid, _) = upsert_asset(
-                                &conn,
-                                iid,
-                                kind,
-                                container,
-                                fpath,
-                                &p_norm,
-                                root_id,
-                                size,
-                                mtime.as_deref(),
-                                "scan",
-                            )
-                            .map_err(|e| e.0.to_string())?;
-                            (aid, iid)
+                            match root_id {
+                                None => Err("无法解析资产所属库目录".to_string()),
+                                Some(root_id) => {
+                                    let title = stem_str(fpath);
+                                    create_item(&conn, None, &title, "local", None, None, None, "inbox")
+                                        .map_err(|e| e.0.to_string())
+                                        .and_then(|iid| {
+                                            upsert_asset(
+                                                &conn,
+                                                iid,
+                                                kind,
+                                                container,
+                                                fpath,
+                                                &p_norm,
+                                                root_id,
+                                                size,
+                                                mtime.as_deref(),
+                                                "scan",
+                                            )
+                                            .map_err(|e| e.0.to_string())
+                                            .map(|(aid, _)| (aid, iid))
+                                        })
+                                }
+                            }
                         };
-                        let _ = index_asset_contents(&conn, aid, p, container);
-                        mark_search_dirty(&conn, iid);
-                        let _ = conn.execute(
-                            "UPDATE scan_preview_items SET applied = 1, asset_id = ?1, item_id = ?2 \
-                             WHERE preview_id = ?3 AND path_norm = ?4",
-                            params![aid, iid, pid, p_norm],
-                        );
-                        applied += 1;
+                        match res {
+                            Ok((aid, iid)) => {
+                                let _ = index_asset_contents(&conn, aid, p, container);
+                                let _ = crate::routes::domain_a::classify::match_item_avatars_db(&conn, iid);
+                                let _ = crate::routes::domain_a::classify::apply_category_evidence(&conn, iid, true);
+                                mark_search_dirty(&conn, iid);
+                                let _ = conn.execute(
+                                    "UPDATE scan_preview_items SET applied = 1, error = NULL, asset_id = ?1, item_id = ?2 \
+                                     WHERE preview_id = ?3 AND path_norm = ?4",
+                                    params![aid, iid, pid, p_norm],
+                                );
+                                applied += 1;
+                            }
+                            Err(err_msg) => {
+                                failed += 1;
+                                let _ = conn.execute(
+                                    "UPDATE scan_preview_items SET error = ?1 \
+                                     WHERE preview_id = ?2 AND path_norm = ?3",
+                                    params![err_msg, pid, p_norm],
+                                );
+                            }
+                        }
                     }
                 }
                 if let Some(miss_arr) = payload.get("markMissing").and_then(|v| v.as_array()) {
                     for mv in miss_arr {
-                        if let Some(aid) = mv.as_i64() {
+                        let aid_opt = mv
+                            .as_i64()
+                            .or_else(|| mv.get("id").and_then(|v| v.as_i64()));
+                        if let Some(aid) = aid_opt {
+                            let ch = conn
+                                .execute(
+                                    "UPDATE assets SET status = 'missing' WHERE id = ?1 AND status <> 'trashed'",
+                                    [aid],
+                                )
+                                .unwrap_or(0);
                             let _ = conn.execute(
-                                "UPDATE assets SET status = 'missing' WHERE id = ?1",
-                                [aid],
+                                "UPDATE scan_preview_items SET applied = 1, error = NULL \
+                                 WHERE preview_id = ?1 AND asset_id = ?2 AND change = 'missing'",
+                                params![pid, aid],
                             );
-                            missing += 1;
+                            if ch > 0 {
+                                missing += 1;
+                            }
                         }
                     }
                 }
                 let t = now_iso();
+                let preview_state = if failed > 0 || stale > 0 {
+                    "partially_applied"
+                } else {
+                    "applied"
+                };
                 let _ = conn.execute(
-                    "UPDATE scan_previews SET state = 'applied', finished_at = ?1 WHERE id = ?2",
-                    params![t, pid],
+                    "UPDATE scan_previews SET state = ?1, finished_at = ?2 WHERE id = ?3",
+                    params![preview_state, t, pid],
                 );
                 if let Some(arid) = apply_run_id {
+                    let run_state = if failed > 0 && applied == 0 && missing == 0 {
+                        "failed"
+                    } else {
+                        "done"
+                    };
                     let _ = conn.execute(
-                        "UPDATE scan_apply_runs SET state = 'done', finished_at = ?1 WHERE id = ?2",
-                        params![t, arid],
+                        "UPDATE scan_apply_runs SET state = ?1, applied = ?2, failed = ?3, stale = ?4, finished_at = ?5 WHERE id = ?6",
+                        params![run_state, (applied + missing) as i64, failed as i64, stale as i64, t, arid],
                     );
                 }
-                return Ok(json!({ "previewId": pid, "mode": "apply", "applied": applied, "missing": missing }));
+                return Ok(json!({
+                    "previewId": pid,
+                    "mode": "apply",
+                    "applied": applied,
+                    "missing": missing,
+                    "stale": stale,
+                    "failed": failed,
+                }));
             }
 
             // Preview mode: walk target path and populate scan_preview_items
@@ -2438,12 +3246,16 @@ async fn handle_scan_job(state: &AppState, job: &ClaimedJob) -> Result<Value, St
             let mut new_cnt = 0usize;
             let mut changed_cnt = 0usize;
             let mut unchanged_cnt = 0usize;
+            let mut missing_cnt = 0usize;
+            let mut seen_norms: HashSet<String> = HashSet::with_capacity(files.len());
+            let mut hash_entries: Vec<String> = Vec::with_capacity(files.len());
             for (fpath, size, mtime, container, kind) in &files {
                 let p_norm = normalize_path(fpath);
+                seen_norms.insert(p_norm.clone());
                 let item_key = sha256_text(&p_norm)[..16].to_string();
                 let existing: Option<(i64, i64, Option<i64>, Option<String>)> = conn
                     .query_row(
-                        "SELECT id, item_id, size, mtime FROM assets WHERE path_norm = ?1",
+                        "SELECT id, item_id, size, mtime FROM assets WHERE path_norm = ?1 AND status <> 'trashed'",
                         [&p_norm],
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                     )
@@ -2464,6 +3276,7 @@ async fn handle_scan_job(state: &AppState, job: &ClaimedJob) -> Result<Value, St
                         }
                     }
                 };
+                hash_entries.push(format!("{change}:{p_norm}:{size}:{mtime}"));
                 let decision = if change == "unchanged" { "skip" } else { "pending" };
                 let _ = conn.execute(
                     "INSERT INTO scan_preview_items(preview_id, item_key, path, path_norm, change, size, mtime, prev_size, prev_mtime, asset_id, item_id, container, kind, decision, applied, created_at) \
@@ -2491,20 +3304,69 @@ async fn handle_scan_job(state: &AppState, job: &ClaimedJob) -> Result<Value, St
                     ],
                 );
             }
+            // Detect existing DB assets under preview_path that are missing on disk
+            let preview_norm = normalize_path(&preview_path);
+            let db_assets: Vec<(i64, i64, String, String, Option<i64>, Option<String>, String, String)> = conn
+                .prepare(
+                    "SELECT id, item_id, path, path_norm, size, mtime, container, kind \
+                     FROM assets WHERE status = 'present'",
+                )
+                .ok()
+                .and_then(|mut s| {
+                    s.query_map([], |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                            r.get(7)?,
+                        ))
+                    })
+                    .ok()
+                    .map(|it| it.filter_map(|r| r.ok()).collect())
+                })
+                .unwrap_or_default();
+            for (aid, iid, apath, apnorm, asize, amtime, acontainer, akind) in db_assets {
+                if !is_sub_path(&preview_norm, &apnorm) || seen_norms.contains(&apnorm) {
+                    continue;
+                }
+                if Path::new(&apath).exists() {
+                    continue;
+                }
+                missing_cnt += 1;
+                let item_key = sha256_text(&format!("missing:{apnorm}"))[..16].to_string();
+                hash_entries.push(format!("missing:{apnorm}:{aid}"));
+                let _ = conn.execute(
+                    "INSERT INTO scan_preview_items(preview_id, item_key, path, path_norm, change, size, mtime, prev_size, prev_mtime, asset_id, item_id, container, kind, decision, applied, created_at) \
+                     VALUES (?1, ?2, ?3, ?4, 'missing', ?5, ?6, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', 0, ?11) \
+                     ON CONFLICT(preview_id, item_key) DO UPDATE SET asset_id = excluded.asset_id, item_id = excluded.item_id",
+                    params![pid, item_key, apath, apnorm, asize, amtime, aid, iid, acontainer, akind, t],
+                );
+            }
+            hash_entries.sort();
+            let plan_hash = sha256_text(&hash_entries.join("\n"));
+            let truncated = files.len() >= 20_000;
             let counts = json!({
                 "new": new_cnt,
                 "changed": changed_cnt,
                 "unchanged": unchanged_cnt,
-                "total": files.len(),
+                "missing": missing_cnt,
+                "total": files.len() + missing_cnt,
             });
             let _ = conn.execute(
-                "UPDATE scan_previews SET state = 'ready', complete = 1, files = ?1, dirs = ?2, \
-                 bytes = ?3, counts_json = ?4, finished_at = ?5 WHERE id = ?6",
+                "UPDATE scan_previews SET state = 'ready', complete = ?1, truncated = ?2, files = ?3, dirs = ?4, \
+                 bytes = ?5, counts_json = ?6, plan_hash = ?7, finished_at = ?8 WHERE id = ?9",
                 params![
+                    if truncated { 0i64 } else { 1i64 },
+                    if truncated { 1i64 } else { 0i64 },
                     files.len() as i64,
                     dirs as i64,
                     total_bytes as i64,
                     counts.to_string(),
+                    plan_hash,
                     t,
                     pid,
                 ],
@@ -2516,6 +3378,7 @@ async fn handle_scan_job(state: &AppState, job: &ClaimedJob) -> Result<Value, St
                 "dirs": dirs,
                 "bytes": total_bytes,
                 "counts": counts,
+                "planHash": plan_hash,
             }));
         }
 
@@ -2581,6 +3444,8 @@ async fn handle_scan_job(state: &AppState, job: &ClaimedJob) -> Result<Value, St
                 )
                 .map_err(|e| e.0.to_string())?;
                 let _ = index_asset_contents(&conn, aid, Path::new(fpath), container);
+                let _ = crate::routes::domain_a::classify::match_item_avatars_db(&conn, iid);
+                let _ = crate::routes::domain_a::classify::apply_category_evidence(&conn, iid, true);
                 mark_search_dirty(&conn, iid);
                 added += 1;
             }
@@ -2596,4 +3461,46 @@ async fn handle_scan_job(state: &AppState, job: &ClaimedJob) -> Result<Value, St
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_file_to_destination_copies_reuses_and_blocks_conflicts() {
+        let base = std::env::temp_dir().join(format!("av-copy-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        let dst_dir = base.join("dst");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        let src_file = src_dir.join("sample.zip");
+        std::fs::write(&src_file, b"hello-assetvault-copy").unwrap();
+        let (sha, size) = sha256_file_bounded(&src_file, None, None).unwrap();
+        let mt = std::fs::metadata(&src_file).unwrap().modified().ok();
+
+        // 1. First copy succeeds and creates file in dst_dir
+        let (target, copied) =
+            copy_file_to_destination(&src_file, size, &sha, mt, &dst_dir, 1).unwrap();
+        assert!(copied);
+        assert_eq!(target, dst_dir.join("sample.zip"));
+        assert_eq!(std::fs::read(&target).unwrap(), b"hello-assetvault-copy");
+
+        // 2. Identical retry reuses existing target without failing
+        let (target2, copied2) =
+            copy_file_to_destination(&src_file, size, &sha, mt, &dst_dir, 2).unwrap();
+        assert!(!copied2);
+        assert_eq!(target2, target);
+
+        // 3. Different-content collision is rejected without overwriting
+        std::fs::write(&target, b"different-existing-file").unwrap();
+        let err = copy_file_to_destination(&src_file, size, &sha, mt, &dst_dir, 3)
+            .expect_err("must reject colliding different file");
+        assert!(err.contains("不同内容的同名文件"));
+        assert_eq!(std::fs::read(&target).unwrap(), b"different-existing-file");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

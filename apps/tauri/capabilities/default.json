@@ -15,6 +15,20 @@
     "core:window:default",
     "core:webview:default",
     "dialog:default",
-    "opener:default"
+    "opener:default",
+    "allow-choose-import-folder",
+    "allow-choose-missing-asset-file",
+    "allow-choose-local-files",
+    "allow-reveal-library-file",
+    "allow-export-catalog",
+    "allow-extract-archive-and-open",
+    "allow-prepare-archive-drag",
+    "allow-start-archive-drag",
+    "allow-get-desktop-prefs",
+    "allow-set-autostart",
+    "allow-register-protocol",
+    "allow-open-directory",
+    "allow-open-external-url",
+    "allow-set-always-on-top"
   ]
 }

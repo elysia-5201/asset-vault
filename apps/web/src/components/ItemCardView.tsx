@@ -176,6 +176,9 @@ export const ItemCardView = memo(function ItemCardView(props: {
           ? <div className="card-title" title={item.title}>{highlightTitle(item.title, props.searchText)}</div>
           : <button type="button" ref={titleButton} className="card-title" title={item.title}
               onClick={(event) => { event.stopPropagation(); pick(); }}>{highlightTitle(item.title, props.searchText)}</button>}
+        {item.titleZh && item.titleZh.trim() && item.titleZh.trim() !== item.title.trim() && (
+          <div className="card-title-zh" title={item.titleZh}>{item.titleZh}</div>
+        )}
         <div className="card-meta">
           <span>{SITE_LABEL[item.sourceSite]}</span>
           <span>· {item.imageCount} 图 / {item.assetCount} 资产</span>

@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import {
   addRoot, addWatch, compactMediaLibrary, describeError, getSettings, listRoots, listWatches, removeRoot, removeWatch,
-  maintainLibrary, mediaCacheCleanup, mediaCachePreview, mediaCacheUsage, stagingCleanup, stagingUsage, updateSettings,
+  maintainLibrary, mediaCacheCleanup, mediaCachePreview, mediaCacheUsage, stagingCleanup, stagingUsage, startTranslateLibrary,
+  testAgentConnection, updateSettings,
   unityInstallApply, unityInstallCancelPreview, unityInstallOperation, unityInstallPreview, unityInstallProbe,
   unityInstallRollback, unityInstallStatus,
 } from "../api";
+import { AI_PROVIDER_PRESETS, getAiProviderPreset } from "../ai-providers";
 import {
   createUnityInstallHandlers, installApplyBody, installCanApply, installChangeLabel, installStepLabel,
 } from "../unity-install-view";
@@ -56,6 +58,7 @@ export function SettingsPanel(props: {
   onOpenScan: (rootId: number) => void;
   onCheckUpdate: () => void;
   checkingUpdate: boolean;
+  focusSection?: string | null;
 }) {
   const [section, setSection] = useState<SettingsSection>("general");
   const content = useRef<HTMLDivElement>(null);
@@ -82,6 +85,12 @@ export function SettingsPanel(props: {
     autoCheckUpdate: false,
     backupKeepCount: 10,
     themeMode: "dark" as "dark" | "light" | "system",
+    searchSynonymsCustom: "",
+    translateEnabled: false,
+    translateProvider: "google" as "google" | "openai",
+    translateApiBase: "",
+    translateApiKey: "",
+    translateModel: "",
   });
   const [importOrg, setImportOrg] = useState(readImportOrganization);
   // staging（导入落地包缓存）用量与清理
@@ -107,6 +116,12 @@ export function SettingsPanel(props: {
   const [maintenanceLimit, setMaintenanceLimit] = useState(500);
   const [maintenanceOffset, setMaintenanceOffset] = useState(0);
   const [maintenanceResult, setMaintenanceResult] = useState<LibraryMaintenanceResult | null>(null);
+  // 多厂商 AI API 设置
+  const [selectedVendor, setSelectedVendor] = useState<string>("deepseek");
+  const [aiDrafts, setAiDrafts] = useState<Record<string, { apiBase: string; model: string; apiKey: string }>>({});
+  const [aiAllowUnityWrite, setAiAllowUnityWrite] = useState(false);
+  const [aiTesting, setAiTesting] = useState(false);
+  const [aiTestResult, setAiTestResult] = useState<{ ok: boolean; text: string } | null>(null);
 
   const canPickFolder = typeof window !== "undefined" && typeof window.assetVaultDesktop?.chooseImportFolder === "function";
   const canOpenDir = typeof window !== "undefined" && typeof window.assetVaultDesktop?.openDirectory === "function";
@@ -151,11 +166,133 @@ export function SettingsPanel(props: {
           ? Math.max(1, Math.min(100, Math.round(s.backupKeepCount)))
           : 10,
         themeMode: s.themeMode === "light" || s.themeMode === "system" ? s.themeMode : "dark",
+        searchSynonymsCustom: s.searchSynonymsCustom ?? "",
+        translateEnabled: s.translateEnabled === true,
+        translateProvider: s.translateProvider === "openai" ? "openai" : "google",
+        translateApiBase: s.translateApiBase ?? "",
+        translateApiKey: "",
+        translateModel: s.translateModel ?? "",
       });
+      setSelectedVendor(s.agentProvider?.trim() || "deepseek");
+      setAiAllowUnityWrite(s.agentAllowUnityWrite === true);
     })
     .catch((e) => setErr(describeError(e)));
 
   useEffect(() => { setLoading(true); void reload().finally(() => setLoading(false)); }, []);
+
+  useEffect(() => {
+    if (props.focusSection === "ai-providers" && !props.hidden) {
+      setSection("general");
+      const timer = window.setTimeout(() => {
+        document.getElementById("settings-ai-providers")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      }, 60);
+      return () => window.clearTimeout(timer);
+    }
+    return undefined;
+  }, [props.focusSection, props.hidden]);
+
+  const getVendorSaved = (id: string) => settings?.aiProviders?.[id];
+  const getVendorDraft = (id: string) => {
+    const preset = getAiProviderPreset(id);
+    const saved = getVendorSaved(id);
+    const d = aiDrafts[id];
+    return {
+      apiBase: d?.apiBase ?? (saved?.apiBase || preset.defaultBase),
+      model: d?.model ?? (saved?.model || preset.models[0] || ""),
+      apiKey: d?.apiKey ?? "",
+    };
+  };
+  const patchVendorDraft = (id: string, patch: Partial<{ apiBase: string; model: string; apiKey: string }>) => {
+    const cur = getVendorDraft(id);
+    setAiDrafts((prev) => ({ ...prev, [id]: { ...cur, ...patch } }));
+    setAiTestResult(null);
+  };
+  const isVendorConfigured = (id: string) => {
+    const saved = getVendorSaved(id);
+    if (!saved) return false;
+    if (saved.apiKeySet) return true;
+    return id === "ollama" && Boolean(saved.apiBase?.trim());
+  };
+
+  const activeVendorPreset = getAiProviderPreset(selectedVendor);
+  const activeVendorSaved = getVendorSaved(selectedVendor);
+  const activeVendorDraft = getVendorDraft(selectedVendor);
+
+  const doSaveAiProvider = () => run("保存 AI 模型配置", async () => {
+    const vendor = selectedVendor;
+    const d = getVendorDraft(vendor);
+    const update: { apiBase?: string; apiKey?: string | null; model?: string } = {
+      apiBase: d.apiBase.trim(),
+      model: d.model.trim(),
+    };
+    if (d.apiKey.trim()) {
+      update.apiKey = d.apiKey.trim();
+    }
+    await updateSettings({
+      agentProvider: vendor,
+      aiProviderUpdates: { [vendor]: update },
+      agentAllowUnityWrite: aiAllowUnityWrite,
+    });
+    setAiDrafts((prev) => {
+      const cur = prev[vendor];
+      if (!cur) return prev;
+      return { ...prev, [vendor]: { ...cur, apiKey: "" } };
+    });
+    props.onToast("ok", `已保存并启用 ${getAiProviderPreset(vendor).name}` + (update.apiKey ? "（API Key 已写入）" : ""));
+    await reload();
+    props.onChanged();
+  });
+
+  const doClearAiKey = () => run("清除 API Key", async () => {
+    const vendor = selectedVendor;
+    if (!window.confirm(`确认清除 ${getAiProviderPreset(vendor).name} 已保存的 API Key？`)) return;
+    await updateSettings({
+      aiProviderUpdates: { [vendor]: { apiKey: null } },
+    });
+    setAiDrafts((prev) => {
+      const cur = prev[vendor];
+      if (!cur) return prev;
+      return { ...prev, [vendor]: { ...cur, apiKey: "" } };
+    });
+    setAiTestResult(null);
+    props.onToast("info", `已清除 ${getAiProviderPreset(vendor).name} 的 API Key`);
+    await reload();
+    props.onChanged();
+  });
+
+  const doTestAiConnection = async () => {
+    if (aiTesting) return;
+    const vendor = selectedVendor;
+    const d = getVendorDraft(vendor);
+    setAiTesting(true);
+    setAiTestResult(null);
+    try {
+      const res = await testAgentConnection({
+        provider: vendor,
+        apiBase: d.apiBase.trim() || undefined,
+        apiKey: d.apiKey.trim() || undefined,
+        model: d.model.trim() || undefined,
+      });
+      if (res.ok) {
+        setAiTestResult({
+          ok: true,
+          text: `连接成功 · ${res.model} · ${res.latencyMs}ms${res.reply ? ` · 回复：「${res.reply.slice(0, 60)}」` : ""}`,
+        });
+      } else {
+        setAiTestResult({
+          ok: false,
+          text: `连接失败（${res.latencyMs}ms）：${res.reply || "未收到有效响应"}`,
+        });
+      }
+    } catch (e) {
+      setAiTestResult({
+        ok: false,
+        text: "连接失败：" + describeError(e),
+      });
+    } finally {
+      setAiTesting(false);
+    }
+  };
 
   const loadStaging = () => {
     setStagingErr("");
@@ -344,10 +481,38 @@ export function SettingsPanel(props: {
     if (keepCount !== baseKeep) patch.backupKeepCount = keepCount;
     const baseTheme = settings?.themeMode === "light" || settings?.themeMode === "system" ? settings.themeMode : "dark";
     if (draft.themeMode !== baseTheme) patch.themeMode = draft.themeMode;
+    if (draft.searchSynonymsCustom !== (settings?.searchSynonymsCustom ?? "")) patch.searchSynonymsCustom = draft.searchSynonymsCustom;
+    if (draft.translateEnabled !== (settings?.translateEnabled === true)) patch.translateEnabled = draft.translateEnabled;
+    const baseProvider = settings?.translateProvider === "openai" ? "openai" : "google";
+    if (draft.translateProvider !== baseProvider) patch.translateProvider = draft.translateProvider;
+    if (draft.translateApiBase.trim() !== (settings?.translateApiBase ?? "")) patch.translateApiBase = draft.translateApiBase.trim();
+    if (draft.translateModel.trim() !== (settings?.translateModel ?? "")) patch.translateModel = draft.translateModel.trim();
+    if (draft.translateApiKey.trim()) patch.translateApiKey = draft.translateApiKey.trim();
     if (Object.keys(patch).length === 0) { props.onToast("info", "没有需要保存的改动"); return; }
     await updateSettings(patch);
-    props.onToast("ok", "设置已保存" + (patch.updateToken ? "（token 已写入，之后只显示「已配置」）" : ""));
+    props.onToast("ok", "设置已保存" + (patch.updateToken || patch.translateApiKey ? "（密钥已写入，之后只显示「已配置」）" : ""));
     await reload(); props.onChanged();
+  });
+
+  const doSaveTranslateAndSynonyms = () => run("保存翻译与同义词", async () => {
+    const patch: Parameters<typeof updateSettings>[0] = {
+      searchSynonymsCustom: draft.searchSynonymsCustom,
+      translateEnabled: draft.translateEnabled,
+      translateProvider: draft.translateProvider,
+      translateApiBase: draft.translateApiBase.trim(),
+      translateModel: draft.translateModel.trim(),
+    };
+    if (draft.translateApiKey.trim()) patch.translateApiKey = draft.translateApiKey.trim();
+    await updateSettings(patch);
+    props.onToast("ok", "中文搜索与翻译设置已保存" + (patch.translateApiKey ? "（API Key 已写入）" : ""));
+    await reload(); props.onChanged();
+  });
+
+  const doTranslateLibrary = (force: boolean) => run(force ? "重译全库标题" : "翻译全库标题", async () => {
+    const r = await startTranslateLibrary({ force });
+    props.onToast("ok", `已启动全库中文标题翻译任务（待翻译 ${r.pendingCount} 条）`);
+    await reload();
+    props.onChanged();
   });
 
   const protocolMatchesCurrent = Boolean(
@@ -520,6 +685,258 @@ export function SettingsPanel(props: {
                 </label>
               </div>
 
+              <div className="section" id="settings-ai-providers">
+                <div className="row wrap" style={{ gap: "6px", alignItems: "center", marginBottom: "6px" }}>
+                  <h4 style={{ margin: 0 }}>🤖 AI 模型与多厂商 API</h4>
+                  {settings?.agentProvider && (
+                    <Badge tone={settings?.agentApiKeySet || (settings.agentProvider === "ollama" && settings.agentApiBase) ? "ok" : "muted"}>
+                      当前启用：{getAiProviderPreset(settings.agentProvider).name}{settings.agentModel ? ` · ${settings.agentModel}` : ""}
+                    </Badge>
+                  )}
+                </div>
+                <div className="hint">
+                  切换厂商会自动载入各自独立保存的地址、模型与 Key，互不覆盖。
+                </div>
+                <div className="ai-vendor-grid" role="tablist" aria-label="选择 AI 服务厂商">
+                  {AI_PROVIDER_PRESETS.map((p) => {
+                    const active = selectedVendor === p.id;
+                    const configured = isVendorConfigured(p.id);
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        className={"ai-vendor-pill" + (active ? " active" : "")}
+                        onClick={() => {
+                          setSelectedVendor(p.id);
+                          setAiTestResult(null);
+                        }}
+                        title={p.hint + (configured ? "（已配置）" : "")}
+                      >
+                        <span>{p.name}</span>
+                        {configured && <span className="ai-vendor-dot" aria-label="已配置" title="已配置" />}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="hint" style={{ marginTop: "6px" }}>
+                  {activeVendorPreset.name}：{activeVendorPreset.hint}
+                </div>
+                <div style={{ display: "grid", gap: "8px", marginTop: "8px" }}>
+                  <div>
+                    <label className="hint" htmlFor="settings-ai-api-base">API Base URL（OpenAI 兼容）</label>
+                    <input
+                      id="settings-ai-api-base"
+                      type="text"
+                      style={{ width: "100%", marginTop: "2px" }}
+                      value={activeVendorDraft.apiBase}
+                      disabled={!!busy}
+                      onChange={(e) => patchVendorDraft(selectedVendor, { apiBase: e.target.value })}
+                      placeholder={activeVendorPreset.defaultBase || "https://api.example.com/v1"}
+                    />
+                  </div>
+                  <div>
+                    <label className="hint" htmlFor="settings-ai-model">模型名称</label>
+                    <input
+                      id="settings-ai-model"
+                      type="text"
+                      style={{ width: "100%", marginTop: "2px" }}
+                      value={activeVendorDraft.model}
+                      disabled={!!busy}
+                      onChange={(e) => patchVendorDraft(selectedVendor, { model: e.target.value })}
+                      placeholder={activeVendorPreset.models[0] || "输入模型 ID"}
+                    />
+                    {activeVendorPreset.models.length > 0 && (
+                      <div className="ai-model-chips">
+                        {activeVendorPreset.models.map((m) => (
+                          <button
+                            key={m}
+                            type="button"
+                            className={"ai-model-chip" + (activeVendorDraft.model === m ? " active" : "")}
+                            onClick={() => patchVendorDraft(selectedVendor, { model: m })}
+                          >
+                            {m}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                  <div>
+                    <div className="row" style={{ gap: "6px", alignItems: "center" }}>
+                      <label className="hint" htmlFor="settings-ai-api-key">
+                        API Key{activeVendorSaved?.apiKeySet ? "（已配置）" : ""}
+                      </label>
+                      <span className="spacer" />
+                      {activeVendorSaved?.apiKeySet && (
+                        <button
+                          type="button"
+                          className="btn tiny ghost"
+                          disabled={!!busy}
+                          onClick={doClearAiKey}
+                        >
+                          清除 Key
+                        </button>
+                      )}
+                    </div>
+                    <input
+                      id="settings-ai-api-key"
+                      type="password"
+                      style={{ width: "100%", marginTop: "2px" }}
+                      value={activeVendorDraft.apiKey}
+                      disabled={!!busy}
+                      onChange={(e) => patchVendorDraft(selectedVendor, { apiKey: e.target.value })}
+                      placeholder={
+                        activeVendorSaved?.apiKeySet
+                          ? "已配置（留空保持不变）"
+                          : activeVendorPreset.needsKey
+                            ? "请输入 API Key"
+                            : "本地 Ollama 可留空"
+                      }
+                    />
+                  </div>
+                </div>
+                <label className="chk" style={{ marginTop: "8px" }}>
+                  <input
+                    type="checkbox"
+                    checked={aiAllowUnityWrite}
+                    disabled={!!busy}
+                    onChange={(e) => setAiAllowUnityWrite(e.target.checked)}
+                  />
+                  允许改模 AI 助手直接修改 Unity 场景与资产（执行 C# 修复脚本）
+                </label>
+                {aiTestResult && (
+                  <div className={"notice " + (aiTestResult.ok ? "ok" : "bad")} style={{ marginTop: "8px" }}>
+                    {aiTestResult.text}
+                  </div>
+                )}
+                <div className="row wrap settings-form-actions" style={{ gap: "8px" }}>
+                  <button type="button" className="btn primary" disabled={!!busy} onClick={doSaveAiProvider}>
+                    保存并启用当前厂商
+                  </button>
+                  <button type="button" className="btn" disabled={!!busy || aiTesting} onClick={() => void doTestAiConnection()}>
+                    {aiTesting ? "测试中…" : "🔌 测试连接"}
+                  </button>
+                </div>
+              </div>
+
+              <div className="section">
+                <div className="row wrap" style={{ gap: "6px", alignItems: "center", marginBottom: "6px" }}>
+                  <h4 style={{ margin: 0 }}>中文搜索与自动翻译</h4>
+                  {settings?.translateStats && (
+                    <Badge tone="ok">
+                      已译标题 {settings.translateStats.translatedTitles} / {settings.translateStats.total} 条
+                    </Badge>
+                  )}
+                  {settings && (
+                    <Badge tone="muted">已内置 {settings.searchSynonymsBuiltinCount ?? 0} 组词条</Badge>
+                  )}
+                  <span className="spacer" />
+                  <button
+                    type="button"
+                    className="btn tiny primary"
+                    disabled={!!busy}
+                    onClick={() => doTranslateLibrary(false)}
+                  >
+                    🌐 一键翻译全库标题
+                  </button>
+                  <button
+                    type="button"
+                    className="btn tiny ghost"
+                    disabled={!!busy}
+                    onClick={() => doTranslateLibrary(true)}
+                  >
+                    重译全部
+                  </button>
+                </div>
+                <label className="chk" style={{ marginTop: "4px" }}>
+                  <input
+                    type="checkbox"
+                    checked={draft.translateEnabled}
+                    disabled={!!busy}
+                    onChange={(e) => setDraft((d) => ({ ...d, translateEnabled: e.target.checked }))}
+                  />
+                  导入 BOOTH 素材时自动翻译中文标题
+                </label>
+                <label className="hint" htmlFor="settings-translate-provider" style={{ display: "block", marginTop: "8px" }}>
+                  翻译引擎
+                </label>
+                <select
+                  id="settings-translate-provider"
+                  value={draft.translateProvider}
+                  disabled={!!busy}
+                  onChange={(e) => setDraft((d) => ({
+                    ...d,
+                    translateProvider: e.target.value === "openai" ? "openai" : "google",
+                  }))}
+                >
+                  <option value="google">免费 Google 翻译（走代理，免配置）</option>
+                  <option value="openai">OpenAI 兼容接口（DeepSeek / 硅基流动 / Ollama）</option>
+                </select>
+                {draft.translateProvider === "openai" && (
+                  <div style={{ display: "grid", gap: "6px", marginTop: "8px" }}>
+                    <div className="hint">
+                      提示：留空下方 API 地址 / 模型 / Key 时，会自动复用上方已启用的 AI 厂商配置。
+                    </div>
+                    <div>
+                      <label className="hint" htmlFor="settings-translate-api-base">API 地址</label>
+                      <input
+                        id="settings-translate-api-base"
+                        type="text"
+                        style={{ width: "100%", marginTop: "2px" }}
+                        value={draft.translateApiBase}
+                        disabled={!!busy}
+                        onChange={(e) => setDraft((d) => ({ ...d, translateApiBase: e.target.value }))}
+                        placeholder="https://api.deepseek.com/v1 或 http://127.0.0.1:11434/v1"
+                      />
+                    </div>
+                    <div className="row wrap" style={{ gap: "8px" }}>
+                      <div style={{ flex: 1, minWidth: "180px" }}>
+                        <label className="hint" htmlFor="settings-translate-model">模型名称</label>
+                        <input
+                          id="settings-translate-model"
+                          type="text"
+                          style={{ width: "100%", marginTop: "2px" }}
+                          value={draft.translateModel}
+                          disabled={!!busy}
+                          onChange={(e) => setDraft((d) => ({ ...d, translateModel: e.target.value }))}
+                          placeholder="deepseek-chat / qwen2.5:7b"
+                        />
+                      </div>
+                      <div style={{ flex: 1, minWidth: "180px" }}>
+                        <label className="hint" htmlFor="settings-translate-api-key">API Key</label>
+                        <input
+                          id="settings-translate-api-key"
+                          type="password"
+                          style={{ width: "100%", marginTop: "2px" }}
+                          value={draft.translateApiKey}
+                          disabled={!!busy}
+                          onChange={(e) => setDraft((d) => ({ ...d, translateApiKey: e.target.value }))}
+                          placeholder={settings?.translateApiKeySet ? "已设置（留空保持不变）" : "本地 Ollama 可留空"}
+                        />
+                      </div>
+                    </div>
+                  </div>
+                )}
+                <div className="hint" style={{ marginTop: "10px" }}>
+                  搜索中文（如「双马尾」「渐变」「黑丝」「猫耳」「索尔特」）时自动扩展匹配日文、英文、分类名与素体别名。
+                </div>
+                <textarea
+                  id="settings-search-synonyms-custom"
+                  rows={4}
+                  style={{ width: "100%", marginTop: "6px" }}
+                  value={draft.searchSynonymsCustom}
+                  disabled={!!busy}
+                  onChange={(e) => setDraft((d) => ({ ...d, searchSynonymsCustom: e.target.value }))}
+                  placeholder={"每行一组同义词，用逗号分隔，例如：\n盐, 索尔特, ソルト, salt\n黑丝, 黒タイツ, black tights"}
+                />
+                <div className="row settings-form-actions">
+                  <button type="button" className="btn primary" disabled={!!busy} onClick={doSaveTranslateAndSynonyms}>
+                    保存翻译与同义词
+                  </button>
+                </div>
+              </div>
+
               <div className="section">
                 <h4>本地服务与快捷目录</h4>
                 <div className="settings-kv">
@@ -615,7 +1032,7 @@ export function SettingsPanel(props: {
             {roots.map((r) => (
               <div className="row" key={r.id} style={{ gap: "8px", padding: "4px 0", alignItems: "center" }}>
                 <span className="mono hint">#{r.id}</span>
-                <span className="mono p" title={r.path} style={{ flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{shortenPath(r.path, 72)}</span>
+                <span className="mono p" title={r.path} style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{shortenPath(r.path, 72)}</span>
                 <Badge tone={r.mode === "managed" ? "busy" : "muted"}>{r.mode === "managed" ? "托管" : "就地索引"}</Badge>
                 {r.enabled ? null : <Badge tone="warn">已停用</Badge>}
                 <button className="btn tiny" disabled={!!busy} onClick={() => props.onOpenScan(r.id)}>扫描库…</button>
@@ -624,7 +1041,7 @@ export function SettingsPanel(props: {
             ))}
             {!roots.length && !loading && <div className="hint">还没有库根。加一个目录就能开始扫。</div>}
             <div className="row" style={{ gap: "6px", marginTop: "8px" }}>
-              <input type="text" aria-label="库根路径" style={{ flex: 1 }} value={newRoot} onChange={(e) => setNewRoot(e.target.value)} placeholder="例如 D:\素材库" />
+              <input type="text" aria-label="库根路径" style={{ flex: 1, minWidth: 0 }} value={newRoot} onChange={(e) => setNewRoot(e.target.value)} placeholder="例如 D:\素材库" />
               {canPickFolder && (
                 <button type="button" className="btn" disabled={!!busy} onClick={() => void pickFolder(newRoot, setNewRoot)}>浏览…</button>
               )}
@@ -639,14 +1056,14 @@ export function SettingsPanel(props: {
             </div>
             {watches.map((w) => (
               <div className="row" key={w.path} style={{ gap: "8px", padding: "4px 0", alignItems: "center" }}>
-                <span className="mono p" title={w.path} style={{ flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{shortenPath(w.path, 72)}</span>
+                <span className="mono p" title={w.path} style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{shortenPath(w.path, 72)}</span>
                 <Badge tone={w.enabled ? "ok" : "muted"}>{w.enabled ? "监听中" : "已停用"}</Badge>
                 <button className="btn tiny" disabled={!!busy} onClick={() => doDelWatch(w.path)}>移除</button>
               </div>
             ))}
             {!watches.length && !loading && <div className="hint">没有监听目录。</div>}
             <div className="row" style={{ gap: "6px", marginTop: "8px" }}>
-              <input type="text" aria-label="监听目录" style={{ flex: 1 }} value={newWatch} onChange={(e) => setNewWatch(e.target.value)} placeholder="例如 D:\Downloads\booth" />
+              <input type="text" aria-label="监听目录" style={{ flex: 1, minWidth: 0 }} value={newWatch} onChange={(e) => setNewWatch(e.target.value)} placeholder="例如 D:\Downloads\booth" />
               {canPickFolder && (
                 <button type="button" className="btn" disabled={!!busy} onClick={() => void pickFolder(newWatch, setNewWatch)}>浏览…</button>
               )}
@@ -659,7 +1076,7 @@ export function SettingsPanel(props: {
           <div className="section">
             <h4>导入落地缓存（staging）</h4>
             <div className="hint" style={{ marginBottom: "6px" }}>
-              导入时把压缩包里的 .unitypackage 落到这个目录再交给 Unity。它只是缓存，可以随时清；**不会动素材、不改工程**。
+              导入时把压缩包里的 .unitypackage 落到这个目录再交给 Unity。它只是缓存，可以随时清；<b>不会动素材、不改工程</b>。
             </div>
             {stagingErr ? (
               <div className="hint">staging 接口不可用：{stagingErr}</div>

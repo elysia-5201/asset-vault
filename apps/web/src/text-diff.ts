@@ -150,7 +150,7 @@ function computeInlinePair(oldStr: string, newStr: string): [InlineSpan[], Inlin
   return [makeSpans(oldStr), makeSpans(newStr)];
 }
 
-function attachInlineHighlights(lines: DiffLine[]): void {
+export function attachInlineHighlights(lines: DiffLine[]): void {
   let i = 0;
   while (i < lines.length) {
     if (lines[i]!.kind !== "del") { i++; continue; }

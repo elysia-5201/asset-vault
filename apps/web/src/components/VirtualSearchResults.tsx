@@ -18,7 +18,7 @@ export function VirtualSearchResults({ items, list, render }: {
       const gap = 14;
       const columns = list ? 1 : Math.max(1, Math.floor((width + gap) / (min + gap)));
       const cardWidth = (width - (columns - 1) * gap) / columns;
-      const height = list ? 126 : Math.ceil(cardWidth * 4 / 3) + 170;
+      const height = list ? 142 : Math.ceil(cardWidth * 4 / 3) + 224;
       const above = scroller.getBoundingClientRect().top - element.getBoundingClientRect().top - 16;
       const start = Math.max(0, Math.floor(above / height) - 2);
       const end = start + Math.ceil(scroller.clientHeight / height) + 6;

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-register-protocol"
+description = "Enables the register_protocol command without any pre-configured scope."
+commands.allow = ["register_protocol"]
+
+[[permission]]
+identifier = "deny-register-protocol"
+description = "Denies the register_protocol command without any pre-configured scope."
+commands.deny = ["register_protocol"]

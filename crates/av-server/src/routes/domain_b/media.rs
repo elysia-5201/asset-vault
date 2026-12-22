@@ -25,11 +25,15 @@ const IMAGE_EXTS: &[&str] = &["avif", "bmp", "gif", "jpeg", "jpg", "png", "tif",
 const CACHE_EXT_OK: &[&str] = &[".jpg", ".jpeg", ".png", ".webp", ".gif", ".thumb.webp"];
 
 static NAME_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[0-9a-f]{16}(\.thumb\.webp|\.[a-z0-9]+)$").unwrap());
+    LazyLock::new(|| Regex::new(r"^[0-9a-f]{16}(?:\.thumb\.webp|_480\.webp|\.[a-z0-9]+)$").unwrap());
 static DECIMAL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d+$").unwrap());
 static MIN_SIM_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?:0(?:\.\d+)?|1(?:\.0+)?)$").unwrap());
 static MEDIA_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+pub(crate) fn media_lock() -> &'static Mutex<()> {
+    &MEDIA_LOCK
+}
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -92,7 +96,16 @@ fn ext_after_first_dot(name: &str) -> &str {
     }
 }
 
-fn load_ref_keys(conn: &rusqlite::Connection) -> HashSet<String> {
+fn resolve_stored_media(media_root: &Path, raw: &str) -> PathBuf {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        media_root.join(p)
+    }
+}
+
+fn load_ref_keys(conn: &rusqlite::Connection, media_root: &Path) -> HashSet<String> {
     let mut set = HashSet::new();
     if let Ok(mut stmt) = conn.prepare("SELECT file_path, thumb_path FROM item_images") {
         if let Ok(rows) = stmt.query_map([], |r| {
@@ -101,9 +114,13 @@ fn load_ref_keys(conn: &rusqlite::Connection) -> HashSet<String> {
             for r in rows.flatten() {
                 if let Some(fp) = r.0.filter(|s| !s.is_empty()) {
                     set.insert(ref_key(&fp));
+                    let resolved = resolve_stored_media(media_root, &fp);
+                    set.insert(ref_key(&resolved.to_string_lossy()));
                 }
                 if let Some(tp) = r.1.filter(|s| !s.is_empty()) {
                     set.insert(ref_key(&tp));
+                    let resolved = resolve_stored_media(media_root, &tp);
+                    set.insert(ref_key(&resolved.to_string_lossy()));
                 }
             }
         }
@@ -162,62 +179,74 @@ fn scan_media_cache(media_root: &Path, conn: &rusqlite::Connection) -> MediaCach
         out.blocked_reason = Some(reason.to_string());
         return out;
     }
-    let Ok(dirs) = std::fs::read_dir(media_root) else {
+    if !media_root.is_dir() {
         return out;
-    };
-    let refs = load_ref_keys(conn);
-    for entry in dirs.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !DECIMAL_RE.is_match(&name) {
-            out.protected.unknown += 1;
-            continue;
-        }
-        let dp = entry.path();
-        let Ok(st) = std::fs::symlink_metadata(&dp) else { continue };
-        if st.file_type().is_symlink() {
-            out.protected.symlink += 1;
-            continue;
-        }
-        if !st.is_dir() {
-            out.protected.unknown += 1;
-            continue;
-        }
-        let Ok(files) = std::fs::read_dir(&dp) else { continue };
-        for fentry in files.flatten() {
-            let fname = fentry.file_name().to_string_lossy().into_owned();
-            let fp = fentry.path();
-            let Ok(fst) = std::fs::symlink_metadata(&fp) else { continue };
-            if fst.file_type().is_symlink() {
+    }
+    let refs = load_ref_keys(conn, media_root);
+    let mut scan_containers: Vec<PathBuf> = vec![media_root.to_path_buf()];
+    let legacy_items_dir = media_root.join("items");
+    if legacy_items_dir.is_dir() && !is_symlink(&legacy_items_dir) {
+        scan_containers.push(legacy_items_dir);
+    }
+    for container in scan_containers {
+        let Ok(dirs) = std::fs::read_dir(&container) else { continue };
+        let is_root = container == media_root;
+        for entry in dirs.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if is_root && name == "items" {
+                continue;
+            }
+            if !DECIMAL_RE.is_match(&name) {
+                out.protected.unknown += 1;
+                continue;
+            }
+            let dp = entry.path();
+            let Ok(st) = std::fs::symlink_metadata(&dp) else { continue };
+            if st.file_type().is_symlink() {
                 out.protected.symlink += 1;
                 continue;
             }
-            if !fst.is_file() {
+            if !st.is_dir() {
                 out.protected.unknown += 1;
                 continue;
             }
-            let size = fst.len();
-            out.total_files += 1;
-            out.total_bytes += size;
-            let ext = ext_after_first_dot(&fname);
-            if !NAME_RE.is_match(&fname) || !CACHE_EXT_OK.contains(&ext) {
-                out.protected.unknown += 1;
-                continue;
+            let Ok(files) = std::fs::read_dir(&dp) else { continue };
+            for fentry in files.flatten() {
+                let fname = fentry.file_name().to_string_lossy().into_owned();
+                let fp = fentry.path();
+                let Ok(fst) = std::fs::symlink_metadata(&fp) else { continue };
+                if fst.file_type().is_symlink() {
+                    out.protected.symlink += 1;
+                    continue;
+                }
+                if !fst.is_file() {
+                    out.protected.unknown += 1;
+                    continue;
+                }
+                let size = fst.len();
+                out.total_files += 1;
+                out.total_bytes += size;
+                let ext = ext_after_first_dot(&fname);
+                if !NAME_RE.is_match(&fname) || !CACHE_EXT_OK.contains(&ext) {
+                    out.protected.unknown += 1;
+                    continue;
+                }
+                let mt = mtime_ms(&fst);
+                if now - mt < MEDIA_CACHE_MIN_AGE_MS {
+                    out.protected.recent += 1;
+                    continue;
+                }
+                let fp_str = fp.to_string_lossy().into_owned();
+                if refs.contains(&ref_key(&fp_str)) {
+                    out.protected.referenced += 1;
+                    continue;
+                }
+                out.candidates.push(MediaCacheCandidate {
+                    path: fp_str,
+                    size,
+                    mtime_ms: mt,
+                });
             }
-            let mt = mtime_ms(&fst);
-            if now - mt < MEDIA_CACHE_MIN_AGE_MS {
-                out.protected.recent += 1;
-                continue;
-            }
-            let fp_str = fp.to_string_lossy().into_owned();
-            if refs.contains(&ref_key(&fp_str)) {
-                out.protected.referenced += 1;
-                continue;
-            }
-            out.candidates.push(MediaCacheCandidate {
-                path: fp_str,
-                size,
-                mtime_ms: mt,
-            });
         }
     }
     out
@@ -337,7 +366,7 @@ async fn cleanup_media_cache(
         let Ok(conn) = db.conn() else {
             return json!({ "deleted": 0, "failed": candidates.len(), "skipped": 0, "bytesFreed": 0 });
         };
-        let refs = load_ref_keys(&conn);
+        let refs = load_ref_keys(&conn, Path::new(&root_str));
         let mut deleted = 0usize;
         let mut failed = 0usize;
         let mut skipped = 0usize;
@@ -468,10 +497,12 @@ async fn compact_media(State(state): State<AppState>, headers: HeaderMap) -> Api
                 .map_err(|e| AppError::internal(e.to_string()))?;
             for r in rows.flatten() {
                 if let Some(fp) = r.0.filter(|s| !s.is_empty()) {
-                    bump(&mut ref_counts, &fp, 1);
+                    let abs = resolve_stored_media(&media_root, &fp);
+                    bump(&mut ref_counts, &abs.to_string_lossy(), 1);
                 }
                 if let Some(tp) = r.1.filter(|s| !s.is_empty()) {
-                    bump(&mut ref_counts, &tp, 1);
+                    let abs = resolve_stored_media(&media_root, &tp);
+                    bump(&mut ref_counts, &abs.to_string_lossy(), 1);
                 }
             }
         }
@@ -494,11 +525,14 @@ async fn compact_media(State(state): State<AppState>, headers: HeaderMap) -> Api
         let mut bytes_after = 0u64;
 
         for (img_id, file_path) in rows {
-            let file_key = ref_key(&file_path);
+            let was_relative = !Path::new(&file_path).is_absolute();
+            let abs_fp = resolve_stored_media(&media_root, &file_path);
+            let abs_fp_str = abs_fp.to_string_lossy().into_owned();
+            let file_key = ref_key(&abs_fp_str);
             if !file_key.starts_with(&root_prefix) {
                 continue;
             }
-            let fp = Path::new(&file_path);
+            let fp = abs_fp.as_path();
             let ext = fp
                 .extension()
                 .and_then(|s| s.to_str())
@@ -540,32 +574,37 @@ async fn compact_media(State(state): State<AppState>, headers: HeaderMap) -> Api
                 bytes_after += orig_size;
                 continue;
             }
-            let new_path_str = if ext == ".webp" {
+            let new_db_path_str = if ext == ".webp" {
                 file_path.clone()
             } else {
                 let stem = &file_path[..file_path.len() - ext.len()];
                 format!("{stem}.webp")
             };
-            let new_path = Path::new(&new_path_str);
-            if new_path_str != file_path {
-                if let Ok(nst) = std::fs::symlink_metadata(new_path) {
+            let new_abs_path = if was_relative {
+                media_root.join(&new_db_path_str)
+            } else {
+                PathBuf::from(&new_db_path_str)
+            };
+            let new_abs_str = new_abs_path.to_string_lossy().into_owned();
+            if new_db_path_str != file_path {
+                if let Ok(nst) = std::fs::symlink_metadata(&new_abs_path) {
                     if nst.file_type().is_symlink() || !nst.is_file() {
                         bytes_after += orig_size;
                         continue;
                     }
                 }
             }
-            if atomic_write(new_path, &converted.data).is_err() {
+            if atomic_write(&new_abs_path, &converted.data).is_err() {
                 bytes_after += orig_size;
                 continue;
             }
             let _ = conn.execute(
                 "UPDATE item_images SET file_path = ?1, bytes = ?2, width = COALESCE(?3, width), height = COALESCE(?4, height) WHERE id = ?5",
-                params![new_path_str, converted.data.len() as i64, converted.width as i64, converted.height as i64, img_id],
+                params![new_db_path_str, converted.data.len() as i64, converted.width as i64, converted.height as i64, img_id],
             );
-            if new_path_str != file_path {
-                bump(&mut ref_counts, &file_path, -1);
-                bump(&mut ref_counts, &new_path_str, 1);
+            if new_db_path_str != file_path {
+                bump(&mut ref_counts, &abs_fp_str, -1);
+                bump(&mut ref_counts, &new_abs_str, 1);
                 if !ref_counts.contains_key(&file_key) {
                     let _ = std::fs::remove_file(fp);
                 }
@@ -574,30 +613,37 @@ async fn compact_media(State(state): State<AppState>, headers: HeaderMap) -> Api
             bytes_after += converted.data.len() as u64;
         }
 
-        // Remove unreferenced orphan files in numeric dirs matching cache pattern
-        let active_refs = load_ref_keys(&conn);
-        if let Ok(dirs) = std::fs::read_dir(&media_root) {
-            for entry in dirs.flatten() {
-                let dname = entry.file_name().to_string_lossy().into_owned();
-                if !DECIMAL_RE.is_match(&dname) {
-                    continue;
-                }
-                let dp = entry.path();
-                if is_symlink(&dp) || !dp.is_dir() {
-                    continue;
-                }
-                if let Ok(files) = std::fs::read_dir(&dp) {
-                    for fentry in files.flatten() {
-                        let fname = fentry.file_name().to_string_lossy().into_owned();
-                        let fp = fentry.path();
-                        if is_symlink(&fp) || !fp.is_file() {
-                            continue;
-                        }
-                        if NAME_RE.is_match(&fname) && !active_refs.contains(&ref_key(&fp.to_string_lossy())) {
-                            // Keep recent files (<24h) safe
-                            if let Ok(meta) = std::fs::symlink_metadata(&fp) {
-                                if now_ms() - mtime_ms(&meta) >= MEDIA_CACHE_MIN_AGE_MS {
-                                    let _ = std::fs::remove_file(&fp);
+        // Remove unreferenced orphan files in numeric dirs (both `<media>/<id>` and `<media>/items/<id>`)
+        let active_refs = load_ref_keys(&conn, &media_root);
+        let mut orphan_containers: Vec<PathBuf> = vec![media_root.clone()];
+        let legacy_items_dir = media_root.join("items");
+        if legacy_items_dir.is_dir() && !is_symlink(&legacy_items_dir) {
+            orphan_containers.push(legacy_items_dir);
+        }
+        for container in orphan_containers {
+            if let Ok(dirs) = std::fs::read_dir(&container) {
+                for entry in dirs.flatten() {
+                    let dname = entry.file_name().to_string_lossy().into_owned();
+                    if !DECIMAL_RE.is_match(&dname) {
+                        continue;
+                    }
+                    let dp = entry.path();
+                    if is_symlink(&dp) || !dp.is_dir() {
+                        continue;
+                    }
+                    if let Ok(files) = std::fs::read_dir(&dp) {
+                        for fentry in files.flatten() {
+                            let fname = fentry.file_name().to_string_lossy().into_owned();
+                            let fp = fentry.path();
+                            if is_symlink(&fp) || !fp.is_file() {
+                                continue;
+                            }
+                            if NAME_RE.is_match(&fname) && !active_refs.contains(&ref_key(&fp.to_string_lossy())) {
+                                // Keep recent files (<24h) safe
+                                if let Ok(meta) = std::fs::symlink_metadata(&fp) {
+                                    if now_ms() - mtime_ms(&meta) >= MEDIA_CACHE_MIN_AGE_MS {
+                                        let _ = std::fs::remove_file(&fp);
+                                    }
                                 }
                             }
                         }
@@ -758,14 +804,20 @@ async fn duplicate_images(
         for row in rows.flatten() {
             let (item_id, title, asset_id, thumb_opt, file_opt, size, sha256, managed) = row;
             let chosen = if managed {
-                if let Some(ref th) = thumb_opt {
-                    if !th.is_empty() && Path::new(th).exists() && is_managed_path(Path::new(th), &media_root) {
-                        th.clone()
-                    } else {
-                        file_opt.unwrap_or_default()
-                    }
+                let th_abs = thumb_opt
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| resolve_stored_media(&media_root, s));
+                let fp_abs = file_opt
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| resolve_stored_media(&media_root, s));
+                if let Some(thp) = th_abs.filter(|p| p.exists() && is_managed_path(p, &media_root)) {
+                    thp.to_string_lossy().into_owned()
+                } else if let Some(fpp) = fp_abs {
+                    fpp.to_string_lossy().into_owned()
                 } else {
-                    file_opt.unwrap_or_default()
+                    String::new()
                 }
             } else {
                 file_opt.unwrap_or_default()

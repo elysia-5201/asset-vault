@@ -5,3 +5,5 @@ pub mod search_query;
 pub mod images;
 pub mod booth;
 pub mod archive;
+pub mod synonyms;
+pub mod translate;

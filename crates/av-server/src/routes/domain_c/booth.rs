@@ -553,132 +553,174 @@ async fn correction_confirm(
         ));
     }
 
-    let conn = state.db.conn()?;
-    let tx = conn.unchecked_transaction()?;
-    let current = get_item_brief_by_id(&tx, item_id)?.ok_or_else(|| {
-        ApiError(
-            AppError::not_found(format!("条目不存在: {item_id}"))
-                .with_details(json!({ "code": "BOOTH_CORRECTION_ITEM_NOT_FOUND" })),
-        )
-    })?;
-    let actual_site = Some(current.source_site.as_str());
-    let actual_sid = current.source_item_id.as_deref();
-    let actual_url = current.source_url.as_deref();
-    if actual_site != expected_site || actual_sid != expected_source_item_id || actual_url != expected_source_url {
-        return Err(ApiError(
-            AppError::conflict("来源绑定已变化，请重新预览").with_details(json!({
-                "code": "BOOTH_CORRECTION_STALE",
-                "expected": {
-                    "sourceSite": expected_site,
-                    "sourceItemId": expected_source_item_id,
-                    "sourceUrl": expected_source_url,
-                },
-                "actual": {
-                    "sourceSite": actual_site,
-                    "sourceItemId": actual_sid,
-                    "sourceUrl": actual_url,
-                },
-            })),
-        ));
-    }
-
-    if let Some(owner) = get_item_by_source(&tx, "booth", &parsed.item_id)? {
-        if owner.id != item_id {
+    let tx_outcome: Result<(Value, Value), Json<Value>> = {
+        let conn = state.db.conn()?;
+        let tx = conn.unchecked_transaction()?;
+        let current = get_item_brief_by_id(&tx, item_id)?.ok_or_else(|| {
+            ApiError(
+                AppError::not_found(format!("条目不存在: {item_id}"))
+                    .with_details(json!({ "code": "BOOTH_CORRECTION_ITEM_NOT_FOUND" })),
+            )
+        })?;
+        let actual_site = Some(current.source_site.as_str());
+        let actual_sid = current.source_item_id.as_deref();
+        let actual_url = current.source_url.as_deref();
+        if actual_site != expected_site || actual_sid != expected_source_item_id || actual_url != expected_source_url {
             return Err(ApiError(
-                AppError::conflict("目标 BOOTH 商品已被其他条目占用").with_details(json!({
-                    "code": "BOOTH_CORRECTION_OCCUPIED",
-                    "conflictItemId": owner.id,
-                    "title": owner.title,
+                AppError::conflict("来源绑定已变化，请重新预览").with_details(json!({
+                    "code": "BOOTH_CORRECTION_STALE",
+                    "expected": {
+                        "sourceSite": expected_site,
+                        "sourceItemId": expected_source_item_id,
+                        "sourceUrl": expected_source_url,
+                    },
+                    "actual": {
+                        "sourceSite": actual_site,
+                        "sourceItemId": actual_sid,
+                        "sourceUrl": actual_url,
+                    },
                 })),
             ));
         }
-    }
 
-    let prev_binding = binding_json(&current);
-    let unchanged = current.source_site == "booth"
-        && current.source_item_id.as_deref() == Some(parsed.item_id.as_str())
-        && current.source_url.as_deref() == Some(parsed.canonical_url.as_str())
-        && current.canonical_url.as_deref() == Some(parsed.canonical_url.as_str())
-        && !current.source_gone;
+        if let Some(owner) = get_item_by_source(&tx, "booth", &parsed.item_id)? {
+            if owner.id != item_id {
+                return Err(ApiError(
+                    AppError::conflict("目标 BOOTH 商品已被其他条目占用").with_details(json!({
+                        "code": "BOOTH_CORRECTION_OCCUPIED",
+                        "conflictItemId": owner.id,
+                        "title": owner.title,
+                    })),
+                ));
+            }
+        }
 
-    if unchanged {
-        let item_detail = load_item_detail_json(&tx, item_id)?
-            .ok_or_else(|| ApiError(AppError::not_found(format!("条目不存在: {item_id}"))))?;
-        tx.commit()?;
-        return Ok(Json(json!({
-            "changed": false,
-            "itemId": item_id,
-            "previousBinding": prev_binding,
-            "currentBinding": prev_binding,
-            "item": item_detail,
-        })));
-    }
+        let prev_binding = binding_json(&current);
+        let unchanged = current.source_site == "booth"
+            && current.source_item_id.as_deref() == Some(parsed.item_id.as_str())
+            && current.source_url.as_deref() == Some(parsed.canonical_url.as_str())
+            && current.canonical_url.as_deref() == Some(parsed.canonical_url.as_str())
+            && !current.source_gone;
 
-    let t = now_iso();
-    tx.execute(
-        "UPDATE items SET source_site='booth', source_item_id=?1, source_url=?2, canonical_url=?2, \
-         source_gone=0, last_checked_at=?3, updated_at=?3 WHERE id=?4",
-        params![parsed.item_id, parsed.canonical_url, t, item_id],
-    )
-    .map_err(|e| {
-        let msg = e.to_string();
-        if msg.contains("UNIQUE") {
-            ApiError(AppError::conflict("目标 BOOTH 商品已被其他条目占用").with_details(json!({
-                "code": "BOOTH_CORRECTION_OCCUPIED"
+        if unchanged {
+            let item_detail = load_item_detail_json(&tx, item_id)?
+                .ok_or_else(|| ApiError(AppError::not_found(format!("条目不存在: {item_id}"))))?;
+            tx.commit()?;
+            Err(Json(json!({
+                "changed": false,
+                "itemId": item_id,
+                "previousBinding": prev_binding,
+                "currentBinding": prev_binding,
+                "item": item_detail,
             })))
         } else {
-            ApiError::from(e)
+            let t = now_iso();
+            tx.execute(
+                "UPDATE items SET source_site='booth', source_item_id=?1, source_url=?2, canonical_url=?2, \
+                 shop_name=COALESCE(shop_name, ?3), author=COALESCE(author, ?4), \
+                 category_name=COALESCE(category_name, ?5), price_text=COALESCE(price_text, ?6), \
+                 description=COALESCE(description, ?7), source_gone=0, last_checked_at=?8, updated_at=?8 WHERE id=?9",
+                params![
+                    parsed.item_id,
+                    parsed.canonical_url,
+                    meta.shop_name,
+                    meta.author,
+                    meta.category_name,
+                    meta.price,
+                    meta.description,
+                    t,
+                    item_id
+                ],
+            )
+            .map_err(|e| {
+                let msg = e.to_string();
+                if msg.contains("UNIQUE") {
+                    ApiError(AppError::conflict("目标 BOOTH 商品已被其他条目占用").with_details(json!({
+                        "code": "BOOTH_CORRECTION_OCCUPIED"
+                    })))
+                } else {
+                    ApiError::from(e)
+                }
+            })?;
+            let after = get_item_brief_by_id(&tx, item_id)?
+                .ok_or_else(|| ApiError(AppError::not_found(format!("条目不存在: {item_id}"))))?;
+            let after_binding = binding_json(&after);
+            log_audit(
+                &tx,
+                "item.booth_correction",
+                "item",
+                Some(&item_id.to_string()),
+                Some(&prev_binding),
+                Some(&after_binding),
+            );
+            let proj = json!({
+                "itemId": meta.item_id,
+                "url": meta.canonical_url,
+                "title": meta.title,
+                "priceText": meta.price,
+                "images": meta.images,
+                "files": meta.files.iter().map(|f| &f.name).collect::<Vec<_>>(),
+            });
+            let files_json = serde_json::to_string(
+                &meta
+                    .files
+                    .iter()
+                    .map(|f| json!({ "name": f.name, "size": f.size_text }))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap_or_else(|_| "[]".to_string());
+            let img_json = serde_json::to_string(&meta.images).unwrap_or_else(|_| "[]".to_string());
+            tx.execute(
+                "INSERT INTO source_snapshots(item_id, captured_at, provider, json_hash, files_json, price_text, image_urls_json) \
+                 VALUES (?1, ?2, 'booth', ?3, ?4, ?5, ?6)",
+                params![
+                    item_id,
+                    t,
+                    sha256_text(&proj.to_string()),
+                    files_json,
+                    meta.price,
+                    img_json,
+                ],
+            )?;
+            tx.commit()?;
+            Ok((prev_binding, after_binding))
         }
-    })?;
-    let after = get_item_brief_by_id(&tx, item_id)?
-        .ok_or_else(|| ApiError(AppError::not_found(format!("条目不存在: {item_id}"))))?;
-    let after_binding = binding_json(&after);
-    log_audit(
-        &tx,
-        "item.booth_correction",
-        "item",
-        Some(&item_id.to_string()),
-        Some(&prev_binding),
-        Some(&after_binding),
-    );
-    let proj = json!({
-        "itemId": meta.item_id,
-        "url": meta.canonical_url,
-        "title": meta.title,
-        "priceText": meta.price,
-        "images": meta.images,
-        "files": meta.files.iter().map(|f| &f.name).collect::<Vec<_>>(),
-    });
-    let files_json = serde_json::to_string(
-        &meta
-            .files
-            .iter()
-            .map(|f| json!({ "name": f.name, "size": f.size_text }))
-            .collect::<Vec<_>>(),
-    )
-    .unwrap_or_else(|_| "[]".to_string());
-    let img_json = serde_json::to_string(&meta.images).unwrap_or_else(|_| "[]".to_string());
-    tx.execute(
-        "INSERT INTO source_snapshots(item_id, captured_at, provider, json_hash, files_json, price_text, image_urls_json) \
-         VALUES (?1, ?2, 'booth', ?3, ?4, ?5, ?6)",
-        params![
-            item_id,
-            t,
-            sha256_text(&proj.to_string()),
-            files_json,
-            meta.price,
-            img_json,
-        ],
-    )?;
-    let item_detail = load_item_detail_json(&tx, item_id)?
-        .ok_or_else(|| ApiError(AppError::not_found(format!("条目不存在: {item_id}"))))?;
-    tx.commit()?;
+    };
+
+    let (prev_binding, after_binding) = match tx_outcome {
+        Ok(pair) => pair,
+        Err(early_json) => return Ok(early_json),
+    };
+
+    // Automatically download BOOTH cover & gallery images for the newly linked BOOTH product.
+    let img_stats =
+        crate::routes::domain_a::items::download_booth_images_for_item(&state, item_id, &meta.images)
+            .await;
+
+    let item_detail = {
+        let conn2 = state.db.conn()?;
+        if !meta.tags.is_empty() {
+            let _ = crate::routes::domain_a::common::attach_tags(&conn2, item_id, &meta.tags, "auto");
+        }
+        let _ = crate::routes::domain_a::classify::match_item_avatars_db(&conn2, item_id);
+        let _ = crate::routes::domain_a::classify::apply_category_evidence(&conn2, item_id, true);
+        let _ = crate::routes::domain_a::common::reindex_item_search(&conn2, item_id);
+        load_item_detail_json(&conn2, item_id)?
+            .ok_or_else(|| ApiError(AppError::not_found(format!("条目不存在: {item_id}"))))?
+    };
 
     Ok(Json(json!({
         "changed": true,
         "itemId": item_id,
         "previousBinding": prev_binding,
         "currentBinding": after_binding,
+        "imageStats": {
+            "downloaded": img_stats.downloaded,
+            "added": img_stats.added,
+            "reused": img_stats.reused,
+            "duplicates": img_stats.duplicates,
+            "failed": img_stats.failed,
+        },
         "item": item_detail,
     })))
 }

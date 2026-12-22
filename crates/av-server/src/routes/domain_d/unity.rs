@@ -69,6 +69,17 @@ pub fn router() -> Router<AppState> {
             "/api/unity/selection-sources",
             post(post_unity_selection_sources),
         )
+        .route("/api/unity/selected-folder", get(get_unity_selected_folder))
+        .route("/api/unity/send-files", post(post_unity_send_files))
+        .route("/api/unity/ping", post(post_unity_ping))
+        .route(
+            "/api/unity/avatar-loadout-extract",
+            post(post_unity_avatar_loadout_extract),
+        )
+        .route(
+            "/api/unity/instantiate-prefab",
+            post(post_unity_instantiate_prefab),
+        )
         .route("/api/unity/packages", get(get_unity_packages))
         .route("/api/unity/import", post(post_unity_import_deprecated))
         .route("/api/items/{id}/dependencies", get(get_item_dependencies))
@@ -1160,10 +1171,18 @@ fn booth_canonical_url(source_site: &str, source_url: Option<&str>, source_item_
         .map(|id| format!("https://booth.pm/ja/items/{id}"))
 }
 
+fn escape_like(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
 fn lookup_guid_sources(
     conn: &Connection,
+    project_path: &str,
     project_key: &str,
     guid: &str,
+    asset_path: &str,
 ) -> Result<(Vec<Value>, bool), AppError> {
     let mut by_key: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
     let mut limited = false;
@@ -1348,6 +1367,173 @@ fn lookup_guid_sources(
         }
     }
 
+    // 4) Fallback for non-unitypackage files (e.g. PNG/PSD/FBX dragged from .7z/.zip/.rar or loose assets)
+    // where Unity generates a brand-new GUID on import. Match by filename + exact byte size.
+    if by_key.is_empty() {
+        let file_name = asset_path
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !file_name.is_empty() {
+            let disk_path = std::path::Path::new(project_path).join(asset_path);
+            let disk_size = std::fs::metadata(&disk_path)
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|m| m.len());
+            let file_name_lower = file_name.to_lowercase();
+            let esc = escape_like(&file_name_lower);
+            let pat_slash = format!("%/{esc}");
+            let pat_bslash = format!("%\\\\{esc}");
+
+            // 4a) Match indexed archive_entries (.zip / .rar / .7z)
+            if let Ok(mut arch_stmt) = conn.prepare(
+                "SELECT i.id, a.id, i.title, i.source_site, i.source_url, i.source_item_id, a.path, a.status, e.entry_path, e.entry_size \
+                 FROM archive_entries e \
+                 JOIN assets a ON a.id = e.asset_id \
+                 JOIN items i ON i.id = a.item_id \
+                 WHERE e.is_dir = 0 AND a.status IN ('present','missing') AND i.status <> 'trashed' \
+                   AND (LOWER(e.entry_path) = ?1 OR LOWER(e.entry_path) LIKE ?2 ESCAPE '\\' OR LOWER(e.entry_path) LIKE ?3 ESCAPE '\\') \
+                 ORDER BY (a.status='present') DESC, i.title, a.id LIMIT 60",
+            ) {
+                let arch_rows: Vec<_> = arch_stmt
+                    .query_map(params![&file_name_lower, &pat_slash, &pat_bslash], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, Option<String>>(4)?,
+                            r.get::<_, Option<String>>(5)?,
+                            r.get::<_, String>(6)?,
+                            r.get::<_, String>(7)?,
+                            r.get::<_, String>(8)?,
+                            r.get::<_, i64>(9)?,
+                        ))
+                    })
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter(|row| {
+                        let base = row.8.replace('\\', "/");
+                        let leaf = base.rsplit('/').next().unwrap_or("");
+                        leaf.to_lowercase() == file_name_lower
+                    })
+                    .collect();
+
+                let exact_size_hits: Vec<_> = if let Some(dsz) = disk_size.filter(|&s| s > 0) {
+                    arch_rows
+                        .iter()
+                        .filter(|row| row.9 > 0 && row.9 as u64 == dsz)
+                        .cloned()
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+
+                let chosen_arch = if !exact_size_hits.is_empty() {
+                    exact_size_hits
+                } else if disk_size.is_some() {
+                    let unknown_sz: Vec<_> = arch_rows.into_iter().filter(|row| row.9 <= 0).collect();
+                    if unknown_sz.len() <= 8 { unknown_sz } else { Vec::new() }
+                } else if arch_rows.len() <= 8 {
+                    arch_rows
+                } else {
+                    Vec::new()
+                };
+
+                for (item_id, asset_id, title, site, surl, sid, pkg_path, status, entry_path, _entry_size) in chosen_arch {
+                    let booth_url = booth_canonical_url(&site, surl.as_deref(), sid.as_deref());
+                    let key = format!("{asset_id}|{entry_path}");
+                    by_key.insert(
+                        key,
+                        json!({
+                            "itemId": item_id,
+                            "assetId": asset_id,
+                            "title": title,
+                            "boothUrl": booth_url,
+                            "packagePath": pkg_path,
+                            "packageEntry": entry_path,
+                            "packageAssetPath": null,
+                            "status": status,
+                            "evidence": "archive_file",
+                        }),
+                    );
+                }
+            }
+
+            // 4b) Match standalone loose asset files (non-archive, non-unitypackage)
+            if let Ok(mut loose_stmt) = conn.prepare(
+                "SELECT i.id, a.id, i.title, i.source_site, i.source_url, i.source_item_id, a.path, a.status, a.size \
+                 FROM assets a JOIN items i ON i.id = a.item_id \
+                 WHERE a.status IN ('present','missing') AND i.status <> 'trashed' \
+                   AND a.container NOT IN ('zip', 'rar', '7z', 'unitypackage') \
+                   AND (LOWER(a.path) = ?1 OR LOWER(a.path) LIKE ?2 ESCAPE '\\' OR LOWER(a.path) LIKE ?3 ESCAPE '\\') \
+                 ORDER BY (a.status='present') DESC, i.title, a.id LIMIT 40",
+            ) {
+                let loose_rows: Vec<_> = loose_stmt
+                    .query_map(params![&file_name_lower, &pat_slash, &pat_bslash], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, Option<String>>(4)?,
+                            r.get::<_, Option<String>>(5)?,
+                            r.get::<_, String>(6)?,
+                            r.get::<_, String>(7)?,
+                            r.get::<_, i64>(8)?,
+                        ))
+                    })
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter(|row| {
+                        let base = row.6.replace('\\', "/");
+                        let leaf = base.rsplit('/').next().unwrap_or("");
+                        leaf.to_lowercase() == file_name_lower
+                    })
+                    .collect();
+
+                let exact_loose: Vec<_> = if let Some(dsz) = disk_size.filter(|&s| s > 0) {
+                    loose_rows
+                        .iter()
+                        .filter(|row| row.8 > 0 && row.8 as u64 == dsz)
+                        .cloned()
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let chosen_loose = if !exact_loose.is_empty() {
+                    exact_loose
+                } else if disk_size.is_none() && loose_rows.len() <= 8 {
+                    loose_rows
+                } else {
+                    Vec::new()
+                };
+
+                for (item_id, asset_id, title, site, surl, sid, pkg_path, status, _sz) in chosen_loose {
+                    let booth_url = booth_canonical_url(&site, surl.as_deref(), sid.as_deref());
+                    by_key.entry(asset_id.to_string()).or_insert_with(|| {
+                        json!({
+                            "itemId": item_id,
+                            "assetId": asset_id,
+                            "title": title,
+                            "boothUrl": booth_url,
+                            "packagePath": pkg_path,
+                            "packageEntry": null,
+                            "packageAssetPath": null,
+                            "status": status,
+                            "evidence": "loose_file",
+                        })
+                    });
+                }
+            }
+        }
+    }
+
     let mut ordered: Vec<Value> = by_key.into_values().collect();
     ordered.sort_by(|a, b| {
         let pa = a.get("status").and_then(|v| v.as_str()) == Some("present");
@@ -1502,6 +1688,7 @@ async fn post_unity_selection_sources(State(state): State<AppState>) -> ApiResul
     let project_name = base_name(&project_path);
 
     let db = state.db.clone();
+    let project_path_clone = project_path.clone();
     let project_key_clone = project_key.clone();
     let project_name_clone = project_name.clone();
     let (selections_out, combined_matches, any_limited) =
@@ -1514,7 +1701,13 @@ async fn post_unity_selection_sources(State(state): State<AppState>) -> ApiResul
             let mut any_limited = csharp_truncated;
 
             for (guid, asset_path) in selected_pairs {
-                let (matches, lim) = lookup_guid_sources(&conn, &project_key_clone, &guid)?;
+                let (matches, lim) = lookup_guid_sources(
+                    &conn,
+                    &project_path_clone,
+                    &project_key_clone,
+                    &guid,
+                    &asset_path,
+                )?;
                 if lim {
                     any_limited = true;
                 }
@@ -2535,6 +2728,31 @@ async fn create_import_plans(
         }
         created_ids.push((item_id, plan_id));
     }
+    if let Some(loadout_id) = body
+        .pointer("/outfit/loadoutId")
+        .and_then(|v| v.as_i64())
+        .filter(|&n| n > 0)
+    {
+        let lv: i64 = tx
+            .query_row(
+                "SELECT version FROM loadouts WHERE id = ?1",
+                [loadout_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(1);
+        let av = body
+            .pointer("/outfit/avatarVersion")
+            .and_then(|v| v.as_str());
+        let at = now_iso();
+        for (_, plan_id) in &created_ids {
+            let _ = tx.execute(
+                "INSERT OR IGNORE INTO loadout_import_plans(loadout_id, plan_id, loadout_version, avatar_version, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![loadout_id, plan_id, lv, av, at],
+            );
+        }
+    }
     tx.commit()?;
 
     if created_ids.len() == 1 {
@@ -3054,4 +3272,679 @@ async fn post_staging_cleanup(
         "freedBytes": freed_bytes,
         "errors": errors,
     })))
+}
+
+// ---------- Modding Mode Tier-1 Unity MCP Endpoints ----------
+
+async fn query_unity_selected_folder(state: &AppState) -> Result<(String, String, bool), AppError> {
+    let plan = unity_endpoint_plan(&state.db);
+    let mut client = UnityMcpClient::new(plan.urls, 6000);
+    if client.connect().await.is_err() {
+        return Err(AppError::new(
+            "UPSTREAM_ERROR",
+            "连不上 Unity。请打开编辑器并确认 Unity MCP 已连接。",
+            503,
+        ));
+    }
+    let code = concat!(
+        "var dataPath = UnityEngine.Application.dataPath.Replace((char)92, '/');\n",
+        "var root = dataPath.Substring(0, dataPath.LastIndexOf('/'));\n",
+        "string folder = \"Assets\";\n",
+        "bool hasSel = false;\n",
+        "var guids = UnityEditor.Selection.assetGUIDs;\n",
+        "if (guids != null && guids.Length > 0) {\n",
+        "  foreach (var g in guids) {\n",
+        "    var p = UnityEditor.AssetDatabase.GUIDToAssetPath(g);\n",
+        "    if (string.IsNullOrEmpty(p)) continue;\n",
+        "    p = p.Replace((char)92, '/');\n",
+        "    if (!p.StartsWith(\"Assets\", System.StringComparison.Ordinal)) continue;\n",
+        "    if (UnityEditor.AssetDatabase.IsValidFolder(p)) { folder = p; hasSel = true; break; }\n",
+        "    var idx = p.LastIndexOf('/');\n",
+        "    if (idx > 0) { folder = p.Substring(0, idx); hasSel = true; break; }\n",
+        "  }\n",
+        "}\n",
+        "return \"AV_FOLDER|\" + (hasSel ? \"1\" : \"0\") + \"|\" + System.Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(root)) + \"|\" + System.Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(folder));"
+    );
+    let raw = client
+        .csharp(code)
+        .await
+        .map_err(|_| AppError::new("UPSTREAM_ERROR", "读取 Unity 选中目录失败。", 502))?;
+    let parts: Vec<&str> = raw.trim().splitn(4, '|').collect();
+    if parts.len() != 4 || parts[0] != "AV_FOLDER" {
+        return Err(AppError::new("UPSTREAM_ERROR", "无法解析 Unity 选中目录响应。", 502));
+    }
+    let has_sel = parts[1] == "1";
+    let root = base64_decode_utf8(parts[2]).ok_or_else(|| AppError::internal("decode project root"))?;
+    let folder = base64_decode_utf8(parts[3]).ok_or_else(|| AppError::internal("decode folder"))?;
+    Ok((root, folder, has_sel))
+}
+
+fn validate_unity_assets_folder(folder: &str) -> Result<String, AppError> {
+    let norm = folder.trim().replace('\\', "/");
+    let trimmed = norm.trim_end_matches('/');
+    if trimmed != "Assets" && !trimmed.starts_with("Assets/") {
+        return Err(AppError::invalid("目标目录必须位于 Unity 的 Assets/ 下"));
+    }
+    if trimmed.split('/').any(|s| s == "." || s == ".." || s.contains('\0')) {
+        return Err(AppError::invalid("目标目录路径非法"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn pick_unique_dest(dir: &FsPath, file_name: &str, overwrite: bool) -> std::path::PathBuf {
+    let safe = av_core::pathnorm::sanitize_file_name(file_name);
+    let initial = dir.join(&safe);
+    if overwrite || !initial.exists() {
+        return initial;
+    }
+    let stem = FsPath::new(&safe)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| safe.clone());
+    let ext = FsPath::new(&safe)
+        .extension()
+        .map(|s| format!(".{}", s.to_string_lossy()))
+        .unwrap_or_default();
+    for idx in 1..=99 {
+        let cand = dir.join(format!("{stem} ({idx}){ext}"));
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    dir.join(format!("{stem}_{}{ext}", chrono::Utc::now().timestamp()))
+}
+
+async fn get_unity_selected_folder(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    let (project_path, folder, has_selection) = query_unity_selected_folder(&state).await?;
+    Ok(Json(json!({
+        "ok": true,
+        "projectPath": project_path,
+        "folder": folder,
+        "hasSelection": has_selection,
+    })))
+}
+
+async fn post_unity_send_files(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let asset_id = parse_pos_i64_val(body.get("assetId"), "资产编号")?;
+    let overwrite = body.get("overwrite").and_then(|v| v.as_bool()).unwrap_or(false);
+    let nested_opt = body
+        .get("nested")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let requested_entries: Vec<String> = body
+        .get("entries")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let explicit_folder = body
+        .get("targetFolder")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let (project_root, sel_folder, _has_sel) = query_unity_selected_folder(&state).await?;
+    let target_folder = match explicit_folder {
+        Some(f) => validate_unity_assets_folder(&f)?,
+        None => validate_unity_assets_folder(&sel_folder)?,
+    };
+
+    let (asset_path, container) = {
+        let conn = state.db.conn()?;
+        let row: Option<(String, String, String)> = conn
+            .query_row(
+                "SELECT path, container, status FROM assets WHERE id = ?1",
+                [asset_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((p, c, st)) = row else {
+            return Err(ApiError(AppError::not_found("本地资产不存在")));
+        };
+        if st != "present" || !FsPath::new(&p).is_file() {
+            return Err(ApiError(AppError::not_found("本地源文件不存在或已缺失")));
+        }
+        (p, c)
+    };
+
+    let target_dir_fs = {
+        let mut p = std::path::PathBuf::from(&project_root);
+        for seg in target_folder.split('/') {
+            p.push(seg);
+        }
+        p
+    };
+    let target_folder_clone = target_folder.clone();
+    let written_paths: Vec<String> = tokio::task::spawn_blocking(move || -> Result<Vec<String>, AppError> {
+        std::fs::create_dir_all(&target_dir_fs)?;
+        let mut out_asset_paths: Vec<String> = Vec::new();
+        let src_path = FsPath::new(&asset_path);
+
+        if av_core::archive::is_archive_container(&container) {
+            if requested_entries.is_empty() {
+                return Err(AppError::invalid("请先勾选要发送到 Unity 的包内文件"));
+            }
+            if let Some(nested) = nested_opt {
+                let td = tempfile::tempdir().map_err(|e| AppError::internal(e.to_string()))?;
+                let nested_ext = FsPath::new(&nested)
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .filter(|e| matches!(e.as_str(), "zip" | "rar" | "7z"))
+                    .unwrap_or_else(|| "zip".to_string());
+                let nested_tmp = td.path().join(format!("nested.{nested_ext}"));
+                av_core::archive::extract_archive_entry_to_file(
+                    src_path,
+                    &nested,
+                    &nested_tmp,
+                    512 * 1024 * 1024,
+                )?;
+                for entry in requested_entries.iter().take(100) {
+                    let leaf = FsPath::new(entry)
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "file.bin".to_string());
+                    let dest = pick_unique_dest(&target_dir_fs, &leaf, overwrite);
+                    av_core::archive::extract_archive_entry_to_file(
+                        &nested_tmp,
+                        entry,
+                        &dest,
+                        256 * 1024 * 1024,
+                    )?;
+                    let final_name = dest.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or(leaf);
+                    out_asset_paths.push(format!("{target_folder_clone}/{final_name}"));
+                }
+            } else {
+                for entry in requested_entries.iter().take(100) {
+                    let leaf = FsPath::new(entry)
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "file.bin".to_string());
+                    let dest = pick_unique_dest(&target_dir_fs, &leaf, overwrite);
+                    av_core::archive::extract_archive_entry_to_file(
+                        src_path,
+                        entry,
+                        &dest,
+                        256 * 1024 * 1024,
+                    )?;
+                    let final_name = dest.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or(leaf);
+                    out_asset_paths.push(format!("{target_folder_clone}/{final_name}"));
+                }
+            }
+        } else {
+            let leaf = src_path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "file.bin".to_string());
+            let dest = pick_unique_dest(&target_dir_fs, &leaf, overwrite);
+            std::fs::copy(src_path, &dest)?;
+            let final_name = dest.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or(leaf);
+            out_asset_paths.push(format!("{target_folder_clone}/{final_name}"));
+        }
+        Ok(out_asset_paths)
+    })
+    .await
+    .map_err(|e| AppError::internal(e.to_string()))??;
+
+    // Refresh Unity AssetDatabase and ping the first dropped file!
+    if let Some(first_path) = written_paths.first() {
+        let plan = unity_endpoint_plan(&state.db);
+        let mut client = UnityMcpClient::new(plan.urls, 15_000);
+        if client.connect().await.is_ok() {
+            let b64 = base64_encode(first_path.as_bytes());
+            let code = format!(
+                concat!(
+                    "UnityEditor.AssetDatabase.Refresh(UnityEditor.ImportAssetOptions.ForceSynchronousImport);\n",
+                    "var targetPath = System.Text.Encoding.UTF8.GetString(System.Convert.FromBase64String(\"{}\"));\n",
+                    "var loaded = UnityEditor.AssetDatabase.LoadMainAssetAtPath(targetPath);\n",
+                    "if (loaded != null) {{\n",
+                    "  UnityEditor.EditorUtility.FocusProjectWindow();\n",
+                    "  UnityEditor.Selection.activeObject = loaded;\n",
+                    "  UnityEditor.EditorGUIUtility.PingObject(loaded);\n",
+                    "}}\n",
+                    "return loaded != null ? \"OK\" : \"REFRESHED\";"
+                ),
+                b64
+            );
+            let _ = client.csharp(&code).await;
+        }
+    }
+
+    Ok(Json(json!({
+        "ok": true,
+        "targetFolder": target_folder,
+        "count": written_paths.len(),
+        "assetPaths": written_paths,
+    })))
+}
+
+async fn ping_unity_asset_path(state: &AppState, asset_path: &str) -> Result<String, AppError> {
+    if !is_valid_project_asset_path(asset_path) {
+        return Err(AppError::invalid("无效的 Unity 资产路径"));
+    }
+    let plan = unity_endpoint_plan(&state.db);
+    let mut client = UnityMcpClient::new(plan.urls, 6000);
+    if client.connect().await.is_err() {
+        return Err(AppError::new(
+            "UPSTREAM_ERROR",
+            "连不上 Unity。请打开编辑器并确认 Unity MCP 已连接。",
+            503,
+        ));
+    }
+    let b64 = base64_encode(asset_path.as_bytes());
+    let code = format!(
+        concat!(
+            "var targetPath = System.Text.Encoding.UTF8.GetString(System.Convert.FromBase64String(\"{}\"));\n",
+            "var loaded = UnityEditor.AssetDatabase.LoadMainAssetAtPath(targetPath);\n",
+            "if (loaded == null) return \"NOT_FOUND\";\n",
+            "UnityEditor.EditorUtility.FocusProjectWindow();\n",
+            "UnityEditor.Selection.activeObject = loaded;\n",
+            "UnityEditor.EditorGUIUtility.PingObject(loaded);\n",
+            "return \"OK\";"
+        ),
+        b64
+    );
+    let res = client
+        .csharp(&code)
+        .await
+        .map_err(|_| AppError::new("UPSTREAM_ERROR", "在 Unity 中定位资产失败。", 502))?;
+    if res.trim() != "OK" {
+        return Err(AppError::not_found(format!("当前 Unity 工程中未找到：{asset_path}")));
+    }
+    Ok(asset_path.to_string())
+}
+
+async fn post_unity_ping(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    if let Some(ap) = body
+        .get("assetPath")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        let pinged = ping_unity_asset_path(&state, ap).await?;
+        return Ok(Json(json!({ "ok": true, "pingedPath": pinged })));
+    }
+
+    let item_id = parse_pos_i64_val(body.get("itemId"), "素材编号")?;
+    let (project_root, _folder, _has_sel) = query_unity_selected_folder(&state).await?;
+
+    // Collect candidate GUIDs (preferring .prefab first) & archive basenames from DB
+    let (candidate_guids, candidate_stems) = {
+        let conn = state.db.conn()?;
+        let mut guids: Vec<String> = Vec::new();
+        let mut seen = HashSet::new();
+        for f in list_all_inventory_files(&conn, &project_root, item_id) {
+            if let Some(g) = f.get("guid").and_then(|v| v.as_str()) {
+                let gl = g.to_ascii_lowercase();
+                if is_guid32(&gl) && seen.insert(gl.clone()) {
+                    guids.push(gl);
+                }
+            }
+        }
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT u.guid, u.asset_path FROM unitypackage_assets u \
+             JOIN assets a ON a.id = u.asset_id \
+             WHERE a.item_id = ?1 AND a.status <> 'trashed' \
+             ORDER BY (LOWER(u.asset_path) LIKE '%.prefab') DESC, (LOWER(u.asset_path) LIKE '%.mat') DESC, u.id ASC LIMIT 120",
+        ) {
+            let rows = stmt.query_map([item_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)));
+            if let Ok(iter) = rows {
+                for (g, _) in iter.flatten() {
+                    let gl = g.to_ascii_lowercase();
+                    if is_guid32(&gl) && seen.insert(gl.clone()) {
+                        guids.push(gl);
+                    }
+                }
+            }
+        }
+        let mut stems: Vec<String> = Vec::new();
+        let mut stem_seen = HashSet::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT e.entry_path FROM archive_entries e \
+             JOIN assets a ON a.id = e.asset_id \
+             WHERE a.item_id = ?1 AND a.status <> 'trashed' AND e.is_dir = 0 LIMIT 40",
+        ) {
+            if let Ok(iter) = stmt.query_map([item_id], |r| r.get::<_, String>(0)) {
+                for ep in iter.flatten() {
+                    let leaf = ep.replace('\\', "/");
+                    let name = leaf.rsplit('/').next().unwrap_or("").trim();
+                    if !name.is_empty() && stem_seen.insert(name.to_lowercase()) {
+                        stems.push(name.to_string());
+                    }
+                }
+            }
+        }
+        (guids, stems)
+    };
+
+    let plan = unity_endpoint_plan(&state.db);
+    let mut client = UnityMcpClient::new(plan.urls, 8000);
+    if client.connect().await.is_err() {
+        return Err(ApiError(AppError::new(
+            "UPSTREAM_ERROR",
+            "连不上 Unity。请打开编辑器并确认 Unity MCP 已连接。",
+            503,
+        )));
+    }
+
+    let guids_csv = candidate_guids.iter().take(120).cloned().collect::<Vec<_>>().join(",");
+    let stems_b64 = candidate_stems
+        .iter()
+        .take(20)
+        .map(|s| base64_encode(s.as_bytes()))
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let code = format!(
+        concat!(
+            "string foundPath = null;\n",
+            "var guidCsv = \"{}\";\n",
+            "if (!string.IsNullOrEmpty(guidCsv)) {{\n",
+            "  foreach (var g in guidCsv.Split(',')) {{\n",
+            "    if (string.IsNullOrEmpty(g)) continue;\n",
+            "    var p = UnityEditor.AssetDatabase.GUIDToAssetPath(g);\n",
+            "    if (!string.IsNullOrEmpty(p) && p.StartsWith(\"Assets/\", System.StringComparison.Ordinal)) {{\n",
+            "      var obj = UnityEditor.AssetDatabase.LoadMainAssetAtPath(p);\n",
+            "      if (obj != null) {{ foundPath = p; break; }}\n",
+            "    }}\n",
+            "  }}\n",
+            "}}\n",
+            "if (foundPath == null) {{\n",
+            "  var namesCsv = \"{}\";\n",
+            "  if (!string.IsNullOrEmpty(namesCsv)) {{\n",
+            "    foreach (var b64 in namesCsv.Split(',')) {{\n",
+            "      if (string.IsNullOrEmpty(b64)) continue;\n",
+            "      var fileName = System.Text.Encoding.UTF8.GetString(System.Convert.FromBase64String(b64));\n",
+            "      var stem = System.IO.Path.GetFileNameWithoutExtension(fileName);\n",
+            "      if (string.IsNullOrEmpty(stem)) continue;\n",
+            "      var hits = UnityEditor.AssetDatabase.FindAssets(stem, new string[] {{ \"Assets\" }});\n",
+            "      foreach (var hg in hits) {{\n",
+            "        var hp = UnityEditor.AssetDatabase.GUIDToAssetPath(hg);\n",
+            "        if (string.IsNullOrEmpty(hp)) continue;\n",
+            "        var leaf = System.IO.Path.GetFileName(hp);\n",
+            "        if (string.Equals(leaf, fileName, System.StringComparison.OrdinalIgnoreCase)) {{\n",
+            "          foundPath = hp;\n",
+            "          break;\n",
+            "        }}\n",
+            "      }}\n",
+            "      if (foundPath != null) break;\n",
+            "    }}\n",
+            "  }}\n",
+            "}}\n",
+            "if (foundPath == null) return \"NOT_FOUND\";\n",
+            "var target = UnityEditor.AssetDatabase.LoadMainAssetAtPath(foundPath);\n",
+            "if (target != null) {{\n",
+            "  UnityEditor.EditorUtility.FocusProjectWindow();\n",
+            "  UnityEditor.Selection.activeObject = target;\n",
+            "  UnityEditor.EditorGUIUtility.PingObject(target);\n",
+            "}}\n",
+            "return \"OK|\" + System.Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(foundPath));"
+        ),
+        guids_csv, stems_b64
+    );
+
+    let raw = client
+        .csharp(&code)
+        .await
+        .map_err(|_| AppError::new("UPSTREAM_ERROR", "在 Unity 中定位素材失败。", 502))?;
+    let trimmed = raw.trim();
+    if let Some(b64) = trimmed.strip_prefix("OK|") {
+        let pinged = base64_decode_utf8(b64).unwrap_or_default();
+        return Ok(Json(json!({ "ok": true, "pingedPath": pinged })));
+    }
+    Err(ApiError(AppError::not_found(
+        "当前 Unity 工程中未找到该素材的文件（可能尚未导入当前工程）",
+    )))
+}
+
+async fn post_unity_avatar_loadout_extract(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    let plan = unity_endpoint_plan(&state.db);
+    let mut client = UnityMcpClient::new(plan.urls, 15_000);
+    if client.connect().await.is_err() {
+        return Err(ApiError(AppError::new(
+            "UPSTREAM_ERROR",
+            "连不上 Unity。请打开编辑器并确认 Unity MCP 已连接。",
+            503,
+        )));
+    }
+
+    let code = concat!(
+        "var dataPath = UnityEngine.Application.dataPath.Replace((char)92, '/');\n",
+        "var root = dataPath.Substring(0, dataPath.LastIndexOf('/'));\n",
+        "UnityEngine.GameObject targetGo = null;\n",
+        "var activeGo = UnityEditor.Selection.activeGameObject;\n",
+        "if (activeGo != null && !UnityEditor.EditorUtility.IsPersistent(activeGo)) {\n",
+        "  targetGo = activeGo;\n",
+        "} else {\n",
+        "  var scene = UnityEngine.SceneManagement.SceneManager.GetActiveScene();\n",
+        "  if (scene.IsValid()) {\n",
+        "    foreach (var r in scene.GetRootGameObjects()) {\n",
+        "      if (!r.activeInHierarchy) continue;\n",
+        "      foreach (var comp in r.GetComponents<UnityEngine.Component>()) {\n",
+        "        if (comp != null && comp.GetType().Name.Contains(\"VRCAvatarDescriptor\")) { targetGo = r; break; }\n",
+        "      }\n",
+        "      if (targetGo != null) break;\n",
+        "    }\n",
+        "    if (targetGo == null) {\n",
+        "      foreach (var r in scene.GetRootGameObjects()) {\n",
+        "        var anim = r.GetComponent<UnityEngine.Animator>();\n",
+        "        if (anim != null && anim.avatar != null) { targetGo = r; break; }\n",
+        "      }\n",
+        "    }\n",
+        "  }\n",
+        "}\n",
+        "if (targetGo == null) return \"AV_NO_AVATAR\";\n",
+        "var seen = new System.Collections.Generic.HashSet<string>(System.StringComparer.OrdinalIgnoreCase);\n",
+        "var pairs = new System.Collections.Generic.List<string>();\n",
+        "System.Action<string> addPath = (p) => {\n",
+        "  if (string.IsNullOrEmpty(p) || pairs.Count >= 400) return;\n",
+        "  p = p.Replace((char)92, '/');\n",
+        "  if (!p.StartsWith(\"Assets/\", System.StringComparison.Ordinal)) return;\n",
+        "  var low = p.ToLowerInvariant();\n",
+        "  if (low.EndsWith(\".cs\") || low.EndsWith(\".dll\") || low.EndsWith(\".shader\") || low.EndsWith(\".cginc\") || low.EndsWith(\".hlsl\")) return;\n",
+        "  if (UnityEditor.AssetDatabase.IsValidFolder(p)) return;\n",
+        "  var g = UnityEditor.AssetDatabase.AssetPathToGUID(p);\n",
+        "  if (string.IsNullOrEmpty(g) || !seen.Add(g)) return;\n",
+        "  pairs.Add(g + \":\" + System.Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(p)));\n",
+        "};\n",
+        "foreach (var tr in targetGo.GetComponentsInChildren<UnityEngine.Transform>(true)) {\n",
+        "  try {\n",
+        "    var prefPath = UnityEditor.PrefabUtility.GetPrefabAssetPathOfNearestInstanceRoot(tr.gameObject);\n",
+        "    addPath(prefPath);\n",
+        "  } catch {}\n",
+        "}\n",
+        "var deps = UnityEditor.EditorUtility.CollectDependencies(new UnityEngine.Object[] { targetGo });\n",
+        "foreach (var dep in deps) {\n",
+        "  if (dep == null) continue;\n",
+        "  if (UnityEditor.EditorUtility.IsPersistent(dep)) {\n",
+        "    addPath(UnityEditor.AssetDatabase.GetAssetPath(dep));\n",
+        "  }\n",
+        "}\n",
+        "return \"AV_EXTRACT|\" + System.Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(root)) + \"|\" + System.Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(targetGo.name)) + \"|\" + string.Join(\";\", pairs.ToArray());"
+    );
+
+    let raw = client
+        .csharp(code)
+        .await
+        .map_err(|_| AppError::new("UPSTREAM_ERROR", "扫描场景 Avatar 依赖失败。", 502))?;
+    let trimmed = raw.trim();
+    if trimmed == "AV_NO_AVATAR" {
+        return Err(ApiError(AppError::not_found(
+            "未检测到场景中的 Avatar，请先在 Unity Hierarchy 中选中 Avatar 根节点。",
+        )));
+    }
+    let parts: Vec<&str> = trimmed.splitn(4, '|').collect();
+    if parts.len() != 4 || parts[0] != "AV_EXTRACT" {
+        return Err(ApiError(AppError::new("UPSTREAM_ERROR", "无法解析 Avatar 扫描结果。", 502)));
+    }
+    let project_path = base64_decode_utf8(parts[1]).ok_or_else(|| AppError::internal("decode project root"))?;
+    let avatar_root_name = base64_decode_utf8(parts[2]).unwrap_or_else(|| "Avatar".to_string());
+    let project_key = pathnorm::normalize_path(&project_path);
+
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for item in parts[3].split(';') {
+        let Some((g_raw, p_b64)) = item.split_once(':') else { continue };
+        if !is_guid32(g_raw) {
+            continue;
+        }
+        let Some(p_raw) = base64_decode_utf8(p_b64) else { continue };
+        let p = p_raw.replace('\\', "/");
+        if p.starts_with("Assets/") && !p.split('/').any(|s| s == "." || s == "..") {
+            pairs.push((g_raw.to_ascii_lowercase(), p));
+        }
+    }
+
+    let scanned_count = pairs.len();
+    let db = state.db.clone();
+    let project_path_c = project_path.clone();
+    let project_key_c = project_key.clone();
+    let matched_items = tokio::task::spawn_blocking(move || -> Result<Vec<Value>, AppError> {
+        let conn = db.conn()?;
+        let mut by_item: HashMap<i64, (String, Option<String>, String, Vec<String>)> = HashMap::new();
+        for (guid, asset_path) in pairs {
+            let (hits, _) = lookup_guid_sources(&conn, &project_path_c, &project_key_c, &guid, &asset_path)?;
+            for h in hits {
+                let item_id = h.get("itemId").and_then(|v| v.as_i64()).unwrap_or(0);
+                if item_id <= 0 {
+                    continue;
+                }
+                let title = h.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let booth_url = h.get("boothUrl").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let evidence = h.get("evidence").and_then(|v| v.as_str()).unwrap_or("package_index").to_string();
+                let entry = by_item
+                    .entry(item_id)
+                    .or_insert_with(|| (title, booth_url, evidence, Vec::new()));
+                if !entry.3.contains(&asset_path) && entry.3.len() < 12 {
+                    entry.3.push(asset_path.clone());
+                }
+            }
+        }
+
+        let mut list: Vec<Value> = Vec::with_capacity(by_item.len());
+        for (item_id, (title, booth_url, evidence, paths)) in by_item {
+            let cover_image_id: Option<i64> = conn
+                .query_row(
+                    "SELECT COALESCE(i.cover_image_id, (SELECT id FROM item_images im WHERE im.item_id = i.id ORDER BY im.position, im.id LIMIT 1)) \
+                     FROM items i WHERE i.id = ?1",
+                    [item_id],
+                    |r| r.get(0),
+                )
+                .ok()
+                .flatten();
+            list.push(json!({
+                "itemId": item_id,
+                "title": title,
+                "boothUrl": booth_url,
+                "coverImageId": cover_image_id,
+                "evidence": evidence,
+                "matchedCount": paths.len(),
+                "matchedPaths": paths,
+            }));
+        }
+        list.sort_by(|a, b| {
+            let ca = a.get("matchedCount").and_then(|v| v.as_u64()).unwrap_or(0);
+            let cb = b.get("matchedCount").and_then(|v| v.as_u64()).unwrap_or(0);
+            cb.cmp(&ca).then_with(|| {
+                let ta = a.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                let tb = b.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                ta.cmp(tb)
+            })
+        });
+        Ok(list)
+    })
+    .await
+    .map_err(|e| AppError::internal(e.to_string()))??;
+
+    Ok(Json(json!({
+        "ok": true,
+        "avatarRootName": avatar_root_name,
+        "projectPath": project_path,
+        "scannedAssetsCount": scanned_count,
+        "matchedItems": matched_items,
+    })))
+}
+
+async fn post_unity_instantiate_prefab(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let prefab_path = body
+        .get("prefabPath")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().replace('\\', "/"))
+        .ok_or_else(|| AppError::invalid("缺少 prefabPath"))?;
+    if !is_valid_project_asset_path(&prefab_path) || !prefab_path.to_ascii_lowercase().ends_with(".prefab") {
+        return Err(ApiError(AppError::invalid("prefabPath 必须是 Assets/ 下的 .prefab 文件")));
+    }
+    let parent_to_selected = body
+        .get("parentToSelected")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    let plan = unity_endpoint_plan(&state.db);
+    let mut client = UnityMcpClient::new(plan.urls, 10_000);
+    if client.connect().await.is_err() {
+        return Err(ApiError(AppError::new(
+            "UPSTREAM_ERROR",
+            "连不上 Unity。请打开编辑器并确认 Unity MCP 已连接。",
+            503,
+        )));
+    }
+
+    let b64 = base64_encode(prefab_path.as_bytes());
+    let code = format!(
+        concat!(
+            "var targetPath = System.Text.Encoding.UTF8.GetString(System.Convert.FromBase64String(\"{}\"));\n",
+            "var prefab = UnityEditor.AssetDatabase.LoadAssetAtPath<UnityEngine.GameObject>(targetPath);\n",
+            "if (prefab == null) return \"NOT_FOUND\";\n",
+            "var inst = UnityEditor.PrefabUtility.InstantiatePrefab(prefab) as UnityEngine.GameObject;\n",
+            "if (inst == null) return \"INSTANTIATE_FAILED\";\n",
+            "string parentName = \"\";\n",
+            "if ({}) {{\n",
+            "  var selGo = UnityEditor.Selection.activeGameObject;\n",
+            "  if (selGo != null && !UnityEditor.EditorUtility.IsPersistent(selGo)) {{\n",
+            "    inst.transform.SetParent(selGo.transform, false);\n",
+            "    parentName = selGo.name;\n",
+            "  }}\n",
+            "}}\n",
+            "UnityEditor.Undo.RegisterCreatedObjectUndo(inst, \"AssetVault Instantiate Prefab\");\n",
+            "UnityEditor.Selection.activeGameObject = inst;\n",
+            "UnityEditor.EditorGUIUtility.PingObject(inst);\n",
+            "return \"OK|\" + System.Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(inst.name)) + \"|\" + System.Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(parentName));"
+        ),
+        b64,
+        if parent_to_selected { "true" } else { "false" }
+    );
+
+    let raw = client
+        .csharp(&code)
+        .await
+        .map_err(|_| AppError::new("UPSTREAM_ERROR", "在 Unity 场景中实例化 Prefab 失败。", 502))?;
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("OK|") {
+        let mut sp = rest.splitn(2, '|');
+        let inst_name = sp.next().and_then(base64_decode_utf8).unwrap_or_default();
+        let parent_name = sp.next().and_then(base64_decode_utf8).filter(|s| !s.is_empty());
+        return Ok(Json(json!({
+            "ok": true,
+            "prefabPath": prefab_path,
+            "instanceName": inst_name,
+            "parentName": parent_name,
+        })));
+    }
+    if trimmed == "NOT_FOUND" {
+        return Err(ApiError(AppError::not_found(format!("当前 Unity 工程中未找到 Prefab：{prefab_path}"))));
+    }
+    Err(ApiError(AppError::internal(format!("实例化 Prefab 失败：{trimmed}"))))
 }

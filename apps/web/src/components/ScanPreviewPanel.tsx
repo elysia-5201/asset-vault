@@ -286,7 +286,7 @@ export function ScanPreviewPanel(props: {
                   <b>{"扫描预览"} #{sel.id}</b>
                   <Badge tone={STATE_TONE[sel.state] ?? "muted"}>{STATE_LABEL[sel.state] ?? sel.state}</Badge>
                   {sel.scan?.strategy && <Badge tone="muted">{sel.scan.strategy === "quick" ? "快速扫描" : "完整扫描"}</Badge>}
-                  {sel.truncated && <Badge tone="warn">扫描已截断</Badge>}
+                  {!!sel.truncated && <Badge tone="warn">扫描已截断</Badge>}
                   {!sel.complete && sel.state === "partial" && <Badge tone="warn">扫描不完整，未判定缺失</Badge>}
                   <span className="spacer" />
                   <span className="hint">{"文件"} {sel.files} · {"文件夹"} {sel.dirs} · {formatBytes(sel.bytes)} · {"错误"} {sel.error_count}</span>

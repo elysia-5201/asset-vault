@@ -53,10 +53,41 @@ export interface ProjectTimelineHistory {
   activeJob?: ProjectTimelineJob;
 }
 
+export interface ProjectTimelineDiffLine {
+  kind: "ctx" | "add" | "del";
+  text: string;
+  oldLine: number | null;
+  newLine: number | null;
+}
+
+export interface ProjectTimelineDiffHunk {
+  header: string;
+  oldStart: number;
+  oldCount: number;
+  newStart: number;
+  newCount: number;
+  skippedBefore: number;
+  lines: ProjectTimelineDiffLine[];
+}
+
+export interface ProjectTimelineCompactDiff {
+  hunks: ProjectTimelineDiffHunk[];
+  added: number;
+  removed: number;
+  unchanged: number;
+  totalOldLines: number;
+  totalNewLines: number;
+  truncatedDiff: boolean;
+  truncatedHunks?: boolean;
+}
+
 export interface ProjectTimelineFilePreview {
   path: string;
   before: string | null;
   after: string | null;
+  hasBefore?: boolean;
+  hasAfter?: boolean;
+  diff?: ProjectTimelineCompactDiff;
   unavailable?: string;
 }
 

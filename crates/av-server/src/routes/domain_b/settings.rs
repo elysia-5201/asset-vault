@@ -434,6 +434,91 @@ fn settings_payload(state: &AppState) -> ApiResult<Value> {
         "system" => "system",
         _ => "dark",
     };
+    let search_synonyms_custom = get_setting_val(&state.db, "search_synonyms_custom")?.unwrap_or_default();
+    let translate_enabled = !matches!(
+        get_setting_val(&state.db, "translate_enabled")?.as_deref().map(str::trim),
+        Some("0") | Some("false")
+    );
+    let translate_provider = match get_setting_val(&state.db, "translate_provider")?
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "openai" => "openai",
+        _ => "google",
+    };
+    let translate_api_base = get_setting_val(&state.db, "translate_api_base")?
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let translate_api_key_set = !get_setting_val(&state.db, "translate_api_key")?
+        .unwrap_or_default()
+        .trim()
+        .is_empty();
+    let translate_model = get_setting_val(&state.db, "translate_model")?
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let agent_provider = {
+        let p = get_setting_val(&state.db, "agent_provider")?
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if p.is_empty() { "deepseek".to_string() } else { p }
+    };
+    let mut raw_providers: serde_json::Map<String, Value> = get_setting_val(&state.db, "ai_providers_json")?
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    let agent_api_base = get_setting_val(&state.db, "agent_api_base")?
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let agent_api_key_raw = get_setting_val(&state.db, "agent_api_key")?
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let agent_api_key_set = !agent_api_key_raw.is_empty();
+    let agent_model = get_setting_val(&state.db, "agent_model")?
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let agent_allow_unity_write =
+        get_setting_val(&state.db, "agent_allow_unity_write")?.unwrap_or_default() == "1";
+
+    // Backfill active provider entry into aiProviders view if only legacy flat keys exist.
+    if !agent_api_base.is_empty() && !raw_providers.contains_key(&agent_provider) {
+        raw_providers.insert(
+            agent_provider.clone(),
+            json!({
+                "apiBase": agent_api_base,
+                "apiKey": agent_api_key_raw,
+                "model": agent_model,
+            }),
+        );
+    }
+    let mut public_providers = serde_json::Map::new();
+    for (pid, pv) in &raw_providers {
+        let obj = pv.as_object();
+        let pb = obj.and_then(|o| o.get("apiBase")).and_then(|v| v.as_str()).unwrap_or("").trim();
+        let pm = obj.and_then(|o| o.get("model")).and_then(|v| v.as_str()).unwrap_or("").trim();
+        let pk_set = !obj.and_then(|o| o.get("apiKey")).and_then(|v| v.as_str()).unwrap_or("").trim().is_empty();
+        public_providers.insert(
+            pid.clone(),
+            json!({
+                "apiBase": pb,
+                "model": pm,
+                "apiKeySet": pk_set,
+            }),
+        );
+    }
+    let translate_stats = state
+        .db
+        .conn()
+        .map(|c| crate::routes::domain_a::common::translate_stats(&c))
+        .unwrap_or_else(|_| json!({ "total": 0, "translatedTitles": 0, "untranslatedTitles": 0 }));
 
     Ok(json!({
         "downloadRoot": download_root_of(&state.db, &state.data_dir),
@@ -454,6 +539,20 @@ fn settings_payload(state: &AppState) -> ApiResult<Value> {
         "autoCheckUpdate": auto_check_update,
         "backupKeepCount": backup_keep_count,
         "themeMode": theme_mode,
+        "searchSynonymsCustom": search_synonyms_custom,
+        "searchSynonymsBuiltinCount": av_core::synonyms::builtin_group_count(),
+        "translateEnabled": translate_enabled,
+        "translateProvider": translate_provider,
+        "translateApiBase": translate_api_base,
+        "translateApiKeySet": translate_api_key_set,
+        "translateModel": translate_model,
+        "translateStats": translate_stats,
+        "agentProvider": agent_provider,
+        "aiProviders": Value::Object(public_providers),
+        "agentApiBase": agent_api_base,
+        "agentApiKeySet": agent_api_key_set,
+        "agentModel": agent_model,
+        "agentAllowUnityWrite": agent_allow_unity_write,
         "serverUrl": state.url,
         "serverPort": state.port,
         "logsDir": state.logs_dir.to_string_lossy(),
@@ -546,6 +645,76 @@ async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>) ->
     let next_start_minimized = body.get("startMinimized").and_then(|v| v.as_bool());
     let next_lite_ui = body.get("liteUi").and_then(|v| v.as_bool());
     let next_auto_check_update = body.get("autoCheckUpdate").and_then(|v| v.as_bool());
+    let next_search_synonyms_custom: Option<String> = match body.get("searchSynonymsCustom") {
+        Some(Value::Null) => Some(String::new()),
+        Some(Value::String(s)) => Some(s.replace("\r\n", "\n").trim().to_string()),
+        Some(_) => return Err(ApiError(AppError::invalid("searchSynonymsCustom 必须是字符串"))),
+        None => None,
+    };
+    let next_translate_enabled = body.get("translateEnabled").and_then(|v| v.as_bool());
+    let next_translate_provider: Option<String> = match body.get("translateProvider") {
+        Some(Value::String(s)) => {
+            let v = s.trim().to_ascii_lowercase();
+            if v != "google" && v != "openai" {
+                return Err(ApiError(AppError::invalid("translateProvider 只能是 google 或 openai")));
+            }
+            Some(v)
+        }
+        Some(_) => return Err(ApiError(AppError::invalid("translateProvider 只能是 google 或 openai"))),
+        None => None,
+    };
+    let next_translate_api_base: Option<String> = match body.get("translateApiBase") {
+        Some(Value::Null) => Some(String::new()),
+        Some(Value::String(s)) => Some(s.trim().to_string()),
+        Some(_) => return Err(ApiError(AppError::invalid("translateApiBase 必须是字符串"))),
+        None => None,
+    };
+    let next_translate_api_key: Option<String> = match body.get("translateApiKey") {
+        Some(Value::Null) => Some(String::new()),
+        Some(Value::String(s)) => {
+            let t = s.trim().to_string();
+            if t.is_empty() { None } else { Some(t) }
+        }
+        Some(_) => return Err(ApiError(AppError::invalid("translateApiKey 必须是字符串"))),
+        None => None,
+    };
+    let next_translate_model: Option<String> = match body.get("translateModel") {
+        Some(Value::Null) => Some(String::new()),
+        Some(Value::String(s)) => Some(s.trim().to_string()),
+        Some(_) => return Err(ApiError(AppError::invalid("translateModel 必须是字符串"))),
+        None => None,
+    };
+    let next_agent_provider: Option<String> = match body.get("agentProvider") {
+        Some(Value::String(s)) => {
+            let v = s.trim().to_ascii_lowercase();
+            if v.is_empty() { None } else { Some(v) }
+        }
+        Some(_) => return Err(ApiError(AppError::invalid("agentProvider 必须是字符串"))),
+        None => None,
+    };
+    let next_ai_provider_updates = body.get("aiProviderUpdates").and_then(|v| v.as_object()).cloned();
+    let next_agent_api_base: Option<String> = match body.get("agentApiBase") {
+        Some(Value::Null) => Some(String::new()),
+        Some(Value::String(s)) => Some(s.trim().to_string()),
+        Some(_) => return Err(ApiError(AppError::invalid("agentApiBase 必须是字符串"))),
+        None => None,
+    };
+    let next_agent_api_key: Option<String> = match body.get("agentApiKey") {
+        Some(Value::Null) => Some(String::new()),
+        Some(Value::String(s)) => {
+            let t = s.trim().to_string();
+            if t.is_empty() { None } else { Some(t) }
+        }
+        Some(_) => return Err(ApiError(AppError::invalid("agentApiKey 必须是字符串"))),
+        None => None,
+    };
+    let next_agent_model: Option<String> = match body.get("agentModel") {
+        Some(Value::Null) => Some(String::new()),
+        Some(Value::String(s)) => Some(s.trim().to_string()),
+        Some(_) => return Err(ApiError(AppError::invalid("agentModel 必须是字符串"))),
+        None => None,
+    };
+    let next_agent_allow_unity_write = body.get("agentAllowUnityWrite").and_then(|v| v.as_bool());
     let next_backup_keep_count = match body.get("backupKeepCount") {
         Some(v) => {
             let n = v
@@ -616,6 +785,128 @@ async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>) ->
     }
     if let Some(ref tm) = next_theme_mode {
         set_setting_val(&state.db, "theme_mode", Some(tm))?;
+    }
+    if let Some(ref syn) = next_search_synonyms_custom {
+        set_setting_val(&state.db, "search_synonyms_custom", Some(syn))?;
+    }
+    if let Some(v) = next_translate_enabled {
+        set_setting_val(&state.db, "translate_enabled", Some(if v { "1" } else { "0" }))?;
+    }
+    if let Some(ref p) = next_translate_provider {
+        set_setting_val(&state.db, "translate_provider", Some(p))?;
+    }
+    if let Some(ref b) = next_translate_api_base {
+        set_setting_val(&state.db, "translate_api_base", Some(b))?;
+    }
+    if let Some(ref k) = next_translate_api_key {
+        set_setting_val(&state.db, "translate_api_key", Some(k))?;
+    }
+    if let Some(ref m) = next_translate_model {
+        set_setting_val(&state.db, "translate_model", Some(m))?;
+    }
+    if let Some(ref p) = next_agent_provider {
+        set_setting_val(&state.db, "agent_provider", Some(p))?;
+    }
+    if next_ai_provider_updates.is_some()
+        || next_agent_provider.is_some()
+        || next_agent_api_base.is_some()
+        || next_agent_api_key.is_some()
+        || next_agent_model.is_some()
+    {
+        let active_pid = next_agent_provider.clone().unwrap_or_else(|| {
+            let cur = get_setting_val(&state.db, "agent_provider")
+                .ok()
+                .flatten()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            if cur.is_empty() { "deepseek".to_string() } else { cur }
+        });
+        let mut map: serde_json::Map<String, Value> = get_setting_val(&state.db, "ai_providers_json")?
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+
+        if let Some(ref updates) = next_ai_provider_updates {
+            for (pid, uv) in updates {
+                let Some(uobj) = uv.as_object() else { continue; };
+                let pid_clean = pid.trim().to_ascii_lowercase();
+                if pid_clean.is_empty() { continue; }
+                let mut cur_entry = map
+                    .get(&pid_clean)
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default();
+                if let Some(v) = uobj.get("apiBase") {
+                    match v {
+                        Value::Null => { cur_entry.insert("apiBase".into(), json!("")); }
+                        Value::String(s) => { cur_entry.insert("apiBase".into(), json!(s.trim())); }
+                        _ => {}
+                    }
+                }
+                if let Some(v) = uobj.get("model") {
+                    match v {
+                        Value::Null => { cur_entry.insert("model".into(), json!("")); }
+                        Value::String(s) => { cur_entry.insert("model".into(), json!(s.trim())); }
+                        _ => {}
+                    }
+                }
+                if let Some(v) = uobj.get("apiKey") {
+                    match v {
+                        Value::Null => { cur_entry.insert("apiKey".into(), json!("")); }
+                        Value::String(s) if !s.trim().is_empty() => {
+                            cur_entry.insert("apiKey".into(), json!(s.trim()));
+                        }
+                        _ => {}
+                    }
+                }
+                map.insert(pid_clean, Value::Object(cur_entry));
+            }
+        }
+
+        // Also mirror direct flat fields into the active provider entry if passed.
+        if next_agent_api_base.is_some() || next_agent_api_key.is_some() || next_agent_model.is_some() {
+            let mut cur_entry = map
+                .get(&active_pid)
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
+            if let Some(ref b) = next_agent_api_base {
+                cur_entry.insert("apiBase".into(), json!(b));
+            }
+            if let Some(ref k) = next_agent_api_key {
+                cur_entry.insert("apiKey".into(), json!(k));
+            }
+            if let Some(ref m) = next_agent_model {
+                cur_entry.insert("model".into(), json!(m));
+            }
+            map.insert(active_pid.clone(), Value::Object(cur_entry));
+        }
+
+        let serialized = Value::Object(map.clone()).to_string();
+        set_setting_val(&state.db, "ai_providers_json", Some(&serialized))?;
+
+        // Keep flat agent_* keys synced with the active provider so agent & translation stay consistent.
+        if let Some(active_obj) = map.get(&active_pid).and_then(|v| v.as_object()) {
+            let ab = active_obj.get("apiBase").and_then(|v| v.as_str()).unwrap_or("");
+            let ak = active_obj.get("apiKey").and_then(|v| v.as_str()).unwrap_or("");
+            let am = active_obj.get("model").and_then(|v| v.as_str()).unwrap_or("");
+            set_setting_val(&state.db, "agent_api_base", Some(ab))?;
+            set_setting_val(&state.db, "agent_api_key", Some(ak))?;
+            set_setting_val(&state.db, "agent_model", Some(am))?;
+        } else {
+            if let Some(ref b) = next_agent_api_base {
+                set_setting_val(&state.db, "agent_api_base", Some(b))?;
+            }
+            if let Some(ref k) = next_agent_api_key {
+                set_setting_val(&state.db, "agent_api_key", Some(k))?;
+            }
+            if let Some(ref m) = next_agent_model {
+                set_setting_val(&state.db, "agent_model", Some(m))?;
+            }
+        }
+    }
+    if let Some(v) = next_agent_allow_unity_write {
+        set_setting_val(&state.db, "agent_allow_unity_write", Some(if v { "1" } else { "0" }))?;
     }
 
     Ok(Json(settings_payload(&state)?))
@@ -819,62 +1110,27 @@ async fn admin_rematch(State(state): State<AppState>, body: Option<Json<Value>>)
         .filter_map(|r| r.ok())
         .collect();
 
-    let mut av_stmt = conn.prepare("SELECT a.id, a.name, a.name_norm FROM avatars a ORDER BY a.id")?;
-    let avatars: Vec<(i64, String, String)> = av_stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-        .filter_map(|r| r.ok())
-        .collect();
-    let mut al_stmt = conn.prepare("SELECT avatar_id, alias_norm FROM avatar_aliases")?;
-    let aliases: Vec<(i64, String)> = al_stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .filter_map(|r| r.ok())
-        .collect();
-
     let mut done = 0usize;
     let mut errors = 0usize;
+    let mut total_matched = 0usize;
     for item_id in &ids {
-        let res = (|| -> rusqlite::Result<()> {
-            let (title, title_ja, desc): (String, Option<String>, Option<String>) = conn.query_row(
-                "SELECT title, title_ja, description FROM items WHERE id = ?1",
-                params![item_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?;
-            let hay = format!(
-                "{} {} {}",
-                title,
-                title_ja.unwrap_or_default(),
-                desc.unwrap_or_default()
-            )
-            .to_lowercase();
-            for (aid, name, name_norm) in &avatars {
-                let mut matched = !name_norm.is_empty() && hay.contains(&name_norm.to_lowercase());
-                let mut evidence = if matched { name.clone() } else { String::new() };
-                if !matched {
-                    for (al_aid, al_norm) in &aliases {
-                        if al_aid == aid && !al_norm.is_empty() && hay.contains(&al_norm.to_lowercase()) {
-                            matched = true;
-                            evidence = al_norm.clone();
-                            break;
-                        }
-                    }
-                }
-                if matched {
-                    conn.execute(
-                        "INSERT OR IGNORE INTO item_avatars(item_id, avatar_id, match, confidence, evidence, source) \
-                         VALUES (?1, ?2, 'title', 0.6, ?3, 'auto')",
-                        params![item_id, aid, evidence],
-                    )?;
-                }
+        match crate::routes::domain_a::classify::match_item_avatars_db(&conn, *item_id) {
+            Ok(m) => {
+                done += 1;
+                total_matched += m.get("hits").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+                let _ = crate::routes::domain_a::common::mark_search_dirty(&conn, *item_id);
             }
-            Ok(())
-        })();
-        if res.is_ok() {
-            done += 1;
-        } else {
-            errors += 1;
+            Err(_) => {
+                errors += 1;
+            }
         }
     }
-    Ok(Json(json!({ "requeued": done, "errors": errors, "total": ids.len() })))
+    Ok(Json(json!({
+        "requeued": done,
+        "matched": total_matched,
+        "errors": errors,
+        "total": ids.len(),
+    })))
 }
 
 async fn admin_fix_covers(State(state): State<AppState>) -> ApiResult<Json<Value>> {
@@ -905,9 +1161,45 @@ async fn admin_fix_covers(State(state): State<AppState>) -> ApiResult<Json<Value
 
 // ---------- media serving ----------
 
+fn resolve_media_path(media_dir: &Path, raw: &str) -> Option<std::path::PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute() {
+        if p.exists() {
+            return Some(p.to_path_buf());
+        }
+        // Portable fallback: if an older absolute path came from a moved data/media dir,
+        // try extracting the tail after `/media/` and resolving inside current media_dir.
+        let norm = trimmed.replace('\\', "/");
+        if let Some(pos) = norm.to_ascii_lowercase().rfind("/media/") {
+            let tail = norm[pos + 7..].trim_start_matches('/');
+            if !tail.is_empty() && !tail.contains("..") {
+                let candidate = media_dir.join(tail);
+                if candidate.exists() {
+                    return Some(candidate);
+                }
+            }
+        }
+        return None;
+    }
+    if trimmed.contains("..") {
+        return None;
+    }
+    let candidate = media_dir.join(trimmed);
+    if candidate.exists() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
 async fn serve_media(
     State(state): State<AppState>,
     AxumPath(image_id_raw): AxumPath<String>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let image_id = match image_id_raw.parse::<i64>() {
         Ok(id) if id > 0 => id,
@@ -928,19 +1220,31 @@ async fn serve_media(
     let Some((thumb_path, file_path)) = row else {
         return ApiError(AppError::not_found("图片不存在")).into_response();
     };
-    let resolved = thumb_path
-        .filter(|p| !p.is_empty() && Path::new(p).exists())
-        .or_else(|| file_path.filter(|p| !p.is_empty() && Path::new(p).exists()));
+    let media_dir = state.media_dir();
+    let want_thumb = q.get("w").map(|s| !s.trim().is_empty()).unwrap_or(false);
+    let resolved = if want_thumb {
+        thumb_path
+            .as_deref()
+            .and_then(|p| resolve_media_path(&media_dir, p))
+            .or_else(|| file_path.as_deref().and_then(|p| resolve_media_path(&media_dir, p)))
+    } else {
+        file_path
+            .as_deref()
+            .and_then(|p| resolve_media_path(&media_dir, p))
+            .or_else(|| thumb_path.as_deref().and_then(|p| resolve_media_path(&media_dir, p)))
+    };
     let Some(path) = resolved else {
         return ApiError(AppError::not_found("图片文件缺失")).into_response();
     };
-    let lp = path.to_ascii_lowercase();
+    let lp = path.to_string_lossy().to_ascii_lowercase();
     let ct = if lp.ends_with(".webp") {
         "image/webp"
     } else if lp.ends_with(".png") {
         "image/png"
     } else if lp.ends_with(".gif") {
         "image/gif"
+    } else if lp.ends_with(".avif") {
+        "image/avif"
     } else {
         "image/jpeg"
     };

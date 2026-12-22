@@ -412,11 +412,16 @@ async fn create_backup(State(state): State<AppState>, headers: HeaderMap) -> Res
             normalize_snapshot(&db_dest)?;
             let live_media = data_dir.join("media");
             let temp_media = temp.join("media");
-            if live_media.exists() {
-                let _ = media_inventory(&live_media)?;
-                copy_dir_recursive(&live_media, &temp_media)?;
-            } else {
-                std::fs::create_dir_all(&temp_media)?;
+            {
+                let _media_guard = super::media::media_lock()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if live_media.exists() {
+                    let _ = media_inventory(&live_media)?;
+                    copy_dir_recursive(&live_media, &temp_media)?;
+                } else {
+                    std::fs::create_dir_all(&temp_media)?;
+                }
             }
             check_db(&db_dest)?;
             let media = media_inventory(&temp_media)?;
@@ -685,4 +690,118 @@ async fn cancel_restore(State(state): State<AppState>, headers: HeaderMap) -> Re
     }
     let _ = std::fs::remove_file(&path);
     (StatusCode::OK, Json(json!({ "cancelled": true }))).into_response()
+}
+
+/// Apply a queued backup restore (`restore-transaction.json`) BEFORE opening SQLite.
+/// Returns `Ok(true)` if a restore was applied, `Ok(false)` if none was queued.
+pub fn apply_pending_restore(data_dir: &Path) -> Result<bool, AppError> {
+    let jpath = data_dir.join(JOURNAL_NAME);
+    if !jpath.exists() {
+        return Ok(false);
+    }
+    let raw = std::fs::read_to_string(&jpath)?;
+    let mut journal: Value = serde_json::from_str(&raw)
+        .map_err(|_| AppError::invalid("Restore transaction journal is invalid JSON"))?;
+    let id = journal
+        .get("id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| AppError::invalid("Restore journal missing backup id"))?;
+    let id = safe_id(id)?;
+    let stage_name = journal
+        .get("stageName")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| AppError::invalid("Restore journal missing stageName"))?
+        .to_string();
+    let retained_name = journal
+        .get("retainedName")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| AppError::invalid("Restore journal missing retainedName"))?
+        .to_string();
+    if !STAGE_RE.is_match(&stage_name) || !RETAINED_RE.is_match(&retained_name) {
+        return Err(AppError::invalid("Restore journal contains unsafe directory names"));
+    }
+
+    let backup_dir = data_dir.join(BACKUP_DIR).join(&id);
+    let stage_dir = data_dir.join(&stage_name);
+    let retained_dir = data_dir.join(&retained_name);
+
+    let stage_ready = journal
+        .get("stageReady")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    if !stage_ready {
+        // Re-validate backup archive & checksums before touching live data.
+        let _ = preflight_internal(data_dir, &id)?;
+        if stage_dir.exists() {
+            std::fs::remove_dir_all(&stage_dir)?;
+        }
+        std::fs::create_dir_all(&stage_dir)?;
+        let src_db = backup_dir.join("vault.db");
+        let staged_db = stage_dir.join("vault.db");
+        std::fs::copy(&src_db, &staged_db)?;
+        check_db(&staged_db)?;
+
+        let src_media = backup_dir.join("media");
+        let staged_media = stage_dir.join("media");
+        if src_media.exists() {
+            copy_dir_recursive(&src_media, &staged_media)?;
+        } else {
+            std::fs::create_dir_all(&staged_media)?;
+        }
+        journal["stageReady"] = Value::Bool(true);
+        atomic_json(&jpath, &journal)?;
+    }
+
+    std::fs::create_dir_all(&retained_dir)?;
+    let mut moved_to_retained: Vec<String> = Vec::new();
+    let mut swapped_in: Vec<String> = Vec::new();
+
+    let swap_res: Result<(), AppError> = (|| {
+        for name in DB_FILES.iter().chain(&["media"]) {
+            let live = data_dir.join(name);
+            let backup_slot = retained_dir.join(name);
+            if live.exists() && !backup_slot.exists() {
+                std::fs::rename(&live, &backup_slot)?;
+                moved_to_retained.push((*name).to_string());
+            }
+        }
+        let staged_db = stage_dir.join("vault.db");
+        let live_db = data_dir.join("vault.db");
+        if staged_db.exists() {
+            std::fs::rename(&staged_db, &live_db)?;
+            swapped_in.push("vault.db".to_string());
+        }
+        let staged_media = stage_dir.join("media");
+        let live_media = data_dir.join("media");
+        if staged_media.exists() {
+            std::fs::rename(&staged_media, &live_media)?;
+            swapped_in.push("media".to_string());
+        }
+        check_db(&live_db)?;
+        Ok(())
+    })();
+
+    if let Err(err) = swap_res {
+        // Best-effort rollback from retained_dir so live data is not left half-restored.
+        for name in swapped_in.iter().rev() {
+            let live = data_dir.join(name);
+            let stage_slot = stage_dir.join(name);
+            if live.exists() && !stage_slot.exists() {
+                let _ = std::fs::rename(&live, &stage_slot);
+            }
+        }
+        for name in moved_to_retained.iter().rev() {
+            let live = data_dir.join(name);
+            let backup_slot = retained_dir.join(name);
+            if backup_slot.exists() && !live.exists() {
+                let _ = std::fs::rename(&backup_slot, &live);
+            }
+        }
+        return Err(err);
+    }
+
+    let _ = std::fs::remove_dir_all(&stage_dir);
+    let _ = std::fs::remove_file(&jpath);
+    Ok(true)
 }

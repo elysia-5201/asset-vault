@@ -1,8 +1,9 @@
 mod assets;
 mod avatars;
 mod categories;
+pub mod classify;
 pub mod common;
-mod items;
+pub mod items;
 mod search;
 mod versions;
 
@@ -19,6 +20,8 @@ pub fn router() -> Router<AppState> {
         .route("/api/items/batch-delete", post(items::batch_delete_items))
         .route("/api/items/batch-restore", post(items::batch_restore_items))
         .route("/api/items/merge", post(items::merge_items))
+        .route("/api/items/translate-library", post(items::start_translate_library))
+        .route("/api/translate/text", post(items::translate_text_handler))
         .route("/api/items/category/batch", post(categories::batch_item_category))
         .route("/api/items/tags/batch", post(categories::batch_item_tags))
         .route(
@@ -52,6 +55,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/items/{id}/match-avatars", post(items::match_item_avatars))
         .route("/api/items/{id}/link-booth", post(items::link_booth))
         .route("/api/items/{id}/check-update", post(items::check_item_update))
+        .route("/api/items/{id}/translate", post(items::translate_item_handler))
         .route("/api/items/{id}/category", post(categories::set_item_category))
         .route(
             "/api/items/{id}/category/accept",

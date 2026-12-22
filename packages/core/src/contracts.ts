@@ -155,7 +155,7 @@ export interface UnitySelectionSource {
   packageEntry: string | null;
   packageAssetPath: string | null;
   status: "present" | "missing";
-  evidence: "package_index" | "project_reference" | "imported_package";
+  evidence: "package_index" | "project_reference" | "imported_package" | "archive_file" | "loose_file";
   matchedSelectionPaths?: string[];
 }
 
