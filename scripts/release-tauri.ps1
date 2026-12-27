@@ -32,17 +32,8 @@ if ($LASTEXITCODE -ne 0) { throw "npm run typecheck failed" }
 
 if (-not $SkipTests) {
   Write-Host "[2/5] Frontend & i18n guard tests + Cargo workspace tests..." -ForegroundColor Yellow
-  npx tsx --test `
-    test/i18n-guard.test.ts `
-    test/ui-state.test.ts `
-    test/web/cleanup-view.test.ts `
-    test/web/import-history.test.ts `
-    test/web/loadout-view.test.ts `
-    test/web/precheck-view.test.ts `
-    test/web/run-display.test.ts `
-    test/web/unity-install-view.test.ts `
-    test/web/workbench-focus.test.ts
-  if ($LASTEXITCODE -ne 0) { throw "Node test suite failed" }
+  npm run test:web
+  if ($LASTEXITCODE -ne 0) { throw "npm run test:web failed" }
 
   cargo test --workspace
   if ($LASTEXITCODE -ne 0) { throw "cargo test --workspace failed" }

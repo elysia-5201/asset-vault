@@ -18,8 +18,8 @@
 ## Core Features
 
 ### 🗂 Ingestion, Gallery, Auto-Classification & BOOTH Integration
-- **Local Import & Safe Copy**: Drag-and-drop archives/files, browse local files, or scan library roots. Supports both *Register In-Place* and *Copy to Destination* (remembers last import mode & folder, streaming copy + SHA-256 verification + original `mtime` preservation + filename collision guard).
-- **BOOTH Auto-Enrichment & Chrome/Edge Extension**: Paste a BOOTH item URL or use the companion browser extension (`apps/booth-extension`) to automatically fetch title, description, tags, pricing, and full cover/gallery images. Supports `booth-library-manager://` protocol registration.
+- **Local Import, Live Folder Watch & Safe Copy**: Drag-and-drop archives/files, browse local files, or scan library roots. Supports both *Register In-Place* and *Copy to Destination* (remembers last import mode & folder, streaming copy + SHA-256 verification + original `mtime` preservation + filename collision guard). Includes a Rust `notify` inbox watch daemon that waits for download completion, deduplicates, auto-queues imports, and notifies via Toast.
+- **BOOTH Auto-Enrichment & Trilingual Chrome/Edge Extension (v1.3.0)**: Paste a BOOTH item URL or use the companion browser extension (`apps/booth-extension`, localized via `_locales/{zh_CN,en,ja}`) to automatically fetch title, description, tags, pricing, and full cover/gallery images. Supports `booth-library-manager://` protocol registration.
 - **Auto-Classification & Alias-Aware Avatar Matching**: Built-in v4 taxonomy rule engine (16 top categories / 107 nodes) and 6-source avatar alias matcher (CN/JP/EN names, Katakana/Hiragana folding, and word-boundary guards), while strictly protecting manual user classifications.
 - **High-Res Lightbox Gallery**: One-click hover preview or full-screen lightbox with zoom/pan (50%–400%), keyboard navigation, filmstrip thumbnails, portable relative media paths, and cache compaction.
 
@@ -34,11 +34,13 @@
   - **Import Workbench**: Inspect avatar compatibility evidence and package policies, build `.unitypackage` import plans, and execute/verify imports via Unity MCP.
   - **Avatar Loadouts**: Manage multiple outfit loadouts per avatar with package version pinning, project readiness checks, and one-click outfit extraction from the active Unity Avatar.
   - **Selection Lookup**: Multi-select files, folders, or Hierarchy Prefabs in Unity and trace them back to their original library assets inline.
+  - **Avatar Health & Local VRChat SDK Build Measurement**: Inspect 13 performance metrics, expression budgets, and 29 diagnostic rules (with one-click Unity object locating), and trigger local VRChat SDK avatar builds via Unity MCP to measure download and uncompressed bundle sizes.
   - **Project Time Machine**: Create named Unity project snapshots, review concise context-only red/green text & YAML diffs, and safely restore with automatic pre-restore backups.
 
-### 🔍 Multilingual Search, AI Translation & Batch Organization
-- **Search 2.0 + CN/JP/EN Synonym Expansion**: Built-in VRChat/BOOTH synonym dictionary (with custom synonym support) so Chinese, Japanese, and English queries find cross-language items seamlessly; supports `@Avatar` aliases, BOOTH IDs, facet filtering, and virtualized scrolling for large libraries.
-- **On-Demand AI Translation**: One-click bilingual translation for item titles, descriptions, and archive text/README previews with local caching.
+### 🔍 Full CN/EN/JA i18n, Multilingual Search & AI Translation
+- **Complete Trilingual i18n & L10n**: Main UI, all sub-panels & dialogs, 107 built-in categories, native Tauri tray menu & OS file dialogs, and the BOOTH browser extension all support English / 简体中文 / 日本語 (follow system or live-switch in Settings, with lazy-loaded locale bundles).
+- **Search 2.0 + CN/JP/EN Synonym Expansion**: Built-in VRChat/BOOTH synonym dictionary (with custom synonym support) so Chinese, Japanese, and English queries find cross-language items seamlessly; supports `@Avatar` aliases, BOOTH IDs, and facet filtering.
+- **Centralized Target-Language AI Translation**: Choose your preferred translation target language once in Settings (Follow UI / zh-CN / zh-TW / English / 日本語 / 한국어) for one-click translation of item titles, descriptions, and archive text/README previews with local caching.
 - **Batch Organization & Atomic Undo**: Batch-assign categories, add/remove tags, or add items to loadouts with verifiable atomic undo snapshots.
 
 ### 📦 Zero-Extract Archive Browsing, Drag-to-Unity & One-Click Unpack
@@ -101,11 +103,12 @@ Open [http://127.0.0.1:7317](http://127.0.0.1:7317) in your browser.
 ## Development Commands & Structure
 
 ```bash
-npm run dev:web                               # Vite frontend dev server
-npm run typecheck                             # TypeScript type check
-npm run build:web                             # Production web build
-cargo test --workspace                        # Rust unit + temp-DB E2E integration tests
-cargo build --release -p asset-vault-desktop  # Build Release portable executable
+npm run dev:web                  # Vite frontend dev server
+npm run typecheck                # TypeScript type check
+npm run test:web                 # Frontend & trilingual i18n guard tests (100 tests)
+npm run build:web                # Production web build (code-split & lazy locales)
+cargo test --workspace           # Rust unit + temp-DB E2E integration tests
+npm run release:tauri            # Verify, build, and package portable zip (dist-release/)
 ```
 
 ```text

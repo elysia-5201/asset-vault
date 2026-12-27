@@ -1,7 +1,11 @@
-name: Verify desktop
+name: Verify Tauri + Rust
 
 on:
   pull_request:
+  push:
+    branches:
+      - main
+      - "feat/**"
   workflow_dispatch:
 
 permissions:
@@ -9,32 +13,39 @@ permissions:
 
 jobs:
   verify:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            package: desktop:dist
-          - os: macos-latest
-            package: desktop:dist:mac
-          - os: ubuntu-latest
-            package: desktop:dist:linux
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: "22"
           cache: npm
-      - run: npm ci
-      - run: npm run typecheck
-      - run: node scripts/check-windows-scripts.mjs
-      - run: npm test
-      - run: npm run build:web
-      - run: npm run desktop:bundle
-      - run: node scripts/verify-build.mjs
-      - name: Package desktop on its native platform
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install web dependencies
+        run: npm ci
+
+      - name: TypeScript typecheck
+        run: npm run typecheck
+
+      - name: Frontend & i18n guard tests
+        run: npm run test:web
+
+      - name: Build production web bundle
+        run: npm run build:web
+
+      - name: Rust workspace unit & E2E tests
+        run: cargo test --workspace
+
+      - name: Check Tauri desktop release build
+        if: github.event_name != 'workflow_dispatch'
+        run: cargo check --release -p asset-vault-desktop
+
+      - name: Build portable package on manual dispatch
         if: github.event_name == 'workflow_dispatch'
-        run: |
-          node node_modules/electron/install.js
-          npm run ${{ matrix.package }}
+        shell: pwsh
+        run: pwsh -NoProfile -File scripts/release-tauri.ps1 -SkipTests -Zip

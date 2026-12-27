@@ -1,6 +1,6 @@
 {
   "name": "asset-vault",
-  "version": "0.7.2",
+  "version": "0.8.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -8,7 +8,12 @@
     "dev:server": "tsx watch apps/server/src/main.ts",
     "dev:web": "vite --config apps/web/vite.config.ts",
     "build:web": "vite build --config apps/web/vite.config.ts",
+    "build:tauri": "npm run build:web && cargo build --release -p asset-vault-desktop",
     "test": "node scripts/test.mjs",
+    "test:web": "tsx --test test/i18n-guard.test.ts test/ui-state.test.ts test/web/cleanup-view.test.ts test/web/import-history.test.ts test/web/loadout-view.test.ts test/web/precheck-view.test.ts test/web/run-display.test.ts test/web/unity-install-view.test.ts test/web/workbench-focus.test.ts",
+    "test:rust": "cargo test --workspace",
+    "release:tauri": "pwsh -NoProfile -File scripts/release-tauri.ps1 -Zip",
+    "deploy:local": "pwsh -NoProfile -File scripts/release-tauri.ps1 -DeployLocal",
     "demo:library": "node scripts/make-demo-library.mjs",
     "typecheck": "tsc --noEmit",
     "desktop:bundle": "node apps/desktop/build.mjs",

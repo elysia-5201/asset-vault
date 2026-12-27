@@ -1,8 +1,7 @@
-name: build
+name: Release Tauri Portable
 
-# 只在**手动触发**时构建：不再跟随 tag 推送自动出包 / 发 Release。
-# 需要时由 lead 按用户指令触发（Actions 页面 Run workflow，或 gh workflow run build）。
-# 将来若要发 Release：给对应 commit 打 tag 后再手动触发 —— Publish 步骤只在 tag ref 上执行。
+# Manual trigger only: run from GitHub Actions UI or `gh workflow run release.yml --ref v0.8.0`.
+# GitHub Release publishing only runs when triggered on a `refs/tags/v*` tag ref.
 on:
   workflow_dispatch:
 
@@ -20,46 +19,26 @@ jobs:
           node-version: "22"
           cache: npm
 
-      - name: Install dependencies
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install web dependencies
         run: npm ci
 
-      # npm 11 默认不执行依赖的 install 脚本，Electron 二进制要手动拉一次
-      - name: Fetch Electron binary
-        run: node node_modules/electron/install.js
-
-      - name: Typecheck
-        run: npx tsc --noEmit
-
-      - name: Unit tests (sample-based cases skip without AV_SAMPLES_DIR)
-        run: node scripts/test.mjs
-
-      - name: Build web bundle + server bundle
-        run: |
-          npx vite build --config apps/web/vite.config.ts
-          node apps/desktop/build.mjs
-
-      - name: Package portable app
-        run: npx electron-builder --win dir
-
-      - name: Strip local-only dirs (never ship logs/data)
+      - name: Verify, build, and package portable zip
         shell: pwsh
-        run: |
-          Remove-Item -Recurse -Force dist-desktop/win-unpacked/logs -ErrorAction SilentlyContinue
-          Remove-Item -Recurse -Force dist-desktop/win-unpacked/data -ErrorAction SilentlyContinue
-
-      - name: Zip portable app
-        shell: pwsh
-        run: Compress-Archive -Path dist-desktop/win-unpacked/* -DestinationPath "AssetVault-${{ github.ref_name }}-win-x64-portable.zip"
+        run: pwsh -NoProfile -File scripts/release-tauri.ps1 -Zip
 
       - uses: actions/upload-artifact@v4
         with:
           name: AssetVault-win-x64-portable
-          path: AssetVault-*-win-x64-portable.zip
+          path: dist-release/AssetVault-v*-win-x64.zip
           if-no-files-found: error
 
       - name: Publish GitHub Release (tags only)
-        if: startsWith(github.ref, 'refs/tags/')
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: AssetVault-*-win-x64-portable.zip
+          files: dist-release/AssetVault-v*-win-x64.zip
           generate_release_notes: true
