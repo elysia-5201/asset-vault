@@ -1,4 +1,5 @@
 import { useEffect, useRef, type ReactNode } from "react";
+import { useI18n } from "../i18n";
 import { dropEscLayer, isTopEscLayer, pushEscLayer } from "../ui-state";
 
 export interface ToolHubTab<T extends string> {
@@ -18,6 +19,7 @@ export function ToolHub<T extends string>(props: {
   hidden?: boolean;
   children: ReactNode;
 }) {
+  const { t } = useI18n();
   const closeRef = useRef<HTMLButtonElement>(null);
   const escId = "tool-hub:" + props.id;
 
@@ -52,10 +54,10 @@ export function ToolHub<T extends string>(props: {
         <div className="drawer-head">
           <h3>{props.title}</h3>
           <span className="spacer" />
-          <button type="button" className="btn" data-dialog-close ref={closeRef} onClick={props.onClose}>关闭</button>
+          <button type="button" className="btn" data-dialog-close ref={closeRef} onClick={props.onClose}>{t("common.close")}</button>
         </div>
         <div className="hub-layout">
-          <nav className="settings-nav hub-nav" aria-label={props.title + "栏目"}>
+          <nav className="settings-nav hub-nav" aria-label={props.title}>
             {props.tabs.map((tab) => (
               <button
                 key={tab.id}

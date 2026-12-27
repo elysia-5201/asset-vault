@@ -1,5 +1,6 @@
 import { useEffect, useRef, type DragEvent, type HTMLAttributes } from "react";
 import type { ArchiveDragEntry } from "./file-intake";
+import { tHelper } from "./i18n/modules/helpers";
 
 type DragBridge = NonNullable<Window["assetVaultDesktop"]>;
 type Prepared = { token: string; expiresAt: number };
@@ -38,7 +39,7 @@ export function useArchiveFileDrag(assetId: number, enabled: boolean, onToast: (
     const existing = pending.current.get(key);
     if (existing) return existing;
     const currentRevision = revision.current;
-    const task = bridge!.prepareArchiveDrag!(entry).catch(() => ({ error: "无法联系桌面文件拖动服务" }))
+    const task = bridge!.prepareArchiveDrag!(entry).catch(() => ({ error: tHelper("drag.serviceUnavailable") }))
       .then((result) => {
         if (revision.current !== currentRevision) return result;
         pending.current.delete(key);
@@ -59,14 +60,14 @@ export function useArchiveFileDrag(assetId: number, enabled: boolean, onToast: (
     try {
       result = await bridge!.startArchiveDrag!(token);
     } catch {
-      result = { ok: false, error: "无法联系桌面文件拖动服务" };
+      result = { ok: false, error: tHelper("drag.serviceUnavailable") };
     } finally { nativeDragActive = false; }
     if (result.ok || revision.current !== currentRevision) return;
     if (result.retry) {
       ready.current.delete(key);
       const fresh = await prepare(key, entry);
       if (revision.current !== currentRevision) return;
-      if ("token" in fresh) onToast("info", "文件已重新准备好，请再拖一次");
+      if ("token" in fresh) onToast("info", tHelper("drag.retryReady"));
       else onToast("bad", fresh.error);
     } else onToast("bad", result.error);
   }
@@ -98,14 +99,14 @@ export function useArchiveFileDrag(assetId: number, enabled: boolean, onToast: (
     window.addEventListener("pointercancel", stop, true);
     window.addEventListener("blur", stop);
     document.addEventListener("mouseout", leave, true);
-    onToast("info", "正在准备包内文件，保持按住鼠标");
+    onToast("info", tHelper("drag.preparing"));
     void prepare(key, entry).then((result) => {
       const canStart = held;
       stop();
       if (revision.current !== currentRevision) return;
       if ("error" in result) onToast("bad", result.error);
       else if (canStart) void start(result.token, key, entry, currentRevision);
-      else onToast("info", "文件已准备好，请再拖一次");
+      else onToast("info", tHelper("drag.ready"));
     });
   }
 

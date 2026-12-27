@@ -8,22 +8,23 @@
  * 3. 后端没给的数字是未知（null），展示成「未提供」，绝不写成 0；显式 0 保留；sampled 不得声称全量。
  */
 import type { PlanLatestRun, RunCounts, VerificationStats } from "./types";
+import { tHelper } from "./i18n/modules/helpers";
 
 export type Tone = "ok" | "warn" | "bad" | "busy" | "muted" | "violet" | "";
 
-/** run 状态 → 中文（后端 import_runs.status 原值，不新增状态）。 */
+/** run 状态 → 本地化文案（后端 import_runs.status 原值，不新增状态）。 */
 export const RUN_STATE_LABEL: Record<string, string> = {
-  planned: "待执行",
-  running: "执行中",
-  importing: "导入中",
-  import_command_completed: "导入命令已完成",
-  verifying: "校验中",
-  verified: "验证通过",
-  partial_success: "部分成功",
-  failed: "失败",
-  unknown: "结果未知",
-  cancelled: "已取消",
-  interrupted: "已中断",
+  get planned() { return tHelper("run.state.planned"); },
+  get running() { return tHelper("run.state.running"); },
+  get importing() { return tHelper("run.state.importing"); },
+  get import_command_completed() { return tHelper("run.state.import_command_completed"); },
+  get verifying() { return tHelper("run.state.verifying"); },
+  get verified() { return tHelper("run.state.verified"); },
+  get partial_success() { return tHelper("run.state.partial_success"); },
+  get failed() { return tHelper("run.state.failed"); },
+  get unknown() { return tHelper("run.state.unknown"); },
+  get cancelled() { return tHelper("run.state.cancelled"); },
+  get interrupted() { return tHelper("run.state.interrupted"); },
 };
 export const RUN_STATE_TONE: Record<string, Tone> = {
   planned: "muted", running: "busy", importing: "busy", import_command_completed: "busy", verifying: "busy",
@@ -31,16 +32,16 @@ export const RUN_STATE_TONE: Record<string, Tone> = {
 };
 
 export const VERIFICATION_SCOPE_LABEL: Record<string, string> = {
-  full: "全量校验", all: "全量校验", sampled: "抽样校验",
+  get full() { return tHelper("run.scope.full"); },
+  get all() { return tHelper("run.scope.all"); },
+  get sampled() { return tHelper("run.scope.sampled"); },
 };
 
 /** GUID 存在性的边界说明（不得被读成「资产可用」）。 */
-export const GUID_SCOPE_NOTE = "GUID 命中只说明工程里有对应 .meta，不代表类型、引用（PPtr）完整或功能可用";
+export const GUID_SCOPE_NOTE = tHelper("run.guidScopeNote");
+export function guidScopeNote(): string { return tHelper("run.guidScopeNote"); }
 
-const SCOPE_UNKNOWN = "校验范围未知";
-const UNSET = "未提供";
-
-function numText(n: number | null | undefined): string { return n === null || n === undefined ? UNSET : String(n); }
+function numText(n: number | null | undefined): string { return n === null || n === undefined ? tHelper("run.unset") : String(n); }
 
 /**
  * verification_scope + checked/expected/found/missing → 一行可读文案。
@@ -50,26 +51,40 @@ export function verificationText(v: VerificationStats | null | undefined): strin
   if (!v) return "";
   const hasAny = v.scope !== "" || v.checked !== null || v.expected !== null || v.found !== null || v.missing !== null;
   if (!hasAny) return "";
-  const scope = VERIFICATION_SCOPE_LABEL[v.scope] ?? (v.scope || SCOPE_UNKNOWN);
-  let s = scope + "：已查 " + numText(v.checked) + "/" + numText(v.expected)
-    + "，命中 " + numText(v.found) + "，缺失 " + numText(v.missing);
-  if (v.scope === "sampled") s += "（抽样：只核对了部分 GUID，不是全量）";
+  const scope = VERIFICATION_SCOPE_LABEL[v.scope] ?? (v.scope || tHelper("run.scope.unknown"));
+  let s = tHelper("run.verificationSummary", {
+    scope,
+    checked: numText(v.checked),
+    expected: numText(v.expected),
+    found: numText(v.found),
+    missing: numText(v.missing),
+  });
+  if (v.scope === "sampled") s += tHelper("run.verificationSampledSuffix");
   return s;
 }
 
 /** 单元计数一行（与 GUID 覆盖分开写）。 */
 export function runCountsText(c: RunCounts | null | undefined): string {
   if (!c) return "";
-  return "单元 " + numText(c.total) + "：已校验 " + numText(c.verified) + "，部分成功 " + numText(c.partialSuccess)
-    + "，失败 " + numText(c.failed) + "，未知 " + numText(c.unknown) + "，已取消 " + numText(c.cancelled);
+  return tHelper("run.countsSummary", {
+    total: numText(c.total),
+    verified: numText(c.verified),
+    partialSuccess: numText(c.partialSuccess),
+    failed: numText(c.failed),
+    unknown: numText(c.unknown),
+    cancelled: numText(c.cancelled),
+  });
 }
 
 /** 控制台 error 条数 + GUID 缺失数（都不冒充 0）。 */
 export function consoleErrorCauseText(errors: string[] | null | undefined, missing: number | null | undefined): string {
-  const head = errors === null || errors === undefined ? "控制台未提供" : "控制台 error " + errors.length + " 条";
-  const tail = missing === null || missing === undefined ? "GUID 缺失未提供"
-    : missing > 0 ? "GUID 缺失 " + missing + " 个" : "GUID 缺失 0 个";
-  return head + "；" + tail;
+  const head = errors === null || errors === undefined
+    ? tHelper("run.consoleUnset")
+    : tHelper("run.consoleErrors", { count: errors.length });
+  const tail = missing === null || missing === undefined
+    ? tHelper("run.guidMissingUnset")
+    : tHelper("run.guidMissingCount", { count: missing > 0 ? missing : 0 });
+  return tHelper("run.causeJoin", { head, tail });
 }
 
 export interface RunVerdict {
@@ -81,22 +96,27 @@ export interface RunVerdict {
 /** run 结论：verified/partial/failed/unknown 分别清楚；无 run 保守未知，不当通过。 */
 export function runVerdictOf(status: string | null | undefined): RunVerdict {
   const s = status ?? "";
-  if (s === "verified") return { key: "verified", label: "验证通过", tone: "ok" };
-  if (s === "partial_success") return { key: "partial", label: "部分成功（未通过验证）", tone: "warn" };
-  if (s === "failed") return { key: "failed", label: "失败", tone: "bad" };
-  if (s === "unknown") return { key: "unknown", label: "结果未知（可能已产生副作用）", tone: "warn" };
-  if (s === "cancelled") return { key: "cancelled", label: "已取消", tone: "muted" };
+  if (s === "verified") return { key: "verified", label: tHelper("run.verdict.verified"), tone: "ok" };
+  if (s === "partial_success") return { key: "partial", label: tHelper("run.verdict.partial"), tone: "warn" };
+  if (s === "failed") return { key: "failed", label: tHelper("run.verdict.failed"), tone: "bad" };
+  if (s === "unknown") return { key: "unknown", label: tHelper("run.verdict.unknown"), tone: "warn" };
+  if (s === "cancelled") return { key: "cancelled", label: tHelper("run.verdict.cancelled"), tone: "muted" };
   if (["planned", "running", "importing", "import_command_completed", "verifying"].includes(s)) {
-    return { key: "inflight", label: RUN_STATE_LABEL[s] ?? "执行中", tone: "busy" };
+    return { key: "inflight", label: RUN_STATE_LABEL[s] ?? tHelper("run.state.running"), tone: "busy" };
   }
-  if (!s) return { key: "none", label: "验证状态未知（无执行记录）", tone: "muted" };
+  if (!s) return { key: "none", label: tHelper("run.verdict.none"), tone: "muted" };
   return { key: "other", label: RUN_STATE_LABEL[s] ?? s, tone: "muted" };
 }
 
-/** 计划状态 → 中文（executed 只说「已执行」）。 */
+/** 计划状态 → 本地化文案（executed 只说「已执行」）。 */
 export const PLAN_STATE_LABEL: Record<string, string> = {
-  ready: "待执行", running: "执行中", executed: "已执行", failed: "失败", blocked: "预检受阻",
-  unknown: "结果未知", cancelled: "已取消",
+  get ready() { return tHelper("run.plan.ready"); },
+  get running() { return tHelper("run.plan.running"); },
+  get executed() { return tHelper("run.plan.executed"); },
+  get failed() { return tHelper("run.plan.failed"); },
+  get blocked() { return tHelper("run.plan.blocked"); },
+  get unknown() { return tHelper("run.plan.unknown"); },
+  get cancelled() { return tHelper("run.plan.cancelled"); },
 };
 
 /**

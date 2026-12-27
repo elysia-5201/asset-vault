@@ -12,6 +12,7 @@
  */
 import type { WorkbenchItem } from "./types";
 import type { ReproductionRecoverySource } from "@core/project-reproduction";
+import { tHelper } from "./i18n/modules/helpers";
 
 /** 详情页勾选的一个包 → 期望的工作台单元定位。 */
 export interface FocusUnitRef { assetId: number; relPath: string }
@@ -121,14 +122,16 @@ export function focusApplyAllowed(
  * 不承诺自动导入/自动执行（避免"已选 N"式的误导）。
  */
 export function focusNotice(focus: WorkbenchFocus, map: FocusMap): string {
-  const title = focus.title && focus.title.trim() ? "「" + focus.title.trim() + "」" : "条目 #" + focus.itemId;
-  const next = "请核对导入清单 → 生成计划 → 看风险 → 确认 → 执行（不会自动生成或执行计划）。";
-  if (map.empty) return "已定位到" + title + "的素材单元：详情页没有勾选任何包，" + next;
-  const head = "已从" + title + "带入 " + focus.units.length + " 个包，预选 "
-    + map.preselected.length + " 个单元（按 assetId + relPath 精确对应）";
+  const title = focus.title && focus.title.trim()
+    ? tHelper("focus.titleWrapped", { title: focus.title.trim() })
+    : tHelper("focus.titleFallback", { id: focus.itemId });
+  const next = tHelper("focus.nextStep");
+  if (map.empty) return tHelper("focus.empty", { title, next });
+  const head = tHelper("focus.head", { title, units: focus.units.length, preselected: map.preselected.length });
   const notes: string[] = [];
-  if (map.missingAssetIds.length) notes.push(map.missingAssetIds.length + " 个包在工作台里未找到对应单元（可能还没做结构分析）");
-  if (map.unresolved.length) notes.push(map.unresolved.length + " 个包的 relPath 未精确对应到可导入单元（可能还没做结构分析或包被改名）");
-  if (map.ambiguousAssetIds.length) notes.push(map.ambiguousAssetIds.length + " 个资产存在互斥变体或重复路径，未预选");
-  return head + "。" + (notes.length ? notes.join("；") + "，这些未预选。" : "") + next;
+  if (map.missingAssetIds.length) notes.push(tHelper("focus.missingNote", { count: map.missingAssetIds.length }));
+  if (map.unresolved.length) notes.push(tHelper("focus.unresolvedNote", { count: map.unresolved.length }));
+  if (map.ambiguousAssetIds.length) notes.push(tHelper("focus.ambiguousNote", { count: map.ambiguousAssetIds.length }));
+  const extra = notes.length ? tHelper("focus.notesWrap", { notes: notes.join(tHelper("focus.notesSep")) }) : "";
+  return head + tHelper("focus.sentenceEnd") + extra + next;
 }

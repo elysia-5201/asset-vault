@@ -6,26 +6,25 @@
  * 版本候选一律写「未证实 / 需人工确认」，弱提示一律写「不是精确重复」。
  */
 import type { AcceptedFilePayload, PrecheckExpected } from "./api";
+import { tHelper } from "./i18n/modules/helpers";
 import type { PrecheckResult } from "./types";
 
 export type PrecheckSummary = PrecheckResult["summary"];
 
 /** spec §8.1 的固定标签。pathCollision 的具体条目号由 pathCollisionText 补。 */
 const LABELS: Record<PrecheckSummary, string> = {
-  exact: "精确重复（字节相同）",
-  "version-candidate": "同商品，可能是新版本（未证实）",
-  "companion-candidate": "同商品，可能是配套文件（未证实）",
-  "same-product": "同商品",
-  pathCollision: "路径已属于其它条目",
-  weak: "弱提示（不是精确重复）",
-  unknown: "未知（哈希失败/超预算/已取消）",
-  none: "未发现重复",
+  get exact() { return tHelper("precheck.label.exact"); },
+  get "version-candidate"() { return tHelper("precheck.label.version-candidate"); },
+  get "companion-candidate"() { return tHelper("precheck.label.companion-candidate"); },
+  get "same-product"() { return tHelper("precheck.label.same-product"); },
+  get pathCollision() { return tHelper("precheck.label.pathCollision"); },
+  get weak() { return tHelper("precheck.label.weak"); },
+  get unknown() { return tHelper("precheck.label.unknown"); },
+  get none() { return tHelper("precheck.label.none"); },
 };
 
-const UNKNOWN_LABEL = "未知（哈希失败/超预算/已取消）";
-
 export function summaryLabel(s: PrecheckSummary): string {
-  return LABELS[s] ?? UNKNOWN_LABEL;
+  return LABELS[s] ?? tHelper("precheck.label.unknown");
 }
 
 /**
@@ -49,18 +48,18 @@ export function summaryPriority(s: PrecheckSummary): number {
 
 /** 弱提示原因 → 文案；四种原因都必须写明「不是精确重复」（spec §7.2）。 */
 const WEAK_TEXT: Record<string, string> = {
-  name_size_hint: "弱提示：同名同尺寸（不是精确重复）",
-  existing_hash_stale: "弱提示：库内哈希已陈旧（不是精确重复）",
-  existing_hash_unverified: "弱提示：库内哈希未验证（不是精确重复）",
-  existing_hash_mismatch: "弱提示：库内哈希不一致（不是精确重复）",
+  get name_size_hint() { return tHelper("precheck.weak.name_size_hint"); },
+  get existing_hash_stale() { return tHelper("precheck.weak.existing_hash_stale"); },
+  get existing_hash_unverified() { return tHelper("precheck.weak.existing_hash_unverified"); },
+  get existing_hash_mismatch() { return tHelper("precheck.weak.existing_hash_mismatch"); },
 };
 
 /** 弱提示优先；没有弱提示时回落到服务端 warnings（原样拼接，不改写）。 */
 export function warningText(r: PrecheckResult): string {
   const weak = r?.match?.weak;
-  if (weak) return WEAK_TEXT[weak.reason] ?? "弱提示（不是精确重复）";
+  if (weak) return WEAK_TEXT[weak.reason] ?? tHelper("precheck.label.weak");
   const warnings = Array.isArray(r?.warnings) ? r.warnings.filter((w) => typeof w === "string" && w !== "") : [];
-  return warnings.join("；");
+  return warnings.join(tHelper("precheck.listSep"));
 }
 
 /**
@@ -92,15 +91,17 @@ export function acceptedFileOf(r: PrecheckResult): AcceptedFilePayload | null {
 /** 路径冲突文案：DTO 没有 title，只写真实 id，不编造标题。 */
 export function pathCollisionText(m: PrecheckResult["match"]["pathCollision"]): string {
   if (!m) return "";
-  const head = "路径已属于 #" + m.itemId + "（资产 #" + m.assetId + "）";
-  return m.sameItem ? head + "：同一条目同一路径，导入幂等" : head + "：跳过，或去该条目走既有合并入口";
+  const head = tHelper("precheck.pathCollisionHead", { itemId: m.itemId, assetId: m.assetId });
+  return m.sameItem
+    ? tHelper("precheck.pathCollisionSame", { head })
+    : tHelper("precheck.pathCollisionOther", { head });
 }
 
 /** 版本候选文案：只陈述候选依据与键，不声称已证实。 */
 export function versionCandidateText(v: PrecheckResult["match"]["version"]): string {
   if (!v) return "";
-  const basis = v.basis === "filename" ? "文件名" : "标题";
-  const incoming = v.incomingKey ?? "未知";
-  const existing = v.existingKey ?? "未知";
-  return "候选版本关系（需人工确认）：按" + basis + " " + incoming + " → " + existing + "，未证实";
+  const basis = v.basis === "filename" ? tHelper("precheck.basis.filename") : tHelper("precheck.basis.title");
+  const incoming = v.incomingKey ?? tHelper("precheck.unknown");
+  const existing = v.existingKey ?? tHelper("precheck.unknown");
+  return tHelper("precheck.versionCandidate", { basis, incoming, existing });
 }

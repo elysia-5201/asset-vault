@@ -9,8 +9,41 @@ const BROWSER_USER_AGENT: &str =
 const GOOGLE_CHUNK_MAX_CHARS: usize = 550;
 const OPENAI_CHUNK_MAX_CHARS: usize = 3500;
 
-const TITLE_SYSTEM_PROMPT: &str = "你是 VRChat/BOOTH 素材库翻译助手。将用户提供的日文或英文商品标题翻译为简洁自然的简体中文（保留品牌、素体英文名、版本号与 lilToon/MA/VRChat 等专有名词）。只输出译文，不要加引号或解释。";
-const DESCRIPTION_SYSTEM_PROMPT: &str = "你是 VRChat/BOOTH 素材库翻译助手。将用户提供的日文或英文商品说明翻译为清晰易懂的简体中文，保留原有换行结构、URL 链接和 Unity/VRChat 专有名词（如 BlendShape、PhysBone、lilToon、Modular Avatar、Prefab）。只输出译文。";
+/// Normalize a user-supplied translation target language code.
+/// Supported canonical codes: "zh-CN", "zh-TW", "en", "ja", "ko".
+pub fn normalize_target_lang(raw: &str) -> &'static str {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "zh-tw" | "zh-hk" | "zh-hant" => "zh-TW",
+        "en" | "en-us" | "en-gb" => "en",
+        "ja" | "ja-jp" | "jp" => "ja",
+        "ko" | "ko-kr" | "kr" => "ko",
+        _ => "zh-CN",
+    }
+}
+
+fn target_lang_prompt_name(lang: &str) -> &'static str {
+    match normalize_target_lang(lang) {
+        "zh-TW" => "Traditional Chinese (繁體中文)",
+        "en" => "English",
+        "ja" => "Japanese (日本語)",
+        "ko" => "Korean (한국어)",
+        _ => "Simplified Chinese (简体中文)",
+    }
+}
+
+fn build_system_prompt(target_lang: &str, is_description: bool) -> String {
+    let lang_name = target_lang_prompt_name(target_lang);
+    if is_description {
+        format!(
+            "You are a VRChat/BOOTH asset library translator. Translate the user's product description into clear, natural {lang_name}. Preserve line breaks, URLs, and Unity/VRChat technical terms (such as BlendShape, PhysBone, lilToon, Modular Avatar, Prefab). Output only the translated text."
+        )
+    } else {
+        format!(
+            "You are a VRChat/BOOTH asset library translator. Translate the user's product title into concise, natural {lang_name}. Keep brand names, avatar names, version numbers, and technical terms (lilToon, MA, VRChat). Output only the translated text without quotes or explanations."
+        )
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct TranslateConfig {
@@ -18,6 +51,7 @@ pub struct TranslateConfig {
     pub api_base: String,
     pub api_key: String,
     pub model: String,
+    pub target_lang: String, // "zh-CN" | "zh-TW" | "en" | "ja" | "ko"
 }
 
 impl Default for TranslateConfig {
@@ -27,17 +61,20 @@ impl Default for TranslateConfig {
             api_base: String::new(),
             api_key: String::new(),
             model: String::new(),
+            target_lang: "zh-CN".to_string(),
         }
     }
 }
 
-pub fn needs_zh_translation(text: &str) -> bool {
+pub fn needs_translation(text: &str, target_lang: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return false;
     }
 
     let mut cjk = 0usize;
+    let mut kana = 0usize;
+    let mut hangul = 0usize;
     let mut ascii_alpha = 0usize;
 
     for c in trimmed.chars() {
@@ -46,19 +83,44 @@ pub fn needs_zh_translation(text: &str) -> bool {
             '\u{3040}'..='\u{309F}' // Hiragana
                 | '\u{30A0}'..='\u{30FF}' // Katakana
                 | '\u{FF65}'..='\u{FF9F}' // Halfwidth Katakana
-                | '\u{AC00}'..='\u{D7AF}' // Hangul Syllables
-                | '\u{1100}'..='\u{11FF}' // Hangul Jamo
         ) {
-            return true;
-        }
-        if matches!(c, '\u{4E00}'..='\u{9FFF}') {
+            kana += 1;
+        } else if matches!(c, '\u{AC00}'..='\u{D7AF}' | '\u{1100}'..='\u{11FF}') {
+            hangul += 1;
+        } else if matches!(c, '\u{4E00}'..='\u{9FFF}') {
             cjk += 1;
         } else if c.is_ascii_alphabetic() {
             ascii_alpha += 1;
         }
     }
 
-    ascii_alpha >= 3 && cjk * 2 < ascii_alpha
+    match normalize_target_lang(target_lang) {
+        "zh-CN" | "zh-TW" => {
+            if kana > 0 || hangul > 0 {
+                return true;
+            }
+            ascii_alpha >= 3 && cjk * 2 < ascii_alpha
+        }
+        "en" => cjk > 0 || kana > 0 || hangul > 0,
+        "ja" => {
+            // If it already has Kana, assume Japanese (unless mostly English/Korean)
+            if kana > 0 {
+                return hangul > 0 || (ascii_alpha >= 12 && ascii_alpha > (kana + cjk) * 3);
+            }
+            cjk > 0 || hangul > 0 || ascii_alpha >= 3
+        }
+        "ko" => {
+            if hangul > 0 {
+                return false;
+            }
+            cjk > 0 || kana > 0 || ascii_alpha >= 3
+        }
+        _ => true,
+    }
+}
+
+pub fn needs_zh_translation(text: &str) -> bool {
+    needs_translation(text, "zh-CN")
 }
 
 fn split_into_chunks(text: &str, max_chars: usize) -> Vec<String> {
@@ -130,14 +192,16 @@ fn build_openai_endpoint(api_base: &str) -> String {
 async fn translate_clients5_batch(
     client: &reqwest::Client,
     texts: &[&str],
+    target_lang: &str,
 ) -> AppResult<Vec<String>> {
     if texts.is_empty() {
         return Ok(Vec::new());
     }
+    let tl = normalize_target_lang(target_lang);
     let mut query_pairs: Vec<(&str, &str)> = Vec::with_capacity(texts.len() + 3);
     query_pairs.push(("client", "dict-chrome-ex"));
     query_pairs.push(("sl", "auto"));
-    query_pairs.push(("tl", "zh-CN"));
+    query_pairs.push(("tl", tl));
     for t in texts {
         query_pairs.push(("q", *t));
     }
@@ -198,14 +262,16 @@ async fn translate_google_single_get(
     client: &reqwest::Client,
     client_param: &str,
     chunk: &str,
+    target_lang: &str,
 ) -> AppResult<String> {
+    let tl = normalize_target_lang(target_lang);
     let resp = client
         .get(GOOGLE_SINGLE_URL)
         .header(reqwest::header::USER_AGENT, BROWSER_USER_AGENT)
         .query(&[
             ("client", client_param),
             ("sl", "auto"),
-            ("tl", "zh-CN"),
+            ("tl", tl),
             ("dt", "t"),
             ("q", chunk),
         ])
@@ -248,9 +314,13 @@ async fn translate_google_single_get(
     Ok(out)
 }
 
-async fn translate_google_chunk(client: &reqwest::Client, chunk: &str) -> AppResult<String> {
+async fn translate_google_chunk(
+    client: &reqwest::Client,
+    chunk: &str,
+    target_lang: &str,
+) -> AppResult<String> {
     // 1) Primary: clients5 dict-chrome-ex (GET, avoids translate.googleapis.com POST anti-bot 429)
-    if let Ok(mut list) = translate_clients5_batch(client, &[chunk]).await {
+    if let Ok(mut list) = translate_clients5_batch(client, &[chunk], target_lang).await {
         if let Some(first) = list.pop() {
             if !first.trim().is_empty() {
                 return Ok(first);
@@ -258,13 +328,14 @@ async fn translate_google_chunk(client: &reqwest::Client, chunk: &str) -> AppRes
         }
     }
     // 2) Fallback 1: translate.googleapis.com with client=dict-chrome-ex (GET)
-    if let Ok(res) = translate_google_single_get(client, "dict-chrome-ex", chunk).await {
+    if let Ok(res) = translate_google_single_get(client, "dict-chrome-ex", chunk, target_lang).await
+    {
         if !res.trim().is_empty() {
             return Ok(res);
         }
     }
     // 3) Fallback 2: translate.googleapis.com with client=gtx (GET)
-    translate_google_single_get(client, "gtx", chunk).await
+    translate_google_single_get(client, "gtx", chunk, target_lang).await
 }
 
 async fn translate_openai_chunk(
@@ -279,11 +350,7 @@ async fn translate_openai_chunk(
     } else {
         cfg.model.trim()
     };
-    let system_prompt = if is_description {
-        DESCRIPTION_SYSTEM_PROMPT
-    } else {
-        TITLE_SYSTEM_PROMPT
-    };
+    let system_prompt = build_system_prompt(&cfg.target_lang, is_description);
 
     let body = json!({
         "model": model,
@@ -341,7 +408,7 @@ async fn translate_openai_chunk(
     Ok(content.trim().to_string())
 }
 
-pub async fn translate_to_zh(
+pub async fn translate_text(
     client: &reqwest::Client,
     cfg: &TranslateConfig,
     text: &str,
@@ -366,7 +433,7 @@ pub async fn translate_to_zh(
         let part = if use_openai {
             translate_openai_chunk(client, cfg, chunk, is_description).await?
         } else {
-            translate_google_chunk(client, chunk).await?
+            translate_google_chunk(client, chunk, &cfg.target_lang).await?
         };
         translated.push(part);
     }
@@ -374,10 +441,19 @@ pub async fn translate_to_zh(
     Ok(translated.join("\n"))
 }
 
-/// Batch-translate multiple short strings (e.g. item titles) into Simplified Chinese.
+pub async fn translate_to_zh(
+    client: &reqwest::Client,
+    cfg: &TranslateConfig,
+    text: &str,
+    is_description: bool,
+) -> AppResult<String> {
+    translate_text(client, cfg, text, is_description).await
+}
+
+/// Batch-translate multiple short strings (e.g. item titles) into `cfg.target_lang`.
 /// Uses native multi-`q` batching on Google `clients5` (~10x fewer HTTP requests),
 /// falling back cleanly to per-item translation if needed.
-pub async fn translate_batch_to_zh(
+pub async fn translate_batch(
     client: &reqwest::Client,
     cfg: &TranslateConfig,
     texts: &[String],
@@ -389,16 +465,24 @@ pub async fn translate_batch_to_zh(
         cfg.provider.eq_ignore_ascii_case("openai") && !cfg.api_base.trim().is_empty();
     if !use_openai {
         let refs: Vec<&str> = texts.iter().map(|s| s.trim()).collect();
-        if let Ok(batch_out) = translate_clients5_batch(client, &refs).await {
+        if let Ok(batch_out) = translate_clients5_batch(client, &refs, &cfg.target_lang).await {
             return Ok(batch_out);
         }
     }
     let mut out = Vec::with_capacity(texts.len());
     for t in texts {
-        let zh = translate_to_zh(client, cfg, t, false).await?;
-        out.push(zh);
+        let res = translate_text(client, cfg, t, false).await?;
+        out.push(res);
     }
     Ok(out)
+}
+
+pub async fn translate_batch_to_zh(
+    client: &reqwest::Client,
+    cfg: &TranslateConfig,
+    texts: &[String],
+) -> AppResult<Vec<String>> {
+    translate_batch(client, cfg, texts).await
 }
 
 #[cfg(test)]
@@ -424,6 +508,30 @@ mod tests {
         // English & mixed
         assert!(needs_zh_translation("Casual Streetwear Outfit for VRChat"));
         assert!(needs_zh_translation("衣装 Modular Avatar Prefab"));
+    }
+
+    #[test]
+    fn test_normalize_and_needs_translation_multi_lang() {
+        assert_eq!(normalize_target_lang("en-US"), "en");
+        assert_eq!(normalize_target_lang("ja-JP"), "ja");
+        assert_eq!(normalize_target_lang("zh-TW"), "zh-TW");
+        assert_eq!(normalize_target_lang("ko-KR"), "ko");
+        assert_eq!(normalize_target_lang("unknown"), "zh-CN");
+
+        // Target English
+        assert!(needs_translation("マヌカ対応衣装", "en"));
+        assert!(needs_translation("简约日常连衣裙", "en"));
+        assert!(!needs_translation("Casual Streetwear Outfit for VRChat", "en"));
+
+        // Target Japanese
+        assert!(!needs_translation("マヌカ対応衣装", "ja"));
+        assert!(needs_translation("Casual Streetwear Outfit", "ja"));
+        assert!(needs_translation("简约日常连衣裙", "ja"));
+
+        // Target Korean
+        assert!(!needs_translation("귀여운 원피스", "ko"));
+        assert!(needs_translation("マヌカ対応衣装", "ko"));
+        assert!(needs_translation("Casual Streetwear", "ko"));
     }
 
     #[test]

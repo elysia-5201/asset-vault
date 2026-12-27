@@ -1,6 +1,7 @@
 mod agent;
 mod agent_skills;
-mod avatar_health;
+pub mod avatar_health;
+mod avatar_health_code;
 mod cleanup;
 pub mod common;
 mod full_migration;

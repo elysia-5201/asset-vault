@@ -11,6 +11,8 @@ import type {
   LibraryHealthReport, LibraryHealthView, LibraryRecoveryPreview, LibraryRecoveryResult, LibraryRecoverySelection,
 } from "@core/contracts";
 import { LIMIT_BYTES } from "@core/limits";
+import { getActiveLocale } from "./i18n";
+import { tHelper } from "./i18n/modules/helpers";
 import type { LoadoutCheck } from "@core/loadout-outfit";
 import type { ReproductionRecoverySource } from "@core/project-reproduction";
 import type { SearchFacet } from "@core/search-query";
@@ -188,7 +190,7 @@ function fromMock<T>(method: string, path: string, body?: unknown): T {
   const out: MockResult = mockHandle(method, p, q, body);
   if (out.status >= 400) {
     const err = rec(out.body).error as { code?: AppErrorCode; message?: string } | undefined;
-    throw new ApiError(err?.code ?? "INVALID_INPUT", err?.message ?? "mock 请求失败", out.status);
+    throw new ApiError(err?.code ?? "INVALID_INPUT", err?.message ?? tHelper("api.mockRequestFailed"), out.status);
   }
   return out.body as T;
 }
@@ -226,15 +228,15 @@ export async function request<T>(method: string, path: string, body?: unknown, o
     if (e instanceof ApiError) throw e;
     if (e instanceof MockHttpError) throw new ApiError(e.code, e.message, e.status);
     // 调用方主动取消：不当作后端掉线（否则会误切 mock），也不触发健康探测。
-    if (opts.signal?.aborted) throw new ApiError("UPSTREAM_ERROR", "请求已取消", 499);
+    if (opts.signal?.aborted) throw new ApiError("UPSTREAM_ERROR", tHelper("api.requestCancelled"), 499);
     // 网络层失败 —— 但先确认后端是不是真的死了。
     // 反例（实测踩过）：某个请求自己超时（大压缩包列目录、BOOTH 抓取、Unity 桥探测都可能是慢的），
     // 旧逻辑会当场把整个界面切成内置 mock 数据（"10 条目 / 9 资产"），而且再也切不回来 —— 看起来就是"卡住了"。
     if (await probeHealth(1500)) {
       const aborted = (e as Error)?.name === "AbortError";
       throw new ApiError("UPSTREAM_ERROR", aborted
-        ? "这次请求超时了（后端还在，只是太慢；可重试或先缩小范围）"
-        : "请求失败：" + String((e as Error)?.message ?? e), 504);
+        ? tHelper("api.requestTimeout")
+        : tHelper("api.requestFailed", { error: String((e as Error)?.message ?? e) }), 504);
     }
     setMode("mock");
     return fromMock<T>(method, path, body);
@@ -243,24 +245,94 @@ export async function request<T>(method: string, path: string, body?: unknown, o
   }
 }
 
+const BACKEND_ERROR_MAP: ReadonlyArray<readonly [string, string, string]> = [
+  ["连不上 Unity", "Cannot connect to Unity. Open Unity Editor and verify Unity MCP is connected.", "Unity に接続できません。Unity Editor を開き、Unity MCP が接続されているか確認してください。"],
+  ["请从本机 AssetVault 打开 Avatar 诊断", "Please open Avatar Health diagnostics from local AssetVault.", "ローカルの AssetVault から Avatar 診断を開いてください。"],
+  ["请选择 PC 或移动端平台", "Please choose either PC or Mobile platform.", "PC またはモバイルプラットフォームを選択してください。"],
+  ["Unity 正在诊断，请等当前检查完成", "Unity is already running a diagnosis. Please wait for it to finish.", "Unity で診断を実行中です。完了までお待ちください。"],
+  ["SDK 正在构建，请等待当前构建完成", "VRChat SDK is currently building. Please wait for it to complete.", "VRChat SDK がビルド中です。完了までお待ちください。"],
+  ["SDK 正在构建另一个 Avatar", "VRChat SDK is currently building another Avatar.", "VRChat SDK で別のアバターをビルド中です。"],
+  ["诊断记录已过期，请重新检查 Avatar", "Diagnosis report expired. Please run Avatar Health check again.", "診断結果の有効期限が切れました。再度チェックを実行してください。"],
+  ["诊断定位记录已过期，请重新检查", "Locator record expired. Please run the check again.", "場所特定データの有効期限が切れました。再度チェックを実行してください。"],
+  ["请检查场景中的 Avatar，并将 Unity 构建目标切换到所选平台", "Inspect an Avatar in the active scene and switch Unity's Build Target to the selected platform.", "シーン内のアバターを選択し、Unity のビルドターゲットを選択プラットフォームに切り替えてください。"],
+  ["此 Avatar 暂无本地构建记录", "No local build record found for this Avatar yet.", "このアバターのローカルビルド記録はまだありません。"],
+  ["请在 Unity 的 Hierarchy 中选中 Avatar", "Select an Avatar in Unity's Hierarchy or an Avatar Prefab in the Project window.", "Unity の Hierarchy でアバターを選択するか、Project でアバター Prefab を選択してください。"],
+  ["场景中有多个 Avatar，请在 Unity 中选中要检查的对象", "Multiple Avatars found in the scene. Please select the target Avatar in Unity.", "シーン内に複数のアバターがあります。Unity で対象のアバターを選択してください。"],
+  ["请退出 Play Mode，并等 Unity 编译或导入完成后再诊断", "Exit Play Mode and wait for Unity to finish compiling or importing.", "Play Mode を終了し、Unity のコンパイルやインポート完了後に再試行してください。"],
+  ["所选层级太大。请直接选中单个 Avatar 后重试", "Selected hierarchy is too large. Select a single Avatar and try again.", "選択された階層が大きすぎます。単一のアバターを選択して再試行してください。"],
+  ["Unity 无法执行诊断", "Unity could not execute the diagnostic script. Verify Execute Code is enabled in Unity MCP.", "Unity で診断を実行できませんでした。Unity MCP の Execute Code 設定を確認してください。"],
+  ["Unity 返回了不完整或无法识别的诊断报告", "Unity returned an incomplete or invalid diagnostic report. Please retry.", "Unity から不完全な診断レポートが返されました。再試行してください。"],
+  ["无法连接 VRChat SDK Builder", "Cannot reach VRChat SDK Builder. Open VRChat SDK -> Show Control Panel in Unity.", "VRChat SDK Builder に接続できません。Unity で VRChat SDK → Show Control Panel を開いてください。"],
+  ["Unity 或 SDK 正忙", "Unity or VRChat SDK is busy. Please wait for the current task to finish.", "Unity または VRChat SDK が処理中です。完了後に再試行してください。"],
+  ["场景中的 Avatar 已变更", "The Avatar in the scene has changed. Please re-run the check before building.", "シーン内のアバターが変更されました。ビルド前に再度診断してください。"],
+  ["Unity 构建目标已切换", "Unity Build Target changed. Switch back to the selected platform and re-check.", "Unity のビルドターゲットが切り替わりました。元のプラットフォームに戻して再診断してください。"],
+  ["Unity 工程已切换或编辑器重新加载", "Unity project changed or editor reloaded. Please re-run Avatar check.", "Unity プロジェクトが切り替わったか再読み込みされました。再度診断してください。"],
+  ["SDK 未生成 Avatar 包", "VRChat SDK did not produce an Avatar bundle. Check the Unity Console.", "VRChat SDK がアバターバンドルを生成しませんでした。Unity Console を確認してください。"],
+  ["等待 SDK 构建结果超时", "Timed out waiting for VRChat SDK build result. Check Unity Editor.", "VRChat SDK ビルド結果の待機がタイムアウトしました。Unity を確認してください。"],
+  ["定位失败。请确认当前 Unity 工程与诊断报告匹配", "Locate failed. Verify the active Unity project matches the report or re-check.", "場所特定に失敗しました。開いている Unity プロジェクトを確認するか再診断してください。"],
+  ["场景中找不到该对象", "Target object not found in the active Unity scene.", "現在の Unity シーンに対象オブジェクトが見つかりません。"],
+  ["路径不存在", "Path does not exist.", "パスが存在しません。"],
+  ["path 必填", "Path is required.", "パスは必須です。"],
+  ["条目不存在", "Item not found.", "アイテムが見つかりません。"],
+  ["压缩包文件不存在", "Archive file not found on disk.", "アーカイブファイルがディスク上に見つかりません。"],
+  ["需要 BOOTH 登录", "BOOTH login is required.", "BOOTH へのログインが必要です。"],
+];
+
 /** 可读错误文案（含 409 状态机提示）。 */
 export function describeError(e: unknown): string {
+  const loc = getActiveLocale();
+  const translateMsg = (msg: string): string => {
+    if (loc === "zh-CN") return msg;
+    for (const [zhNeedle, enText, jaText] of BACKEND_ERROR_MAP) {
+      if (msg.includes(zhNeedle)) {
+        return loc === "ja-JP" ? jaText : enText;
+      }
+    }
+    return msg;
+  };
   if (e instanceof ApiError) {
+    const msg = translateMsg(e.message);
     // 有子码时用「<message>（<code>）」；无子码保持既有输出（旧 helper 语义不变）
-    if (e.details?.code) return e.message + "（" + e.details.code + "）";
-    if (e.code === "INVALID_TRANSITION") return "状态机拒绝（409 INVALID_TRANSITION）：" + e.message;
-    if (e.code === "CONFLICT") return "冲突（409 CONFLICT）：" + e.message;
-    if (e.code === "LOGIN_REQUIRED") return "需要 BOOTH 登录（401 LOGIN_REQUIRED）：" + e.message;
-    if (e.code === "UPSTREAM_ERROR") return "上游错误（502 UPSTREAM_ERROR）：" + e.message;
-    if (e.code === "NOT_FOUND") return "未找到（404）：" + e.message;
+    if (e.details?.code) return loc === "zh-CN" ? `${msg}（${e.details.code}）` : `${msg} (${e.details.code})`;
+    if (e.code === "INVALID_TRANSITION") {
+      return loc === "en-US" ? `Invalid state transition (409 INVALID_TRANSITION): ${msg}`
+        : loc === "ja-JP" ? `状態遷移エラー (409 INVALID_TRANSITION): ${msg}`
+          : "状态机拒绝（409 INVALID_TRANSITION）：" + msg;
+    }
+    if (e.code === "CONFLICT") {
+      return loc === "en-US" ? `Conflict (409 CONFLICT): ${msg}`
+        : loc === "ja-JP" ? `競合エラー (409 CONFLICT): ${msg}`
+          : "冲突（409 CONFLICT）：" + msg;
+    }
+    if (e.code === "LOGIN_REQUIRED") {
+      return loc === "en-US" ? `BOOTH login required (401 LOGIN_REQUIRED): ${msg}`
+        : loc === "ja-JP" ? `BOOTH ログインが必要です (401 LOGIN_REQUIRED): ${msg}`
+          : "需要 BOOTH 登录（401 LOGIN_REQUIRED）：" + msg;
+    }
+    if (e.code === "UPSTREAM_ERROR") {
+      return loc === "en-US" ? `Upstream error (502 UPSTREAM_ERROR): ${msg}`
+        : loc === "ja-JP" ? `アップストリームエラー (502 UPSTREAM_ERROR): ${msg}`
+          : "上游错误（502 UPSTREAM_ERROR）：" + msg;
+    }
+    if (e.code === "NOT_FOUND") {
+      return loc === "en-US" ? `Not found (404): ${msg}`
+        : loc === "ja-JP" ? `見つかりません (404): ${msg}`
+          : "未找到（404）：" + msg;
+    }
     if (e.code === LIMIT_BYTES) {
       const sizes = /^entry too large: (\d+) bytes > maxBytes (\d+)$/.exec(e.message);
-      if (sizes) return `文件超过读取上限（文件 ${formatBytes(Number(sizes[1]))}，上限 ${formatBytes(Number(sizes[2]))}）`;
+      if (sizes) {
+        return loc === "en-US"
+          ? `File exceeds preview limit (${formatBytes(Number(sizes[1]))} > ${formatBytes(Number(sizes[2]))})`
+          : loc === "ja-JP"
+            ? `ファイルサイズが上限を超えています（${formatBytes(Number(sizes[1]))} / 上限 ${formatBytes(Number(sizes[2]))}）`
+            : `文件超过读取上限（文件 ${formatBytes(Number(sizes[1]))}，上限 ${formatBytes(Number(sizes[2]))}）`;
+      }
     }
-    return e.code + "：" + e.message;
+    return `${e.code}: ${msg}`;
   }
-  if (e instanceof Error) return e.message;
-  return String(e);
+  if (e instanceof Error) return translateMsg(e.message);
+  return translateMsg(String(e));
 }
 
 /** 图片 URL：mock 模式返回内联 data URL，live 模式走 /media/:id。 */
@@ -360,26 +432,30 @@ export function patchItem(id: number, patch: Record<string, unknown>): Promise<I
 }
 export function translateItem(
   id: number,
-  opts: { fields?: ("title" | "description")[]; force?: boolean } = {},
-): Promise<{ ok: boolean; itemId: number; titleZh: string | null; descriptionZh: string | null; translated: string[] }> {
+  opts: { fields?: ("title" | "description")[]; force?: boolean; targetLang?: string; persist?: boolean } = {},
+): Promise<{ ok: boolean; itemId: number; targetLang?: string; titleZh: string | null; descriptionZh: string | null; translated: string[] }> {
   return request("POST", "/items/" + id + "/translate", {
     fields: opts.fields ?? ["title", "description"],
     force: opts.force === true,
+    targetLang: opts.targetLang,
+    persist: opts.persist,
   }, { timeoutMs: 60000 });
 }
 export function startTranslateLibrary(
-  opts: { force?: boolean; includeDescription?: boolean } = {},
+  opts: { force?: boolean; includeDescription?: boolean; targetLang?: string } = {},
 ): Promise<{ ok: boolean; jobId: number; pendingCount: number }> {
   return request("POST", "/items/translate-library", {
     force: opts.force === true,
     includeDescription: opts.includeDescription === true,
+    targetLang: opts.targetLang,
   }, { timeoutMs: 30000 });
 }
 export function translateText(
   text: string,
   isDescription = true,
-): Promise<{ ok: boolean; translated: string; truncated?: boolean }> {
-  return request("POST", "/translate/text", { text, isDescription }, { timeoutMs: 60000 });
+  targetLang?: string,
+): Promise<{ ok: boolean; translated: string; targetLang?: string; truncated?: boolean }> {
+  return request("POST", "/translate/text", { text, isDescription, targetLang }, { timeoutMs: 60000 });
 }
 
 // ---------------- 物品分类（docs/categories.md §4） ----------------
@@ -400,9 +476,9 @@ export function isCategoryApiMissing(e: unknown): boolean {
   return false;
 }
 /** 分类相关请求的可读错误（404 时明确说「后端未提供分类接口」）。 */
-export function categoryApiMessage(e: unknown, action = "分类操作"): string {
-  if (isCategoryApiMissing(e)) return action + "失败：后端未提供分类接口（" + describeError(e) + "）";
-  return action + "失败：" + describeError(e);
+export function categoryApiMessage(e: unknown, action = tHelper("api.categoryAction")): string {
+  if (isCategoryApiMissing(e)) return tHelper("api.categoryApiMissing", { action, error: describeError(e) });
+  return tHelper("api.categoryApiFailed", { action, error: describeError(e) });
 }
 
 const num01 = (v: unknown, dflt: number): number => {
@@ -759,14 +835,14 @@ export async function matchAvatars(id: number): Promise<JobIdResponse> {
 export async function checkAppUpdate(force = false): Promise<UpdateCheckResponse> {
   const nowIso = (): string => new Date().toISOString();
   if (mode === "mock") {
-    return { ok: false, error: "内置 mock 数据模式：后端不可达，暂时无法检查更新", current: "?", checkedAt: nowIso() };
+    return { ok: false, error: tHelper("api.updateMockMode"), current: "?", checkedAt: nowIso() };
   }
   try {
     const raw = rec(await request<unknown>("GET", "/update-check" + queryString({ force: force ? 1 : undefined })));
     if (raw.ok === false) {
       return {
         ok: false,
-        error: typeof raw.error === "string" && raw.error ? raw.error : "检查更新失败（服务端没给出原因）",
+        error: typeof raw.error === "string" && raw.error ? raw.error : tHelper("api.updateFailedNoReason"),
         current: typeof raw.current === "string" ? raw.current : "?",
         checkedAt: typeof raw.checkedAt === "string" ? raw.checkedAt : nowIso(),
       };
@@ -882,7 +958,7 @@ export async function readEntry(
   try {
     const res = await fetch(API_BASE + "/assets/" + assetId + "/entry" + q, { signal: t.signal });
     if (!res.ok) {
-      throw await readHttpError(res, "读取包内文件失败：HTTP " + res.status, res.status === 404 ? "NOT_FOUND" : "INVALID_INPUT");
+      throw await readHttpError(res, tHelper("api.readEntryFailed", { status: res.status }), res.status === 404 ? "NOT_FOUND" : "INVALID_INPUT");
     }
     const ct = res.headers.get("content-type") ?? "application/octet-stream";
     if (ct.startsWith("image/")) {
@@ -1059,7 +1135,7 @@ export interface StageDownloadResponse {
 export async function stageDownload(body: StageDownloadBody, opts: { signal?: AbortSignal } = {}): Promise<StageDownloadResponse> {
   const raw = rec(await request<unknown>("POST", "/import/download", { ...body, stage: true }, { timeoutMs: 300000, signal: opts.signal }));
   if (raw.staged !== true || typeof raw.stageToken !== "string" || raw.stageToken === "") {
-    throw new ApiError("UPSTREAM_ERROR", "下载响应不是 stage 形状（缺少 staged/stageToken）：后端未启用 stage=true", 502);
+    throw new ApiError("UPSTREAM_ERROR", tHelper("api.stageShapeInvalid"), 502);
   }
   const pre = rec(raw.precheck);
   const budget = rec(pre.budget);
@@ -1298,7 +1374,7 @@ export async function listProjects(): Promise<{ projects: ProjectRow[] }> {
 }
 export async function registerProject(path: string, name?: string): Promise<number> {
   const { id } = await request<{ id: number }>("POST", "/projects", { name, path });
-  if (!Number.isSafeInteger(id) || id <= 0) throw new Error("未收到登记的工程编号");
+  if (!Number.isSafeInteger(id) || id <= 0) throw new Error(tHelper("api.missingProjectId"));
   return id;
 }
 
@@ -1383,7 +1459,7 @@ export function runProjectReproduction(
 export async function getProjectUsage(projectId: number, signal?: AbortSignal): Promise<ProjectUsageResponse> {
   const usage = await request<ProjectUsageResponse>("GET", "/projects/" + projectId + "/usage", undefined, { signal });
   if (usage?.projectId !== projectId || !Array.isArray(usage.items)) {
-    throw new Error("未收到所选工程的引用记录");
+    throw new Error(tHelper("api.missingProjectUsage"));
   }
   return usage;
 }
@@ -1450,9 +1526,11 @@ export async function updateSettings(patch: Partial<{
   autoCheckUpdate: boolean;
   backupKeepCount: number;
   themeMode: "dark" | "light" | "system";
+  uiLocale: "system" | "zh-CN" | "en-US" | "ja-JP";
   searchSynonymsCustom: string;
   translateEnabled: boolean;
   translateProvider: "google" | "openai";
+  translateTargetLang: "auto" | "zh-CN" | "zh-TW" | "en" | "ja" | "ko";
   translateApiBase: string;
   translateApiKey: string;
   translateModel: string;
@@ -1761,7 +1839,7 @@ function planUnitOf(raw: unknown, idx: number): ImportPlanUnit {
     unitId,
     itemId,
     assetId: numField(o, "assetId", "asset_id"),
-    title: String(o.title ?? o.name ?? (relPath ? relPath.split(/[\\/:]/).at(-1) : null) ?? baseName ?? ("包 #" + unitId)),
+    title: String(o.title ?? o.name ?? (relPath ? relPath.split(/[\\/:]/).at(-1) : null) ?? baseName ?? tHelper("api.packageLabel", { id: unitId })),
     packagePath: path,
     relPath,
     policy: typeof o.policy === "string" && o.policy ? o.policy : "unknown_structure",
@@ -1885,7 +1963,7 @@ function planOf(raw: unknown): ImportPlan {
     const unitId = String(diff.unitId ?? "");
     if (!/^\d+$/.test(unitId)) continue;
     if (diff.state === "unavailable") {
-      projectDiffs.push({ unitId, state: "unavailable", reason: String(diff.reason ?? "未能核对工程") });
+      projectDiffs.push({ unitId, state: "unavailable", reason: String(diff.reason ?? tHelper("api.projectDiffUnavailable")) });
     } else if (diff.state === "checked") {
       const examples = arr<unknown>(diff.examples).flatMap((value) => {
         const entry = rec(value);
@@ -2038,7 +2116,7 @@ export async function createImportPlans(body: {
   return {
     plans: plans.filter((p) => p.id > 0),
     errors: plans.filter((p) => p.id <= 0).map((p) => ({
-      itemId: p.itemId, message: p.error?.message ?? "未生成导入检查结果",
+      itemId: p.itemId, message: p.error?.message ?? tHelper("api.noImportCheckResult"),
     })),
   };
 }
@@ -2700,7 +2778,7 @@ function dispatchSseFrame(frame: string, handlers: AgentStreamHandlers): void {
       }
       break;
     case "error":
-      handlers.onError?.(typeof obj.message === "string" ? obj.message : "流式响应出错");
+      handlers.onError?.(typeof obj.message === "string" ? obj.message : tHelper("api.streamError"));
       break;
     default:
       break;
@@ -2732,7 +2810,7 @@ export async function streamAgentChat(
     throw await readHttpError(res, "POST " + path + " → HTTP " + res.status);
   }
   if (!res.body) {
-    throw new ApiError("UPSTREAM_ERROR", "服务端未返回可读的事件流", 502);
+    throw new ApiError("UPSTREAM_ERROR", tHelper("api.noReadableStream"), 502);
   }
 
   const reader = res.body.getReader();

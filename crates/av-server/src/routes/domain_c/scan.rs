@@ -52,10 +52,6 @@ pub fn router() -> Router<AppState> {
 #[derive(Clone)]
 struct ScannedFile {
     path: String,
-    size: u64,
-    mtime: String,
-    container: String,
-    kind: String,
 }
 
 struct ScanWalkResult {
@@ -178,15 +174,7 @@ fn walk_candidates_sync(root_path: &str, max_depth: usize, limit: usize) -> ApiR
         }
         res.files += 1;
         res.bytes += meta.len();
-        let kind = if ext == "unitypackage" { "unitypackage" } else { "archive" };
-        let mtime = meta.modified().ok().map(iso_from_system_time).unwrap_or_else(now_iso);
-        res.files_out.push(ScannedFile {
-            path: p_str,
-            size: meta.len(),
-            mtime,
-            container: ext,
-            kind: kind.to_string(),
-        });
+        res.files_out.push(ScannedFile { path: p_str });
     }
 
     res.complete = !res.truncated && res.error_count == 0 && res.root_readable;

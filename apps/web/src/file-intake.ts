@@ -69,6 +69,7 @@ declare global {
       registerProtocol?(): Promise<{ ok: boolean; exe: string }>;
       openDirectory?(path: string): Promise<boolean>;
       setAlwaysOnTop?(enabled: boolean): Promise<boolean>;
+      setTrayLocale?(locale: string): Promise<boolean>;
     };
   }
 }

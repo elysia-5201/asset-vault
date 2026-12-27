@@ -4,6 +4,8 @@
  *
  * 纪律：总数未知时绝不写 0；「还有下一页」只在有证据时成立（要么 total 明示，要么本页满页）。
  */
+import { tHelper } from "./i18n/modules/helpers";
+
 export const HISTORY_LIMIT = 20;
 export const HISTORY_MAX_LIMIT = 100;
 /** 单条控制台消息在列表/详情里的预览上限（字符）；超出可展开看全文。 */
@@ -46,10 +48,12 @@ export function historyPage(p: { offset: number; limit: number; returned: number
   const returned = Math.max(0, intOf(p.returned, 0));
   const from = offset + 1;
   const to = offset + returned;
-  const totalText = p.total === null || p.total === undefined ? "总数未提供" : "共 " + p.total + " 条";
+  const totalText = p.total === null || p.total === undefined
+    ? tHelper("history.totalUnknown")
+    : tHelper("history.totalCount", { total: p.total });
   const text = returned > 0
-    ? "第 " + from + "–" + to + " 条 · " + totalText
-    : "第 " + from + " 条起没有记录 · " + totalText;
+    ? tHelper("history.rangeWithRows", { from, to, totalText })
+    : tHelper("history.rangeEmpty", { from, totalText });
   const hasPrev = offset > 0;
   const hasNext = p.total === null || p.total === undefined
     ? returned === limit
@@ -59,7 +63,7 @@ export function historyPage(p: { offset: number; limit: number; returned: number
 
 /** 载入中的范围提示：换页时旧行已清空，不能用旧行数算范围，也不写「没有记录」。 */
 export function loadingText(offset: number): string {
-  return "第 " + (clampOffset(offset) + 1) + " 条起 · 载入中…";
+  return tHelper("history.loading", { from: clampOffset(offset) + 1 });
 }
 
 export interface EmptyState {
@@ -79,15 +83,15 @@ export function emptyStateText(p: { offset: number; total: number | null }): Emp
   if (offset === 0 && total === 0) {
     return {
       kind: "none",
-      title: "还没有执行记录",
-      hint: "这里只展示已经发生过的导入执行；生成/执行计划仍走工作台。",
+      title: tHelper("history.emptyNoneTitle"),
+      hint: tHelper("history.emptyNoneHint"),
     };
   }
+  const totalText = total === null ? tHelper("history.totalUnknown") : tHelper("history.totalCount", { total });
   return {
     kind: "out_of_range",
-    title: "本页没有记录",
-    hint: "第 " + (offset + 1) + " 条起没有记录 · " + (total === null ? "总数未提供" : "共 " + total + " 条") +
-      "；可能记录已被删除或总数变小，点「刷新」回到第一页。",
+    title: tHelper("history.emptyOutTitle"),
+    hint: tHelper("history.emptyOutHint", { from: offset + 1, totalText }),
   };
 }
 
@@ -96,7 +100,7 @@ export function previewText(text: string, max = PREVIEW_MAX): string {
   const s = String(text ?? "");
   const cap = Math.max(1, intOf(max, PREVIEW_MAX));
   if (s.length <= cap) return s;
-  return s.slice(0, cap) + "…（已截断 " + (s.length - cap) + " 字符）";
+  return tHelper("history.truncated", { slice: s.slice(0, cap), count: s.length - cap });
 }
 
 /** 迟到响应判定：携带的序号不是最新序号 → 丢弃（先选 A 后选 B，A 迟到不得覆盖 B）。 */

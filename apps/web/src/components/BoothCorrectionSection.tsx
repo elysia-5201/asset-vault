@@ -11,6 +11,7 @@
 import { useRef, useState } from "react";
 import { ApiError, boothCorrectionConfirm, boothCorrectionPreview, describeError } from "../api";
 import type { BoothCorrectionConfirmBody, BoothCorrectionPreview } from "../api";
+import { tDetail, useDetailT } from "../i18n/modules/detail";
 import { Spinner } from "./ui";
 
 export interface BoothCorrectionConflict {
@@ -75,39 +76,43 @@ export function createBoothCorrectionHandlers(deps: BoothCorrectionHandlerDeps):
         deps.setPreview(null);
         deps.setConfirmed(false);
         deps.onToast("bad", c.code === "BOOTH_CORRECTION_STALE"
-          ? "条目绑定已变化，请重新预览"
-          : "目标商品与预览不一致，请重新预览");
+          ? tDetail("booth.stale")
+          : tDetail("booth.targetMismatch"));
         return;
       }
       if (c?.code === "BOOTH_CORRECTION_OCCUPIED") {
-        deps.onToast("bad", "目标商品已被 #" + (c.conflictItemId ?? "?") + (c.title ? "「" + c.title + "」" : "") + " 占用");
+        deps.onToast("bad", tDetail("booth.occupied", {
+          id: c.conflictItemId ?? "?",
+          title: c.title ? ` "${c.title}"` : "",
+        }));
         return;
       }
       const message = deps.describeError(e);
       deps.setError(message);
-      deps.onToast("bad", label + "失败：" + message);
+      const actionLabel = label === "confirm" ? tDetail("booth.actionConfirm") : tDetail("booth.actionPreview");
+      deps.onToast("bad", tDetail("booth.actionFailed", { action: actionLabel, err: message }));
     } finally {
       deps.setBusy("");
     }
   };
 
-  const preview = () => run("预览", async () => {
+  const preview = () => run("preview", async () => {
     const url = deps.getUrl().trim();
-    if (!url) { deps.onToast("bad", "先填 BOOTH 商品链接"); return; }
+    if (!url) { deps.onToast("bad", tDetail("booth.enterUrl")); return; }
     const p = await deps.api.preview(deps.itemId, url);
     deps.setPreview(p);
     deps.setConfirmed(false);
     deps.onToast("info", p.conflict
-      ? "预览完成（未写入）：目标商品已被 #" + p.conflict.itemId + "「" + p.conflict.title + "」占用"
-      : "预览完成（未写入）：将更正为 " + p.target.itemId);
+      ? tDetail("booth.previewConflict", { id: p.conflict.itemId, title: p.conflict.title })
+      : tDetail("booth.previewOk", { id: p.target.itemId }));
   });
 
-  const confirm = () => run("确认更正", async () => {
+  const confirm = () => run("confirm", async () => {
     const p = deps.getPreview();
-    if (!p) { deps.onToast("bad", "先预览再确认"); return; }
-    if (!deps.getConfirmed()) { deps.onToast("bad", "请先勾选确认更正"); return; }
+    if (!p) { deps.onToast("bad", tDetail("booth.previewFirst")); return; }
+    if (!deps.getConfirmed()) { deps.onToast("bad", tDetail("booth.checkConfirmFirst")); return; }
     if (p.conflict) {
-      deps.onToast("bad", "目标商品已被 #" + p.conflict.itemId + "「" + p.conflict.title + "」占用，不能更正");
+      deps.onToast("bad", tDetail("booth.cannotFixOccupied", { id: p.conflict.itemId, title: p.conflict.title }));
       return;
     }
     const body: BoothCorrectionConfirmBody = {
@@ -119,7 +124,7 @@ export function createBoothCorrectionHandlers(deps: BoothCorrectionHandlerDeps):
       confirm: true,
     };
     const r = await deps.api.confirm(deps.itemId, body);
-    deps.onToast("ok", r.changed ? "已更正 BOOTH 绑定" : "绑定已一致，未改动");
+    deps.onToast("ok", r.changed ? tDetail("booth.fixedToast") : tDetail("booth.alreadyMatchedToast"));
     deps.setPreview(null);
     deps.setConfirmed(false);
     deps.reload();
@@ -141,6 +146,7 @@ export function BoothCorrectionSection(props: {
   onChanged: () => void;
   onToast: (kind: "ok" | "bad" | "info", text: string) => void;
 }) {
+  const td = useDetailT();
   const [open, setOpen] = useState(false);
   const [url, setUrl] = useState("");
   const [preview, setPreview] = useState<BoothCorrectionPreview | null>(null);
@@ -170,8 +176,8 @@ export function BoothCorrectionSection(props: {
       <button
         className="btn tiny"
         onClick={() => { setOpen((v) => !v); setError(""); }}
-        title="预览旧/新商品后显式确认更正；不改标题/图片/资产"
-      >{open ? "收起更正" : "更正 BOOTH…"}</button>
+        title={td("booth.toggleTitle")}
+      >{open ? td("booth.collapse") : td("booth.open")}</button>
       {open && (
         <div style={{ marginTop: "6px", borderTop: "1px solid var(--line-soft)", paddingTop: "6px" }}>
           <div className="row wrap" style={{ gap: "6px" }}>
@@ -182,25 +188,39 @@ export function BoothCorrectionSection(props: {
               placeholder="https://booth.pm/ja/items/222"
               onChange={(e) => { setUrl(e.target.value); setPreview(null); setConfirmed(false); }}
             />
-            <button className="btn tiny" disabled={!!busy} onClick={() => void handlers.preview()}>预览</button>
-            <button className="btn tiny ghost" disabled={!!busy} onClick={handlers.cancel}>取消</button>
+            <button className="btn tiny" disabled={!!busy} onClick={() => void handlers.preview()}>{td("booth.actionPreview")}</button>
+            <button className="btn tiny ghost" disabled={!!busy} onClick={handlers.cancel}>{td("booth.cancel")}</button>
           </div>
           {error && <div className="hint" style={{ color: "var(--bad)" }}>{error}</div>}
           {preview && (
             <div className="hint" style={{ marginTop: "4px" }}>
-              当前：{preview.current.sourceSite ?? "—"} {preview.current.sourceItemId ?? "—"} · {preview.current.sourceUrl ?? "—"}
-              <br />目标：{preview.target.itemId} · {preview.target.title} · {preview.target.shop?.name ?? "—"} · {preview.target.priceText ?? "—"} · {preview.target.imageCount} 图 / {preview.target.fileCount} 文件
-              <br />将改：{preview.willChange.join("、") || "—"}；保留：{preview.willPreserve.join("、") || "—"}
-              <br />标题/描述/备注/图片/资产等人工资料不会被覆盖。
+              {td("booth.currentLine", {
+                site: preview.current.sourceSite ?? "—",
+                id: preview.current.sourceItemId ?? "—",
+                url: preview.current.sourceUrl ?? "—",
+              })}
+              <br />{td("booth.targetLine", {
+                id: preview.target.itemId,
+                title: preview.target.title,
+                shop: preview.target.shop?.name ?? "—",
+                price: preview.target.priceText ?? "—",
+                images: preview.target.imageCount,
+                files: preview.target.fileCount,
+              })}
+              <br />{td("booth.diffLine", {
+                change: preview.willChange.join(", ") || "—",
+                preserve: preview.willPreserve.join(", ") || "—",
+              })}
+              <br />{td("booth.preserveNote")}
               {preview.conflict && (
-                <div style={{ color: "var(--warn)" }}>目标商品已被 #{preview.conflict.itemId}「{preview.conflict.title}」占用，不能更正。</div>
+                <div style={{ color: "var(--warn)" }}>{td("booth.conflictText", { id: preview.conflict.itemId, title: preview.conflict.title })}</div>
               )}
             </div>
           )}
           {preview && !preview.conflict && (
             <label className="chk" style={{ marginTop: "4px" }}>
               <input type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />
-              我确认把来源更正为 #{preview.target.itemId}（不改标题/图片/资产）
+              {td("booth.confirmCheckbox", { id: preview.target.itemId })}
             </label>
           )}
           <div className="row" style={{ gap: "6px", marginTop: "4px" }}>
@@ -208,7 +228,7 @@ export function BoothCorrectionSection(props: {
               className="btn tiny"
               disabled={!!busy || !preview || !confirmed || !!preview?.conflict}
               onClick={() => void handlers.confirm()}
-            >{busy === "确认更正" ? <Spinner /> : "确认更正"}</button>
+            >{busy === "confirm" ? <Spinner /> : td("booth.actionConfirm")}</button>
           </div>
         </div>
       )}

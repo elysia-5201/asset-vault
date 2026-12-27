@@ -47,6 +47,10 @@ function setConnection(next) {
   updateActionBadge();
 }
 
+function t(key, subs, fallback) {
+  try { return chrome.i18n?.getMessage?.(key, subs) || fallback; } catch { return fallback; }
+}
+
 function updateActionBadge() {
   if (!chrome.action) return;
   const { state, port, totalItems, boothItems } = connectionState;
@@ -55,19 +59,21 @@ function updateActionBadge() {
     chrome.action.setBadgeBackgroundColor({ color: "#16a34a" }).catch(() => {});
     chrome.action.setBadgeTextColor?.({ color: "#ffffff" }).catch?.(() => {});
     const counts = typeof totalItems === "number"
-      ? " · 库内 " + totalItems + " 条" + (typeof boothItems === "number" ? "（BOOTH " + boothItems + " 条）" : "")
+      ? (typeof boothItems === "number"
+        ? t("badgeCountsWithBooth", [String(totalItems), String(boothItems)], " · 库内 " + totalItems + " 条（BOOTH " + boothItems + " 条）")
+        : t("badgeCounts", [String(totalItems)], " · 库内 " + totalItems + " 条"))
       : "";
-    chrome.action.setTitle({ title: "AssetVault 已连接 (127.0.0.1:" + port + ")" + counts }).catch(() => {});
+    chrome.action.setTitle({ title: t("actionTitleConnected", [String(port), counts], "AssetVault 已连接 (127.0.0.1:" + port + ")" + counts) }).catch(() => {});
   } else if (state === "offline") {
     chrome.action.setBadgeText({ text: "OFF" }).catch(() => {});
     chrome.action.setBadgeBackgroundColor({ color: "#dc2626" }).catch(() => {});
     chrome.action.setBadgeTextColor?.({ color: "#ffffff" }).catch?.(() => {});
-    chrome.action.setTitle({ title: "AssetVault 未连接 — 请启动 AssetVault 桌面端" }).catch(() => {});
+    chrome.action.setTitle({ title: t("actionTitleOffline", undefined, "AssetVault 未连接 — 请启动 AssetVault 桌面端") }).catch(() => {});
   } else {
     chrome.action.setBadgeText({ text: "…" }).catch(() => {});
     chrome.action.setBadgeBackgroundColor({ color: "#2563eb" }).catch(() => {});
     chrome.action.setBadgeTextColor?.({ color: "#ffffff" }).catch?.(() => {});
-    chrome.action.setTitle({ title: "正在检测 AssetVault 连接…" }).catch(() => {});
+    chrome.action.setTitle({ title: t("actionTitleChecking", undefined, "正在检测 AssetVault 连接…") }).catch(() => {});
   }
 }
 

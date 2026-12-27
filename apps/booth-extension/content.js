@@ -5,10 +5,13 @@
   const RETRY_MS = 8_000;
   const BADGE = "data-assetvault-booth-status";
   const CONN_ATTR = "data-assetvault-booth-conn";
+  function t(key, subs, fallback) {
+    try { return chrome.i18n?.getMessage?.(key, subs) || fallback; } catch { return fallback; }
+  }
   const styles = {
-    imported: ["已导入 AssetVault", "#e8f5ee", "#17663a"],
-    saved: ["已入库 AssetVault · 无本地文件", "#fff4d6", "#755300"],
-    offline: ["AssetVault 暂不可连接", "#edf0f4", "#4b5563"],
+    imported: [t("badgeImported", undefined, "已导入 AssetVault"), "#e8f5ee", "#17663a"],
+    saved: [t("badgeSaved", undefined, "已入库 AssetVault · 无本地文件"), "#fff4d6", "#755300"],
+    offline: [t("badgeOffline", undefined, "AssetVault 暂不可连接"), "#edf0f4", "#4b5563"],
   };
 
   const statuses = new Map();
@@ -136,7 +139,7 @@
       minBtn.type = "button";
       minBtn.dataset.role = "toggle";
       minBtn.textContent = "×";
-      minBtn.title = "折叠状态角标";
+      minBtn.title = t("pillCollapseTitle", undefined, "折叠状态角标");
       minBtn.style.cssText = "padding:0 2px;margin:0 0 0 2px;border:0;background:transparent;color:inherit;opacity:0.7;font:700 13px/1 system-ui,sans-serif;cursor:pointer;";
       minBtn.addEventListener("click", (e) => {
         e.stopPropagation();
@@ -156,10 +159,33 @@
     if (!dot || !label || !minBtn) return;
 
     const palette = connState === "connected"
-      ? { bg: "rgba(15, 23, 35, 0.92)", border: "1px solid rgba(34, 197, 94, 0.55)", color: "#dcfce7", dot: "#22c55e", text: "AssetVault 已连接", title: "AssetVault 已连接" + (connPort ? " (127.0.0.1:" + connPort + ")" : "") + " · 点击刷新状态" }
+      ? {
+          bg: "rgba(15, 23, 35, 0.92)",
+          border: "1px solid rgba(34, 197, 94, 0.55)",
+          color: "#dcfce7",
+          dot: "#22c55e",
+          text: t("pillConnected", undefined, "AssetVault 已连接"),
+          title: connPort
+            ? t("pillConnectedTitlePort", [String(connPort)], "AssetVault 已连接 (127.0.0.1:" + connPort + ") · 点击刷新状态")
+            : t("pillConnectedTitle", undefined, "AssetVault 已连接 · 点击刷新状态"),
+        }
       : connState === "offline"
-        ? { bg: "rgba(28, 19, 22, 0.94)", border: "1px solid rgba(239, 68, 68, 0.6)", color: "#fee2e2", dot: "#ef4444", text: "AssetVault 未连接 · 重试", title: "未连接到 AssetVault 桌面端 · 点击重试" }
-        : { bg: "rgba(15, 23, 35, 0.92)", border: "1px solid rgba(96, 165, 250, 0.5)", color: "#dbeafe", dot: "#60a5fa", text: "AssetVault 连接中…", title: "正在检测 AssetVault 连接…" };
+        ? {
+            bg: "rgba(28, 19, 22, 0.94)",
+            border: "1px solid rgba(239, 68, 68, 0.6)",
+            color: "#fee2e2",
+            dot: "#ef4444",
+            text: t("pillOffline", undefined, "AssetVault 未连接 · 重试"),
+            title: t("pillOfflineTitle", undefined, "未连接到 AssetVault 桌面端 · 点击重试"),
+          }
+        : {
+            bg: "rgba(15, 23, 35, 0.92)",
+            border: "1px solid rgba(96, 165, 250, 0.5)",
+            color: "#dbeafe",
+            dot: "#60a5fa",
+            text: t("pillChecking", undefined, "AssetVault 连接中…"),
+            title: t("pillCheckingTitle", undefined, "正在检测 AssetVault 连接…"),
+          };
 
     const dotShadow = "0 0 0 3px " + palette.dot + "33";
     if (host.style.background !== palette.bg) host.style.background = palette.bg;
@@ -217,7 +243,7 @@
           position = { value: target.style.position, priority: target.style.getPropertyPriority("position") };
           target.style.setProperty("position", "relative", position.priority);
         }
-        badge.textContent = state === "imported" ? "✓" : "库";
+        badge.textContent = state === "imported" ? "✓" : t("badgeSavedShort", undefined, "库");
         badge.title = label;
         badge.setAttribute("role", "img");
         badge.setAttribute("aria-label", label);
@@ -243,32 +269,34 @@
         button.type = "button";
         button.dataset.assetvaultBoothInbox = "1";
         button.dataset.itemId = detailId;
-        button.textContent = "添加到 AssetVault 收件箱";
+        button.textContent = t("btnAddInbox", undefined, "添加到 AssetVault 收件箱");
         button.style.cssText = "display:inline-block;margin:8px 0;padding:6px 12px;border:0;border-radius:6px;background:#315fca;color:white;font:600 13px system-ui,sans-serif;cursor:pointer";
         button.addEventListener("click", async () => {
           button.disabled = true;
-          button.textContent = "正在添加…";
+          button.textContent = t("btnAdding", undefined, "正在添加…");
           let reply;
           try {
             reply = await chrome.runtime.sendMessage({ type: "booth-inbox", itemId: detailId, title: title.textContent.trim().slice(0, 300) });
           } catch {
             button.disabled = false;
-            button.textContent = "扩展已更新，请刷新页面";
+            button.textContent = t("msgExtUpdated", undefined, "扩展已更新，请刷新页面");
             return;
           }
           if (reply?.ok) {
             connState = "connected";
             renderConnectionPill();
-            button.textContent = reply.alreadyInLibrary ? "已在 AssetVault 中" : "已添加到 AssetVault 收件箱";
+            button.textContent = reply.alreadyInLibrary
+              ? t("msgAlreadyInLibrary", undefined, "已在 AssetVault 中")
+              : t("msgAddedInbox", undefined, "已添加到 AssetVault 收件箱");
             statuses.set(detailId, { inLibrary: true, hasLocalFile: false, expires: Date.now() + REFRESH_MS });
             setTimeout(() => { button.remove(); schedule(); }, 1200);
           } else {
             if (reply?.error === "offline") { connState = "offline"; renderConnectionPill(); }
             button.disabled = false;
-            button.textContent = reply?.error === "invalid-request" ? "无法添加此商品"
-              : reply?.error === "trashed" ? "该商品已在 AssetVault 回收站，请先恢复"
-                : reply?.error === "server-error" ? "AssetVault 服务异常，请稍后重试"
-                  : "AssetVault 不可用，点击重试";
+            button.textContent = reply?.error === "invalid-request" ? t("errCannotAdd", undefined, "无法添加此商品")
+              : reply?.error === "trashed" ? t("errTrashed", undefined, "该商品已在 AssetVault 回收站，请先恢复")
+                : reply?.error === "server-error" ? t("errServerError", undefined, "AssetVault 服务异常，请稍后重试")
+                  : t("errUnavailableRetry", undefined, "AssetVault 不可用，点击重试");
           }
         });
         title.after(button);
@@ -281,28 +309,28 @@
         button.type = "button";
         button.dataset.assetvaultBoothOpen = "1";
         button.dataset.itemId = detailId;
-        button.textContent = "在 AssetVault 中打开商品";
+        button.textContent = t("btnOpenInApp", undefined, "在 AssetVault 中打开商品");
         button.style.cssText = "display:inline-block;margin:8px 0 8px 6px;padding:6px 12px;border:0;border-radius:6px;background:#17663a;color:white;font:600 13px system-ui,sans-serif;cursor:pointer";
         button.addEventListener("click", async () => {
           button.disabled = true;
-          button.textContent = "正在打开 AssetVault…";
+          button.textContent = t("btnOpening", undefined, "正在打开 AssetVault…");
           let reply;
           try {
             reply = await chrome.runtime.sendMessage({ type: "booth-open", itemId: detailId });
           } catch {
             button.disabled = false;
-            button.textContent = "扩展已更新，请刷新页面";
+            button.textContent = t("msgExtUpdated", undefined, "扩展已更新，请刷新页面");
             return;
           }
           if (reply?.ok) { connState = "connected"; renderConnectionPill(); }
           else if (reply?.error === "offline") { connState = "offline"; renderConnectionPill(); }
           button.disabled = false;
-          button.textContent = reply?.ok ? "已在 AssetVault 中打开"
-            : reply?.error === "not-found" ? "库中未找到该商品"
-              : reply?.error === "invalid-request" ? "无效的商品编号"
-                : reply?.error === "server-error" ? "AssetVault 服务异常，请稍后重试"
-                  : "AssetVault 不可用，点击重试";
-          if (reply?.ok) setTimeout(() => { button.textContent = "在 AssetVault 中打开商品"; }, 1500);
+          button.textContent = reply?.ok ? t("msgOpened", undefined, "已在 AssetVault 中打开")
+            : reply?.error === "not-found" ? t("errNotFound", undefined, "库中未找到该商品")
+              : reply?.error === "invalid-request" ? t("errInvalidId", undefined, "无效的商品编号")
+                : reply?.error === "server-error" ? t("errServerError", undefined, "AssetVault 服务异常，请稍后重试")
+                  : t("errUnavailableRetry", undefined, "AssetVault 不可用，点击重试");
+          if (reply?.ok) setTimeout(() => { button.textContent = t("btnOpenInApp", undefined, "在 AssetVault 中打开商品"); }, 1500);
         });
         title.after(button);
       }

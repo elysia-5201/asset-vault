@@ -41,6 +41,8 @@ import type {
   AgentToolCallRecord,
 } from "../types";
 import { Spinner } from "./ui";
+import { useI18n } from "../i18n";
+import { tWorkbench, useWorkbenchT } from "../i18n/modules/workbench";
 
 const URL_RE = /(https?:\/\/[^\s<>"'）)\]]+)/gu;
 const PINNED_SKILLS_KEY = "av.agent.pinnedSkills";
@@ -72,7 +74,7 @@ async function compressImageToDataUrl(file: File): Promise<{ dataUrl: string; mi
   const rawDataUrl = await new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result || ""));
-    reader.onerror = () => reject(new Error("读取图片失败"));
+    reader.onerror = () => reject(new Error(tWorkbench("ag.imgReadErr")));
     reader.readAsDataURL(file);
   });
   // If GIF or small enough (<700 KB), keep original directly
@@ -83,7 +85,7 @@ async function compressImageToDataUrl(file: File): Promise<{ dataUrl: string; mi
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {
       const el = new Image();
       el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error("解码图片失败"));
+      el.onerror = () => reject(new Error(tWorkbench("ag.imgDecodeErr")));
       el.src = rawDataUrl;
     });
     const maxEdge = 1600;
@@ -301,7 +303,7 @@ function renderMarkdownTextBlock(block: string, keyPrefix: string): ReactNode[] 
   return out;
 }
 
-function renderAgentMarkdown(content: string, onCopyCode?: (code: string) => void): ReactNode[] {
+function renderAgentMarkdown(content: string, onCopyCode?: (code: string) => void, copyLabel = tWorkbench("ag.copy")): ReactNode[] {
   const segments = content.split(/(```[\s\S]*?```)/gu);
   const nodes: ReactNode[] = [];
   for (let i = 0; i < segments.length; i++) {
@@ -322,7 +324,7 @@ function renderAgentMarkdown(content: string, onCopyCode?: (code: string) => voi
                 className="agent-code-copy"
                 onClick={() => onCopyCode(code)}
               >
-                复制
+                {copyLabel}
               </button>
             )}
           </div>
@@ -374,6 +376,7 @@ function renderThinkingBox(
   isLive: boolean,
   hasContent: boolean,
   reasoningTokens?: number,
+  thinkingLabel = tWorkbench("ag.thinking"),
 ) {
   const text = thinking;
   if (!text.trim()) return null;
@@ -385,10 +388,10 @@ function renderThinkingBox(
       <summary>
         {isLive && !hasContent ? (
           <>
-            <Spinner /> 💭 正在思考逻辑… ({tokLabel})
+            <Spinner /> 💭 {thinkingLabel}… ({tokLabel})
           </>
         ) : (
-          <>💭 思考过程（{tokLabel}）</>
+          <>💭 {thinkingLabel} ({tokLabel})</>
         )}
       </summary>
       <div className="agent-thinking-body">{text}</div>
@@ -396,10 +399,11 @@ function renderThinkingBox(
   );
 }
 
-function renderStepsTimeline(steps: AgentStreamStep[]) {
+function renderStepsTimeline(steps: AgentStreamStep[], stepsDoneLabel?: string) {
   if (!steps.length) return null;
   return (
     <div className="agent-steps-timeline">
+      {stepsDoneLabel && <div className="hint" style={{ fontSize: "11px", marginBottom: "4px" }}>{stepsDoneLabel}</div>}
       {steps.map((step) => {
         const isRunning = step.status === "running";
         const isOk = step.status === "done";
@@ -414,7 +418,7 @@ function renderStepsTimeline(steps: AgentStreamStep[]) {
               <span className={"agent-step-icon " + step.status} aria-hidden="true">
                 {isRunning ? <Spinner /> : isOk ? "✓" : "✕"}
               </span>
-              <span className="agent-step-label">{step.label || step.name || "执行步骤"}</span>
+              <span className="agent-step-label">{step.label || step.name || tWorkbench("ag.stepFallback")}</span>
               {step.summary && (
                 <span className="agent-step-summary" title={step.summary}>
                   {step.summary}
@@ -424,17 +428,17 @@ function renderStepsTimeline(steps: AgentStreamStep[]) {
             </div>
             {hasDetail && (
               <details className="agent-step-detail">
-                <summary>查看参数 / 结果预览</summary>
+                <summary>{tWorkbench("ag.stepPreview")}</summary>
                 <div className="agent-step-detail-body">
                   {argsStr && (
                     <div className="agent-step-detail-sec">
-                      <div className="agent-step-detail-title">参数</div>
+                      <div className="agent-step-detail-title">{tWorkbench("ag.stepArgs")}</div>
                       <pre>{argsStr}</pre>
                     </div>
                   )}
                   {previewStr && (
                     <div className="agent-step-detail-sec">
-                      <div className="agent-step-detail-title">结果预览</div>
+                      <div className="agent-step-detail-title">{tWorkbench("ag.stepResult")}</div>
                       <pre>{previewStr}</pre>
                     </div>
                   )}
@@ -490,8 +494,10 @@ export function ModdingAgentPanel(props: {
     configRefreshKey,
     onToast,
   } = props;
+  const { t } = useI18n();
+  const tw = useWorkbenchT();
   const projectKey = useMemo(() => normalizePathKey(projectPath), [projectPath]);
-  const displayProject = projectName.trim() || (unityConnected ? "当前 Unity 工程" : "全局会话");
+  const displayProject = projectName.trim() || (unityConnected ? tw("ag.currentProject") : t("agent.noProject"));
 
   const [threads, setThreads] = useState<AgentThread[]>([]);
   const [activeThreadId, setActiveThreadId] = useState<number | null>(null);
@@ -590,7 +596,7 @@ export function ModdingAgentPanel(props: {
         return prev;
       }
       if (prev.length >= 6) {
-        onToast("info", "单条消息最多附带 6 个素材/图片");
+        onToast("info", tw("ag.maxAttachments"));
         return prev;
       }
       return [
@@ -687,7 +693,7 @@ export function ModdingAgentPanel(props: {
         scrollToBottom(true);
       } catch (e) {
         if (loadGenRef.current !== gen) return;
-        setErrorMsg("加载历史消息失败：" + describeError(e));
+        setErrorMsg(tw("ag.loadMsgErr", { err: describeError(e) }));
         setMessages([]);
       } finally {
         if (loadGenRef.current === gen) {
@@ -731,7 +737,7 @@ export function ModdingAgentPanel(props: {
       .catch((e) => {
         if (loadGenRef.current !== gen) return;
         setThreads([]);
-        setErrorMsg("加载 AI 会话列表失败：" + describeError(e));
+        setErrorMsg(tw("ag.loadThreadsErr", { err: describeError(e) }));
       })
       .finally(() => {
         if (loadGenRef.current === gen) {
@@ -784,7 +790,7 @@ export function ModdingAgentPanel(props: {
       setEditingTitle(false);
       void refreshQuota(created.id, false);
     } catch (e) {
-      onToast("bad", "新建对话失败：" + describeError(e));
+      onToast("bad", tw("ag.newThreadErr", { err: describeError(e) }));
     } finally {
       setCreatingThread(false);
     }
@@ -808,9 +814,9 @@ export function ModdingAgentPanel(props: {
       const res = await renameAgentThread(activeThreadId, trimmed);
       setThreads((prev) => prev.map((t) => (t.id === res.thread.id ? res.thread : t)));
       setEditingTitle(false);
-      onToast("ok", "已重命名对话");
+      onToast("ok", tw("ag.renamed"));
     } catch (e) {
-      onToast("bad", "重命名失败：" + describeError(e));
+      onToast("bad", tw("ag.renameErr", { err: describeError(e) }));
     } finally {
       setSavingTitle(false);
     }
@@ -829,7 +835,7 @@ export function ModdingAgentPanel(props: {
       const nextList = threads.filter((t) => t.id !== targetId);
       setThreads(nextList);
       setConfirmDelete(false);
-      onToast("ok", "已删除对话");
+      onToast("ok", tw("ag.deleted"));
       if (nextList.length > 0) {
         const nextId = nextList[0]!.id;
         setActiveThreadId(nextId);
@@ -842,7 +848,7 @@ export function ModdingAgentPanel(props: {
         void refreshQuota(null, false);
       }
     } catch (e) {
-      onToast("bad", "删除对话失败：" + describeError(e));
+      onToast("bad", tw("ag.deleteErr", { err: describeError(e) }));
     } finally {
       setDeletingThread(false);
     }
@@ -857,11 +863,11 @@ export function ModdingAgentPanel(props: {
       onToast(
         "info",
         next
-          ? "已允许 AI 直接修改 Unity（请留意操作结果）"
-          : "已切换为只读安全模式（AI 不会直接修改 Unity）",
+          ? tw("ag.writeEnabled")
+          : tw("ag.writeDisabled"),
       );
     } catch (e) {
-      onToast("bad", "切换写入权限失败：" + describeError(e));
+      onToast("bad", tw("ag.writeToggleErr", { err: describeError(e) }));
     } finally {
       setSavingWriteToggle(false);
     }
@@ -878,7 +884,7 @@ export function ModdingAgentPanel(props: {
   const handleCreateCustomSkill = async () => {
     if (savingSkill) return;
     if (!newSkillId.trim() || !newSkillName.trim() || !newSkillContent.trim()) {
-      onToast("bad", "请填写技能 ID、名称和正文内容");
+      onToast("bad", tw("ag.skillFieldsRequired"));
       return;
     }
     setSavingSkill(true);
@@ -886,7 +892,7 @@ export function ModdingAgentPanel(props: {
       const res = await saveAgentSkill({
         id: newSkillId.trim(),
         name: newSkillName.trim(),
-        category: "自定义",
+        category: tw("ag.skillCategoryCustom"),
         summary: newSkillSummary.trim(),
         content: newSkillContent.trim(),
       });
@@ -896,9 +902,9 @@ export function ModdingAgentPanel(props: {
       setNewSkillName("");
       setNewSkillSummary("");
       setNewSkillContent("");
-      onToast("ok", `已保存自定义技能「${res.skill.name}」`);
+      onToast("ok", tw("ag.skillSaved", { name: res.skill.name }));
     } catch (e) {
-      onToast("bad", "保存技能失败：" + describeError(e));
+      onToast("bad", tw("ag.skillSaveErr", { err: describeError(e) }));
     } finally {
       setSavingSkill(false);
     }
@@ -914,9 +920,9 @@ export function ModdingAgentPanel(props: {
         return next;
       });
       if (previewSkillId === id) setPreviewSkillId(null);
-      onToast("ok", "已删除自定义技能");
+      onToast("ok", tw("ag.skillDeleted"));
     } catch (e) {
-      onToast("bad", "删除技能失败：" + describeError(e));
+      onToast("bad", tw("ag.skillDeleteErr", { err: describeError(e) }));
     }
   };
 
@@ -929,11 +935,11 @@ export function ModdingAgentPanel(props: {
       setThreads((prev) => prev.map((t) => (t.id === res.thread.id ? res.thread : t)));
       onToast(
         "ok",
-        `已压缩 ${res.compactedCount} 条早期消息，当前上下文约 ${formatTokenCount(res.estimatedTokensAfter)} token`,
+        tw("ag.compacted", { count: res.compactedCount, tokens: formatTokenCount(res.estimatedTokensAfter) }),
       );
       void refreshQuota(activeThreadId, modelCaps.supportsLiveBalance);
     } catch (e) {
-      onToast("bad", "上下文压缩失败：" + describeError(e));
+      onToast("bad", tw("ag.compactErr", { err: describeError(e) }));
     } finally {
       setCompacting(false);
     }
@@ -944,7 +950,7 @@ export function ModdingAgentPanel(props: {
     if (!imgs.length) return;
     const remaining = Math.max(0, 6 - pendingAttachments.length);
     if (remaining <= 0) {
-      onToast("info", "单条消息最多附带 6 个素材/图片");
+      onToast("info", tw("ag.maxAttachments"));
       return;
     }
     const picked = imgs.slice(0, remaining);
@@ -954,7 +960,7 @@ export function ModdingAgentPanel(props: {
         const { dataUrl, mime, name } = await compressImageToDataUrl(file);
         added.push({ kind: "image", name, mime, dataUrl });
       } catch (e) {
-        onToast("bad", "处理图片失败：" + describeError(e));
+        onToast("bad", tw("ag.imgProcessErr", { err: describeError(e) }));
       }
     }
     if (added.length) {
@@ -1000,40 +1006,40 @@ export function ModdingAgentPanel(props: {
   const handleCopyCode = (code: string) => {
     void navigator.clipboard
       ?.writeText(code)
-      .then(() => onToast("ok", "代码已复制"))
-      .catch(() => onToast("bad", "复制失败"));
+      .then(() => onToast("ok", tw("ag.codeCopied")))
+      .catch(() => onToast("bad", tw("ag.copyErr")));
   };
 
   const quickPrompts = useMemo(() => {
     const inspectPrompt = selectedItemTitle
-      ? `请帮我解读当前选中素材《${selectedItemTitle}》的商品说明、依赖 Shader、穿戴或配置步骤，并提示注意事项。`
-      : "请检查我在 Unity 中当前选中的物体/素材，解读它的相关信息和配置建议。";
+      ? tw("ag.promptInspectItem", { title: selectedItemTitle })
+      : tw("ag.promptInspectUnity");
     const searchPrompt = activeAvatarName
-      ? `帮我在素材库里查找适合素体「${activeAvatarName}」的常用配饰、表情或改模工具，并给出推荐理由。`
-      : "帮我在素材库里查找常用的 VRChat 改模工具、通用配饰或材质插件。";
+      ? tw("ag.promptRecommendAvatar", { name: activeAvatarName })
+      : tw("ag.promptRecommendGeneral");
     return [
       {
-        label: "🩺 诊断当前 Avatar（粉红材质/缺脚本/Shader）",
-        prompt: "请诊断当前 Unity 场景中的 Avatar，重点检查粉红材质、Missing Script、缺失 Shader 或常见配置问题，并给出修复建议。",
+        label: t("agent.quickDiagnose"),
+        prompt: tw("ag.promptDiagnose"),
       },
       {
-        label: "🧩 用 Modular Avatar 给当前素体穿衣/防穿模",
-        prompt: "请结合 Modular Avatar 技能，检查当前场景中的 Avatar，指导我如何用非破坏性方式穿衣服、设置防穿模（Mesh Cutter / Shape Changer）和菜单切换。",
+        label: t("agent.quickMa"),
+        prompt: tw("ag.promptMA"),
       },
       {
-        label: "🔍 检查 Unity 控制台报错并给修复方案",
-        prompt: "请读取 Unity 控制台最近的报错和警告信息，分析根本原因并给出具体的修复步骤。",
+        label: t("agent.quickConsole"),
+        prompt: tw("ag.promptConsole"),
       },
       {
-        label: selectedItemTitle ? `📖 解读《${selectedItemTitle}》穿戴/配置步骤` : "📖 解读当前选中素材的穿戴/配置步骤",
+        label: selectedItemTitle ? `${t("agent.quickExplain")} · ${selectedItemTitle}` : t("agent.quickExplain"),
         prompt: inspectPrompt,
       },
       {
-        label: "🔎 帮我在库里找适合当前素体的配饰/工具",
+        label: t("agent.quickFindTools"),
         prompt: searchPrompt,
       },
     ];
-  }, [selectedItemTitle, activeAvatarName]);
+  }, [selectedItemTitle, activeAvatarName, t, tw]);
 
   const stopStreaming = () => {
     streamAbortRef.current?.abort();
@@ -1051,7 +1057,7 @@ export function ModdingAgentPanel(props: {
       return;
     }
 
-    const displayText = text || "请帮我查看并分析我附带的素材或图片。";
+    const displayText = text || tw("ag.defaultAttachPrompt");
     setErrorMsg("");
     setSending(true);
     setOptimisticUser({ text: displayText, attachments: atts });
@@ -1150,7 +1156,7 @@ export function ModdingAgentPanel(props: {
           onError: (msg) => {
             streamErrorText = msg;
             setErrorMsg(msg);
-            onToast("bad", "生成失败：" + msg);
+            onToast("bad", tw("ag.genErr", { err: msg }));
           },
         },
         ctl.signal,
@@ -1171,7 +1177,7 @@ export function ModdingAgentPanel(props: {
           setInput(text);
           if (!overrideAttachments && atts.length) setPendingAttachments(atts);
         }
-        onToast("info", "已停止生成");
+        onToast("info", tw("ag.stopped"));
       } else {
         setOptimisticUser(null);
         setLiveThinking("");
@@ -1183,7 +1189,7 @@ export function ModdingAgentPanel(props: {
         }
         const msg = describeError(e);
         setErrorMsg(msg);
-        onToast("bad", "发送失败：" + msg);
+        onToast("bad", tw("ag.sendErr", { err: msg }));
       }
     } finally {
       if (streamAbortRef.current === ctl) {
@@ -1238,8 +1244,8 @@ export function ModdingAgentPanel(props: {
   );
 
   const contextParts: string[] = [];
-  if (activeAvatarName) contextParts.push(`素体 ${activeAvatarName}`);
-  if (selectedItemTitle) contextParts.push(`速览《${selectedItemTitle}》`);
+  if (activeAvatarName) contextParts.push(tw("ag.ctxAvatar", { name: activeAvatarName }));
+  if (selectedItemTitle) contextParts.push(tw("ag.ctxItem", { title: selectedItemTitle }));
   const isEmpty = !loadingThreads && !loadingMessages && messages.length === 0 && !optimisticUser;
 
   const renderMessageAttachments = (atts?: AgentAttachment[]) => {
@@ -1253,7 +1259,7 @@ export function ModdingAgentPanel(props: {
               type="button"
               className="agent-att-item-chip"
               onClick={() => onOpenInspectItem?.(a.itemId)}
-              title={`点击在速览区查看：${a.title}`}
+              title={tw("ag.attItemTitle", { title: a.title })}
             >
               {a.coverUrl && <img src={a.coverUrl} alt="" />}
               <span className="agent-att-item-title">
@@ -1266,7 +1272,7 @@ export function ModdingAgentPanel(props: {
               type="button"
               className="agent-att-img-thumb"
               onClick={() => setLightboxUrl(a.url || a.dataUrl || null)}
-              title={`点击查看大图：${a.name}`}
+              title={tw("ag.attImgTitle", { name: a.name })}
             >
               <img src={a.url || a.dataUrl} alt={a.name} />
             </button>
@@ -1279,19 +1285,19 @@ export function ModdingAgentPanel(props: {
   const renderSingleMessage = (m: AgentMessage) => (
     <div key={m.id} className={`agent-msg ${m.role}`}>
       <div className="agent-msg-role">
-        <span>{m.role === "user" ? "你" : m.role === "assistant" ? "AI 助手" : "工具"}</span>
+        <span>{m.role === "user" ? t("agent.roleUser") : m.role === "assistant" ? t("agent.roleAssistant") : t("agent.roleTool")}</span>
         {m.role === "assistant" && (m.promptTokens || m.completionTokens) ? (
-          <span className="agent-msg-tok-meta" title={`输入 ${m.promptTokens ?? 0} · 输出 ${m.completionTokens ?? 0}${m.reasoningTokens ? ` · 思考 ${m.reasoningTokens}` : ""}`}>
+          <span className="agent-msg-tok-meta" title={tw("ag.tokMeta", { prompt: m.promptTokens ?? 0, completion: m.completionTokens ?? 0 }) + (m.reasoningTokens ? tw("ag.tokReasoning", { tokens: m.reasoningTokens }) : "")}>
             {formatTokenCount((m.promptTokens ?? 0) + (m.completionTokens ?? 0))} tok
           </span>
         ) : null}
       </div>
       {m.role === "user" && renderMessageAttachments(m.attachments)}
-      {m.role === "assistant" && m.thinking && renderThinkingBox(m.thinking, false, true, m.reasoningTokens)}
+      {m.role === "assistant" && m.thinking && renderThinkingBox(m.thinking, false, true, m.reasoningTokens, t("agent.thinking"))}
       {m.role === "assistant" && m.toolCalls && m.toolCalls.length > 0 && (
-        renderStepsTimeline(toolCallsToSteps(m.toolCalls, `msg-${m.id}`))
+        renderStepsTimeline(toolCallsToSteps(m.toolCalls, `msg-${m.id}`), t("agent.stepsDone", { count: m.toolCalls.length }))
       )}
-      <div className="agent-bubble">{renderAgentMarkdown(m.content, handleCopyCode)}</div>
+      <div className="agent-bubble">{renderAgentMarkdown(m.content, handleCopyCode, t("common.copy"))}</div>
     </div>
   );
 
@@ -1302,8 +1308,8 @@ export function ModdingAgentPanel(props: {
       return `💰 ${currencySymbol(b.currency)}${b.totalBalance}`;
     }
     const todayTot = (quota?.today.promptTokens ?? 0) + (quota?.today.completionTokens ?? 0);
-    return `📊 今日 ${formatTokenCount(todayTot)} tok`;
-  }, [quota]);
+    return `📊 ${t("agent.todayBadge")} ${formatTokenCount(todayTot)} tok`;
+  }, [quota, t]);
 
   return (
     <div className="agent-panel">
@@ -1312,9 +1318,9 @@ export function ModdingAgentPanel(props: {
         <div className="agent-header-row">
           <span
             className={"agent-project-badge" + (unityConnected ? " connected" : "")}
-            title={projectPath || "未连接 Unity，使用全局会话"}
+            title={projectPath || t("agent.noProject")}
           >
-            📁 {unityConnected ? `工程：${displayProject}` : "全局会话"}
+            📁 {unityConnected ? t("agent.projectTag", { name: displayProject }) : t("agent.noProject")}
           </span>
 
           {editingTitle ? (
@@ -1341,7 +1347,7 @@ export function ModdingAgentPanel(props: {
                 className="btn tiny primary"
                 disabled={savingTitle || !titleDraft.trim()}
                 onClick={() => void commitRenameTitle()}
-                title="保存主题名"
+                title={tw("ag.saveTitle")}
               >
                 ✓
               </button>
@@ -1350,7 +1356,7 @@ export function ModdingAgentPanel(props: {
                 className="btn tiny ghost"
                 disabled={savingTitle}
                 onClick={() => setEditingTitle(false)}
-                title="取消"
+                title={tw("ag.cancel")}
               >
                 ✕
               </button>
@@ -1359,7 +1365,7 @@ export function ModdingAgentPanel(props: {
             <>
               <select
                 className="agent-thread-select"
-                aria-label="选择 AI 历史会话"
+                aria-label={tw("ag.selectThreadAria")}
                 disabled={loadingThreads || sending || threads.length === 0}
                 value={activeThreadId ?? ""}
                 onChange={(e) => {
@@ -1368,7 +1374,7 @@ export function ModdingAgentPanel(props: {
                 }}
               >
                 {threads.length === 0 ? (
-                  <option value="">暂无历史对话</option>
+                  <option value="">{t("agent.noThreads")}</option>
                 ) : (
                   threads.map((t) => (
                     <option key={t.id} value={t.id}>
@@ -1383,7 +1389,7 @@ export function ModdingAgentPanel(props: {
                   className="btn tiny ghost"
                   disabled={sending}
                   onClick={beginRenameTitle}
-                  title="重命名当前对话主题（首轮回复后也会自动起名）"
+                  title={t("agent.renameThread")}
                 >
                   ✎
                 </button>
@@ -1396,9 +1402,9 @@ export function ModdingAgentPanel(props: {
             className="btn tiny"
             disabled={creatingThread || sending}
             onClick={() => void handleNewThread()}
-            title="为当前工程新建一段对话"
+            title={t("agent.newThread")}
           >
-            {creatingThread ? "创建中…" : "+ 新对话"}
+            {creatingThread ? t("common.loading") : t("agent.newThread")}
           </button>
           {activeThreadId !== null && (
             confirmDelete ? (
@@ -1409,7 +1415,7 @@ export function ModdingAgentPanel(props: {
                   disabled={deletingThread || sending}
                   onClick={() => void handleDeleteThread()}
                 >
-                  {deletingThread ? "删除中…" : "确认删除"}
+                  {deletingThread ? t("common.loading") : t("common.confirm")}
                 </button>
                 <button
                   type="button"
@@ -1417,7 +1423,7 @@ export function ModdingAgentPanel(props: {
                   disabled={deletingThread}
                   onClick={() => setConfirmDelete(false)}
                 >
-                  取消
+                  {t("common.cancel")}
                 </button>
               </>
             ) : (
@@ -1426,9 +1432,9 @@ export function ModdingAgentPanel(props: {
                 className="btn tiny ghost"
                 disabled={sending}
                 onClick={() => void handleDeleteThread()}
-                title="删除当前对话"
+                title={t("agent.deleteThread")}
               >
-                删除
+                {t("agent.deleteThread")}
               </button>
             )
           )}
@@ -1439,8 +1445,8 @@ export function ModdingAgentPanel(props: {
             className={"agent-write-toggle" + (allowUnityWrite ? " on" : "")}
             title={
               allowUnityWrite
-                ? "当前允许 AI 直接调用 Unity 写操作（如修改场景/材质/脚本），操作前建议先拍快照"
-                : "当前为安全只读模式：AI 仅能查询素材库、读取场景/控制台信息，不会直接修改 Unity 工程"
+                ? t("agent.allowWrite")
+                : t("agent.readOnly")
             }
           >
             <input
@@ -1449,32 +1455,26 @@ export function ModdingAgentPanel(props: {
               disabled={savingWriteToggle}
               onChange={(e) => void handleToggleUnityWrite(e.target.checked)}
             />
-            允许修改 Unity
+            {allowUnityWrite ? t("agent.allowWrite") : t("agent.readOnly")}
           </label>
 
           <button
             type="button"
             className={"btn tiny" + (skillsOpen || pinnedSkillIds.length > 0 ? " primary" : " ghost")}
             onClick={() => setSkillsOpen((v) => !v)}
-            title="管理 Modular Avatar 及常用 Unity 改模技能（AI 默认按需调用，勾选可强制常驻）"
+            title={t("agent.skills")}
           >
-            📚 改模技能{pinnedSkillIds.length > 0 ? ` (${pinnedSkillIds.length})` : ` · ${skills.length}`}
+            📚 {t("agent.skills")}{pinnedSkillIds.length > 0 ? ` (${pinnedSkillIds.length})` : ` · ${skills.length}`}
           </button>
 
           <span className="spacer" />
 
           <span
             className="agent-model-pill"
-            title={
-              configReady
-                ? `当前模型：${modelName}\n上下文窗口：${formatTokenCount(modelCaps.contextWindow)} token\n视觉看图：${
-                    modelCaps.supportsVision === true ? "支持" : modelCaps.supportsVision === false ? "不支持（仅文本）" : "取决于模型"
-                  }`
-                : "尚未完成 API 配置"
-            }
+            title={modelName}
           >
             {modelCaps.supportsVision === true ? "👁 " : ""}
-            {providerId ? getAiProviderPreset(providerId).name : "未选择厂商"}
+            {providerId ? getAiProviderPreset(providerId).name : t("agent.noProvider")}
             {modelName ? ` · ${modelName}` : ""}
           </span>
           <button
@@ -1482,7 +1482,7 @@ export function ModdingAgentPanel(props: {
             className={"btn tiny" + (!configReady ? " primary" : " ghost")}
             onClick={() => onOpenAiSettings?.()}
           >
-            ⚙ API 设置
+            ⚙ {t("agent.apiSettings")}
           </button>
         </div>
       </div>
@@ -1492,9 +1492,9 @@ export function ModdingAgentPanel(props: {
         <div className="agent-skills-drawer">
           <div className="agent-skills-head">
             <div>
-              <b>Unity / VRChat 改模技能库</b>
+              <b>{t("agent.skillsTitle")}</b>
               <span className="hint" style={{ marginLeft: "6px" }}>
-                AI 默认按需调用；勾选「常驻」将直接注入本轮上下文
+                {t("agent.skillsHint")}
               </span>
             </div>
             <div className="row" style={{ gap: "6px" }}>
@@ -1503,10 +1503,10 @@ export function ModdingAgentPanel(props: {
                 className="btn tiny"
                 onClick={() => setAddingSkill((v) => !v)}
               >
-                {addingSkill ? "取消新建" : "+ 自定义技能"}
+                {addingSkill ? t("agent.cancelNewSkill") : t("agent.addCustomSkill")}
               </button>
               <button type="button" className="btn tiny ghost" onClick={() => setSkillsOpen(false)}>
-                收起
+                {t("modding.collapse")}
               </button>
             </div>
           </div>
@@ -1516,26 +1516,26 @@ export function ModdingAgentPanel(props: {
               <div className="agent-skill-form-row">
                 <input
                   type="text"
-                  placeholder="技能 ID（英文短名，如 my-avatar-rules）"
+                  placeholder={tw("ag.skillIdPlaceholder")}
                   value={newSkillId}
                   onChange={(e) => setNewSkillId(e.target.value)}
                 />
                 <input
                   type="text"
-                  placeholder="显示名称（如 我的素体换装规范）"
+                  placeholder={tw("ag.skillNamePlaceholder")}
                   value={newSkillName}
                   onChange={(e) => setNewSkillName(e.target.value)}
                 />
               </div>
               <input
                 type="text"
-                placeholder="一句话简介（帮助 AI 判断何时调用此技能）"
+                placeholder={tw("ag.skillSummaryPlaceholder")}
                 value={newSkillSummary}
                 onChange={(e) => setNewSkillSummary(e.target.value)}
               />
               <textarea
                 rows={4}
-                placeholder="技能正文（Markdown）：填写组件名、排查步骤、注意事项或脚本规范…"
+                placeholder={tw("ag.skillContentPlaceholder")}
                 value={newSkillContent}
                 onChange={(e) => setNewSkillContent(e.target.value)}
               />
@@ -1546,7 +1546,7 @@ export function ModdingAgentPanel(props: {
                   disabled={savingSkill}
                   onClick={() => void handleCreateCustomSkill()}
                 >
-                  {savingSkill ? "保存中…" : "保存技能"}
+                  {savingSkill ? tw("ag.savingSkill") : tw("ag.saveSkill")}
                 </button>
               </div>
             </div>
@@ -1578,7 +1578,7 @@ export function ModdingAgentPanel(props: {
                       className="btn tiny ghost"
                       onClick={() => setPreviewSkillId(isPrev ? null : sk.id)}
                     >
-                      {isPrev ? "收起" : "查看"}
+                      {isPrev ? tw("ag.collapse") : tw("ag.view")}
                     </button>
                     {!sk.builtin && (
                       <button
@@ -1586,7 +1586,7 @@ export function ModdingAgentPanel(props: {
                         className="btn tiny ghost"
                         onClick={() => void handleDeleteCustomSkill(sk.id)}
                       >
-                        删除
+                        {tw("ag.delete")}
                       </button>
                     )}
                   </div>
@@ -1617,35 +1617,33 @@ export function ModdingAgentPanel(props: {
         >
           {!configReady && !loadingThreads && (
             <div className="agent-unconfigured-card">
-              <p>
-                尚未配置 AI 模型 API，请前往「设置 → AI 模型与多厂商 API」选择 DeepSeek / 硅基流动 / Gemini / Ollama 等厂商并配置 Key
-              </p>
+              <p>{t("agent.unconfiguredHint")}</p>
               <button
                 type="button"
                 className="btn tiny primary"
                 onClick={() => onOpenAiSettings?.()}
               >
-                前往设置配置 API
+                {t("agent.goConfigureApi")}
               </button>
             </div>
           )}
           {loadingThreads || loadingMessages ? (
             <div className="empty">
-              <Spinner /> 正在加载对话…
+              <Spinner /> {t("agent.loadingChat")}
             </div>
           ) : isEmpty ? (
             <div className="agent-welcome">
               <div className="row wrap" style={{ gap: "6px" }}>
                 <span className={"agent-project-badge" + (unityConnected ? " connected" : "")}>
-                  📁 {unityConnected ? `工程：${displayProject}` : "全局会话（未连接 Unity）"}
+                  📁 {unityConnected ? t("agent.projectTag", { name: displayProject }) : t("agent.noProject")}
                 </span>
                 <span className="agent-project-badge">
-                  📚 已内置 {skills.length} 套改模技能（含 Modular Avatar）
+                  📚 {t("agent.skills")} · {skills.length}
                 </span>
               </div>
-              <div className="agent-welcome-title">改模 AI 助手已就绪</div>
+              <div className="agent-welcome-title">{t("agent.emptyTitle")}</div>
               <div className="hint">
-                支持按 Unity 工程自动切换会话、直接从左侧拖入素材卡片、或在输入框 Ctrl+V 粘贴截图提问：
+                {t("agent.emptyHint")}
               </div>
               <div className="agent-chips-grid">
                 {quickPrompts.map((q) => (
@@ -1666,16 +1664,16 @@ export function ModdingAgentPanel(props: {
               {compactedMsgs.length > 0 && (
                 <details className="agent-compacted-banner">
                   <summary>
-                    🗜️ 已将较早的 {compactedMsgs.length} 条消息压缩为上下文摘要（点击查看摘要与历史）
+                    🗜️ {tw("ag.compactedSummary", { count: compactedMsgs.length })}
                   </summary>
                   {activeThread?.contextSummary && (
                     <div className="agent-compacted-summary">
-                      <div className="agent-compacted-label">工作记忆摘要（发给模型）</div>
+                      <div className="agent-compacted-label">{tw("ag.workingMemory")}</div>
                       <div className="agent-compacted-text">{activeThread.contextSummary}</div>
                     </div>
                   )}
                   <details className="agent-compacted-history">
-                    <summary>展开被压缩的原始 {compactedMsgs.length} 条记录</summary>
+                    <summary>{tw("ag.expandCompacted", { count: compactedMsgs.length })}</summary>
                     <div className="agent-compacted-msgs">
                       {compactedMsgs.map(renderSingleMessage)}
                     </div>
@@ -1687,19 +1685,19 @@ export function ModdingAgentPanel(props: {
 
               {optimisticUser && (
                 <div className="agent-msg user">
-                  <div className="agent-msg-role">你</div>
+                  <div className="agent-msg-role">{t("agent.roleUser")}</div>
                   {renderMessageAttachments(optimisticUser.attachments)}
-                  <div className="agent-bubble">{renderAgentMarkdown(optimisticUser.text, handleCopyCode)}</div>
+                  <div className="agent-bubble">{renderAgentMarkdown(optimisticUser.text, handleCopyCode, t("common.copy"))}</div>
                 </div>
               )}
 
               {sending && (
                 <div className="agent-msg assistant">
-                  <div className="agent-msg-role">AI 助手</div>
-                  {liveThinking && renderThinkingBox(liveThinking, true, Boolean(liveContent))}
-                  {liveSteps.length > 0 && renderStepsTimeline(liveSteps)}
+                  <div className="agent-msg-role">{t("agent.roleAssistant")}</div>
+                  {liveThinking && renderThinkingBox(liveThinking, true, Boolean(liveContent), undefined, t("agent.thinking"))}
+                  {liveSteps.length > 0 && renderStepsTimeline(liveSteps, t("agent.stepsDone", { count: liveSteps.length }))}
                   {liveContent ? (
-                    <div className="agent-bubble">{renderAgentMarkdown(liveContent, handleCopyCode)}</div>
+                    <div className="agent-bubble">{renderAgentMarkdown(liveContent, handleCopyCode, t("common.copy"))}</div>
                   ) : !liveThinking && liveSteps.length === 0 ? (
                     <div className="agent-thinking" role="status">
                       <span className="agent-dots" aria-hidden="true">
@@ -1707,7 +1705,7 @@ export function ModdingAgentPanel(props: {
                         <span />
                         <span />
                       </span>
-                      AI 正在分析并准备执行…
+                      {t("agent.thinkingNow")}
                     </div>
                   ) : null}
                 </div>
@@ -1727,9 +1725,9 @@ export function ModdingAgentPanel(props: {
             type="button"
             className="agent-scroll-bottom-btn"
             onClick={jumpToBottom}
-            title="跳回最新消息并恢复自动跟随"
+            title={t("agent.scrollBottom")}
           >
-            ↓ 回到底部
+            {t("agent.scrollBottom")}
           </button>
         )}
       </div>
@@ -1755,10 +1753,10 @@ export function ModdingAgentPanel(props: {
       <div className="agent-status-bar">
         <div
           className="agent-ctx-meter"
-          title={`当前上下文占用约 ${usedCtxTokens.toLocaleString()} / ${modelCaps.contextWindow.toLocaleString()} token (${ctxPct}%)\n超过 70% 建议点击右侧「压缩」释放上下文`}
+          title={tw("ag.ctxTooltip", { used: usedCtxTokens.toLocaleString(), max: modelCaps.contextWindow.toLocaleString(), pct: ctxPct })}
         >
           <span className="agent-ctx-label">
-            上下文 {formatTokenCount(usedCtxTokens)} / {formatTokenCount(modelCaps.contextWindow)} ({ctxPct}%)
+            {t("agent.contextLabel")} {formatTokenCount(usedCtxTokens)} / {formatTokenCount(modelCaps.contextWindow)} ({ctxPct}%)
           </span>
           <div className="agent-ctx-track">
             <div className={`agent-ctx-fill ${ctxTone}`} style={{ width: `${Math.max(ctxPct, usedCtxTokens > 0 ? 3 : 0)}%` }} />
@@ -1770,9 +1768,9 @@ export function ModdingAgentPanel(props: {
           className={"btn tiny" + (ctxPct >= 70 ? " primary" : " ghost")}
           disabled={!canCompact}
           onClick={() => void handleCompactThread(false)}
-          title="将早期历史对话总结为工作记忆摘要，释放上下文窗口（也可直接输入 /compact）"
+          title={t("agent.compact")}
         >
-          {compacting ? "压缩中…" : "🗜️ 压缩"}
+          {compacting ? t("agent.compacting") : `🗜️ ${t("agent.compact")}`}
         </button>
 
         <button
@@ -1783,9 +1781,9 @@ export function ModdingAgentPanel(props: {
             setQuotaOpen(next);
             if (next) void refreshQuota(activeThreadId, true);
           }}
-          title="点击查看实时账户余额与本地 Token 消耗统计"
+          title={t("agent.quota")}
         >
-          {quotaLoading && !quota ? "统计中…" : balanceText}
+          {quotaLoading && !quota ? t("common.loading") : balanceText}
         </button>
       </div>
 
@@ -1793,7 +1791,7 @@ export function ModdingAgentPanel(props: {
       {quotaOpen && (
         <div className="agent-quota-card">
           <div className="agent-quota-head">
-            <b>模型额度与 Token 统计</b>
+            <b>{t("agent.quota")}</b>
             <div className="row" style={{ gap: "6px" }}>
               <button
                 type="button"
@@ -1801,17 +1799,17 @@ export function ModdingAgentPanel(props: {
                 disabled={quotaLoading}
                 onClick={() => void refreshQuota(activeThreadId, true)}
               >
-                {quotaLoading ? "刷新中…" : "↻ 刷新余额"}
+                {quotaLoading ? t("common.loading") : t("agent.refreshBalance")}
               </button>
               <button type="button" className="btn tiny ghost" onClick={() => setQuotaOpen(false)}>
-                关闭
+                {t("common.close")}
               </button>
             </div>
           </div>
 
           <div className="agent-quota-grid">
             <div className="agent-quota-block">
-              <div className="agent-quota-k">厂商实时余额</div>
+              <div className="agent-quota-k">{t("agent.liveBalance")}</div>
               {quota?.balance.supported ? (
                 quota.balance.error ? (
                   <div className="agent-quota-v warn">{quota.balance.error}</div>
@@ -1823,24 +1821,24 @@ export function ModdingAgentPanel(props: {
                     <div className="hint" style={{ fontSize: "10.5px" }}>
                       {quota.balance.note ||
                         [
-                          quota.balance.toppedUpBalance ? `充值 ${quota.balance.toppedUpBalance}` : "",
-                          quota.balance.grantedBalance ? `赠送 ${quota.balance.grantedBalance}` : "",
+                          quota.balance.toppedUpBalance ? tw("ag.toppedUp", { val: quota.balance.toppedUpBalance }) : "",
+                          quota.balance.grantedBalance ? tw("ag.granted", { val: quota.balance.grantedBalance }) : "",
                         ]
                           .filter(Boolean)
                           .join(" · ") ||
-                        "已实时获取"}
+                        tw("ag.balanceLive")}
                     </div>
                   </>
                 )
               ) : (
                 <div className="hint" style={{ fontSize: "11px" }}>
-                  {quota?.balance.note || "该厂商不支持余额查询，以下为本地精确统计"}
+                  {quota?.balance.note || tw("ag.balanceUnsupported")}
                 </div>
               )}
             </div>
 
             <div className="agent-quota-block">
-              <div className="agent-quota-k">当前对话累计</div>
+              <div className="agent-quota-k">{t("agent.threadTotal")}</div>
               <div className="agent-quota-v">
                 {formatTokenCount(
                   (activeThread?.totalPromptTokens ?? 0) + (activeThread?.totalCompletionTokens ?? 0),
@@ -1848,10 +1846,10 @@ export function ModdingAgentPanel(props: {
                 tok
               </div>
               <div className="hint" style={{ fontSize: "10.5px" }}>
-                输入 {formatTokenCount(activeThread?.totalPromptTokens ?? 0)} · 输出{" "}
+                {t("agent.inputTok")} {formatTokenCount(activeThread?.totalPromptTokens ?? 0)} · {t("agent.outputTok")}{" "}
                 {formatTokenCount(activeThread?.totalCompletionTokens ?? 0)}
                 {(activeThread?.totalReasoningTokens ?? 0) > 0
-                  ? ` · 思考 ${formatTokenCount(activeThread?.totalReasoningTokens ?? 0)}`
+                  ? ` · ${t("agent.reasoningTok")} ${formatTokenCount(activeThread?.totalReasoningTokens ?? 0)}`
                   : ""}
                 {(() => {
                   const c = estimateCostText(
@@ -1859,13 +1857,13 @@ export function ModdingAgentPanel(props: {
                     activeThread?.totalCompletionTokens ?? 0,
                     modelCaps,
                   );
-                  return c ? ` · 约 ${c}` : "";
+                  return c ? ` · ~${c}` : "";
                 })()}
               </div>
             </div>
 
             <div className="agent-quota-block">
-              <div className="agent-quota-k">今日累计（{quota?.today.requests ?? 0} 次请求）</div>
+              <div className="agent-quota-k">{t("agent.todayTotal", { count: quota?.today.requests ?? 0 })}</div>
               <div className="agent-quota-v">
                 {formatTokenCount(
                   (quota?.today.promptTokens ?? 0) + (quota?.today.completionTokens ?? 0),
@@ -1873,7 +1871,7 @@ export function ModdingAgentPanel(props: {
                 tok
               </div>
               <div className="hint" style={{ fontSize: "10.5px" }}>
-                输入 {formatTokenCount(quota?.today.promptTokens ?? 0)} · 输出{" "}
+                {t("agent.inputTok")} {formatTokenCount(quota?.today.promptTokens ?? 0)} · {t("agent.outputTok")}{" "}
                 {formatTokenCount(quota?.today.completionTokens ?? 0)}
                 {(() => {
                   const c = estimateCostText(
@@ -1881,13 +1879,13 @@ export function ModdingAgentPanel(props: {
                     quota?.today.completionTokens ?? 0,
                     modelCaps,
                   );
-                  return c ? ` · 约 ${c}` : "";
+                  return c ? ` · ~${c}` : "";
                 })()}
               </div>
             </div>
 
             <div className="agent-quota-block">
-              <div className="agent-quota-k">历史总计（{quota?.allTime.requests ?? 0} 次请求）</div>
+              <div className="agent-quota-k">{t("agent.allTimeTotal", { count: quota?.allTime.requests ?? 0 })}</div>
               <div className="agent-quota-v">
                 {formatTokenCount(
                   (quota?.allTime.promptTokens ?? 0) + (quota?.allTime.completionTokens ?? 0),
@@ -1895,8 +1893,8 @@ export function ModdingAgentPanel(props: {
                 tok
               </div>
               <div className="hint" style={{ fontSize: "10.5px" }}>
-                窗口 {formatTokenCount(modelCaps.contextWindow)} · 视觉：
-                {modelCaps.supportsVision === true ? "支持" : modelCaps.supportsVision === false ? "不支持" : "未知"}
+                {t("agent.contextLabel")} {formatTokenCount(modelCaps.contextWindow)} · Vision:{" "}
+                {modelCaps.supportsVision === true ? t("agent.visionSupported") : modelCaps.supportsVision === false ? t("agent.visionUnsupported") : t("common.unknown")}
               </div>
             </div>
           </div>
@@ -1914,16 +1912,16 @@ export function ModdingAgentPanel(props: {
           <div className="agent-context-row">
             {contextParts.length > 0 && (
               <div className="agent-context-pill" title={contextParts.join(" · ")}>
-                上下文：{contextParts.join(" · ")}
+                {tw("ag.contextPrefix", { parts: contextParts.join(" · ") })}
               </div>
             )}
             {pinnedSkills.map((sk) => (
-              <span key={sk.id} className="agent-pinned-skill-chip" title={`已常驻技能：${sk.name}`}>
+              <span key={sk.id} className="agent-pinned-skill-chip" title={tw("ag.pinnedSkillTitle", { name: sk.name })}>
                 📚 {sk.name}
                 <button
                   type="button"
                   onClick={() => togglePinSkill(sk.id)}
-                  aria-label={`取消固定技能 ${sk.name}`}
+                  aria-label={tw("ag.unpinSkillAria", { name: sk.name })}
                 >
                   ×
                 </button>
@@ -1945,7 +1943,7 @@ export function ModdingAgentPanel(props: {
                     type="button"
                     className="agent-pending-rm"
                     onClick={() => setPendingAttachments((prev) => prev.filter((_, i) => i !== idx))}
-                    aria-label="移除素材"
+                    aria-label={tw("ag.removeAssetAria")}
                   >
                     ×
                   </button>
@@ -1957,7 +1955,7 @@ export function ModdingAgentPanel(props: {
                     type="button"
                     className="agent-pending-rm"
                     onClick={() => setPendingAttachments((prev) => prev.filter((_, i) => i !== idx))}
-                    aria-label="移除图片"
+                    aria-label={tw("ag.removeImgAria")}
                   >
                     ×
                   </button>
@@ -1970,10 +1968,10 @@ export function ModdingAgentPanel(props: {
         {hasPendingImages && modelCaps.supportsVision === false && (
           <div className="agent-vision-warn">
             <span>
-              ⚠ 当前模型（<code>{modelName}</code>）可能不支持图片输入，建议切到支持视觉的模型（如 Gemini / GPT-4o / Claude / Qwen-VL）
+              {tw("ag.visionWarnPre")}<code>{modelName}</code>{tw("ag.visionWarnPost")}
             </span>
             <button type="button" className="btn tiny" onClick={() => onOpenAiSettings?.()}>
-              切换模型
+              {tw("ag.switchModel")}
             </button>
           </div>
         )}
@@ -1996,7 +1994,7 @@ export function ModdingAgentPanel(props: {
             className="btn ghost agent-attach-btn"
             disabled={sending}
             onClick={() => fileInputRef.current?.click()}
-            title="选择图片（也支持直接 Ctrl+V 粘贴截图，或从左侧拖入素材卡片）"
+            title={t("agent.attachImage")}
           >
             🖼️
           </button>
@@ -2004,7 +2002,7 @@ export function ModdingAgentPanel(props: {
             ref={textareaRef}
             className="agent-textarea"
             rows={2}
-            placeholder="输入改模问题、/compact 压缩上下文、Ctrl+V 粘贴截图或拖入左侧素材…（Enter 发送，Shift+Enter 换行）"
+            placeholder={t("agent.inputPlaceholder")}
             value={input}
             disabled={sending}
             onChange={(e) => setInput(e.target.value)}
@@ -2017,7 +2015,7 @@ export function ModdingAgentPanel(props: {
               className="btn danger agent-send-btn agent-stop-btn"
               onClick={stopStreaming}
             >
-              停止
+              {t("agent.stop")}
             </button>
           ) : (
             <button
@@ -2026,7 +2024,7 @@ export function ModdingAgentPanel(props: {
               disabled={!input.trim() && pendingAttachments.length === 0}
               onClick={() => void sendMessage(input)}
             >
-              发送
+              {t("agent.send")}
             </button>
           )}
         </div>
@@ -2040,13 +2038,13 @@ export function ModdingAgentPanel(props: {
           aria-modal="true"
           onClick={() => setLightboxUrl(null)}
         >
-          <img src={lightboxUrl} alt="附件大图" onClick={(e) => e.stopPropagation()} />
+          <img src={lightboxUrl} alt={tw("ag.lightboxAlt")} onClick={(e) => e.stopPropagation()} />
           <button
             type="button"
             className="btn agent-lightbox-close"
             onClick={() => setLightboxUrl(null)}
           >
-            关闭
+            {t("common.close")}
           </button>
         </div>
       )}

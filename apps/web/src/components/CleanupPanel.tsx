@@ -27,6 +27,7 @@ import {
   CLEANUP_RULES, DEFAULT_LOCAL_POLICY, MISSING_FILE_NOTE, countsCaption, countsTotal, evidenceText,
   filterBody, resolvedLabel, ruleLabel, savedFilterToState, type CleanupListState,
 } from "../cleanup-view";
+import { tTools, useToolsT } from "../i18n/modules/tools";
 import { Badge, Section, Spinner, STATUS_LABEL, useDebounced } from "./ui";
 import { ItemCardView } from "./ItemCardView";
 
@@ -41,7 +42,7 @@ export interface CleanupPanelProps {
 /** 错误文案：mock 模式真缺能力要明示，不伪写成功。 */
 function errorText(e: unknown): string {
   const base = describeError(e);
-  return apiMode() === "mock" ? "内置 mock 模式未实现整理待办（不伪造成功）：" + base : base;
+  return apiMode() === "mock" ? tTools("cleanup.mockError", { err: base }) : base;
 }
 
 function flattenCategories(nodes: CategoryNode[], depth = 0): { node: CategoryNode; depth: number }[] {
@@ -54,6 +55,7 @@ function flattenCategories(nodes: CategoryNode[], depth = 0): { node: CategoryNo
 }
 
 export function CleanupPanel(props: CleanupPanelProps) {
+  const tt = useToolsT();
   const [rule, setRule] = useState<CleanupRule | null>(null);
   const [q, setQ] = useState("");
   const debouncedQ = useDebounced(q, 300);
@@ -131,17 +133,17 @@ export function CleanupPanel(props: CleanupPanelProps) {
 
   const openItem = (id: number) => {
     if (props.onOpenItem) props.onOpenItem(id);
-    else toast("info", "详情入口由父挂载（task34）提供");
+    else toast("info", tt("cleanup.openItemFallback"));
   };
 
-  const favoriteHint = () => toast("info", "收藏状态请在条目详情里改（本面板不改条目）");
+  const favoriteHint = () => toast("info", tt("cleanup.favoriteHint"));
 
   /** 忽略：POST 后按所选策略重拉 todos（POST 的 resolved 是 include_local 视图，不当真相）。 */
   const ignoreRow = (row: CleanupTodoRow) => {
     setBusy("ignore:" + row.item.id + ":" + row.rule);
     ignoreCleanupTodo({ itemId: row.item.id, rule: row.rule })
       .then(() => {
-        toast("ok", "已忽略（resolved 由服务端按所选策略求值）");
+        toast("ok", tt("cleanup.ignoredToast"));
         reloadTodos();
         if (managementOpen) reloadIgnores();
       })
@@ -154,7 +156,7 @@ export function CleanupPanel(props: CleanupPanelProps) {
     setBusy("restore:" + itemId + ":" + rule);
     restoreCleanupIgnore(itemId, rule)
       .then(() => {
-        toast("ok", "已恢复（问题仍在则回到列表）");
+        toast("ok", tt("cleanup.restoredToast"));
         reloadTodos();
         if (managementOpen) reloadIgnores();
       })
@@ -165,11 +167,11 @@ export function CleanupPanel(props: CleanupPanelProps) {
   /** 保存当前条件：filter 用服务端实际键，策略取当前所选（不是硬编码 include_local）。 */
   const saveFilter = () => {
     const name = filterName.trim();
-    if (!name) { toast("bad", "筛选名不能为空"); return; }
+    if (!name) { toast("bad", tt("cleanup.filterNameRequired")); return; }
     setBusy("save-filter");
     createCleanupFilter({ name, filter: filterBody(listState) })
       .then((res) => {
-        toast("ok", "已保存筛选「" + res.filter.name + "」");
+        toast("ok", tt("cleanup.filterSaved", { name: res.filter.name }));
         setFilterName("");
         setSelectedFilterId(res.filter.id);
         reloadFilters();
@@ -181,19 +183,19 @@ export function CleanupPanel(props: CleanupPanelProps) {
   /** 改名：必须用列表里的数值 version 做 CAS；409 提示刷新并重拉，不静默覆盖。 */
   const renameFilter = () => {
     const target = filters.find((f) => f.id === selectedFilterId);
-    if (!target) { toast("bad", "先选择要改名的保存筛选"); return; }
+    if (!target) { toast("bad", tt("cleanup.selectFilterToRename")); return; }
     const name = renaming.trim();
-    if (!name) { toast("bad", "筛选名不能为空"); return; }
+    if (!name) { toast("bad", tt("cleanup.filterNameRequired")); return; }
     setBusy("rename-filter");
     updateCleanupFilter(target.id, { name, expectedVersion: target.version })
       .then((res) => {
-        toast("ok", "已改名为「" + res.filter.name + "」");
+        toast("ok", tt("cleanup.filterRenamed", { name: res.filter.name }));
         setRenaming("");
         reloadFilters();
       })
       .catch((e) => {
         if (e instanceof ApiError && e.status === 409) {
-          toast("bad", "已被其他操作修改，请刷新（" + describeError(e) + "）");
+          toast("bad", tt("common.conflictReload", { err: describeError(e) }));
           reloadFilters();
         } else toast("bad", errorText(e));
       })
@@ -202,11 +204,11 @@ export function CleanupPanel(props: CleanupPanelProps) {
 
   const deleteFilter = () => {
     const target = filters.find((f) => f.id === selectedFilterId);
-    if (!target) { toast("bad", "先选择要删除的保存筛选"); return; }
+    if (!target) { toast("bad", tt("cleanup.selectFilterToDelete")); return; }
     setBusy("delete-filter");
     deleteCleanupFilter(target.id)
       .then(() => {
-        toast("ok", "已删除筛选「" + target.name + "」");
+        toast("ok", tt("cleanup.filterDeleted", { name: target.name }));
         if (selectedFilterId === target.id) setSelectedFilterId(null);
         setConfirmDeleteFilter(null);
         reloadFilters();
@@ -230,7 +232,7 @@ export function CleanupPanel(props: CleanupPanelProps) {
     setLimit(next.limit ?? 50);
     setOffset(0);
     setSelectedFilterId(id);
-    toast("info", "已应用筛选「" + target.name + "」");
+    toast("info", tt("cleanup.filterApplied", { name: target.name }));
   };
 
   const total = data?.total ?? 0;
@@ -241,14 +243,14 @@ export function CleanupPanel(props: CleanupPanelProps) {
 
   return (
     <Section
-      title={<>整理待办 {data && <Badge tone="muted">{data.total}</Badge>}</>}
-      right={<button className="btn tiny" onClick={() => { reloadTodos(); reloadFilters(); reloadIgnores(); }} disabled={loading}>{loading ? "…" : "刷新"}</button>}
+      title={<>{tt("cleanup.title")} {data && <Badge tone="muted">{data.total}</Badge>}</>}
+      right={<button className="btn tiny" onClick={() => { reloadTodos(); reloadFilters(); reloadIgnores(); }} disabled={loading}>{loading ? "…" : tt("common.refresh")}</button>}
     >
       {error && <div className="hint" style={{ color: "var(--bad)" }}>{error}</div>}
 
       <div className="row wrap" style={{ gap: "6px" }}>
         <div className="seg">
-          <button className={rule === null ? "on" : ""} onClick={() => { setRule(null); setOffset(0); }}>全部 {data ? countsTotal(data.counts) : "…"}</button>
+          <button className={rule === null ? "on" : ""} onClick={() => { setRule(null); setOffset(0); }}>{tt("cleanup.all")} {data ? countsTotal(data.counts) : "…"}</button>
           {CLEANUP_RULES.map((r) => (
             <button key={r} className={rule === r ? "on" : ""} onClick={() => { setRule(r); setOffset(0); }}>
               {ruleLabel(r)} {data ? data.counts[r].total : "…"}
@@ -256,15 +258,15 @@ export function CleanupPanel(props: CleanupPanelProps) {
           ))}
         </div>
         <span className="spacer" />
-        <label className="chk" title="local 来源策略必选；无服务端默认">
-          本地条目
+        <label className="chk" title={tt("cleanup.localPolicyTitle")}>
+          {tt("cleanup.localItems")}
           <select
             value={policy}
             onChange={(e) => { setPolicy(e.target.value === "exclude_local" ? "exclude_local" : "include_local"); setOffset(0); }}
-            title="local 来源策略（必选；无服务端默认）"
+            title={tt("cleanup.localPolicyTitle")}
           >
-            <option value="exclude_local">排除本地条目</option>
-            <option value="include_local">包含本地条目</option>
+            <option value="exclude_local">{tt("cleanup.excludeLocal")}</option>
+            <option value="include_local">{tt("cleanup.includeLocal")}</option>
           </select>
         </label>
       </div>
@@ -272,24 +274,24 @@ export function CleanupPanel(props: CleanupPanelProps) {
       {data && <div className="hint" style={{ marginTop: "4px" }}>{countsCaption(data.counts)}</div>}
       {data && (
         <div className="hint">
-          当前列表 {data.total} 行（分页口径）；tab 数字是规则命中计数，两者口径不同。
-          {ignored === "only" ? "「只看已忽略」以忽略表为驱动，含已解决/陈旧行。" : ""}
+          {tt("cleanup.pagingHint", { total: data.total })}
+          {ignored === "only" ? tt("cleanup.ignoredOnlyHint") : ""}
         </div>
       )}
 
       <div className="row wrap" style={{ gap: "6px", marginTop: "8px" }}>
-        <input type="search" aria-label="搜索整理待办" value={q} placeholder="搜索标题、店铺、作者、备注或标签" onChange={(e) => { setQ(e.target.value); setOffset(0); }} />
+        <input type="search" aria-label={tt("cleanup.searchAria")} value={q} placeholder={tt("cleanup.searchPlaceholder")} onChange={(e) => { setQ(e.target.value); setOffset(0); }} />
       </div>
 
       <details className="batch-secondary" style={{ marginTop: "6px" }}>
-        <summary>高级筛选与管理</summary>
+        <summary>{tt("cleanup.advanced")}</summary>
       <div className="row wrap" style={{ gap: "6px", marginTop: "6px" }}>
         <select
           multiple
           size={3}
           value={avatarIds.map(String)}
           onChange={(e) => { setAvatarIds(Array.from(e.target.selectedOptions).map((o) => Number(o.value)).filter((n) => Number.isFinite(n))); setOffset(0); }}
-          title="头像筛选（命中任一；可多选）"
+          title={tt("cleanup.avatarFilterTitle")}
         >
           {avatars.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
         </select>
@@ -298,7 +300,7 @@ export function CleanupPanel(props: CleanupPanelProps) {
           size={3}
           value={categoryIds}
           onChange={(e) => { setCategoryIds(Array.from(e.target.selectedOptions).map((o) => o.value)); setOffset(0); }}
-          title="分类筛选（命中任一；可多选）"
+          title={tt("cleanup.categoryFilterTitle")}
         >
           {catOptions.map(({ node, depth }) => (
             <option key={node.id} value={node.id}>{"　".repeat(depth) + node.name}</option>
@@ -307,15 +309,15 @@ export function CleanupPanel(props: CleanupPanelProps) {
         <select
           value={ignored}
           onChange={(e) => { setIgnored(e.target.value === "show" ? "show" : e.target.value === "only" ? "only" : "hide"); setOffset(0); }}
-          title="已忽略显示"
+          title={tt("cleanup.ignoredFilterTitle")}
         >
-          <option value="hide">隐藏已忽略</option>
-          <option value="show">显示已忽略</option>
-          <option value="only">只看已忽略</option>
+          <option value="hide">{tt("cleanup.ignoredHide")}</option>
+          <option value="show">{tt("cleanup.ignoredShow")}</option>
+          <option value="only">{tt("cleanup.ignoredOnly")}</option>
         </select>
-        <select value={sort} onChange={(e) => { setSort(e.target.value === "title" ? "title" : "updated"); setOffset(0); }} title="排序">
-          <option value="updated">最近更新</option>
-          <option value="title">标题</option>
+        <select value={sort} onChange={(e) => { setSort(e.target.value === "title" ? "title" : "updated"); setOffset(0); }} title={tt("cleanup.sortTitle")}>
+          <option value="updated">{tt("cleanup.sortUpdated")}</option>
+          <option value="title">{tt("cleanup.sortName")}</option>
         </select>
       </div>
 
@@ -323,31 +325,31 @@ export function CleanupPanel(props: CleanupPanelProps) {
         <select
           value={selectedFilterId ?? ""}
           onChange={(e) => { const id = Number(e.target.value); if (id > 0) applyFilter(id); else setSelectedFilterId(null); }}
-          title="应用保存筛选"
+          title={tt("cleanup.applyFilterTitle")}
         >
-          <option value="">选择保存筛选…</option>
+          <option value="">{tt("cleanup.selectSavedFilter")}</option>
           {filters.map((f) => <option key={f.id} value={f.id}>{f.name}（v{f.version}）</option>)}
         </select>
-        <input value={filterName} placeholder="新筛选名（1..80）" onChange={(e) => setFilterName(e.target.value)} />
-        <button className="btn tiny" disabled={busy !== ""} onClick={saveFilter}>{busy === "save-filter" ? <Spinner /> : "保存当前条件"}</button>
-        <input value={renaming} placeholder="改名…" onChange={(e) => setRenaming(e.target.value)} />
-        <button className="btn tiny" disabled={busy !== "" || selectedFilterId === null} onClick={renameFilter}>改名</button>
+        <input value={filterName} placeholder={tt("cleanup.newFilterPlaceholder")} onChange={(e) => setFilterName(e.target.value)} />
+        <button className="btn tiny" disabled={busy !== ""} onClick={saveFilter}>{busy === "save-filter" ? <Spinner /> : tt("cleanup.saveFilter")}</button>
+        <input value={renaming} placeholder={tt("cleanup.renamePlaceholder")} onChange={(e) => setRenaming(e.target.value)} />
+        <button className="btn tiny" disabled={busy !== "" || selectedFilterId === null} onClick={renameFilter}>{tt("cleanup.renameBtn")}</button>
         {confirmDeleteFilter !== null && confirmDeleteFilter === selectedFilterId
-          ? <button className="btn tiny danger" disabled={busy !== ""} onClick={deleteFilter}>确认删除筛选？</button>
-          : <button className="btn tiny danger" disabled={busy !== "" || selectedFilterId === null} onClick={() => setConfirmDeleteFilter(selectedFilterId)}>删除筛选</button>}
+          ? <button className="btn tiny danger" disabled={busy !== ""} onClick={deleteFilter}>{tt("cleanup.confirmDeleteFilter")}</button>
+          : <button className="btn tiny danger" disabled={busy !== "" || selectedFilterId === null} onClick={() => setConfirmDeleteFilter(selectedFilterId)}>{tt("cleanup.deleteFilter")}</button>}
       </div>
 
       <div className="row wrap" style={{ gap: "6px", marginTop: "6px" }}>
-        <button className="btn tiny" onClick={() => setManagementOpen((v) => !v)}>{managementOpen ? "收起已忽略管理" : "已忽略管理"}</button>
+        <button className="btn tiny" onClick={() => setManagementOpen((v) => !v)}>{managementOpen ? tt("cleanup.closeIgnoreMgmt") : tt("cleanup.openIgnoreMgmt")}</button>
         {managementOpen && (
           <select
             value={resolvedFilter}
             onChange={(e) => setResolvedFilter(e.target.value === "true" ? "true" : e.target.value === "false" ? "false" : "any")}
-            title="按 resolved 过滤忽略行"
+            title={tt("cleanup.resolvedFilterTitle")}
           >
-            <option value="any">全部忽略行</option>
-            <option value="true">问题当前不存在</option>
-            <option value="false">问题当前存在</option>
+            <option value="any">{tt("cleanup.resolvedAny")}</option>
+            <option value="true">{tt("cleanup.resolvedTrue")}</option>
+            <option value="false">{tt("cleanup.resolvedFalse")}</option>
           </select>
         )}
       </div>
@@ -355,11 +357,11 @@ export function CleanupPanel(props: CleanupPanelProps) {
       {managementOpen && (
         <div style={{ borderTop: "1px solid var(--line-soft)", marginTop: "6px", paddingTop: "6px" }}>
           <div className="hint">
-            独立列出全部忽略行（含归档/回收站条目）；resolved 按所选策略单条求值，不套待办基础范围。
+            {tt("cleanup.ignoreMgmtHint")}
           </div>
           {ignoresError && <div className="hint" style={{ color: "var(--bad)" }}>{ignoresError}</div>}
-          {ignoresLoading && <div className="hint"><Spinner /> 加载忽略行…</div>}
-          {ignores && ignores.ignores.length === 0 && <div className="hint">没有忽略行。</div>}
+          {ignoresLoading && <div className="hint"><Spinner /> {tt("cleanup.loadingIgnores")}</div>}
+          {ignores && ignores.ignores.length === 0 && <div className="hint">{tt("cleanup.noIgnores")}</div>}
           {ignores && ignores.ignores.map((ig) => (
             <div key={ig.itemId + ":" + ig.rule} style={{ borderTop: "1px solid var(--line-soft)", padding: "4px 0" }}>
               <div className="row wrap" style={{ gap: "6px" }}>
@@ -367,9 +369,9 @@ export function CleanupPanel(props: CleanupPanelProps) {
                 <Badge tone="warn">{ruleLabel(ig.rule)}</Badge>
                 <span className="hint">#{ig.itemId} · {STATUS_LABEL[ig.item.status]}</span>
                 <span className="hint">{resolvedLabel(ig.resolved)}</span>
-                {ig.note && <span className="hint">备注：{ig.note}</span>}
+                {ig.note && <span className="hint">{tt("cleanup.notePrefix", { note: ig.note })}</span>}
                 <span className="spacer" />
-                <button className="btn tiny" disabled={busy !== ""} onClick={() => restoreIgnore(ig.itemId, ig.rule)}>恢复</button>
+                <button className="btn tiny" disabled={busy !== ""} onClick={() => restoreIgnore(ig.itemId, ig.rule)}>{tt("cleanup.restore")}</button>
               </div>
             </div>
           ))}
@@ -379,7 +381,7 @@ export function CleanupPanel(props: CleanupPanelProps) {
       </details>
 
       {!loading && !error && data && data.items.length === 0 && (
-        <div className="hint" style={{ marginTop: "6px" }}>当前条件下没有待办行。</div>
+        <div className="hint" style={{ marginTop: "6px" }}>{tt("cleanup.empty")}</div>
       )}
 
       {data && data.items.length > 0 && (
@@ -389,14 +391,14 @@ export function CleanupPanel(props: CleanupPanelProps) {
               <ItemCardView item={row.item} onOpen={openItem} onToggleFavorite={favoriteHint} imported={false} />
               <div className="row wrap" style={{ gap: "4px" }}>
                 <Badge tone="warn">{ruleLabel(row.rule)}</Badge>
-                {row.ignored && <Badge tone="muted">已忽略</Badge>}
+                {row.ignored && <Badge tone="muted">{tt("cleanup.ignoredBadge")}</Badge>}
                 {row.ignored && resolvedLabel(row.resolved) !== "" && <span className="hint">{resolvedLabel(row.resolved)}</span>}
                 <span className="spacer" />
                 {row.ignored
-                  ? <button className="btn tiny" disabled={busy !== ""} onClick={() => restoreIgnore(row.item.id, row.rule)}>恢复</button>
-                  : <button className="btn tiny" disabled={busy !== ""} onClick={() => ignoreRow(row)}>忽略</button>}
+                  ? <button className="btn tiny" disabled={busy !== ""} onClick={() => restoreIgnore(row.item.id, row.rule)}>{tt("cleanup.restore")}</button>
+                  : <button className="btn tiny" disabled={busy !== ""} onClick={() => ignoreRow(row)}>{tt("cleanup.ignore")}</button>}
               </div>
-              <div className="hint">证据：{evidenceText(row)}</div>
+              <div className="hint">{tt("cleanup.evidencePrefix", { text: evidenceText(row) })}</div>
               {row.rule === "missing_file" && <div className="hint" style={{ color: "var(--warn)" }}>{MISSING_FILE_NOTE}</div>}
             </div>
           ))}
@@ -404,10 +406,10 @@ export function CleanupPanel(props: CleanupPanelProps) {
       )}
 
       <div className="row wrap" style={{ gap: "6px", marginTop: "4px" }}>
-        <span className="hint">第 {from}–{to} 行 / 共 {total} 行</span>
+        <span className="hint">{tt("cleanup.pageRange", { from, to, total })}</span>
         <span className="spacer" />
-        <button className="btn tiny" disabled={offset <= 0 || loading} onClick={() => setOffset(Math.max(0, offset - limit))}>上一页</button>
-        <button className="btn tiny" disabled={loading || offset + shown >= total} onClick={() => setOffset(offset + limit)}>下一页</button>
+        <button className="btn tiny" disabled={offset <= 0 || loading} onClick={() => setOffset(Math.max(0, offset - limit))}>{tt("common.prevPage")}</button>
+        <button className="btn tiny" disabled={loading || offset + shown >= total} onClick={() => setOffset(offset + limit)}>{tt("common.nextPage")}</button>
       </div>
     </Section>
   );

@@ -26,6 +26,8 @@ import type { LightboxSlide } from "./components/ImageLightbox";
 import { Spinner, ToastHost, useDebounced, type Toast, type ToastAction } from "./components/ui";
 import { useDialogKeyboard } from "./use-dialog-keyboard";
 import { useUnityLiveStatus } from "./use-unity-live-status";
+import { normalizeTranslateTargetPref, useI18n } from "./i18n";
+import { tCore, useCoreT } from "./i18n/modules/categories_core";
 
 const IMPORTED_KEY = "av.importedItems";
 const ItemDetail = lazy(() => import("./components/ItemDetail").then((module) => ({ default: module.ItemDetail })));
@@ -105,6 +107,8 @@ function readHomeSearch(): HomeSearch | null {
 
 export default function App() {
   useDialogKeyboard();
+  const { t, setLocalePreference, setTranslateTargetPref } = useI18n();
+  const tc2 = useCoreT();
   const [themeMode, setThemeMode] = useState<ThemeMode>(readThemeMode);
   const [systemTheme, setSystemTheme] = useState<ResolvedTheme>(getSystemTheme);
   const [liteUi, setLiteUi] = useState<boolean>(readLiteUi);
@@ -133,7 +137,7 @@ export default function App() {
   const [mode, setMode] = useState<ViewMode>(apiMode());
   const unity = useUnityLiveStatus(mode === "live");
   const currentEditor = unity.status?.ok ? unity.status.editor : undefined;
-  const unityPhase = currentEditor?.isCompiling ? "编译中" : currentEditor?.isPlaying ? "运行中" : "";
+  const unityPhase = currentEditor?.isCompiling ? tc2("app.unityCompiling") : currentEditor?.isPlaying ? tc2("app.unityPlaying") : "";
   const [toasts, setToasts] = useState<Toast[]>([]);
   const toastSeq = useRef(1);
   const toast = useCallback((kind: "ok" | "bad" | "info", text: string, action?: ToastAction) => {
@@ -288,7 +292,7 @@ export default function App() {
         if (Array.isArray(parsed)) setImportedIds(parsed.filter((id): id is number => typeof id === "number" && Number.isInteger(id) && id > 0));
       }
     } catch { /* 忽略 */ }
-    return onModeChange((m) => { setMode(m); toast("info", m === "mock" ? "API 不可达，已切到内置 mock 数据（每 4 秒自动重连）" : "已连回后端，数据已刷新"); });
+    return onModeChange((m) => { setMode(m); toast("info", m === "mock" ? tCore("app.mockSwitched") : tCore("app.reconnected")); });
   }, [toast]);
 
   const loadAvatars = useCallback(() => {
@@ -304,7 +308,7 @@ export default function App() {
   const loadCategories = useCallback(() => {
     getCategories()
       .then((r) => { setCategories(r.categories); setCatStats(r.stats); setCatErr(""); })
-      .catch((e) => { setCategories([]); setCatStats(null); setCatErr(categoryApiMessage(e, "加载分类")); });
+      .catch((e) => { setCategories([]); setCatStats(null); setCatErr(categoryApiMessage(e, tCore("catEdit.loadTree"))); });
   }, []);
 
   const loadProjects = useCallback(async () => {
@@ -315,7 +319,7 @@ export default function App() {
   const registerCurrentProject = useCallback(async () => {
     const status = await unityStatus();
     const path = status.ok ? status.editor?.projectPath?.trim() : "";
-    if (!path) throw new Error("请先打开目标 Unity 工程并连接 MCP for Unity");
+    if (!path) throw new Error(tCore("app.unityProjectRequired"));
     const id = await registerProject(path, status.editor?.projectName?.trim() || undefined);
     await loadProjects();
     return id;
@@ -344,14 +348,20 @@ export default function App() {
           setThemeMode(s.themeMode);
           try { localStorage.setItem(THEME_KEY, s.themeMode); } catch { /* 忽略 */ }
         }
+        if (s.uiLocale === "system" || s.uiLocale === "zh-CN" || s.uiLocale === "en-US" || s.uiLocale === "ja-JP") {
+          setLocalePreference(s.uiLocale);
+        }
+        if (s.translateTargetLang) {
+          setTranslateTargetPref(normalizeTranslateTargetPref(s.translateTargetLang));
+        }
         if (isBoot && s.autoCheckUpdate && !autoUpdateCheckedRef.current) {
           autoUpdateCheckedRef.current = true;
           checkAppUpdate(false)
             .then((r) => {
               if (r.ok && r.hasUpdate) {
                 setUpdateBadge(r);
-                toast("info", `发现新版本 v${r.latest}（当前 v${r.current}）`, {
-                  label: "查看",
+                toast("info", tCore("app.newVersionToast", { latest: r.latest, current: r.current }), {
+                  label: tCore("app.view"),
                   onClick: () => setUpdateInfo(r),
                 });
               }
@@ -360,7 +370,7 @@ export default function App() {
         }
       })
       .catch(() => { /* 旧后端或离线时保留本地缓存 */ });
-  }, [mode, toast]);
+  }, [mode, toast, setLocalePreference]);
 
   useEffect(() => {
     syncAppSettings(true);
@@ -371,12 +381,12 @@ export default function App() {
     setUpdateBusy(true);
     checkAppUpdate(true)
       .then((r) => {
-        if (!r.ok) { toast("bad", "检查更新失败：" + (r.error ?? "未知原因")); return; }
+        if (!r.ok) { toast("bad", tCore("app.updateCheckFail", { err: r.error ?? tCore("app.unknownReason") })); return; }
         if (r.hasUpdate) { setUpdateBadge(r); setUpdateInfo(r); return; }
         setUpdateBadge(null);
-        toast("ok", "已是最新（v" + r.current + "）");
+        toast("ok", tCore("app.upToDate", { ver: r.current }));
       })
-      .catch((e) => toast("bad", "检查更新失败：" + describeError(e)))
+      .catch((e) => toast("bad", tCore("app.updateCheckFail", { err: describeError(e) })))
       .finally(() => setUpdateBusy(false));
   }, [updateBusy, toast]);
 
@@ -439,7 +449,7 @@ export default function App() {
   useEffect(() => {
     if (batchSelection.scope === batchScope || !batchSelection.ids.length) return;
     setBatchSelection({ scope: batchScope, ids: [] });
-    toast("info", "筛选已变化，已清空批量选择");
+    toast("info", tCore("app.selectionClearedOnFilter"));
   }, [batchSelection, batchScope, toast]);
 
   /**
@@ -675,7 +685,7 @@ export default function App() {
 
   const toggleFavorite = useCallback((item: ItemCardWeb) => {
     patchItem(item.id, { favorite: item.favorite ? 0 : 1 })
-      .then(() => { loadItems(); toast("ok", item.favorite ? "已取消收藏" : "已收藏"); })
+      .then(() => { loadItems(); toast("ok", item.favorite ? tCore("app.unfavorited") : tCore("app.favorited")); })
       .catch((e) => toast("bad", describeError(e)));
   }, [loadItems, toast]);
 
@@ -683,13 +693,13 @@ export default function App() {
     try {
       const { operations } = await listUndoOperations();
       const latest = operations.find((op) => op.status === "available");
-      if (!latest) { toast("info", "当前没有可撤销的操作"); return; }
+      if (!latest) { toast("info", tCore("app.noUndo")); return; }
       await undoOperation(latest.id);
       refreshCategoryResults.current.loadItems();
       refreshCategoryResults.current.loadCounts();
       loadCategories();
       loadMeta();
-      toast("ok", "已撤销：" + latest.label);
+      toast("ok", tCore("app.undone", { label: latest.label }));
     } catch (e) { toast("bad", describeError(e)); }
   }, [loadCategories, loadMeta, toast]);
 
@@ -710,20 +720,20 @@ export default function App() {
         refreshCategoryResults.current.loadItems();
         refreshCategoryResults.current.loadCounts();
         loadCategories();
-        toast("ok", "已采纳分类：" + label, {
-          label: "撤销",
+        toast("ok", tCore("app.acceptedSuggestion", { label }), {
+          label: tCore("batch.undo"),
           onClick: async () => {
             try {
               await setItemCategory(item.id, { categoryId: prevCatId, subCategoryId: prevSubId });
               refreshCategoryResults.current.loadItems();
               refreshCategoryResults.current.loadCounts();
               loadCategories();
-              toast("ok", "已恢复原分类");
-            } catch (err) { toast("bad", categoryApiMessage(err, "撤销分类")); }
+              toast("ok", tCore("app.restoredPrevCat"));
+            } catch (err) { toast("bad", categoryApiMessage(err, tCore("batch.undo"))); }
           },
         });
       })
-      .catch((e) => toast("bad", categoryApiMessage(e, "采纳分类建议")));
+      .catch((e) => toast("bad", categoryApiMessage(e, tCore("catEdit.acceptAction"))));
   }, [loadCategories, toast]);
 
   const canRevealFile = typeof window !== "undefined" && typeof window.assetVaultDesktop?.revealLibraryFile === "function";
@@ -733,9 +743,9 @@ export default function App() {
     getItem(item.id)
       .then(async (detail) => {
         const asset = detail.assets.find((a) => a.status === "present") ?? detail.assets[0];
-        if (!asset) { toast("bad", "该条目没有可定位的本地文件"); return; }
+        if (!asset) { toast("bad", tCore("app.noLocalFile")); return; }
         const ok = await reveal(asset.id);
-        if (!ok) toast("bad", "文件不存在或已移动，请先检查缺失文件");
+        if (!ok) toast("bad", tCore("app.fileMissing"));
       })
       .catch((e) => toast("bad", describeError(e)));
   }, [toast]);
@@ -749,8 +759,8 @@ export default function App() {
     } else {
       loadJobs();
     }
-    return "作业 #" + id + " " + action + " → " + (job.state ?? "已提交") +
-      (typeof job.attempts === "number" ? "（attempts=" + job.attempts + "）" : "");
+    return "Job #" + id + " " + action + " → " + (job.state ?? tCore("app.jobSubmitted")) +
+      (typeof job.attempts === "number" ? " (attempts=" + job.attempts + ")" : "");
   };
 
   const markImported = (itemId: number, projectId: number) => {
@@ -761,7 +771,7 @@ export default function App() {
           try { localStorage.setItem(IMPORTED_KEY, JSON.stringify(next)); } catch { /* 忽略 */ }
           return next;
         });
-        toast("ok", "已登记导入：item #" + itemId + " → project #" + projectId);
+        toast("ok", tCore("app.recordedImport", { item: itemId, proj: projectId }));
       })
       .catch((e) => toast("bad", describeError(e)));
   };
@@ -848,8 +858,8 @@ export default function App() {
 
   const saveHomeSearch = () => {
     const value: HomeSearch = { text, filters: { ...filters }, selectedAvatarIds: [...selectedAvatarIds], avatarMatch, ownedOnly };
-    try { localStorage.setItem(HOME_SEARCH_KEY, JSON.stringify(value)); setSavedHome(value); toast("ok", "已保存为首页搜索。"); }
-    catch { toast("bad", "无法在此浏览器中保存首页搜索。"); }
+    try { localStorage.setItem(HOME_SEARCH_KEY, JSON.stringify(value)); setSavedHome(value); toast("ok", tCore("app.savedHomeSearch")); }
+    catch { toast("bad", tCore("app.saveHomeSearchFail")); }
   };
   const applyHomeSearch = () => {
     if (!savedHome) return;
@@ -876,7 +886,7 @@ export default function App() {
               id: im.id,
               src: mediaUrl(im.id, 1600),
               thumbSrc: im.thumbUrl ?? mediaUrl(im.id, 240),
-              label: `${detail.title} · 第 ${i + 1} 张`,
+              label: tCore("app.slideLabel", { title: detail.title, idx: i + 1 }),
               meta: [im.width && im.height ? `${im.width} × ${im.height}` : "", im.role].filter(Boolean).join(" · "),
             }))
           : initialSlides;
@@ -889,23 +899,23 @@ export default function App() {
   }, []);
 
   const maintenanceTabs: ToolHubTab<MaintenanceTab>[] = useMemo(() => [
-    { id: "health", label: "素材库体检", hint: "检查缺失文件、归属与健康状态" },
-    { id: "cleanup", label: "整理待办", hint: "待补封面、来源、模型归属或缺失文件" },
-    { id: "safe-cleanup", label: "安全清理", hint: "核对无依赖重复包与未登记文件", disabled: mode === "mock" },
-    { id: "duplicates", label: "库级查重", hint: "查找重复压缩包与相似图片" },
-    { id: "booth-updates", label: "BOOTH 更新", hint: "查看已检测到的 BOOTH 商品变更" },
-    { id: "search-index", label: "搜索索引", hint: "查看全文/包内搜索索引进度、暂停或重建索引", disabled: mode === "mock" },
-    { id: "undo", label: "撤销记录", hint: "回滚近期扫描、分类或清理操作" },
-    { id: "migration", label: "迁移素材库", hint: "批量替换素材根目录路径" },
-  ], [mode]);
+    { id: "health", label: t("maintenance.tabHealth"), hint: tc2("app.hintHealth") },
+    { id: "cleanup", label: t("maintenance.tabTodos"), hint: tc2("app.hintTodos") },
+    { id: "safe-cleanup", label: t("maintenance.tabSafeCleanup"), hint: tc2("app.hintSafeCleanup"), disabled: mode === "mock" },
+    { id: "duplicates", label: t("maintenance.tabDuplicates"), hint: tc2("app.hintDuplicates") },
+    { id: "booth-updates", label: t("maintenance.tabBoothUpdates"), hint: tc2("app.hintBoothUpdates") },
+    { id: "search-index", label: t("maintenance.tabSearchIndex"), hint: tc2("app.hintSearchIndex"), disabled: mode === "mock" },
+    { id: "undo", label: t("maintenance.tabUndo"), hint: tc2("app.hintUndo") },
+    { id: "migration", label: t("maintenance.tabMigration"), hint: tc2("app.hintMigration") },
+  ], [mode, t, tc2]);
   const unityTabs: ToolHubTab<UnityTab>[] = useMemo(() => [
-    { id: "mcp-install", label: "MCP 安装与更新", hint: "为 Unity 工程一键安装、更新或回滚 Unity MCP 插件并验证连接" },
-    { id: "lookup", label: "查选中项", hint: "反查 Unity 当前选中物体对应的库内素材" },
-    { id: "inventory", label: "工程素材清单", hint: "核对目标 Unity 工程内已安装与引用的素材" },
-    { id: "timeline", label: "工程时间机器", hint: "为 Unity 工程创建快照、对比变化并预览恢复" },
-    { id: "avatar-health", label: "Avatar 诊断", hint: "检测 Avatar 性能与健康状态" },
-    { id: "history", label: "导入历史", hint: "只读查看过往 Unity 导入执行记录与校验结果" },
-  ], []);
+    { id: "mcp-install", label: t("modding.toolsMcp") },
+    { id: "lookup", label: t("modding.tabLookup") },
+    { id: "inventory", label: t("modding.toolsInventory") },
+    { id: "timeline", label: t("modding.tabTimeline") },
+    { id: "avatar-health", label: t("modding.toolsHealth") },
+    { id: "history", label: t("modding.toolsHistory") },
+  ], [t]);
 
   const selectedItemIdx = useMemo(
     () => (selectedItemId === null ? -1 : items.findIndex((item) => item.id === selectedItemId)),
@@ -932,10 +942,12 @@ export default function App() {
             </span>
             <span style={{ minWidth: 0 }}>
               <div className="t">AssetVault</div>
-              <div className="s" title={mode === "live" && typeof location !== "undefined" ? "后端 " + location.host : undefined}>
+              <div className="s" title={mode === "live" && typeof location !== "undefined" ? tc2("app.backendHost", { host: location.host }) : undefined}>
                 {mode === "live"
-                  ? (counts && typeof counts.items === "number" ? counts.items + " 条目 · " + counts.assets + " 资产" : "已连接本地库")
-                  : "离线演示模式 · 正在重连"}
+                  ? (counts && typeof counts.items === "number"
+                    ? t("nav.brandStats", { items: counts.items, assets: counts.assets })
+                    : t("nav.localConnected"))
+                  : t("nav.offlineDemo")}
               </div>
             </span>
             <span className="spacer" />
@@ -952,7 +964,7 @@ export default function App() {
 
       <div className="col" inert={avatarHealthOpen}>
         <div className="main-head" ref={mainHeadRef}>
-          <div className="seg mode-switch" role="tablist" aria-label="工作模式">
+          <div className="seg mode-switch" role="tablist" aria-label={tc2("app.workModeAria")}>
             <button
               type="button"
               role="tab"
@@ -960,7 +972,7 @@ export default function App() {
               className={workspaceMode === "library" ? "on" : ""}
               onClick={() => setWorkspaceMode("library")}
             >
-              素材库
+              {t("nav.modeLibrary")}
             </button>
             <button
               type="button"
@@ -968,10 +980,10 @@ export default function App() {
               aria-selected={workspaceMode === "modding"}
               className={workspaceMode === "modding" ? "on" : ""}
               onClick={() => enterModdingMode()}
-              title="专为双屏改模设计的伴侣工作区：左屏快速取料/直拖贴图，右屏导包/选中反查/一键快照"
+              title={tc2("app.moddingTitle")}
             >
               <span className={"mod-dot " + (currentEditor ? "on" : "off")} />
-              改模模式{currentEditor?.projectName ? ` · ${currentEditor.projectName}` : ""}
+              {t("nav.modeModding")}{currentEditor?.projectName ? ` · ${currentEditor.projectName}` : ""}
             </button>
           </div>
           {workspaceMode === "library" && (
@@ -981,12 +993,12 @@ export default function App() {
               role="status"
               onClick={() => currentEditor ? enterModdingMode() : enterModdingMode("tools", "mcp-install")}
               title={currentEditor
-                ? [currentEditor.projectPath, currentEditor.unityVersion, currentEditor.scenePath, "点击直接进入改模模式"].filter(Boolean).join("\n")
-                : (unity.status?.error ? unity.status.error + "\n" : "") + "点击进入改模模式并配置 Unity MCP"}
+                ? [currentEditor.projectPath, currentEditor.unityVersion, currentEditor.scenePath, tc2("app.unityClickModding")].filter(Boolean).join("\n")
+                : (unity.status?.error ? unity.status.error + "\n" : "") + tc2("app.unityClickSetup")}
             >
               {currentEditor
-                ? ["Unity", currentEditor.projectName || currentEditor.projectPath, unityPhase].filter(Boolean).join(" · ")
-                : unity.checking ? "正在检测 Unity…" : "Unity 未连接"}
+                ? [t("nav.unityConnected", { project: currentEditor.projectName || currentEditor.projectPath }), unityPhase].filter(Boolean).join(" · ")
+                : unity.checking ? tc2("app.unityChecking") : t("nav.unityDisconnected")}
             </button>
           )}
           {updateBadge?.hasUpdate && (
@@ -994,45 +1006,45 @@ export default function App() {
               type="button"
               className="badge badge-btn ok"
               onClick={() => setUpdateInfo(updateBadge)}
-              title={`发现新版本 v${updateBadge.latest}（当前 v${updateBadge.current}），点击查看`}
+              title={tc2("app.newVersionToast", { latest: updateBadge.latest, current: updateBadge.current })}
             >
-              新版本 v{updateBadge.latest}
+              {t("nav.newVersion", { version: updateBadge.latest })}
             </button>
           )}
           <span className="spacer" />
           <div className="main-actions">
             <button
               className="btn tiny"
-              title="扫描素材库目录变更并预览后入库"
+              title={t("nav.scanLibraryTitle")}
               onClick={() => openScanPanel()}
             >
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <path d="M3 7V5a2 2 0 0 1 2-2h2" /><path d="M17 3h2a2 2 0 0 1 2 2v2" /><path d="M21 17v2a2 2 0 0 1-2 2h-2" /><path d="M7 21H5a2 2 0 0 1-2-2v-2" /><line x1="7" y1="12" x2="17" y2="12" />
               </svg>
-              扫描库
+              {t("nav.scanLibrary")}
             </button>
             <details className="more-tools" ref={moreToolsRef} open={moreToolsOpen} onKeyDown={navigateTools}
               onToggle={(e) => setMoreToolsOpen(e.currentTarget.open)}>
-              <summary className="btn tiny" aria-haspopup="menu" aria-expanded={moreToolsOpen} title="工具与设置">
+              <summary className="btn tiny" aria-haspopup="menu" aria-expanded={moreToolsOpen} title={t("nav.moreToolsTitle")}>
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                   <circle cx="12" cy="12" r="1.5" /><circle cx="19" cy="12" r="1.5" /><circle cx="5" cy="12" r="1.5" />
                 </svg>
-                更多工具
+                {t("nav.moreTools")}
               </summary>
               <div className="more-menu" role="menu">
-                <div role="group" aria-label="工具中心">
-                  <div className="more-menu-label" aria-hidden="true">工具中心</div>
-                  <button role="menuitem" onClick={() => { closeMoreTools(); enterModdingMode(); }}>进入改模模式（Unity 伴侣）</button>
-                  <button role="menuitem" onClick={() => { closeMoreTools(); setMaintenanceTab("health"); }}>库维护中心</button>
-                  <button role="menuitem" onClick={() => { closeMoreTools(); clearBatchSelection(); setSelectMode(true); }}>批量整理（分类 / 标签 / 搭配）</button>
-                  <button role="menuitem" onClick={() => { closeMoreTools(); setManagerOpen(true); }}>分类与标签管理</button>
+                <div role="group" aria-label={t("nav.toolsGroup")}>
+                  <div className="more-menu-label" aria-hidden="true">{t("nav.toolsGroup")}</div>
+                  <button role="menuitem" onClick={() => { closeMoreTools(); enterModdingMode(); }}>{t("nav.enterModding")}</button>
+                  <button role="menuitem" onClick={() => { closeMoreTools(); setMaintenanceTab("health"); }}>{t("nav.maintenanceHub")}</button>
+                  <button role="menuitem" onClick={() => { closeMoreTools(); clearBatchSelection(); setSelectMode(true); }}>{t("nav.batchOrganize")}</button>
+                  <button role="menuitem" onClick={() => { closeMoreTools(); setManagerOpen(true); }}>{t("nav.categoryManager")}</button>
                 </div>
-                <div role="group" aria-label="应用">
-                  <div className="more-menu-label" aria-hidden="true">应用</div>
-                  <button role="menuitem" onClick={() => { closeMoreTools(); setSettingsPanel(true); }}>设置</button>
-                  <button role="menuitem" onClick={() => { closeMoreTools(); refreshLibrary(); }}>全部刷新</button>
+                <div role="group" aria-label={t("nav.appGroup")}>
+                  <div className="more-menu-label" aria-hidden="true">{t("nav.appGroup")}</div>
+                  <button role="menuitem" onClick={() => { closeMoreTools(); setSettingsPanel(true); }}>{t("nav.settings")}</button>
+                  <button role="menuitem" onClick={() => { closeMoreTools(); refreshLibrary(); }}>{t("nav.refreshAll")}</button>
                   {mode === "mock" && (
-                    <button role="menuitem" onClick={() => { closeMoreTools(); void retryConnect().then((m) => { if (m === "mock") toast("bad", "还是连不上后端，继续每 4 秒重试…"); }); }}>重连</button>
+                    <button role="menuitem" onClick={() => { closeMoreTools(); void retryConnect().then((m) => { if (m === "mock") toast("bad", tCore("app.stillUnreachable")); }); }}>{t("nav.reconnect")}</button>
                   )}
                 </div>
               </div>
@@ -1041,8 +1053,8 @@ export default function App() {
           <button
             type="button"
             className="btn ghost icon-btn"
-            aria-label={resolvedTheme === "dark" ? "切换到浅色主题" : "切换到深色主题"}
-            title={resolvedTheme === "dark" ? "切换到浅色主题（Paper Studio）" : "切换到深色主题（Obsidian Studio）"}
+            aria-label={resolvedTheme === "dark" ? t("nav.themeToLight") : t("nav.themeToDark")}
+            title={resolvedTheme === "dark" ? t("nav.themeToLight") : t("nav.themeToDark")}
             onClick={() => {
               const next: ThemeMode = resolvedTheme === "dark" ? "light" : "dark";
               setThemeMode(next);
@@ -1066,16 +1078,16 @@ export default function App() {
             aria-expanded={sideOpen}
             aria-controls="side-panel"
             onClick={() => setSideOpen((v) => !v)}
-            title="打开/收起导入与作业侧栏（不丢当前筛选与头像选择）"
+            title={tc2("app.sideToggleTitle")}
           >
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="7 10 12 15 17 10" /><line x1="12" y1="15" x2="12" y2="3" />
             </svg>
-            导入 / 作业 <span className={"badge " + (inFlight ? "busy" : "muted")} title="进行中的作业数">{inFlight}</span>
+            {t("nav.importJobs")} <span className={"badge " + (inFlight ? "busy" : "muted")} title={tc2("app.inFlightTitle")}>{inFlight}</span>
           </button>
         </div>
         {workspaceMode === "modding" ? (
-          <Suspense fallback={<div className="empty"><Spinner /> 正在进入改模模式…</div>}>
+          <Suspense fallback={<div className="empty"><Spinner /> {tc2("app.enteringModding")}</div>}>
             <ModdingWorkspace
               avatars={avatars}
               categories={categories}
@@ -1107,31 +1119,31 @@ export default function App() {
           homeSearchActions={mode === "live" ? (
             <div className="row wrap" style={{ gap: "5px" }}>
               {text.trim() && (effAvatarIds.length > 0 || filters.catTop !== "" || activeFilterCount(filters) > 0) && (
-                <button type="button" className="btn tiny" onClick={searchGlobally} title="清除当前头像和筛选范围，在全库搜索此关键词">搜索全库</button>
+                <button type="button" className="btn tiny" onClick={searchGlobally} title={t("search.searchAll")}>{t("search.searchAll")}</button>
               )}
               <button
                 type="button"
                 className={"btn tiny ghost" + (searchToolPanel === "facets" ? " on" : "")}
                 aria-expanded={searchToolPanel === "facets"}
-                title="按作者、标签、文件大小、入库时间等维度统计筛选"
+                title={t("search.exploreFacets")}
                 onClick={() => setSearchToolPanel((cur) => (cur === "facets" ? null : "facets"))}
-              >按属性探索</button>
+              >{t("search.exploreFacets")}</button>
               <button
                 type="button"
                 className={"btn tiny ghost" + (searchToolPanel === "saved" ? " on" : "")}
                 aria-expanded={searchToolPanel === "saved"}
-                title="首页搜索、已收藏搜索与最近搜索记录"
+                title={t("search.history")}
                 onClick={() => setSearchToolPanel((cur) => (cur === "saved" ? null : "saved"))}
-              >搜索记录</button>
-              <div className="seg" role="group" aria-label="视图切换">
-                <button type="button" className={!searchListView ? "on" : ""} onClick={() => setSearchListView(false)}>卡片</button>
-                <button type="button" className={searchListView ? "on" : ""} onClick={() => setSearchListView(true)}>列表</button>
+              >{t("search.history")}</button>
+              <div className="seg" role="group" aria-label={t("search.viewCards")}>
+                <button type="button" className={!searchListView ? "on" : ""} onClick={() => setSearchListView(false)}>{t("search.viewCards")}</button>
+                <button type="button" className={searchListView ? "on" : ""} onClick={() => setSearchListView(true)}>{t("search.viewList")}</button>
               </div>
             </div>
           ) : (
             <>
-              {savedHome && <button type="button" className="btn tiny" onClick={applyHomeSearch}>恢复首页搜索</button>}
-              <button type="button" className="btn tiny" onClick={saveHomeSearch}>{savedHome ? "更新首页搜索" : "保存为首页搜索"}</button>
+              {savedHome && <button type="button" className="btn tiny" onClick={applyHomeSearch}>{t("search.applyHome")}</button>}
+              <button type="button" className="btn tiny" onClick={saveHomeSearch}>{t("search.saveHome")}</button>
             </>
           )}
         />
@@ -1145,8 +1157,8 @@ export default function App() {
             total={total}
             onText={setText}
             homeSearchActions={<>
-              {savedHome && <button type="button" className="btn tiny" onClick={applyHomeSearch}>恢复首页搜索</button>}
-              <button type="button" className="btn tiny" onClick={saveHomeSearch}>{savedHome ? "更新首页搜索" : "保存为首页搜索"}</button>
+              {savedHome && <button type="button" className="btn tiny" onClick={applyHomeSearch}>{t("search.applyHome")}</button>}
+              <button type="button" className="btn tiny" onClick={saveHomeSearch}>{t("search.saveHome")}</button>
             </>}
           />
         )}
@@ -1187,11 +1199,11 @@ export default function App() {
           {itemsErr && <div className="pane-body"><div className="err">{itemsErr}</div></div>}
           {!itemsErr && !itemsLoading && !shownItems.length && (
             <div className="empty">
-              当前条件没有匹配的素材
-              <div className="hint" style={{ marginTop: "6px" }}>{mode === "mock" ? "当前是内置 mock 数据（后端不可达）：左栏「更多工具 → 重连」，或等它每 4 秒自动重连。" : "可检查条件标签，或查看搜索建议和索引状态。"}</div>
+              {t("search.emptyTitle")}
+              <div className="hint" style={{ marginTop: "6px" }}>{mode === "mock" ? tc2("app.mockEmptyHint") : t("search.emptyHint")}</div>
             </div>
           )}
-          {itemsLoading && !shownItems.length && <div className="empty"><Spinner /> 载入条目…</div>}
+          {itemsLoading && !shownItems.length && <div className="empty"><Spinner /> {t("common.loading")}</div>}
           {(!selectMode || batchReady) && <VirtualSearchResults items={shownItems} list={searchListView} render={(it) => (
               <ItemCardView
                 key={it.id} item={it} onOpen={setSelectedItemId} onToggleFavorite={toggleFavorite}
@@ -1204,18 +1216,18 @@ export default function App() {
                 tagColors={tagColors} searchText={searchText}
               />
             )} />}
-          {selectMode && !batchReady && !itemsErr && <div className="empty"><Spinner /> 加载当前筛选的素材…</div>}
+          {selectMode && !batchReady && !itemsErr && <div className="empty"><Spinner /> {tc2("app.loadingFilteredItems")}</div>}
           {shownItems.length < total && (
             <div ref={sentinelRef} style={{ display: "flex", justifyContent: "center", padding: "2px 12px 14px" }}>
               <button className="btn tiny" disabled={loadingMore} onClick={loadMore}>
-                {loadingMore ? "载入中…" : "加载更多（还有 " + (total - shownItems.length) + " 条）"}
+                {loadingMore ? t("common.loading") : t("search.loadMore", { left: total - shownItems.length })}
               </button>
             </div>
           )}
           {shownItems.length > 0 && (
             <div className="hint" style={{ padding: "0 12px 16px" }}>
-              已加载 {shownItems.length} / {total} 条 · 排序 {filters.sort} · {jobsAuto ? "作业自动刷新中" : "作业自动刷新已关"}
-              {shownItems.length < total ? " · 滚动到底自动加载" : ""}
+              {t("search.resultSummary", { total })} · {shownItems.length} / {total} · {t("search.sortLabel")} {filters.sort} · {jobsAuto ? t("search.footerJobsAutoOn") : t("search.footerJobsAutoOff")}
+              {shownItems.length < total ? ` · ${t("search.footerScrollMore")}` : ""}
             </div>
           )}
         </div>
@@ -1228,17 +1240,17 @@ export default function App() {
         inert={avatarHealthOpen}
         className={"side-panel" + (sideOpen ? " open" : "")}
         aria-hidden={!sideOpen}
-        aria-label="导入与作业侧栏"
+        aria-label={tc2("app.sidePanelAria")}
         style={{ top: sideTop }}
       >
         <div className="pane-head" style={{ gap: "6px" }}>
           <div className="seg">
-            <button className={sideTab === "import" ? "on" : ""} onClick={() => setSideTab("import")}>导入</button>
-            <button className={sideTab === "jobs" ? "on" : ""} onClick={() => setSideTab("jobs")}>作业 {inFlight ? "(" + inFlight + ")" : ""}</button>
+            <button className={sideTab === "import" ? "on" : ""} onClick={() => setSideTab("import")}>{t("import.tabImport")}</button>
+            <button className={sideTab === "jobs" ? "on" : ""} onClick={() => setSideTab("jobs")}>{t("import.tabJobs")} {inFlight ? "(" + inFlight + ")" : ""}</button>
           </div>
           <span className="spacer" />
-          <button className="btn tiny" onClick={refreshLibrary}>全部刷新</button>
-          <button className="btn tiny" onClick={closeSide} title="收起侧栏（Esc）" aria-label="收起侧栏">收起</button>
+          <button className="btn tiny" onClick={refreshLibrary}>{t("nav.refreshAll")}</button>
+          <button className="btn tiny" onClick={closeSide} title={t("nav.closeDrawer")} aria-label={t("nav.closeDrawer")}>{t("common.close")}</button>
         </div>
         {/* H2：两个面板都常驻，切 tab 只切 display——切到「作业」再回来，草稿/预检卡/勾选/在飞门都还在。 */}
         <div style={{ display: sideTab === "import" ? "flex" : "none", flexDirection: "column", flex: 1, minHeight: 0 }}>
@@ -1259,12 +1271,12 @@ export default function App() {
       {/* 有更新才弹的居中面板：当前版本 → 最新版本 + Release 链接 + notes 前 500 字 + 资产文件名/大小 */}
       {updateInfo && (
         <div className="backdrop app-update-backdrop" onClick={() => setUpdateInfo(null)}>
-          <div className="drawer update-panel" role="dialog" aria-label="发现新版本" onClick={(e) => e.stopPropagation()}>
+          <div className="drawer update-panel" role="dialog" aria-label={tc2("app.updateDialogTitle")} onClick={(e) => e.stopPropagation()}>
             <div className="drawer-head">
-              <h3>发现新版本</h3>
-              {updateInfo.fromCache && <span className="badge muted" title="6 小时内已检查过，本次直接读缓存">缓存</span>}
+              <h3>{tc2("app.updateDialogTitle")}</h3>
+              {updateInfo.fromCache && <span className="badge muted" title={tc2("app.updateCachedTitle")}>{tc2("app.updateCached")}</span>}
               <span className="spacer" />
-              <button className="btn" data-dialog-close onClick={() => setUpdateInfo(null)}>关闭</button>
+              <button className="btn" data-dialog-close onClick={() => setUpdateInfo(null)}>{t("common.close")}</button>
             </div>
             <div className="update-body">
               <div className="update-vers">
@@ -1273,20 +1285,20 @@ export default function App() {
                 <span className="mono update-latest">v{updateInfo.latest}</span>
               </div>
               <div className="hint">
-                {updateInfo.publishedAt ? "发布于 " + formatDate(updateInfo.publishedAt) : "发布时间未知"}
-                {updateInfo.assetName ? " · 资产 " + updateInfo.assetName + (updateInfo.assetSize ? "（" + formatBytes(updateInfo.assetSize) + "）" : "") : ""}
+                {updateInfo.publishedAt ? tc2("app.updatePublishedAt", { date: formatDate(updateInfo.publishedAt) }) : tc2("app.updatePublishedUnknown")}
+                {updateInfo.assetName ? " · " + updateInfo.assetName + (updateInfo.assetSize ? " (" + formatBytes(updateInfo.assetSize) + ")" : "") : ""}
               </div>
               {updateInfo.notes ? (
                 <div className="pre">{updateInfo.notes.slice(0, 500)}</div>
               ) : (
-                <div className="hint">这个 Release 没有写说明。</div>
+                <div className="hint">{tc2("app.updateNoNotes")}</div>
               )}
               <div className="row">
                 {updateInfo.url && (
-                  <a className="btn tiny" href={updateInfo.url} target="_blank" rel="noreferrer">打开 Release 页面</a>
+                  <a className="btn tiny" href={updateInfo.url} target="_blank" rel="noreferrer">{tc2("app.openRelease")}</a>
                 )}
                 <span className="spacer" />
-                <button className="btn tiny" disabled={updateBusy} onClick={doCheckUpdate}>{updateBusy ? "检查中…" : "再检查一次"}</button>
+                <button className="btn tiny" disabled={updateBusy} onClick={doCheckUpdate}>{updateBusy ? tc2("app.checking") : tc2("app.checkAgain")}</button>
               </div>
             </div>
           </div>
@@ -1329,7 +1341,7 @@ export default function App() {
       {maintenanceTab !== null && (
         <ToolHub
           id="maintenance"
-          title="库维护中心"
+          title={t("maintenance.title")}
           tabs={maintenanceTabs}
           activeTab={maintenanceTab}
           onSelectTab={setMaintenanceTab}
@@ -1360,7 +1372,7 @@ export default function App() {
                 onClose={closeMaintenanceHub}
                 onChanged={() => {
                   refreshAfterScan();
-                  toast("ok", "清理操作已记录", { label: "撤销", onClick: undoLatest });
+                  toast("ok", tCore("app.cleanupRecorded"), { label: tCore("batch.undo"), onClick: undoLatest });
                 }}
                 onOpenItem={(id) => { setUnitySource(null); setSelectedItemId(id); }}
               />
@@ -1393,7 +1405,7 @@ export default function App() {
       {unityTab !== null && (
         <ToolHub
           id="unity"
-          title="Unity 工具箱"
+          title={tc2("app.unityToolbox")}
           tabs={unityTabs}
           activeTab={unityTab}
           onSelectTab={setUnityTab}
@@ -1440,24 +1452,24 @@ export default function App() {
       )}
       {loadoutOpen && (
         <div className="backdrop" style={workbenchOpen ? { display: "none" } : undefined} onClick={() => setLoadoutOpen(false)}>
-          <div className="drawer" role="dialog" aria-label="搭配清单" onClick={(e) => e.stopPropagation()}>
+          <div className="drawer" role="dialog" aria-label={tc2("app.loadoutTitle")} onClick={(e) => e.stopPropagation()}>
             <div className="drawer-head">
-              <h3>搭配清单</h3>
+              <h3>{tc2("app.loadoutTitle")}</h3>
               <select
-                aria-label="搭配模型"
+                aria-label={tc2("app.loadoutAvatarAria")}
                 value={loadoutAvatarId ?? ""}
                 onChange={(e) => setLoadoutAvatarId(e.target.value === "" ? null : Number(e.target.value))}
               >
-                <option value="">选择模型</option>
+                <option value="">{tc2("app.selectAvatar")}</option>
                 {avatars.map((avatar) => <option key={avatar.id} value={avatar.id}>{avatar.name}</option>)}
               </select>
               <span className="spacer" />
-              <button className="btn" data-dialog-close onClick={() => setLoadoutOpen(false)}>关闭</button>
+              <button className="btn" data-dialog-close onClick={() => setLoadoutOpen(false)}>{t("common.close")}</button>
             </div>
             <div className="drawer-body" style={{ gridTemplateColumns: "1fr" }}>
               <div className="left" style={{ borderRight: "none" }}>
                 {loadoutAvatarId === null ? (
-                  <div className="hint">{avatarsLoading ? "正在读取模型…" : avatars.length ? "选择模型后即可查看搭配或新建清单。" : "还没有模型。"}</div>
+                  <div className="hint">{avatarsLoading ? tc2("app.loadingAvatars") : avatars.length ? tc2("app.loadoutPickHint") : tc2("app.noAvatars")}</div>
                 ) : (
                   <Suspense fallback={<div className="pane-body"><Spinner /></div>}>
                     <LoadoutPanel

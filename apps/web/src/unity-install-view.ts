@@ -13,18 +13,27 @@ import type {
   UnityInstallApplyResult, UnityInstallChange, UnityInstallOperation, UnityInstallPreview,
   UnityInstallProbe, UnityInstallStatus,
 } from "./types";
+import { tHelper } from "./i18n/modules/helpers";
 
 const CHANGE_LABEL: Record<UnityInstallChange, string> = {
-  add: "新增", replace: "替换", none: "已安装", conflict: "冲突",
+  get add() { return tHelper("unityInstall.change.add"); },
+  get replace() { return tHelper("unityInstall.change.replace"); },
+  get none() { return tHelper("unityInstall.change.none"); },
+  get conflict() { return tHelper("unityInstall.change.conflict"); },
 };
 
-/** 目标依赖变化 → 中文标签。 */
+/** 目标依赖变化 → 本地化标签。 */
 export function installChangeLabel(change: UnityInstallChange): string {
   return CHANGE_LABEL[change];
 }
 
 const STEP_LABEL: Record<string, string> = {
-  config: "配置", upm: "UPM 解析", compile: "编译", bridge: "桥接", tool: "工具", server: "服务",
+  get config() { return tHelper("unityInstall.step.config"); },
+  get upm() { return tHelper("unityInstall.step.upm"); },
+  get compile() { return tHelper("unityInstall.step.compile"); },
+  get bridge() { return tHelper("unityInstall.step.bridge"); },
+  get tool() { return tHelper("unityInstall.step.tool"); },
+  get server() { return tHelper("unityInstall.step.server"); },
 };
 
 /** 操作步骤 → 中文标签；未知步骤原样返回，不伪造成功。 */
@@ -135,27 +144,27 @@ export function createUnityInstallHandlers(deps: UnityInstallHandlerDeps): Unity
     } catch (e) {
       const message = deps.describeError(e);
       deps.setError(message);
-      deps.onToast("bad", label + "失败：" + message);
+      deps.onToast("bad", tHelper("unityInstall.failed", { label, message }));
     } finally {
       deps.setBusy("");
     }
   };
 
-  const preview = () => run("预览", async () => {
+  const preview = () => run(tHelper("unityInstall.label.preview"), async () => {
     const path = deps.getProjectPath().trim();
-    if (!path) { deps.onToast("bad", "先填 Unity 工程路径"); return; }
+    if (!path) { deps.onToast("bad", tHelper("unityInstall.needProjectPath")); return; }
     const p = await deps.api.preview(path);
     deps.setPreview(p);
-    deps.onToast("info", "预览已生成（未写入工程）：" + installChangeLabel(p.package.change));
+    deps.onToast("info", tHelper("unityInstall.previewCreated", { change: installChangeLabel(p.package.change) }));
   });
 
-  const apply = () => run("应用", async () => {
+  const apply = () => run(tHelper("unityInstall.label.apply"), async () => {
     const p = deps.getPreview();
-    if (!p) { deps.onToast("bad", "先生成预览"); return; }
+    if (!p) { deps.onToast("bad", tHelper("unityInstall.needPreview")); return; }
     if (!installCanApply(p, deps.getReplaceConfirmed())) {
       deps.onToast("bad", p.package.change === "conflict"
-        ? "该工程存在冲突，不能应用"
-        : "替换同包不同版本前必须勾选确认");
+        ? tHelper("unityInstall.conflictBlocked")
+        : tHelper("unityInstall.replaceConfirmRequired"));
       return;
     }
     const r = await deps.api.apply(p.previewId, deps.getReplaceConfirmed());
@@ -167,35 +176,35 @@ export function createUnityInstallHandlers(deps: UnityInstallHandlerDeps): Unity
     if (r.operationId) deps.setOperation(await deps.api.operation(r.operationId));
     else deps.setOperation(null);
     deps.onToast("ok", r.status === "already_installed"
-      ? "已安装同版本，未写文件"
-      : "配置已写入（UPM/编译/桥接未验证）");
+      ? tHelper("unityInstall.alreadyInstalled")
+      : tHelper("unityInstall.configApplied"));
   });
 
-  const cancel = () => run("取消预览", async () => {
+  const cancel = () => run(tHelper("unityInstall.label.cancel"), async () => {
     const p = deps.getPreview();
-    if (!p) { deps.onToast("bad", "没有可取消的预览"); return; }
+    if (!p) { deps.onToast("bad", tHelper("unityInstall.noPreviewToCancel")); return; }
     await deps.api.cancelPreview(p.previewId);
     deps.setPreview(null);
-    deps.onToast("info", "已取消预览（未写工程，未回滚任何内容）");
+    deps.onToast("info", tHelper("unityInstall.previewCancelled"));
   });
 
-  const status = () => run("状态", async () => {
+  const status = () => run(tHelper("unityInstall.label.status"), async () => {
     const path = deps.getProjectPath().trim();
-    if (!path) { deps.onToast("bad", "先填 Unity 工程路径"); return; }
+    if (!path) { deps.onToast("bad", tHelper("unityInstall.needProjectPath")); return; }
     deps.setStatus(await deps.api.status(path));
   });
 
-  const probe = () => run("探测", async () => {
+  const probe = () => run(tHelper("unityInstall.label.probe"), async () => {
     const p = deps.getPreview();
     const opId = deps.getOperationId();
     const input = p ? { previewId: p.previewId } : opId ? { operationId: opId } : null;
-    if (!input) { deps.onToast("bad", "先生成预览或应用一次"); return; }
+    if (!input) { deps.onToast("bad", tHelper("unityInstall.needPreviewOrOp")); return; }
     deps.setProbe(await deps.api.probe(input));
   });
 
-  const rollback = () => run("回滚", async () => {
+  const rollback = () => run(tHelper("unityInstall.label.rollback"), async () => {
     const opId = deps.getOperationId();
-    if (!opId) { deps.onToast("bad", "没有可回滚的操作"); return; }
+    if (!opId) { deps.onToast("bad", tHelper("unityInstall.noOpToRollback")); return; }
     deps.setOperation(await deps.api.rollback(opId));
   });
 

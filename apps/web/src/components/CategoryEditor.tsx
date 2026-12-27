@@ -10,26 +10,93 @@ import {
   acceptCategorySuggestion, categoryApiMessage, dismissCategorySuggestion, getCategories,
   isCategoryApiMissing, reclassifyCategories, setItemCategory,
 } from "../api";
-import { FIELD_LABEL } from "@core/categories/classify";
 import type { CategoryConfig, ItemDetailWeb } from "../types";
-import { Badge, CATEGORY_SOURCE_LABEL, Collapsible, Section, Spinner } from "./ui";
+import { useI18n } from "../i18n";
+import { tCore, useCoreT } from "../i18n/modules/categories_core";
+import { Badge, Collapsible, Section, Spinner } from "./ui";
+
+const CAT_SRC_KEYS: Record<CategoryRefSource, Parameters<typeof tCore>[0]> = {
+  manual: "ui.catSource.manual",
+  confirmed: "ui.catSource.confirmed",
+  auto: "ui.catSource.auto",
+  migrated: "ui.catSource.migrated",
+};
+
+const FIELD_KEYS: Record<string, Parameters<typeof tCore>[0]> = {
+  title: "catEdit.field.title",
+  tag: "catEdit.field.tag",
+  description: "catEdit.field.description",
+  filename: "catEdit.field.filename",
+  archive_path: "catEdit.field.archive_path",
+  unitypackage_path: "catEdit.field.unitypackage_path",
+  booth_category: "catEdit.field.booth_category",
+  shop: "catEdit.field.shop",
+  notes: "catEdit.field.notes",
+};
+
+function localizedFieldLabel(field: string, fallback?: string): string {
+  const key = FIELD_KEYS[field];
+  if (key) return tCore(key);
+  return fallback || field;
+}
+
+type RawEvidence = Partial<CategoryEvidenceHit> & {
+  field?: string; matched?: string; gain?: number; keyword?: string; cat?: string; sub?: string | null;
+};
 
 /** 证据条目兼容两种形状：库里的紧凑 JSON（field/matched/gain/cat/sub）与推荐结果（带 fieldLabel/keyword）。 */
-function evidenceRows(evidence: unknown[] | null): { label: string; text: string; gain: number | null }[] {
+function evidenceRows(
+  evidence: unknown[] | null,
+  tc: (id: string | null | undefined, fallback: string) => string,
+): { label: string; text: string; gain: number | null; matched: string }[] {
   if (!Array.isArray(evidence)) return [];
   return evidence.map((raw) => {
-    const e = (raw ?? {}) as Partial<CategoryEvidenceHit> & { field?: string; matched?: string; gain?: number; keyword?: string; cat?: string; sub?: string | null };
+    const e = (raw ?? {}) as RawEvidence;
     const field = String(e.field ?? "?");
-    const label = e.fieldLabel ?? (FIELD_LABEL as Record<string, string>)[field] ?? field;
+    const label = localizedFieldLabel(field, e.fieldLabel);
     const matched = String(e.matched ?? "");
-    const kw = e.keyword && e.keyword !== matched ? "（关键词 " + e.keyword + "）" : "";
+    const kw = e.keyword && e.keyword !== matched ? tCore("catEdit.keyword", { kw: e.keyword }) : "";
     const cat = e.cat ?? e.categoryId ?? null;
+    const catText = cat ? tc(cat, cat) : "";
     return {
       label,
-      text: (matched ? matched + kw : "—") + (cat ? "  → " + cat : ""),
+      matched: e.keyword || matched,
+      text: (matched ? matched + kw : "—") + (catText ? "  → " + catText : ""),
       gain: typeof e.gain === "number" ? e.gain : null,
     };
   });
+}
+
+function formatLocalizedReason(
+  rawReason: string | null | undefined,
+  rows: { label: string; matched: string; gain: number | null }[],
+  targetLabel: string,
+  confidence: number | null | undefined,
+  locale: string,
+): string {
+  const raw = (rawReason ?? "").trim();
+  if (locale === "zh-CN") return raw;
+  if (rows.length > 0 && targetLabel) {
+    const parts = rows.slice(0, 4).map((r) =>
+      tCore("catEdit.reasonPart", {
+        field: r.label,
+        kw: r.matched || "—",
+        gain: r.gain !== null ? r.gain.toFixed(2) : "0.00",
+      }),
+    );
+    const scoreMatch = raw.match(/得分\s*([0-9.]+)/);
+    const totalScore = scoreMatch
+      ? scoreMatch[1]
+      : rows.reduce((sum, r) => sum + (r.gain ?? 0), 0).toFixed(2);
+    const confStr = typeof confidence === "number" ? confidence.toFixed(2) : "—";
+    return tCore("catEdit.reasonSummary", {
+      parts: parts.join("; "),
+      target: targetLabel,
+      score: totalScore,
+      conf: confStr,
+    });
+  }
+  return raw;
 }
 
 export function CategoryEditor(props: {
@@ -39,6 +106,8 @@ export function CategoryEditor(props: {
   onSaved: () => void;
   onBusy?: (b: boolean) => void;
 }) {
+  const { locale, t, tc } = useI18n();
+  const tc2 = useCoreT();
   const itemId = props.detail.id;
   const [tree, setTree] = useState<CategoryNode[] | null>(null);
   const [catErr, setCatErr] = useState("");
@@ -53,7 +122,7 @@ export function CategoryEditor(props: {
     setCatErr(""); setCatMissing(false);
     getCategories()
       .then((r) => { setTree(r.categories); setConfig(r.config); })
-      .catch((e) => { setTree([]); setCatMissing(isCategoryApiMissing(e)); setCatErr(categoryApiMessage(e, "加载分类树")); });
+      .catch((e) => { setTree([]); setCatMissing(isCategoryApiMissing(e)); setCatErr(categoryApiMessage(e, tc2("catEdit.loadTree"))); });
   }, []);
   useEffect(() => { loadTree(); }, [loadTree]);
 
@@ -83,22 +152,22 @@ export function CategoryEditor(props: {
   const dirty = pickCat !== curCat || pickSub !== curSub;
   const catLabel = (id: string): string => {
     if (!id) return "";
-    for (const t of tree ?? []) {
-      if (t.id === id) return t.name;
-      const c = (t.children ?? []).find((x) => x.id === id);
-      if (c) return t.name + " › " + c.name;
+    for (const node of tree ?? []) {
+      if (node.id === id) return tc(node.id, node.name);
+      const c = (node.children ?? []).find((x) => x.id === id);
+      if (c) return tc(node.id, node.name) + " › " + tc(c.id, c.name);
     }
     // 分类树里找不到（被删/改名）：退回条目上带的 name，绝不显示成"未分类"
-    if (id === cat?.categoryId) return cat?.categoryName ?? id;
-    if (id === cat?.subCategoryId) return cat?.subCategoryName ?? id;
-    return id;
+    if (id === cat?.categoryId) return tc(cat?.categoryId, cat?.categoryName ?? id);
+    if (id === cat?.subCategoryId) return tc(cat?.subCategoryId, cat?.subCategoryName ?? id);
+    return tc(id, id);
   };
   /** 只取节点自己的名字（不带「主 › 」前缀），用于 toast 文案 */
   const nameOf = (id: string): string => {
-    for (const t of tree ?? []) {
-      if (t.id === id) return t.name;
-      const c = (t.children ?? []).find((x) => x.id === id);
-      if (c) return c.name;
+    for (const node of tree ?? []) {
+      if (node.id === id) return tc(node.id, node.name);
+      const c = (node.children ?? []).find((x) => x.id === id);
+      if (c) return tc(c.id, c.name);
     }
     return catLabel(id).split(" › ").pop() ?? id;
   };
@@ -112,27 +181,35 @@ export function CategoryEditor(props: {
 
   const save = () => run(
     setItemCategory(itemId, { categoryId: pickCat || null, subCategoryId: pickSub || null }),
-    pickCat ? "已保存分类：" + nameOf(pickCat) + (pickSub ? " › " + nameOf(pickSub) : "") : "已清除分类归属（→ 未分类）",
-    "保存分类",
+    pickCat ? tc2("catEdit.saved", { name: nameOf(pickCat) + (pickSub ? " › " + nameOf(pickSub) : "") }) : tc2("catEdit.cleared"),
+    tc2("catEdit.saveAction"),
   );
-  const accept = () => run(acceptCategorySuggestion(itemId), "已采纳建议（来源 = 采纳建议）", "采纳建议");
-  const dismiss = () => run(dismissCategorySuggestion(itemId), "已忽略这条建议", "忽略建议");
+  const accept = () => run(acceptCategorySuggestion(itemId), tc2("catEdit.accepted"), tc2("catEdit.acceptAction"));
+  const dismiss = () => run(dismissCategorySuggestion(itemId), tc2("catEdit.dismissed"), tc2("catEdit.dismissAction"));
   const resuggest = () => run(
     reclassifyCategories({ itemIds: [itemId], apply: true }),
-    "已按当前标题/标签重新推断（高置信度自动应用；手动/已采纳的只写建议）",
-    "重新推断分类",
+    tc2("catEdit.resuggested"),
+    tc2("catEdit.resuggestAction"),
   );
 
   const src = cat?.source ?? null;
-  const evRows = evidenceRows(cat?.evidence ?? null);
+  const evRows = evidenceRows(cat?.evidence ?? null, tc);
   const sug = props.detail.suggestion ?? null;
-  const sugEv = evidenceRows(sug?.evidence ?? null);
+  const sugEv = evidenceRows(sug?.evidence ?? null, tc);
+  const catTargetLabel = cat && cat.categoryId
+    ? (cat.subCategoryName ? tc(cat.categoryId, cat.categoryName ?? "") + " › " + tc(cat.subCategoryId, cat.subCategoryName) : tc(cat.categoryId, cat.categoryName ?? ""))
+    : "";
+  const sugTargetLabel = sug
+    ? (sug.subCategoryName ? tc(sug.categoryId, sug.categoryName) + " › " + tc(sug.subCategoryId, sug.subCategoryName) : tc(sug.categoryId, sug.categoryName))
+    : "";
+  const catReasonText = formatLocalizedReason(cat?.reason, evRows, catTargetLabel, cat?.confidence, locale);
+  const sugReasonText = formatLocalizedReason(sug?.reason, sugEv, sugTargetLabel, sug?.confidence, locale);
   const pct = (c: number | null | undefined): string => (typeof c === "number" ? Math.round(c * 100) + "%" : "—");
 
   return (
     <Section
-      title="分类"
-      right={<button className="btn tiny" disabled={!dirty || busy} onClick={save} title="POST /items/:id/category（source=manual）">保存</button>}
+      title={t("detail.mainCategory")}
+      right={<button className="btn tiny" disabled={!dirty || busy} onClick={save} title="POST /items/:id/category (source=manual)">{t("common.save")}</button>}
     >
       {catErr && (
         <div className="notice bad" style={{ marginBottom: "6px" }}>
@@ -140,21 +217,21 @@ export function CategoryEditor(props: {
           <div className="row" style={{ marginTop: "4px" }}>
             <span className="hint">
               {catMissing
-                ? "后端未提供分类接口：这里显示的是「不可用」，不代表该条目未分类。接口上线后点「重新检测」即可。"
-                : "分类接口暂时失败（网络/超时），已归属的分类信息仍按条目上的字段显示。"}
+                ? tc2("catEdit.apiMissingHint")
+                : tc2("catEdit.apiTempFailHint")}
             </span>
             <span className="spacer" />
-            <button className="btn tiny" onClick={loadTree}>{catMissing ? "重新检测" : "重试"}</button>
+            <button className="btn tiny" onClick={loadTree}>{catMissing ? tc2("catEdit.recheck") : tc2("catEdit.retry")}</button>
           </div>
         </div>
       )}
 
       {tree === null ? (
-        <div className="hint"><Spinner /> 载入分类树…</div>
+        <div className="hint"><Spinner /> {tc2("catEdit.loadingTree")}</div>
       ) : (
         <>
           <div className="row wrap" style={{ gap: "6px", alignItems: "flex-end" }}>
-            <label className="cat-field">主分类
+            <label className="cat-field">{t("detail.mainCategory")}
               <select
                 value={pickCat}
                 disabled={!!catErr}
@@ -163,34 +240,34 @@ export function CategoryEditor(props: {
                   setPickSub(""); // 切主分类必须清空不再属于它的子分类
                 }}
               >
-                <option value="">（未分类）</option>
-                {tops.map((t) => <option key={t.id} value={t.id}>{t.name}{t.enabled ? "" : "（已停用）"}</option>)}
+                <option value="">({t("common.uncategorized")})</option>
+                {tops.map((node) => <option key={node.id} value={node.id}>{tc(node.id, node.name)}{node.enabled ? "" : tc2("catEdit.disabledTag")}</option>)}
               </select>
             </label>
-            <label className="cat-field">子分类
+            <label className="cat-field">{t("detail.subCategory")}
               <select value={pickSub} disabled={!pickCat || !!catErr} onChange={(e) => setPickSub(e.target.value)}>
-                <option value="">（不指定子分类）</option>
-                {subs.map((c) => <option key={c.id} value={c.id}>{c.name}{c.enabled ? "" : "（已停用）"}</option>)}
+                <option value="">({t("common.none")})</option>
+                {subs.map((c) => <option key={c.id} value={c.id}>{tc(c.id, c.name)}{c.enabled ? "" : tc2("catEdit.disabledTag")}</option>)}
               </select>
             </label>
-            <button className="btn tiny" disabled={!dirty || busy || !!catErr} onClick={save}>{busy ? "保存中…" : "保存"}</button>
-            <button className="btn tiny" disabled={busy || !!catErr} title="重跑 /api/categories/reclassify（仅本条）" onClick={resuggest}>重新推断</button>
+            <button className="btn tiny" disabled={!dirty || busy || !!catErr} onClick={save}>{busy ? t("common.saving") : t("common.save")}</button>
+            <button className="btn tiny" disabled={busy || !!catErr} title="/api/categories/reclassify" onClick={resuggest}>{t("detail.resuggest")}</button>
           </div>
 
           <div className="row wrap" style={{ gap: "6px", marginTop: "6px", alignItems: "center" }}>
             {src
-              ? <Badge tone={src === "manual" ? "muted" : src === "confirmed" ? "ok" : src === "auto" ? "busy" : "violet"}>{CATEGORY_SOURCE_LABEL[src as CategoryRefSource]}</Badge>
-              : <Badge tone="muted">未分类</Badge>}
-            <span className="hint">当前：{cat && cat.categoryId ? (cat.subCategoryName ? cat.categoryName + " › " + cat.subCategoryName : cat.categoryName) : "未分类（cat_id IS NULL）"}</span>
-            {typeof cat?.confidence === "number" && <span className="hint">置信度 {pct(cat.confidence)}（未校准，仅用于阈值比较）</span>}
+              ? <Badge tone={src === "manual" ? "muted" : src === "confirmed" ? "ok" : src === "auto" ? "busy" : "violet"}>{tc2(CAT_SRC_KEYS[src as CategoryRefSource] ?? "ui.catSource.manual")}</Badge>
+              : <Badge tone="muted">{t("common.uncategorized")}</Badge>}
+            <span className="hint">{cat && cat.categoryId ? (cat.subCategoryName ? tc(cat.categoryId, cat.categoryName ?? "") + " › " + tc(cat.subCategoryId, cat.subCategoryName) : tc(cat.categoryId, cat.categoryName ?? "")) : t("common.uncategorized")}</span>
+            {typeof cat?.confidence === "number" && <span className="hint">{tc2("catEdit.confidenceNote", { pct: pct(cat.confidence) })}</span>}
             {cat?.assignedAt && <span className="hint">· {cat.assignedAt.slice(0, 19).replace("T", " ")}</span>}
           </div>
 
           {(src === "auto" || cat?.reason) && (
             <div style={{ marginTop: "5px" }}>
-              {cat?.reason && <div className="hint">{cat.reason}</div>}
+              {catReasonText && <div className="hint">{catReasonText}</div>}
               {evRows.length > 0 && (
-                <Collapsible label={"命中证据 " + evRows.length + " 条（" + (src === "auto" ? "自动推断依据" : "分类依据") + "）"} count={evRows.length}>
+                <Collapsible label={tc2("catEdit.evidenceHits", { count: evRows.length, kind: src === "auto" ? tc2("catEdit.evidenceAuto") : tc2("catEdit.evidenceNormal") })} count={evRows.length}>
                   <div className="cat-evidence">
                     {evRows.map((e, i) => (
                       <div className="cat-ev" key={i}>
@@ -202,29 +279,29 @@ export function CategoryEditor(props: {
                   </div>
                 </Collapsible>
               )}
-              {!cat?.evidence && <div className="hint">（没有存下来的证据字段）</div>}
+              {!cat?.evidence && <div className="hint">{tc2("catEdit.noStoredEvidence")}</div>}
             </div>
           )}
 
           {config && (
             <div className="hint" style={{ marginTop: "5px" }}>
-              自动应用阈值 {(config.autoThreshold * 100).toFixed(0)}% · 建议阈值 {(config.suggestThreshold * 100).toFixed(0)}%（GET /api/categories 的 config）
+              {tc2("catEdit.thresholds", { auto: (config.autoThreshold * 100).toFixed(0), suggest: (config.suggestThreshold * 100).toFixed(0) })}
             </div>
           )}
 
           {sug && (
             <div className="notice cat-suggest" style={{ marginTop: "7px" }}>
               <div className="row wrap" style={{ gap: "6px", alignItems: "center" }}>
-                <Badge tone="warn">待确认建议</Badge>
-                <b>{sug.subCategoryName ? sug.categoryName + " › " + sug.subCategoryName : sug.categoryName}</b>
-                <span className="hint">置信度 {pct(sug.confidence)}</span>
+                <Badge tone="warn">{tc2("catEdit.pendingSuggestion")}</Badge>
+                <b>{sugTargetLabel}</b>
+                <span className="hint">{tc2("ui.confidenceLabel", { value: pct(sug.confidence) })}</span>
                 <span className="spacer" />
-                <button className="btn tiny" disabled={busy} onClick={accept} title="POST /items/:id/category/accept（source=confirmed）">采纳</button>
-                <button className="btn tiny" disabled={busy} onClick={dismiss} title="POST /items/:id/category/dismiss（只清建议，不动归属）">忽略</button>
+                <button className="btn tiny" disabled={busy} onClick={accept} title="POST /items/:id/category/accept（source=confirmed）">{tc2("catEdit.accept")}</button>
+                <button className="btn tiny" disabled={busy} onClick={dismiss} title="POST /items/:id/category/dismiss">{tc2("catEdit.dismiss")}</button>
               </div>
-              {sug.reason && <div className="hint" style={{ marginTop: "3px" }}>{sug.reason}</div>}
+              {sugReasonText && <div className="hint" style={{ marginTop: "3px" }}>{sugReasonText}</div>}
               {sugEv.length > 0 && (
-                <Collapsible label="建议依据" count={sugEv.length} defaultOpen>
+                <Collapsible label={tc2("catEdit.suggestionEvidence")} count={sugEv.length} defaultOpen>
                   <div className="cat-evidence">
                     {sugEv.map((e, i) => (
                       <div className="cat-ev" key={i}>
@@ -238,7 +315,7 @@ export function CategoryEditor(props: {
               )}
             </div>
           )}
-          {!sug && <div className="hint" style={{ marginTop: "5px" }}>没有待确认建议（自动推断只在高置信度时自动应用，其余保持未分类）。</div>}
+          {!sug && <div className="hint" style={{ marginTop: "5px" }}>{tc2("catEdit.noSuggestion")}</div>}
         </>
       )}
     </Section>

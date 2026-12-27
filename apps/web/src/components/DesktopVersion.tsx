@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
 import { describeError, getHealth } from "../api";
+import { useI18n } from "../i18n";
 import type { HealthResponse } from "../types";
 
 export function DesktopVersion() {
+  const { t, formatDateTime } = useI18n();
   const [health, setHealth] = useState<HealthResponse>();
   const [error, setError] = useState("");
   useEffect(() => {
@@ -18,17 +20,17 @@ export function DesktopVersion() {
   const builtAt = build?.builtAt ? new Date(build.builtAt) : null;
   return (
     <details className="section">
-      <summary>应用版本{health ? ` · ${build?.version ?? health.version}` : ""}</summary>
+      <summary>{t("version.title")}{health ? ` · ${build?.version ?? health.version}` : ""}</summary>
       {error && <div className="hint">{error}</div>}
-      {!health && !error && <div className="hint">正在读取…</div>}
-      {health && !build && <div className="hint">当前实例未提供构建记录。</div>}
+      {!health && !error && <div className="hint">{t("common.loading")}</div>}
+      {health && !build && <div className="hint">{t("version.noBuild")}</div>}
       {build && (
         <dl>
-          {build.update && <><dt>更新批次</dt><dd>{build.update}</dd></>}
-          {builtAt && Number.isFinite(builtAt.getTime()) && <><dt>构建时间</dt><dd>{builtAt.toLocaleString()}</dd></>}
-          {build.commit && <><dt>源码提交</dt><dd className="mono" title={build.commit}>{build.commit.slice(0, 12)}{build.dirty ? " · 含未提交改动" : ""}</dd></>}
-          {build.platform && build.arch && <><dt>构建环境</dt><dd>{build.platform} / {build.arch}</dd></>}
-          {build.serverSha256 && <><dt>服务包 SHA-256</dt><dd className="mono" style={{ overflowWrap: "anywhere" }}>{build.serverSha256}</dd></>}
+          {build.update && <><dt>{t("version.updateBatch")}</dt><dd>{build.update}</dd></>}
+          {build.builtAt && builtAt && Number.isFinite(builtAt.getTime()) && <><dt>{t("version.builtAt")}</dt><dd>{formatDateTime(build.builtAt)}</dd></>}
+          {build.commit && <><dt>{t("version.commit")}</dt><dd className="mono" title={build.commit}>{build.commit.slice(0, 12)}{build.dirty ? t("version.dirty") : ""}</dd></>}
+          {build.platform && build.arch && <><dt>{t("version.env")}</dt><dd>{build.platform} / {build.arch}</dd></>}
+          {build.serverSha256 && <><dt>{t("version.serverSha")}</dt><dd className="mono" style={{ overflowWrap: "anywhere" }}>{build.serverSha256}</dd></>}
         </dl>
       )}
     </details>

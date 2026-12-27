@@ -21,6 +21,7 @@ import {
   ApiError, addLoadoutItems, createLoadout, deleteLoadout, getLoadout, listAvatarLoadouts,
   patchLoadout, patchLoadoutItem, removeLoadoutItem, reorderLoadoutItems,
 } from "../../apps/web/src/api";
+import { tTools } from "../../apps/web/src/i18n/modules/tools";
 
 // ---------------- 纯函数 ----------------
 
@@ -286,8 +287,8 @@ test("面板接到真实清单/条目端点；拖拽只提交可见行（hiddenI
     assert.ok(imports.includes(fn), "LoadoutPanel 未从 ../api 导入 " + fn);
   }
   const text = readFileSync(PANEL_PATH, "utf8");
-  assert.ok(text.includes("只删清单，不删素材"), "删除确认必须写明只删清单不删素材");
-  assert.ok(text.includes("显示回收站"), "必须有回收站开关");
+  assert.ok(text.includes("loadout.deleteConfirm") || text.includes("loadout.deleted") || text.includes("只删清单，不删素材"), "删除确认必须写明只删清单不删素材");
+  assert.ok(text.includes("includeTrashed") && (text.includes("loadout.showTrashed") || text.includes("loadout.trashedHidden") || text.includes("显示回收站")), "必须有回收站开关");
   assert.ok(text.includes("清单声明与工程证据不一致（不会自动改写）") || text.includes("conflictHint"), "必须接冲突提示");
 
   // 拖拽：reorderPayload(visibleIds, []) —— 第二个实参必须是空数组字面量，不能先加载隐藏行
@@ -349,8 +350,8 @@ function buildHandler(sf: ts.SourceFile, name: string, deps: string[]): (...vals
   const js = ts.transpileModule("const __h = " + expr + ";", {
     compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS },
   }).outputText;
-  const factory = new Function(...deps, js + "\nreturn __h;") as (...vals: unknown[]) => (...args: unknown[]) => unknown;
-  return factory;
+  const factory = new Function(...deps, "tt", js + "\nreturn __h;") as (...vals: unknown[]) => (...args: unknown[]) => unknown;
+  return (...vals: unknown[]) => factory(...vals, tTools);
 }
 
 const flush = () => new Promise((r) => setTimeout(r, 0));

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { describeError, getDuplicateGroups, getSimilarImageGroups, recomputeSignatures } from "../api";
+import { useToolsT } from "../i18n/modules/tools";
 import type { DuplicateGroup } from "../types";
 import { formatBytes, shortenPath } from "../util";
 import { Badge, Spinner } from "./ui";
@@ -19,6 +20,7 @@ export function DuplicatesPanel(props: {
   onOpenItem: (itemId: number) => void;
   onToast: (kind: "ok" | "bad" | "info", text: string) => void;
 }) {
+  const tt = useToolsT();
   const [min, setMin] = useState<number>(0.9);
   const [groups, setGroups] = useState<DuplicateGroup[]>([]);
   const [loading, setLoading] = useState(true);
@@ -50,10 +52,10 @@ export function DuplicatesPanel(props: {
     setRecomputing(true);
     recomputeSignatures()
       .then((r) => {
-        props.onToast("ok", "重算完成：扫描 " + r.scanned + " 个资产，更新 " + r.updated + " 个签名");
+        props.onToast("ok", tt("dup.recomputeDone", { scanned: r.scanned, updated: r.updated }));
         setReloadSeq((n) => n + 1);
       })
-      .catch((e) => props.onToast("bad", "重算失败：" + describeError(e)))
+      .catch((e) => props.onToast("bad", tt("dup.recomputeFailed", { err: describeError(e) })))
       .finally(() => setRecomputing(false));
   };
 
@@ -81,21 +83,21 @@ export function DuplicatesPanel(props: {
 
   return (
     <div className="backdrop" onClick={props.onClose}>
-      <div className="drawer dup-panel" role="dialog" aria-label="查重" onClick={(e) => e.stopPropagation()}>
+      <div className="drawer dup-panel" role="dialog" aria-label={tt("dup.dialogAria")} onClick={(e) => e.stopPropagation()}>
         <div className="drawer-head">
-          <h3>查重 · 库级疑似重复</h3>
+          <h3>{tt("dup.title")}</h3>
           <Badge tone="muted">{min === 0.9 ? "≥ 90%" : min === 0.95 ? "≥ 95%" : "≥ 98%"}</Badge>
           <span className="spacer" />
-          <button className="btn" data-dialog-close onClick={props.onClose}>关闭</button>
+          <button className="btn" data-dialog-close onClick={props.onClose}>{tt("common.close")}</button>
         </div>
         <div className="dup-body">
-          <div className="seg" role="group" aria-label="查重类型">
-            <button className={mode === "content" ? "on" : ""} aria-pressed={mode === "content"} onClick={() => setMode("content")}>文件与版本</button>
-            <button className={mode === "images" ? "on" : ""} aria-pressed={mode === "images"} onClick={() => setMode("images")}>相似图片</button>
+          <div className="seg" role="group" aria-label={tt("dup.modeAria")}>
+            <button className={mode === "content" ? "on" : ""} aria-pressed={mode === "content"} onClick={() => setMode("content")}>{tt("dup.modeContent")}</button>
+            <button className={mode === "images" ? "on" : ""} aria-pressed={mode === "images"} onClick={() => setMode("images")}>{tt("dup.modeImages")}</button>
           </div>
           {mode === "content" && <>
           <div className="row wrap" style={{ alignItems: "center", gap: "6px" }}>
-            <span className="hint">最小相似度</span>
+            <span className="hint">{tt("dup.minSimilarity")}</span>
             <div className="seg">
               {MIN_OPTIONS.map((v) => (
                 <button key={v} className={min === v ? "on" : ""} disabled={imageLoading} onClick={() => changeThreshold(v)}>{Math.round(v * 100)}%</button>
@@ -103,21 +105,21 @@ export function DuplicatesPanel(props: {
             </div>
             <span className="spacer" />
             {loading && <Spinner />}
-            <button className="btn tiny" disabled={recomputing} title="重新计算全部资产的重复签名（POST /api/duplicates/recompute）" onClick={doRecompute}>
-              {recomputing ? "重算中…" : "重算签名"}
+            <button className="btn tiny" disabled={recomputing} title={tt("dup.recomputeTitle")} onClick={doRecompute}>
+              {recomputing ? tt("dup.recomputing") : tt("dup.recompute")}
             </button>
           </div>
           <div className="hint">
-            用 SHA‑256 识别相同文件。内容相似度筛选适用于结构匹配，BOOTH 版本候选依据商品编号和文件名。
+            {tt("dup.contentHint")}
           </div>
 
-          {err && <div className="notice">查重接口暂不可用（后端可能还没上线这个端点）：{err}</div>}
+          {err && <div className="notice">{tt("dup.unavailable", { err })}</div>}
 
           {!loading && !groups.length && (
             <div className="empty">
-              没有发现相似度 ≥ {Math.round(min * 100)}% 的重复
+              {tt("dup.empty", { pct: Math.round(min * 100) })}
               <div className="hint" style={{ marginTop: "6px" }}>
-                新导入的素材可能还没算签名，点右上「重算签名」再试。
+                {tt("dup.emptyHint")}
               </div>
             </div>
           )}
@@ -125,8 +127,8 @@ export function DuplicatesPanel(props: {
           {groups.map((g) => (
             <div className="dup-group" key={g.key}>
               <div className="dup-group-head">
-                <b>{g.kind === "booth-version" ? "BOOTH 商品版本候选" : (g.kind === "exact-file" ? "相同文件（SHA-256）" : "内容相似") + " · " + pct(g.similarity)}</b>
-                <span className="hint">{g.items.length} 条</span>
+                <b>{g.kind === "booth-version" ? tt("dup.kind.boothVersion") : (g.kind === "exact-file" ? tt("dup.kind.exactFile") : tt("dup.kind.similar")) + " · " + pct(g.similarity)}</b>
+                <span className="hint">{tt("dup.groupCount", { count: g.items.length })}</span>
                 <span className="spacer" />
                 <span className="hint mono" title={g.key}>{shortenPath(g.key, 48)}</span>
               </div>
@@ -138,32 +140,32 @@ export function DuplicatesPanel(props: {
                   onClick={() => props.onOpenItem(it.itemId)}
                 >
                   <span className="mono">#{it.itemId}</span>
-                  <span className="t">{it.title || "(无标题)"}<br /><span className="hint">{shortenPath(it.path, 64)}</span></span>
-                  <span className="hint">{it.versionKey ? "版本 " + it.versionKey : "无版本"} · {formatBytes(it.size)}</span>
+                  <span className="t">{it.title || tt("common.untitled")}<br /><span className="hint">{shortenPath(it.path, 64)}</span></span>
+                  <span className="hint">{it.versionKey ? tt("dup.version", { v: it.versionKey }) : tt("dup.noVersion")} · {formatBytes(it.size)}</span>
                 </button>
               ))}
             </div>
           ))}
 
           {groups.length > 0 && (
-            <div className="hint">共 {groups.length} 组 / {totalItems} 条 · 内容相似阈值 ≥ {Math.round(min * 100)}%；另含 SHA-256 完全相同和 BOOTH 版本候选</div>
+            <div className="hint">{tt("dup.footerSummary", { groups: groups.length, items: totalItems, pct: Math.round(min * 100) })}</div>
           )}
           </>}
           {mode === "images" && <>
-            <div className="hint">在前 400 张本地缩略图和独立图片中查找相似图，结果供人工核对。</div>
+            <div className="hint">{tt("dup.imagesHint")}</div>
             <div className="row wrap" style={{ alignItems: "center", gap: "6px", marginTop: "8px" }}>
-              <span className="hint">相似度阈值</span>
+              <span className="hint">{tt("dup.imageThreshold")}</span>
               <div className="seg">{MIN_OPTIONS.map((v) => <button key={v} className={min === v ? "on" : ""} disabled={imageLoading} onClick={() => changeThreshold(v)}>{Math.round(v * 100)}%</button>)}</div>
-              <button className="btn tiny" disabled={imageLoading} onClick={scanImages}>{imageLoading ? "扫描中…" : "扫描图片"}</button>
+              <button className="btn tiny" disabled={imageLoading} onClick={scanImages}>{imageLoading ? tt("dup.scanningImages") : tt("dup.scanImages")}</button>
               {imageLoading && <Spinner />}
             </div>
-            {imageErr && <div className="notice">图片扫描失败：{imageErr}</div>}
-            {imageCandidates !== null && <div className="hint">已检查 {imageScanned} / {imageCandidates} 张候选图片。</div>}
-            {!imageLoading && imageCandidates !== null && imageGroups.length === 0 && <div className="empty">检查范围内暂无达到阈值的相似图片。</div>}
+            {imageErr && <div className="notice">{tt("dup.imageScanError", { err: imageErr })}</div>}
+            {imageCandidates !== null && <div className="hint">{tt("dup.imageScanProgress", { scanned: imageScanned, candidates: imageCandidates })}</div>}
+            {!imageLoading && imageCandidates !== null && imageGroups.length === 0 && <div className="empty">{tt("dup.imageEmpty")}</div>}
             {imageGroups.map((g) => <div className="dup-group" key={g.key}>
-              <div className="dup-group-head"><b>相似图片 · {pct(g.similarity)}</b><span className="hint">{g.items.length} 张</span><span className="spacer" /></div>
+              <div className="dup-group-head"><b>{tt("dup.modeImages")} · {pct(g.similarity)}</b><span className="hint">{tt("dup.imageGroupCount", { count: g.items.length })}</span><span className="spacer" /></div>
               {g.items.map((it) => <button className="dup-item" key={g.key + ":" + it.assetId} title={it.path} onClick={() => props.onOpenItem(it.itemId)}>
-                <span className="mono">#{it.itemId}</span><span className="t">{it.title || "(无标题)"}</span><span className="hint">{formatBytes(it.size)}</span>
+                <span className="mono">#{it.itemId}</span><span className="t">{it.title || tt("common.untitled")}</span><span className="hint">{formatBytes(it.size)}</span>
               </button>)}
             </div>)}
           </>}

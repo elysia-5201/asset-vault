@@ -6,6 +6,7 @@
  * 两者不得互相冒充；证据只读，冲突只提示不自动改写。
  */
 import type { LoadoutItem, LoadoutState } from "./types";
+import { tHelper } from "./i18n/modules/helpers";
 
 export interface LoadoutStateCounts {
   planned: number;
@@ -14,9 +15,9 @@ export interface LoadoutStateCounts {
 }
 
 const STATE_LABEL: Record<LoadoutState, string> = {
-  planned: "准备使用",
-  imported: "已导入（手动）",
-  verified: "已验证（手动）",
+  get planned() { return tHelper("loadout.state.planned"); },
+  get imported() { return tHelper("loadout.state.imported"); },
+  get verified() { return tHelper("loadout.state.verified"); },
 };
 
 /** 清单状态 chip 文案（手动声明，不是证据）。 */
@@ -34,14 +35,15 @@ export function countsCaption(c: { stateCounts: LoadoutStateCounts; trashedCount
     stateLabel("planned") + " " + s.planned,
     stateLabel("imported") + " " + s.imported,
     stateLabel("verified") + " " + s.verified,
-    "回收站 " + c.trashedCount,
-  ].join(" · ") + "（计数含回收站条目）";
+    tHelper("loadout.trashCount", { count: c.trashedCount }),
+  ].join(" · ") + tHelper("loadout.countsSuffix");
 }
 
 /** 当前列表 total 口径：受 state / includeTrashedItems 影响，不能拿 stateCounts 冒充。 */
 export function listTotalCaption(total: number, opts: { state?: LoadoutState | null; includeTrashed: boolean }): string {
-  const scope = opts.state ? stateLabel(opts.state) : "全部状态";
-  return "当前列表 " + total + " 条（筛选：" + scope + (opts.includeTrashed ? "；含回收站" : "") + "）";
+  const scope = opts.state ? stateLabel(opts.state) : tHelper("loadout.allStates");
+  const trashed = opts.includeTrashed ? tHelper("loadout.includeTrashed") : "";
+  return tHelper("loadout.listTotalCaption", { total, scope, trashed });
 }
 
 /**
@@ -58,9 +60,9 @@ export function visibleReorderIds(items: { itemId: number }[]): number[] {
 }
 
 const EVIDENCE_LABEL = {
-  registered: "工程登记",
-  referenced: "实际引用",
-  verified: "导入校验",
+  get registered() { return tHelper("loadout.evidence.registered"); },
+  get referenced() { return tHelper("loadout.evidence.referenced"); },
+  get verified() { return tHelper("loadout.evidence.verified"); },
 } as const;
 
 /** 证据列文案（只读派生，不是清单状态）。 */
@@ -80,7 +82,7 @@ export function evidenceMark(present: boolean): string {
  */
 export function conflictHint(state: LoadoutState, evidence: LoadoutItem["evidence"]): string {
   const supported = state === "imported" ? evidence.registered : state === "verified" ? evidence.verified : true;
-  return supported ? "" : "清单声明与工程证据不一致（不会自动改写）";
+  return supported ? "" : tHelper("loadout.conflictHint");
 }
 
 function splitPackageSegments(label: string): string[] {

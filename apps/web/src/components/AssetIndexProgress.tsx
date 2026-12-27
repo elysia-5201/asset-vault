@@ -2,12 +2,14 @@ import { useEffect, useRef, useState } from "react";
 import { listPipelineTasks } from "../api";
 import type { PipelineTask } from "../types";
 import { PIPELINE_STAGE_LABEL, progressOf } from "./PipelinePanel";
+import { useImportScanT } from "../i18n/modules/import_scan";
 
 export function AssetIndexProgress({ assetId, active, onArchiveReady }: {
   assetId: number;
   active: boolean;
   onArchiveReady?: () => void;
 }) {
+  const ti = useImportScanT();
   const [tasks, setTasks] = useState<PipelineTask[]>([]);
   const ready = useRef(onArchiveReady);
   ready.current = onArchiveReady;
@@ -48,17 +50,17 @@ export function AssetIndexProgress({ assetId, active, onArchiveReady }: {
   if (!active) return null;
   const task = tasks.find((entry) => entry.state === "running") ?? tasks.find(pending);
   const failed = tasks.find((entry) => entry.state === "failed" && (entry.stage === "archive" || entry.stage === "unitypackage"));
-  if (!task) return failed && <div className="hint" role="status">后台解析失败 · {failed.error || "可在流水线重试"}</div>;
+  if (!task) return failed && <div className="hint" role="status">{ti("assetIdx.failed", { err: failed.error || ti("assetIdx.retryHint") })}</div>;
   const progress = progressOf(task);
   const determinate = (task.bytes_total ?? 0) > 0 || (task.items_total ?? 0) > 0;
-  const label = PIPELINE_STAGE_LABEL[task.stage] ?? "后台索引";
-  const state = task.state === "running" ? "正在处理" : task.state === "waiting_retry" ? "等待重试" : "等待解析";
+  const label = PIPELINE_STAGE_LABEL[task.stage] ?? ti("pipe.stage.background");
+  const state = task.state === "running" ? ti("assetIdx.running") : task.state === "waiting_retry" ? ti("assetIdx.waitingRetry") : ti("assetIdx.queued");
   const remaining = tasks.filter(pending).length;
   return <div className="scan-live-progress" role="status">
     <div className="row wrap">
       <strong>{state} · {label}</strong>
       {progress.text && <span>{progress.text}</span>}
-      {remaining > 1 && <span>剩余 {remaining} 个阶段</span>}
+      {remaining > 1 && <span>{ti("assetIdx.remainingStages", { count: remaining })}</span>}
     </div>
     {task.state === "running" && <progress aria-label={label} max={100} value={determinate ? progress.pct : undefined} />}
   </div>;

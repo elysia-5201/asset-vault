@@ -8,9 +8,10 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 import type { CategoryNode } from "@core/contracts";
-import { UNCATEGORIZED_ID, UNCATEGORIZED_LABEL } from "@core/categories/taxonomy";
+import { UNCATEGORIZED_ID } from "@core/categories/taxonomy";
 import type { CategoryCounts } from "../types";
 import { commonCategories, pushEscLayer, dropEscLayer, isTopEscLayer } from "../ui-state";
+import { useI18n } from "../i18n";
 
 function chipKeyNav(e: ReactKeyboardEvent<HTMLButtonElement>): void {
   if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
@@ -38,6 +39,7 @@ export function CategoryBars(props: {
   /** 常用分类常显数量（默认 8） */
   limit?: number;
 }) {
+  const { t, tc } = useI18n();
   const [moreOpen, setMoreOpen] = useState(false);
   /** 弹层用 position:fixed + 实测坐标：分类栏是横向滚动容器（overflow 非 visible），
    *  absolute 定位会被裁切；固定定位同时把面板夹在视口内（窄屏靠右时不出界）。 */
@@ -103,7 +105,6 @@ export function CategoryBars(props: {
   const hasUncat = tops.some((t) => t.id === UNCATEGORIZED_ID);
   const curTop = tops.find((t) => t.id === props.top) ?? null;
   const kids = (curTop?.children ?? []).filter((c) => c.enabled || c.id === props.sub);
-  const scope = props.countsScope === "filtered" ? "当前筛选下" : "全局";
 
   const countOfTop = (id: string, fallback: number): number =>
     props.counts ? (id === UNCATEGORIZED_ID ? props.counts.uncategorized : (props.counts.tops[id] ?? 0)) : fallback;
@@ -140,16 +141,15 @@ export function CategoryBars(props: {
 
   return (
     <div className={"cat-bars" + (props.loading ? " busy" : "")}>
-      <div className="cat-bar" role="group" aria-label="一级分类">
-        <span className="cat-bar-label">分类</span>
-        {chip("all", "全部", props.top === "", allCount,
-          () => pick("", ""), "清除分类限制（返回全部）")}
-        {!hasUncat && chip("uncat", UNCATEGORIZED_LABEL, props.top === UNCATEGORIZED_ID, props.counts ? props.counts.uncategorized : null,
-          () => pick(UNCATEGORIZED_ID, ""), "只看未分类（cat_id 为空；与分类树里的系统分类「未分类」是同一集合）")}
-        {common.map((t) => chip("top-" + t.id, t.name, props.top === t.id, countOfTop(t.id, t.itemCount),
-          () => pick(t.id, ""),
-          (t.id === UNCATEGORIZED_ID ? "只看未分类（cat_id 为空）" : "按一级分类筛选（含其下所有子分类）")
-            + " · 计数=" + scope + (t.enabled ? "" : " · 该分类已停用")))}
+      <div className="cat-bar" role="group" aria-label={t("category.label")}>
+        <span className="cat-bar-label">{t("category.label")}</span>
+        {chip("all", t("category.all"), props.top === "", allCount,
+          () => pick("", ""), t("category.all"))}
+        {!hasUncat && chip("uncat", t("category.uncategorized"), props.top === UNCATEGORIZED_ID, props.counts ? props.counts.uncategorized : null,
+          () => pick(UNCATEGORIZED_ID, ""), t("category.uncategorized"))}
+        {common.map((cat) => chip("top-" + cat.id, tc(cat.id, cat.name), props.top === cat.id, countOfTop(cat.id, cat.itemCount),
+          () => pick(cat.id, ""),
+          tc(cat.id, cat.name) + (cat.enabled ? "" : " · " + t("settings.disabled"))))}
 
         {more.length > 0 && (
           <span className="cat-more-wrap">
@@ -159,33 +159,33 @@ export function CategoryBars(props: {
               className={"cat-chip cat-more-btn" + (more.some((c) => c.id === props.top) ? " on" : "")}
               aria-expanded={moreOpen}
               aria-controls="cat-more-panel"
-              title={"还有 " + more.length + " 个一级分类，点开查看全部"}
+              title={t("category.more")}
               onClick={() => setMoreOpen((v) => !v)}
             >
-              更多分类 <span className="cat-chip-n">{more.length}</span> {moreOpen ? "▴" : "▾"}
+              {t("category.more")} <span className="cat-chip-n">{more.length}</span> {moreOpen ? "▴" : "▾"}
             </button>
             {moreOpen && typeof document !== "undefined" && createPortal(
               <div
                 id="cat-more-panel"
                 ref={panelRef}
                 role="dialog"
-                aria-label="更多分类"
+                aria-label={t("category.more")}
                 className="cat-more-panel"
                 style={panelPos ? { left: panelPos.left, top: panelPos.top } : undefined}
               >
                 <div className="cat-more-head">
-                  <span>全部分类（{tops.length + (hasUncat ? 0 : 1)}）</span>
+                  <span>{t("category.allCount", { count: tops.length + (hasUncat ? 0 : 1) })}</span>
                   <span className="spacer" />
-                  <button className="btn tiny ghost" onClick={() => { setMoreOpen(false); moreBtn.current?.focus(); }}>关闭</button>
+                  <button className="btn tiny ghost" onClick={() => { setMoreOpen(false); moreBtn.current?.focus(); }}>{t("common.close")}</button>
                 </div>
                 <div className="cat-more-grid">
-                  {tops.map((t) => chip("more-" + t.id, t.name, props.top === t.id, countOfTop(t.id, t.itemCount),
-                    () => pick(t.id, "", true),
-                    "按一级分类筛选 · 计数=" + scope + (t.enabled ? "" : " · 该分类已停用")))}
-                  {!hasUncat && chip("more-uncat", UNCATEGORIZED_LABEL, props.top === UNCATEGORIZED_ID, props.counts ? props.counts.uncategorized : null,
-                    () => pick(UNCATEGORIZED_ID, "", true), "只看未分类")}
+                  {tops.map((cat) => chip("more-" + cat.id, tc(cat.id, cat.name), props.top === cat.id, countOfTop(cat.id, cat.itemCount),
+                    () => pick(cat.id, "", true),
+                    tc(cat.id, cat.name) + (cat.enabled ? "" : " · " + t("settings.disabled"))))}
+                  {!hasUncat && chip("more-uncat", t("category.uncategorized"), props.top === UNCATEGORIZED_ID, props.counts ? props.counts.uncategorized : null,
+                    () => pick(UNCATEGORIZED_ID, "", true), t("category.uncategorized"))}
                 </div>
-                <div className="hint">常用分类常显；这里只是收起，不会被隐藏生效。</div>
+                <div className="hint">{t("category.moreHint")}</div>
               </div>,
               document.body,
             )}
@@ -194,21 +194,21 @@ export function CategoryBars(props: {
       </div>
 
       {props.sub !== "" || (curTop && kids.length > 0) ? (
-        <div className="cat-bar cat-bar-sub" role="group" aria-label="二级分类">
-          <span className="cat-bar-label">{curTop ? curTop.name : "子分类"}</span>
-          {chip("sub-all", "全部" + (curTop?.name ?? ""), props.sub === "",
+        <div className="cat-bar cat-bar-sub" role="group" aria-label={t("detail.subCategory")}>
+          <span className="cat-bar-label">{curTop ? tc(curTop.id, curTop.name) : t("category.allSub")}</span>
+          {chip("sub-all", t("category.allSub"), props.sub === "",
             curTop ? countOfTop(curTop.id, curTop.itemCount) : null,
             () => pick(props.top, ""),
-            "不限制二级分类（等于该一级分类的全部）")}
-          {kids.map((c) => chip("sub-" + c.id, c.name, props.sub === c.id, countOfSub(c.id, c.itemCount),
+            t("category.allSub"))}
+          {kids.map((c) => chip("sub-" + c.id, tc(c.id, c.name), props.sub === c.id, countOfSub(c.id, c.itemCount),
             () => pick(props.top, c.id),
-            "按二级分类筛选 · 计数=" + scope + (c.enabled ? "" : " · 该分类已停用")))}
+            tc(c.id, c.name) + (c.enabled ? "" : " · " + t("settings.disabled"))))}
         </div>
       ) : null}
 
       {props.catErr ? <div className="err cat-bar-err">{props.catErr}</div> : null}
       {!props.catErr && props.categories.length === 0 && (
-        <div className="hint">分类树还没加载（GET /api/categories）。</div>
+        <div className="hint">{t("category.notLoaded")}</div>
       )}
     </div>
   );

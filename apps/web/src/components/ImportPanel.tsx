@@ -16,6 +16,8 @@ import {
 } from "../file-intake";
 import { Badge, Section, Spinner } from "./ui";
 import { folderForImportPath, readImportOrganization, validateImportRules } from "../import-organization";
+import { useI18n } from "../i18n";
+import { tImportScan, useImportScanT } from "../i18n/modules/import_scan";
 
 /** toast 里展示非法草稿行：截断，避免长行撑爆提示。 */
 function shortText(s: string, n = 40): string {
@@ -80,11 +82,11 @@ function rowTone(row: PrecheckResult): "ok" | "warn" | "bad" | "muted" {
 }
 
 function rowBadgeText(row: PrecheckResult): string {
-  if (row.summary === "exact") return "已导入 · 精确重复";
-  if (row.match.weak?.contentMatched) return "已导入 · 内容一致";
-  if (row.match.pathCollision) return "已导入 · 路径已登记";
-  if (row.summary === "none" && row.match.sameName) return "同名素材已存在";
-  if (row.summary === "none") return "新素材（未导入）";
+  if (row.summary === "exact") return tImportScan("import.badgeExact");
+  if (row.match.weak?.contentMatched) return tImportScan("import.badgeContentMatched");
+  if (row.match.pathCollision) return tImportScan("import.badgePathCollision");
+  if (row.summary === "none" && row.match.sameName) return tImportScan("import.badgeSameName");
+  if (row.summary === "none") return tImportScan("import.badgeNewAsset");
   return summaryLabel(row.summary);
 }
 
@@ -101,6 +103,8 @@ export function ImportPanel(props: {
   externalBatches?: ExternalBatch[];
   onExternalPathsConsumed?: (id: number) => void;
 }) {
+  const { t } = useI18n();
+  const ti = useImportScanT();
   const [url, setUrl] = useState("");
   const [peek, setPeek] = useState<BoothPeekResponse | null>(null);
   const [peeking, setPeeking] = useState(false);
@@ -156,7 +160,7 @@ export function ImportPanel(props: {
     if (!u) return;
     setBusy("url");
     importUrl(u, true)
-      .then((r) => { props.onToast("ok", "已起 import_url 作业 #" + r.jobId + (r.itemId ? "（item #" + r.itemId + "）" : "")); props.onJobsChanged(); props.onDataChanged(); })
+      .then((r) => { props.onToast("ok", ti("import.importUrlStarted", { jobId: r.jobId, itemSuffix: r.itemId ? ti("import.itemSuffix", { itemId: r.itemId }) : "" })); props.onJobsChanged(); props.onDataChanged(); })
       .catch((e) => props.onToast("bad", describeError(e)))
       .finally(() => setBusy(""));
   };
@@ -180,12 +184,12 @@ export function ImportPanel(props: {
     const { valid, invalid } = splitDraftPaths(draft);
     if (!valid.length) {
       props.onToast("bad", invalid.length
-        ? "草稿里没有可预检的绝对路径（" + invalid.length + " 行不是绝对路径，例如：" + shortText(invalid[0]) + "）"
-        : "没有可预检的路径");
+        ? ti("import.noAbsolutePaths", { count: invalid.length, sample: shortText(invalid[0]) })
+        : ti("import.noPathsToPrecheck"));
       return;
     }
-    if (gateRef.current.isBusy()) { props.onToast("info", "正在预检，稍后再试"); return; }
-    const skippedNote = invalid.length ? "（已跳过 " + invalid.length + " 行非绝对路径，草稿保留）" : "";
+    if (gateRef.current.isBusy()) { props.onToast("info", ti("import.precheckBusy")); return; }
+    const skippedNote = invalid.length ? ti("import.skippedInvalidNote", { count: invalid.length }) : "";
     setPrechecking(true); setPrecheck(null); setSelected({}); setSkipped({});
     setDropDialog(fromDrop);
     if (fromDrop) {
@@ -210,12 +214,12 @@ export function ImportPanel(props: {
           init[row.pathNorm] = expectedOf(row) !== null && row.match.pathCollision === null && row.summary !== "exact" && row.match.weak?.contentMatched !== true;
         }
         setSelected(init);
-        if (!fromDrop) props.onToast("ok", "预检完成：" + r.results.length + " 个文件" + (r.budget.truncated ? "（预算不足，已截断）" : "") + skippedNote);
+        if (!fromDrop) props.onToast("ok", ti("import.precheckDone", { count: r.results.length, truncated: r.budget.truncated ? ti("import.truncatedNote") : "", skipped: skippedNote }));
       },
       onError: (e) => fromDrop ? setDropError(describeError(e)) : props.onToast("bad", describeError(e)),
       onSettled: () => setPrechecking(false),
     });
-    if (gen === null) { setPrechecking(false); props.onToast("info", "正在预检，稍后再试"); }
+    if (gen === null) { setPrechecking(false); props.onToast("info", ti("import.precheckBusy")); }
   };
 
   /** 取消当前预检（含待确认卡）：使在飞响应失效，并清掉勾选/跳过，让新批次可接收。 */
@@ -227,7 +231,7 @@ export function ImportPanel(props: {
     setPrecheck(null);
     setSelected({});
     setSkipped({});
-    props.onToast("info", "已取消当前预检（草稿保留）");
+    props.onToast("info", ti("import.precheckCancelled"));
   };
 
   const toggleRow = (key: string) => setSelected((s) => ({ ...s, [key]: !s[key] }));
@@ -235,7 +239,7 @@ export function ImportPanel(props: {
   const skipRow = (row: PrecheckResult) => {
     setSelected((s) => ({ ...s, [row.pathNorm]: false }));
     setSkipped((s) => ({ ...s, [row.pathNorm]: true }));
-    props.onToast("info", "已跳过：" + row.path + "（文件已保留，未登记）");
+    props.onToast("info", ti("import.rowSkippedToast", { path: row.path }));
   };
 
   /** 只提交当前勾选的文件（每项带 expected）；缺 expected 的行不伪造字段、不提交。 */
@@ -245,7 +249,7 @@ export function ImportPanel(props: {
       .filter((r) => selected[r.pathNorm])
       .map((r) => acceptedFileOf(r))
       .filter((x): x is NonNullable<typeof x> => x !== null);
-    if (!files.length) { props.onToast("bad", "没有可导入的文件（缺 expected 元数据的行不能导入）"); return; }
+    if (!files.length) { props.onToast("bad", ti("import.noImportableFiles")); return; }
     const baseDestination = destination.trim();
     let target = dropDialog && destinationMode === "copy" ? baseDestination : "";
     if (dropDialog && destinationMode === "copy" && !target) return;
@@ -263,7 +267,7 @@ export function ImportPanel(props: {
       .then((r) => {
         if (r.jobIds.length === 0) {
           // 后端还没接 files 形状时会静默返回 0 个作业：明确报出来，不假装已导入。
-          const message = "没有创建导入作业，请检查文件后重试。";
+          const message = ti("import.noJobsCreated");
           if (dropDialog) setDropError(message); else props.onToast("bad", message);
           return;
         }
@@ -276,7 +280,7 @@ export function ImportPanel(props: {
           } catch { /* storage is optional */ }
           setDropDialog(false);
         }
-        props.onToast("ok", "已起 " + r.jobIds.length + " 个 import_file 作业" + (r.duplicates.length ? "（重复路径 " + r.duplicates.length + " 条已去重）" : ""));
+        props.onToast("ok", ti("import.importFilesStarted", { count: r.jobIds.length, dup: r.duplicates.length ? ti("import.dupPathsDedup", { count: r.duplicates.length }) : "" }));
         props.onJobsChanged(); props.onDataChanged();
         setPrecheck(null); setSelected({}); setSkipped({});
       })
@@ -293,10 +297,10 @@ export function ImportPanel(props: {
     stageDownload({ url: u, itemId: dlItemId.trim() || null }, { signal: ctl.signal })
       .then((r) => {
         setStaged(r);
-        props.onToast("ok", "已下载并预检：" + r.fileName + "（" + r.bytes + " B），请选择导入或跳过");
+        props.onToast("ok", ti("import.stageDownloaded", { fileName: r.fileName, bytes: r.bytes }));
       })
       .catch((e) => {
-        if (ctl.signal.aborted) props.onToast("info", "已取消下载（临时文件由服务端清理，未登记）");
+        if (ctl.signal.aborted) props.onToast("info", ti("import.downloadCancelled"));
         else props.onToast("bad", describeError(e));
       })
       .finally(() => { setDlBusy(false); dlCtl.current = null; });
@@ -309,8 +313,8 @@ export function ImportPanel(props: {
     setCommitting(true);
     commitStage(staged.stageToken, decision)
       .then((r) => {
-        if (r.decision === "skip") props.onToast("info", "文件已保留在下载目录，未登记");
-        else props.onToast("ok", "已登记 item #" + (r.itemId ?? "?") + " asset #" + (r.assetId ?? "?") + (r.replayed ? "（重放）" : ""));
+        if (r.decision === "skip") props.onToast("info", ti("import.stageSkippedToast"));
+        else props.onToast("ok", ti("import.stageCommitted", { itemId: r.itemId ?? "?", assetId: r.assetId ?? "?", replayed: r.replayed ? ti("import.replayedSuffix") : "" }));
         setStaged(null);
         if (r.decision === "import") props.onDataChanged();
       })
@@ -341,13 +345,13 @@ export function ImportPanel(props: {
   const doAssociate = (row: PrecheckResult) => {
     if (!assoc || assoc.itemId === null) return;
     const exp = expectedOf(row);
-    if (!exp) { setAssoc((s) => (s ? { ...s, err: "该行缺 expected 元数据，不能安全登记" } : s)); return; }
+    if (!exp) { setAssoc((s) => (s ? { ...s, err: ti("import.missingExpectedErr") } : s)); return; }
     const target = assoc.itemId;
     setAssoc((s) => (s ? { ...s, busy: true, err: "" } : s));
     addAssetWithExpected(target, row.path, exp)
       .then((r) => {
         setAssoc((s) => (s ? { ...s, busy: false, done: { itemId: target, assetIds: r.assetIds } } : s));
-        props.onToast("ok", "已安全登记到条目 #" + target + "（新增 " + r.added + " 个资产）");
+        props.onToast("ok", ti("import.assocDoneToast", { itemId: target, added: r.added }));
         props.onDataChanged();
       })
       .catch((e) => setAssoc((s) => (s ? { ...s, busy: false, err: describeError(e) } : s)));
@@ -360,7 +364,7 @@ export function ImportPanel(props: {
       return;
     }
     if (!shouldAcceptExternalBatch({ prechecking: gateRef.current.isBusy(), importing, pending: precheck !== null || dropDialog })) {
-      props.onToast("info", "正在预检/提交或有待确认的预检，已忽略本次选择（不覆盖当前批次）");
+      props.onToast("info", ti("import.ignoreSelectionBusy"));
       return;
     }
     try {
@@ -369,7 +373,7 @@ export function ImportPanel(props: {
       updatePaths((p) => mergePathDraft(p, picked));
       doPrecheck(picked.join("\n"), true);
     } catch (e) {
-      props.onToast("bad", "选择本地文件失败：" + describeError(e));
+      props.onToast("bad", ti("import.pickLocalFailed", { error: describeError(e) }));
     }
   };
 
@@ -380,7 +384,7 @@ export function ImportPanel(props: {
   const handleFiles = (files: FileList | null) => {
     if (!files || !files.length) return;
     if (!shouldAcceptExternalBatch({ prechecking: gateRef.current.isBusy(), importing, pending: precheck !== null || dropDialog })) {
-      props.onToast("info", "正在预检/提交或有待确认的预检，已忽略本次选择（不覆盖当前批次）");
+      props.onToast("info", ti("import.ignoreSelectionBusy"));
       return;
     }
     const r = pathsFromFileList(files, {
@@ -390,7 +394,7 @@ export function ImportPanel(props: {
       updatePaths((p) => mergePathDraft(p, r.paths));
       doPrecheck(r.paths.join("\n"), true);
     } else {
-      props.onToast("info", "浏览器不暴露本地绝对路径，已忽略 " + r.ignored + " 个文件（请改用粘贴路径）");
+      props.onToast("info", ti("import.browserNoPath", { count: r.ignored }));
     }
   };
 
@@ -414,7 +418,7 @@ export function ImportPanel(props: {
     if (!next) return;
     consumedRef.current = next.id;
     if (!shouldAcceptExternalBatch({ prechecking: gateRef.current.isBusy(), importing, pending: precheck !== null || dropDialog })) {
-      props.onToast("info", "正在预检/提交或有待确认的预检，已忽略本次拖入（不覆盖当前批次）");
+      props.onToast("info", ti("import.ignoreDropBusy"));
       props.onExternalPathsConsumed?.(next.id);
       return;
     }
@@ -457,8 +461,8 @@ export function ImportPanel(props: {
     ? precheck.results.slice().sort((a, b) => summaryPriority(b.summary) - summaryPriority(a.summary))
     : [];
   const selectedCount = precheck ? precheck.results.filter((r) => selected[r.pathNorm]).length : 0;
-  const sizeText = (r: PrecheckResult): string => (typeof r.size === "number" && Number.isFinite(r.size) ? formatBytes(r.size) : "大小未知");
-  const mtimeText = (r: PrecheckResult): string => (typeof r.mtime === "string" && r.mtime ? r.mtime : "mtime 未知");
+  const sizeText = (r: PrecheckResult): string => (typeof r.size === "number" && Number.isFinite(r.size) ? formatBytes(r.size) : ti("import.sizeUnknown"));
+  const mtimeText = (r: PrecheckResult): string => (typeof r.mtime === "string" && r.mtime ? r.mtime : ti("import.mtimeUnknown"));
   const chooseFolder = typeof window === "undefined" ? undefined : window.assetVaultDesktop?.chooseImportFolder;
   const openExistingItem = (itemId: number, closeDrop = false) => {
     if (closeDrop) {
@@ -478,20 +482,20 @@ export function ImportPanel(props: {
     return (
       <div className="import-compare-summary" role="status">
         <div className="row wrap" style={{ gap: "6px" }}>
-          <b>导入前比对</b>
-          {c.imported > 0 && <Badge tone="bad">已导入过 {c.imported}</Badge>}
-          {c.related > 0 && <Badge tone="warn">同商品 / 疑似重复 {c.related}</Badge>}
-          {c.fresh > 0 && <Badge tone="ok">新素材 {c.fresh}</Badge>}
-          {c.unknown > 0 && <Badge tone="muted">未知 {c.unknown}</Badge>}
+          <b>{t("import.compareTitle")}</b>
+          {c.imported > 0 && <Badge tone="bad">{t("import.badgeImported", { count: c.imported })}</Badge>}
+          {c.related > 0 && <Badge tone="warn">{t("import.badgeRelated", { count: c.related })}</Badge>}
+          {c.fresh > 0 && <Badge tone="ok">{t("import.badgeFresh", { count: c.fresh })}</Badge>}
+          {c.unknown > 0 && <Badge tone="muted">{t("import.badgeUnknown", { count: c.unknown })}</Badge>}
         </div>
         <div className="hint" style={{ marginTop: "4px" }}>
           {c.imported === rows.length
-            ? "这批文件均已在素材库中，已自动取消勾选（如需再次登记请手动勾选）。"
+            ? ti("import.compareAllImported")
             : c.imported > 0
-              ? "已自动取消勾选库内已有的重复文件，仅默认勾选其余新素材 / 候选文件。"
+              ? ti("import.compareSomeImported")
               : c.related > 0
-                ? "未发现完全相同文件，但有同商品或同名素材，请核对后再导入。"
-                : "库内未发现相同文件或同商品记录，可作为新素材直接导入。"}
+                ? ti("import.compareSomeRelated")
+                : ti("import.compareAllFresh")}
         </div>
       </div>
     );
@@ -500,26 +504,26 @@ export function ImportPanel(props: {
   return (
     <div className="col-scroll">
       <div className="pane-body" style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
-        <Section title="导入本地素材">
-          <div className="hint" onDrop={onDrop}>可选择文件，或把文件和文件夹拖到窗口中。</div>
-          <textarea rows={3} aria-label="本地素材路径" placeholder={"也可粘贴绝对路径，每行一条\nD:\\Downloads\\素材.zip"}
+        <Section title={t("import.localTitle")}>
+          <div className="hint" onDrop={onDrop}>{t("import.localHint")}</div>
+          <textarea rows={3} aria-label={t("import.localTitle")} placeholder={t("import.pathsPlaceholder")}
             value={paths} onChange={(e) => updatePaths(() => e.target.value)} />
           <div className="row wrap" style={{ marginTop: "6px" }}>
             <input ref={fileRef} type="file" multiple style={{ display: "none" }} onChange={(e) => { handleFiles(e.target.files); e.target.value = ""; }} />
-            <button type="button" className="btn" onClick={() => void pickLocalFiles()}>选择文件</button>
-            <button type="button" className="btn ghost" onClick={props.onOpenScan}>扫描库…</button>
+            <button type="button" className="btn" onClick={() => void pickLocalFiles()}>{t("import.pickFiles")}</button>
+            <button type="button" className="btn ghost" onClick={props.onOpenScan}>{t("import.scanLib")}</button>
             <span className="spacer" />
-            {!dropDialog && (precheck || prechecking) && <button type="button" className="btn ghost" onClick={cancelPrecheck}>取消预检</button>}
+            {!dropDialog && (precheck || prechecking) && <button type="button" className="btn ghost" onClick={cancelPrecheck}>{t("import.cancelPrecheck")}</button>}
             <button type="button" className="btn primary" disabled={prechecking || splitDraftPaths(paths).valid.length === 0}
-              onClick={() => doPrecheck()}>{prechecking ? <Spinner /> : "预览导入"}</button>
+              onClick={() => doPrecheck()}>{prechecking ? <Spinner /> : t("import.previewBtn")}</button>
           </div>
         </Section>
 
-        {precheck && !dropDialog && <Section title="确认本地文件">
+        {precheck && !dropDialog && <Section title={ti("import.confirmLocalTitle")}>
             <div style={{ marginTop: "8px" }}>
               <div className="hint">
-                预检于 {precheck.checkedAt} · {precheck.results.length} 个文件
-                {precheck.budget.truncated ? " · 预算不足已截断：未展示的文件不会被登记，需要时请重新预检" : ""}
+                {ti("import.precheckedAt", { time: precheck.checkedAt, count: precheck.results.length })}
+                {precheck.budget.truncated ? ti("import.budgetTruncatedDetail") : ""}
               </div>
               {renderPrecheckSummaryBar(precheckRows)}
               {precheckRows.map((row) => {
@@ -536,7 +540,7 @@ export function ImportPanel(props: {
                         checked={selected[key] === true}
                         disabled={!exp || isSkipped}
                         onChange={() => toggleRow(key)}
-                        title={exp ? "勾选后才会提交（带 expected）" : "缺 expected 元数据，不能导入"}
+                        title={exp ? ti("import.checkboxExpectedTitle") : ti("import.checkboxNoExpectedTitle")}
                       />
                       <Badge tone={rowTone(row)}>{rowBadgeText(row)}</Badge>
                       <span className="mono" style={{ fontSize: "11px", wordBreak: "break-all" }}>{row.path}</span>
@@ -544,45 +548,45 @@ export function ImportPanel(props: {
                       <span className="hint">{sizeText(row)} · {mtimeText(row)}</span>
                     </div>
                     <div className="hint" style={{ marginTop: "2px" }}>
-                      {row.hash.state === "ok" ? "哈希已算" : "哈希未知（" + (row.hash.reason ?? "未给原因") + "）"}
-                      {row.match.exact ? " · 已有资产 #" + row.match.exact.assetId + "（item #" + row.match.exact.itemId + (row.match.exact.itemTitle ? "《" + row.match.exact.itemTitle + "》" : "") + "）" : ""}
-                      {row.match.weak?.contentMatched ? " · 现场比对内容一致（旧记录未完成哈希索引：item #" + (row.match.weak.itemId ?? "?") + (row.match.weak.itemTitle ? "《" + row.match.weak.itemTitle + "》" : "") + "）" : ""}
-                      {row.match.sameProduct ? " · 同商品 item #" + row.match.sameProduct.itemId + "《" + row.match.sameProduct.title + "》" : ""}
-                      {row.match.companion ? " · 配套标记：" + row.match.companion.markers.join("、") : ""}
+                      {row.hash.state === "ok" ? ti("import.hashOk") : ti("import.hashUnknown", { reason: row.hash.reason ?? ti("import.noReason") })}
+                      {row.match.exact ? ti("import.existingAsset", { assetId: row.match.exact.assetId, itemId: row.match.exact.itemId, title: row.match.exact.itemTitle ? "《" + row.match.exact.itemTitle + "》" : "" }) : ""}
+                      {row.match.weak?.contentMatched ? ti("import.weakContentMatch", { itemId: row.match.weak.itemId ?? "?", title: row.match.weak.itemTitle ? "《" + row.match.weak.itemTitle + "》" : "" }) : ""}
+                      {row.match.sameProduct ? ti("import.sameProduct", { itemId: row.match.sameProduct.itemId, title: row.match.sameProduct.title }) : ""}
+                      {row.match.companion ? ti("import.companionMarkers", { markers: row.match.companion.markers.join("、") }) : ""}
                     </div>
                     {row.match.sameName && (
                       <div className="hint" style={{ color: "var(--warn)" }}>
-                        库内存在同名文件：item #{row.match.sameName.itemId}《{row.match.sameName.itemTitle}》（{formatBytes(row.match.sameName.size)} · {shortenPath(row.match.sameName.path, 52)}）
+                        {ti("import.sameNameLine", { itemId: row.match.sameName.itemId, title: row.match.sameName.itemTitle, size: formatBytes(row.match.sameName.size), path: shortenPath(row.match.sameName.path, 52) })}
                       </div>
                     )}
                     {row.match.version && <div className="hint">{versionCandidateText(row.match.version)}</div>}
                     {collision && <div className="hint" style={{ color: "var(--warn)" }}>{pathCollisionText(collision)}{collision.itemTitle ? "《" + collision.itemTitle + "》" : ""}</div>}
                     {warningText(row) && <div className="hint" style={{ color: "var(--warn)" }}>{warningText(row)}</div>}
                     <div className="row wrap" style={{ marginTop: "3px" }}>
-                      <button className="btn tiny" onClick={() => skipRow(row)}>跳过（不登记）</button>
-                      <button className="btn tiny" disabled={!exp || isSkipped} onClick={() => setSelected((s) => ({ ...s, [key]: true }))}>仍然导入</button>
+                      <button className="btn tiny" onClick={() => skipRow(row)}>{ti("import.skipRowBtn")}</button>
+                      <button className="btn tiny" disabled={!exp || isSkipped} onClick={() => setSelected((s) => ({ ...s, [key]: true }))}>{ti("import.importAnywayBtn")}</button>
                       {matched && !collision && (
                         <button className="btn tiny" disabled={!props.onOpenItem} onClick={() => openExistingItem(matched.itemId)}>
-                          查看已有条目 #{matched.itemId}
+                          {ti("import.viewExistingItem", { itemId: matched.itemId })}
                         </button>
                       )}
                       {collision && (
                         <button
                           className="btn tiny"
                           disabled={!props.onOpenItem}
-                          title={props.onOpenItem ? "打开该条目（既有合并入口）" : "需要父级传入 onOpenItem（P1-T5 挂载）"}
+                          title={props.onOpenItem ? ti("import.goMergeTitle") : ti("import.goMergeDisabledTitle")}
                           onClick={() => props.onOpenItem?.(collision.itemId)}
-                        >去合并条目…</button>
+                        >{ti("import.goMergeBtn")}</button>
                       )}
-                      {isSkipped && <span className="hint">已跳过：文件已保留，未登记</span>}
+                      {isSkipped && <span className="hint">{ti("import.rowSkippedInline")}</span>}
                     </div>
                     {exp && (
                       <div style={{ marginTop: "3px" }}>
-                        <button className="btn tiny" onClick={() => openAssoc(key)}>关联到既有条目…</button>
+                        <button className="btn tiny" onClick={() => openAssoc(key)}>{ti("import.assocBtn")}</button>
                         {assoc?.key === key && (
                           <div className="row wrap" style={{ gap: "6px", marginTop: "3px" }}>
                             <input
-                              placeholder="搜索目标条目（留空=最近条目）"
+                              placeholder={ti("import.assocSearchPlaceholder")}
                               value={assoc.q}
                               onChange={(e) => searchAssoc(e.target.value)}
                               style={{ minWidth: "180px" }}
@@ -591,22 +595,24 @@ export function ImportPanel(props: {
                               value={assoc.itemId ?? ""}
                               onChange={(e) => setAssoc((s) => (s ? { ...s, itemId: e.target.value === "" ? null : Number(e.target.value), done: null } : s))}
                             >
-                              <option value="">选择条目…</option>
+                              <option value="">{ti("import.assocSelectPlaceholder")}</option>
                               {assoc.hits.map((h) => <option key={h.id} value={h.id}>#{h.id} {h.title}</option>)}
                             </select>
                             <button className="btn tiny" disabled={assoc.itemId === null || assoc.busy} onClick={() => doAssociate(row)}>
-                              {assoc.busy ? <Spinner /> : "安全登记（带 expected）"}
+                              {assoc.busy ? <Spinner /> : ti("import.assocSubmit")}
                             </button>
-                            <button className="btn tiny ghost" onClick={() => setAssoc(null)}>取消</button>
+                            <button className="btn tiny ghost" onClick={() => setAssoc(null)}>{ti("common.cancel")}</button>
                             {assoc.err && <span className="hint" style={{ color: "var(--bad)" }}>{assoc.err}</span>}
                             {assoc.done && (
                               <span className="row" style={{ gap: "4px" }}>
                                 <span className="hint">
-                                  已登记 item #{assoc.done.itemId}
-                                  {assoc.done.assetIds.length ? " · asset #" + assoc.done.assetIds.join("、") : "（同 owner 幂等，未新增）"}
+                                  {ti("import.assocDoneInline", {
+                                    itemId: assoc.done.itemId,
+                                    assets: assoc.done.assetIds.length ? " · asset #" + assoc.done.assetIds.join("、") : ti("import.assocNoNew"),
+                                  })}
                                 </span>
                                 <button className="btn tiny" disabled={!props.onOpenItem} onClick={() => props.onOpenItem?.(assoc.done!.itemId)}>
-                                  打开条目建版本关系…
+                                  {ti("import.openForVersionBtn")}
                                 </button>
                               </span>
                             )}
@@ -618,21 +624,21 @@ export function ImportPanel(props: {
                 );
               })}
               <div className="row" style={{ marginTop: "6px" }}>
-                <span className="hint">已选 {selectedCount} / {precheck.results.length}（只提交勾选的文件，不提交原目录）</span>
+                <span className="hint">{ti("import.selectedSummary", { selected: selectedCount, total: precheck.results.length })}</span>
                 <span className="spacer" />
                 <button className="btn primary" disabled={importing || selectedCount === 0} onClick={doImportSelected}>
-                  {importing ? <Spinner /> : "导入已选 " + selectedCount + " 个文件"}
+                  {importing ? <Spinner /> : ti("import.importSelectedBtn", { count: selectedCount })}
                 </button>
               </div>
             </div>
         </Section>}
 
-        <Section title={<>导入 BOOTH 链接 {props.mode === "mock" && <Badge tone="warn">mock</Badge>}</>}>
+        <Section title={<>{t("import.boothUrlTitle")} {props.mode === "mock" && <Badge tone="warn">mock</Badge>}</>}>
           <div className="row">
             <input type="url" placeholder="https://booth.pm/ja/items/6115428" value={url} onChange={(e) => setUrl(e.target.value)} />
-            <button className="btn" disabled={!url.trim() || peeking} onClick={doPeek}>{peeking ? "…" : "预览"}</button>
+            <button className="btn" disabled={!url.trim() || peeking} onClick={doPeek}>{peeking ? "…" : t("import.boothPreview")}</button>
           </div>
-          {url.trim() && !looksLikeBoothUrl(url) && <div className="hint" style={{ color: "var(--warn)" }}>看起来不是 booth.pm 链接，仍会交给后端解析。</div>}
+          {url.trim() && !looksLikeBoothUrl(url) && <div className="hint" style={{ color: "var(--warn)" }}>{ti("import.notBoothUrlHint")}</div>}
           {meta && (
             <div className="peek" style={{ marginTop: "8px" }}>
               <img src={meta.images[0]?.resized ?? meta.images[0]?.original ?? ""} alt="" />
@@ -643,49 +649,49 @@ export function ImportPanel(props: {
                   {meta.isAdult && <Badge tone="bad">R18</Badge>}
                   <Badge tone="muted">{meta.shop?.name ?? "—"}</Badge>
                   <Badge tone="muted">{meta.category?.name ?? "—"}</Badge>
-                  <Badge tone="muted">{meta.images.length} 图</Badge>
+                  <Badge tone="muted">{ti("import.imageCount", { count: meta.images.length })}</Badge>
                 </div>
                 <div className="row wrap" style={{ marginTop: "4px" }}>
                   {meta.tags.slice(0, 8).map((t) => <Badge key={t.name} tone="violet">{t.name}</Badge>)}
                 </div>
-                {meta.variations[0]?.files[0] && <div className="hint" style={{ marginTop: "4px" }}>文件：{meta.variations[0].files[0].name}（{meta.variations[0].files[0].file_size ?? "?"}）</div>}
+                {meta.variations[0]?.files[0] && <div className="hint" style={{ marginTop: "4px" }}>{ti("import.peekFileLine", { name: meta.variations[0].files[0].name, size: meta.variations[0].files[0].file_size ?? "?" })}</div>}
                 <div className="row wrap" style={{ marginTop: "6px", gap: "6px" }}>
                   {peek?.inLibrary ? <>
-                    <Badge tone="warn">库中已有 item #{peek.inLibrary.itemId}</Badge>
+                    <Badge tone="warn">{ti("import.boothAlreadyInLib", { itemId: peek.inLibrary.itemId })}</Badge>
                     {props.onOpenItem && (
-                      <button type="button" className="btn tiny" onClick={() => openExistingItem(peek.inLibrary!.itemId)}>查看已有条目</button>
+                      <button type="button" className="btn tiny" onClick={() => openExistingItem(peek.inLibrary!.itemId)}>{ti("import.viewExistingItemShort")}</button>
                     )}
-                  </> : <Badge tone="ok">库中暂无此商品</Badge>}
+                  </> : <Badge tone="ok">{ti("import.boothNotInLib")}</Badge>}
                   <span className="spacer" />
-                  <button className="btn primary" disabled={busy === "url"} onClick={doImportUrl}>{busy === "url" ? <Spinner /> : "导入"}</button>
+                  <button className="btn primary" disabled={busy === "url"} onClick={doImportUrl}>{busy === "url" ? <Spinner /> : t("import.boothImport")}</button>
                 </div>
               </div>
             </div>
           )}
         </Section>
 
-        <Section title="下载 BOOTH 文件">
+        <Section title={t("import.downloadTitle")}>
           <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
-            <input type="url" aria-label="BOOTH 下载链接" placeholder="https://booth.pm/downloadables/…" value={dlUrl} onChange={(e) => setDlUrl(e.target.value)} />
+            <input type="url" aria-label={ti("import.dlUrlLabel")} placeholder="https://booth.pm/downloadables/…" value={dlUrl} onChange={(e) => setDlUrl(e.target.value)} />
             <div className="row">
-              <input type="text" aria-label="BOOTH 商品号（可选）" placeholder="商品号（可选）" value={dlItemId} onChange={(e) => setDlItemId(e.target.value)} style={{ flex: 1 }} />
-              <button className="btn" disabled={!dlUrl.trim() || dlBusy} onClick={doStageDownload}>{dlBusy ? <Spinner /> : "下载并预检"}</button>
-              {dlBusy && <button className="btn danger" onClick={cancelDownload}>取消</button>}
+              <input type="text" aria-label={ti("import.dlItemIdLabel")} placeholder={ti("import.dlItemIdPlaceholder")} value={dlItemId} onChange={(e) => setDlItemId(e.target.value)} style={{ flex: 1 }} />
+              <button className="btn" disabled={!dlUrl.trim() || dlBusy} onClick={doStageDownload}>{dlBusy ? <Spinner /> : t("import.downloadBtn")}</button>
+              {dlBusy && <button className="btn danger" onClick={cancelDownload}>{t("common.cancel")}</button>}
             </div>
           </div>
-          <div className="hint" style={{ marginTop: "4px" }}>下载后可检查文件并选择是否入库。</div>
+          <div className="hint" style={{ marginTop: "4px" }}>{ti("import.dlHint")}</div>
           {staged && (
             <div style={{ marginTop: "8px" }}>
               <div className="row wrap">
-                <Badge tone="busy">已暂存</Badge>
+                <Badge tone="busy">{ti("import.stagedBadge")}</Badge>
                 <span className="mono" style={{ fontSize: "11px", wordBreak: "break-all" }}>{staged.fileName}</span>
                 <span className="hint">{staged.bytes} B</span>
                 <span className="spacer" />
-                <button className="btn primary" disabled={committing} onClick={() => doCommit("import")}>{committing ? <Spinner /> : "导入"}</button>
-                <button className="btn" disabled={committing} onClick={() => doCommit("skip")}>跳过</button>
+                <button className="btn primary" disabled={committing} onClick={() => doCommit("import")}>{committing ? <Spinner /> : t("import.boothImport")}</button>
+                <button className="btn" disabled={committing} onClick={() => doCommit("skip")}>{ti("import.skipBtn")}</button>
               </div>
               <div className="hint" style={{ marginTop: "3px" }}>
-                {staged.meta ? "元数据：" + staged.meta.title : "元数据未取到，不影响文件与预检"}
+                {staged.meta ? ti("import.metaFetched", { title: staged.meta.title }) : ti("import.metaMissing")}
               </div>
               {renderPrecheckSummaryBar(staged.precheck.results)}
               {staged.precheck.results.map((row) => {
@@ -694,13 +700,13 @@ export function ImportPanel(props: {
                   <div key={row.pathNorm} className="hint" style={{ marginTop: "4px", wordBreak: "break-all" }}>
                     <Badge tone={rowTone(row)}>{rowBadgeText(row)}</Badge>{" "}
                     {row.path} · {sizeText(row)} · {mtimeText(row)}
-                    {row.match.exact ? " · 已有条目 #" + row.match.exact.itemId + (row.match.exact.itemTitle ? "《" + row.match.exact.itemTitle + "》" : "") : ""}
-                    {row.match.weak?.contentMatched ? " · 现场内容一致：#" + (row.match.weak.itemId ?? "?") + (row.match.weak.itemTitle ? "《" + row.match.weak.itemTitle + "》" : "") : ""}
-                    {row.match.sameProduct ? " · 同商品 #" + row.match.sameProduct.itemId + "《" + row.match.sameProduct.title + "》" : ""}
+                    {row.match.exact ? ti("import.stagedExact", { itemId: row.match.exact.itemId, title: row.match.exact.itemTitle ? "《" + row.match.exact.itemTitle + "》" : "" }) : ""}
+                    {row.match.weak?.contentMatched ? ti("import.stagedWeak", { itemId: row.match.weak.itemId ?? "?", title: row.match.weak.itemTitle ? "《" + row.match.weak.itemTitle + "》" : "" }) : ""}
+                    {row.match.sameProduct ? ti("import.stagedSameProduct", { itemId: row.match.sameProduct.itemId, title: row.match.sameProduct.title }) : ""}
                     {row.match.pathCollision ? " · " + pathCollisionText(row.match.pathCollision) : ""}
                     {warningText(row) ? " · " + warningText(row) : ""}
                     {matched && props.onOpenItem && (
-                      <>{" "}<button type="button" className="btn tiny" onClick={() => openExistingItem(matched.itemId)}>查看已有条目 #{matched.itemId}</button></>
+                      <>{" "}<button type="button" className="btn tiny" onClick={() => openExistingItem(matched.itemId)}>{ti("import.viewExistingItem", { itemId: matched.itemId })}</button></>
                     )}
                   </div>
                 );
@@ -713,58 +719,58 @@ export function ImportPanel(props: {
       </div>
       {dropDialog && createPortal(
         <div className="backdrop import-confirm-backdrop" onClick={() => { if (!importing) cancelPrecheck(); }}>
-          <div className="drawer import-confirm" role="dialog" aria-modal="true" aria-label="确认导入文件" onClick={(event) => event.stopPropagation()}>
+          <div className="drawer import-confirm" role="dialog" aria-modal="true" aria-label={t("import.confirmTitle")} onClick={(event) => event.stopPropagation()}>
             <div className="drawer-head">
-              <h3>确认导入文件</h3>
-              <button className="btn" data-dialog-close disabled={importing} onClick={cancelPrecheck}>取消</button>
+              <h3>{t("import.confirmTitle")}</h3>
+              <button className="btn" data-dialog-close disabled={importing} onClick={cancelPrecheck}>{t("common.cancel")}</button>
             </div>
             <div className="import-confirm-body">
-              <label>导入位置
+              <label>{t("import.destLabel")}
                 <select value={destinationMode} disabled={importing} onChange={(e) => setDestinationMode(e.target.value === "copy" ? "copy" : "in-place")}>
-                  <option value="in-place">原位置登记</option>
-                  <option value="copy">复制到指定目录</option>
+                  <option value="in-place">{t("import.destInPlace")}</option>
+                  <option value="copy">{t("import.destCopy")}</option>
                 </select>
               </label>
               {destinationMode === "copy" && <>
-                {props.roots.length > 0 && <label>已登记的库目录
+                {props.roots.length > 0 && <label>{t("import.registeredRoots")}
                   <select value={props.roots.some((root) => root.enabled && root.path === destination) ? destination : ""} disabled={importing}
                     onChange={(e) => { if (e.target.value) setDestination(e.target.value); }}>
-                    <option value="">请选择或填写其他目录</option>
+                    <option value="">{t("import.chooseOrTypeRoot")}</option>
                     {props.roots.filter((root) => root.enabled).map((root) => <option key={root.id} value={root.path}>{root.path}</option>)}
                   </select>
                 </label>}
                 <div className="row">
-                  <input type="text" aria-label="目标文件夹" placeholder="输入目标文件夹的绝对路径" value={destination} disabled={importing} onChange={(e) => setDestination(e.target.value)} />
+                  <input type="text" aria-label={t("import.destCopy")} placeholder={t("import.targetDirPlaceholder")} value={destination} disabled={importing} onChange={(e) => setDestination(e.target.value)} />
                   {chooseFolder && <button className="btn" disabled={importing} onClick={async () => {
                     const request = dropRequest.current;
                     try {
                       const folder = await chooseFolder(destination || undefined);
                       if (folder && request === dropRequest.current) setDestination(folder);
-                    } catch { if (request === dropRequest.current) setDropError("无法打开文件夹选择器"); }
-                  }}>浏览…</button>}
+                    } catch { if (request === dropRequest.current) setDropError(ti("import.folderPickerFailed")); }
+                  }}>{t("common.browse")}</button>}
                 </div>
-                <div className="hint">会保留原文件。下次默认使用这个目录。</div>
+                <div className="hint">{t("import.copyHint")}</div>
               </>}
-              <label>BOOTH 商品链接（可选）
+              <label>{t("import.boothLinkLabel")}
                 <input type="text" inputMode="url" value={boothLink} placeholder="https://booth.pm/ja/items/…" disabled={importing} onChange={(e) => setBoothLink(e.target.value)} />
               </label>
-              <div className="hint">填写后，勾选的文件会归到同一个 BOOTH 商品下。</div>
+              <div className="hint">{t("import.boothLinkHint")}</div>
               {dropBoothPeek && (
                 <div className="row wrap" style={{ gap: "6px" }}>
-                  {dropBoothPeek.state === "checking" && <span className="hint"><Spinner /> 正在比对库内 BOOTH 商品…</span>}
+                  {dropBoothPeek.state === "checking" && <span className="hint"><Spinner /> {ti("import.dropBoothChecking")}</span>}
                   {dropBoothPeek.state === "found" && <>
-                    <Badge tone="warn">库中已有此 BOOTH 商品：#{dropBoothPeek.itemId}《{dropBoothPeek.title ?? ""}》</Badge>
+                    <Badge tone="warn">{ti("import.dropBoothFound", { itemId: dropBoothPeek.itemId ?? "", title: dropBoothPeek.title ?? "" })}</Badge>
                     {props.onOpenItem && dropBoothPeek.itemId && (
-                      <button type="button" className="btn tiny" onClick={() => openExistingItem(dropBoothPeek.itemId!, true)}>查看已有条目</button>
+                      <button type="button" className="btn tiny" onClick={() => openExistingItem(dropBoothPeek.itemId!, true)}>{ti("import.viewExistingItemShort")}</button>
                     )}
                   </>}
-                  {dropBoothPeek.state === "new" && <Badge tone="ok">库中暂无此 BOOTH 商品{dropBoothPeek.title ? " · " + dropBoothPeek.title : ""}</Badge>}
-                  {dropBoothPeek.state === "error" && <span className="hint">未能获取 BOOTH 信息，不影响本次导入</span>}
+                  {dropBoothPeek.state === "new" && <Badge tone="ok">{ti("import.dropBoothNew", { title: dropBoothPeek.title ? " · " + dropBoothPeek.title : "" })}</Badge>}
+                  {dropBoothPeek.state === "error" && <span className="hint">{ti("import.dropBoothError")}</span>}
                 </div>
               )}
-              {prechecking && <div className="hint" role="status"><Spinner /> 正在与素材库比对文件…</div>}
-              {precheck?.budget.truncated && <div className="notice">预检达到上限，只能导入下方显示的文件。</div>}
-              {precheck && !precheckRows.length && <div className="hint">没有可导入的文件。</div>}
+              {prechecking && <div className="hint" role="status"><Spinner /> {ti("import.dropComparing")}</div>}
+              {precheck?.budget.truncated && <div className="notice">{ti("import.dropTruncated")}</div>}
+              {precheck && !precheckRows.length && <div className="hint">{ti("import.dropEmpty")}</div>}
               {precheckRows.length > 0 && renderPrecheckSummaryBar(precheckRows)}
               {precheckRows.length > 0 && <div className="import-confirm-files">
                 {precheckRows.map((row) => {
@@ -781,26 +787,26 @@ export function ImportPanel(props: {
                         </div>
                         <small>
                           {row.match.exact
-                            ? `库内已有完全相同的文件：#${row.match.exact.itemId}${row.match.exact.itemTitle ? "《" + row.match.exact.itemTitle + "》" : ""}（${shortenPath(row.match.exact.path, 52)}）`
+                            ? ti("import.dropExact", { itemId: row.match.exact.itemId, title: row.match.exact.itemTitle ? "《" + row.match.exact.itemTitle + "》" : "", path: shortenPath(row.match.exact.path, 52) })
                             : row.match.weak?.contentMatched
-                              ? `现场比对内容一致（旧记录未完成哈希索引）：#${row.match.weak.itemId ?? "?"}${row.match.weak.itemTitle ? "《" + row.match.weak.itemTitle + "》" : ""}${row.match.weak.path ? "（" + shortenPath(row.match.weak.path, 52) + "）" : ""}`
+                              ? ti("import.dropWeakContent", { itemId: row.match.weak.itemId ?? "?", title: row.match.weak.itemTitle ? "《" + row.match.weak.itemTitle + "》" : "", path: row.match.weak.path ? "（" + shortenPath(row.match.weak.path, 52) + "）" : "" })
                               : collision
                                 ? pathCollisionText(collision) + (collision.itemTitle ? `《${collision.itemTitle}》` : "")
                                 : row.match.sameProduct
-                                  ? `库内已有同 BOOTH 商品：#${row.match.sameProduct.itemId}《${row.match.sameProduct.title}》` + (row.match.version ? " · " + versionCandidateText(row.match.version) : "")
+                                  ? ti("import.dropSameProduct", { itemId: row.match.sameProduct.itemId, title: row.match.sameProduct.title }) + (row.match.version ? " · " + versionCandidateText(row.match.version) : "")
                                   : row.match.weak
                                     ? warningText(row) + (row.match.weak.itemId ? ` · #${row.match.weak.itemId}${row.match.weak.itemTitle ? "《" + row.match.weak.itemTitle + "》" : ""}` : "")
                                     : row.match.sameName
-                                      ? `库内存在同名文件（大小不同，可能是其他版本）：#${row.match.sameName.itemId}《${row.match.sameName.itemTitle}》（${formatBytes(row.match.sameName.size)}）`
-                                      : "库内未发现相同文件或同商品记录，可作为新素材导入"}
+                                      ? ti("import.dropSameName", { itemId: row.match.sameName.itemId, title: row.match.sameName.itemTitle, size: formatBytes(row.match.sameName.size) })
+                                      : ti("import.dropFresh")}
                         </small>
                         {row.match.sameName && (row.match.sameProduct || row.match.weak) && (
-                          <small>库内同名文件：#{row.match.sameName.itemId}《{row.match.sameName.itemTitle}》（{formatBytes(row.match.sameName.size)}）</small>
+                          <small>{ti("import.dropSameNameShort", { itemId: row.match.sameName.itemId, title: row.match.sameName.itemTitle, size: formatBytes(row.match.sameName.size) })}</small>
                         )}
                         {matched && props.onOpenItem && (
                           <div className="row wrap" style={{ marginTop: "4px" }}>
                             <button type="button" className="btn tiny" onClick={() => openExistingItem(matched.itemId, true)}>
-                              查看已有条目 #{matched.itemId}
+                              {ti("import.viewExistingItem", { itemId: matched.itemId })}
                             </button>
                           </div>
                         )}
@@ -813,7 +819,7 @@ export function ImportPanel(props: {
             </div>
             <div className="wb-footer">
               <button className="btn primary" disabled={prechecking || importing || selectedCount === 0 || (destinationMode === "copy" && !destination.trim())} onClick={doImportSelected}>
-                {importing ? "正在提交…" : "导入 " + selectedCount + " 个文件"}
+                {importing ? ti("import.submitting") : t("import.importBtn", { count: selectedCount })}
               </button>
             </div>
           </div>

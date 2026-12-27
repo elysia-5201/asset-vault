@@ -10,6 +10,7 @@
  */
 import { useState } from "react";
 import { avatarConflictOf, describeError, registerAvatar, type AvatarConflict } from "../api";
+import { useDetailT } from "../i18n/modules/detail";
 import { Spinner } from "./ui";
 
 export function RegisterAvatarSection(props: {
@@ -18,6 +19,7 @@ export function RegisterAvatarSection(props: {
   onToast?: (kind: "ok" | "bad" | "info", text: string) => void;
 }) {
   const { itemId, onRegistered, onToast } = props;
+  const td = useDetailT();
   const [open, setOpen] = useState(false);
   const [name, setName] = useState("");
   const [aliasesText, setAliasesText] = useState("");
@@ -41,12 +43,12 @@ export function RegisterAvatarSection(props: {
 
   const confirmRegister = () => {
     const trimmed = name.trim();
-    if (trimmed === "") { setError("模型名不能为空"); return; }
+    if (trimmed === "") { setError(td("regAvatar.nameRequired")); return; }
     const aliases = aliasesText.split(/[,、\n]/).map((s) => s.trim()).filter((s) => s !== "");
     setBusy(true); setError(""); setConflict(null);
     return registerAvatar(itemId, { name: trimmed, aliases, owned })
       .then((r) => {
-        onToast?.("ok", r.created ? "已建档并关联：" + trimmed : "已复用模型 #" + r.avatarId);
+        onToast?.("ok", r.created ? td("regAvatar.createdToast", { name: trimmed }) : td("regAvatar.reusedToast", { id: r.avatarId }));
         onRegistered(r);
         setOpen(false); setName(""); setAliasesText(""); setOwned(true);
       })
@@ -64,7 +66,7 @@ export function RegisterAvatarSection(props: {
     setBusy(true); setError("");
     return registerAvatar(itemId, { existingAvatarId: conflict.avatarId, owned })
       .then((r) => {
-        onToast?.("ok", "已复用模型 #" + r.avatarId + "（" + conflict.avatarName + "）");
+        onToast?.("ok", td("regAvatar.reusedNamedToast", { id: r.avatarId, name: conflict.avatarName }));
         onRegistered(r);
         setOpen(false); setConflict(null); setName(""); setAliasesText(""); setOwned(true);
       })
@@ -77,29 +79,32 @@ export function RegisterAvatarSection(props: {
       <button
         className="btn tiny"
         onClick={toggleOpen}
-        title="把当前条目登记为一个模型本体：首次确认名称/别名/已拥有，不自动建档"
-      >{open ? "收起登记表单" : "设为模型本体…"}</button>
+        title={td("regAvatar.toggleTitle")}
+      >{open ? td("regAvatar.collapse") : td("regAvatar.open")}</button>
       {open && (
         <div style={{ marginTop: "5px", borderTop: "1px solid var(--line-soft)", paddingTop: "5px" }}>
           <div className="row wrap" style={{ gap: "6px" }}>
-            <input value={name} placeholder="模型名（必填）" onChange={(e) => setName(e.target.value)} />
-            <input value={aliasesText} placeholder="别名（逗号/顿号分隔，可空）" onChange={(e) => setAliasesText(e.target.value)} />
+            <input value={name} placeholder={td("regAvatar.namePlaceholder")} onChange={(e) => setName(e.target.value)} />
+            <input value={aliasesText} placeholder={td("regAvatar.aliasesPlaceholder")} onChange={(e) => setAliasesText(e.target.value)} />
           </div>
-          <label className="chk" style={{ marginTop: "4px" }} title="只标记为已拥有；取消勾选不会撤销已有 owned=1">
+          <label className="chk" style={{ marginTop: "4px" }} title={td("regAvatar.ownedTitle")}>
             <input type="checkbox" checked={owned} onChange={(e) => setOwned(e.target.checked)} />
-            标记已拥有
+            {td("regAvatar.ownedLabel")}
           </label>
           <div className="row wrap" style={{ gap: "6px", marginTop: "4px" }}>
-            <button className="btn tiny" disabled={busy} onClick={confirmRegister}>{busy ? <Spinner /> : "确认登记"}</button>
-            <button className="btn tiny ghost" disabled={busy} onClick={cancel}>取消</button>
+            <button className="btn tiny" disabled={busy} onClick={confirmRegister}>{busy ? <Spinner /> : td("regAvatar.confirm")}</button>
+            <button className="btn tiny ghost" disabled={busy} onClick={cancel}>{td("regAvatar.cancel")}</button>
           </div>
           {error && <div className="hint" style={{ color: "var(--bad)" }}>{error}</div>}
           {conflict && (
             <div className="hint" style={{ color: "var(--warn)", marginTop: "4px" }}>
-              已存在模型「{conflict.avatarName}」（#{conflict.avatarId}）：
-              {conflict.code === "AVATAR_NAME_CONFLICT" ? "同名" : "别名冲突"}。不会自动合并或改名。
+              {td("regAvatar.conflictText", {
+                name: conflict.avatarName,
+                id: conflict.avatarId,
+                reason: conflict.code === "AVATAR_NAME_CONFLICT" ? td("regAvatar.conflictName") : td("regAvatar.conflictAlias"),
+              })}
               <button className="btn tiny" disabled={busy} onClick={confirmReuse} style={{ marginLeft: "6px" }}>
-                复用这个已有模型（#{conflict.avatarId}）
+                {td("regAvatar.reuseBtn", { id: conflict.avatarId })}
               </button>
             </div>
           )}

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { dropEscLayer, isTopEscLayer, pushEscLayer } from "../ui-state";
+import { useDetailT } from "../i18n/modules/detail";
 import { Spinner } from "./ui";
 
 export interface LightboxSlide {
@@ -22,6 +23,7 @@ export function ImageLightbox(props: {
   onClose: () => void;
 }) {
   const { slides } = props;
+  const td = useDetailT();
   const [index, setIndex] = useState(() => Math.min(Math.max(0, props.initialIndex ?? 0), Math.max(0, slides.length - 1)));
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
@@ -151,7 +153,7 @@ export function ImageLightbox(props: {
         className="drawer lightbox-shell"
         role="dialog"
         aria-modal="true"
-        aria-label={"大图预览：" + props.title}
+        aria-label={td("lightbox.ariaLabel", { title: props.title })}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="lightbox-bar">
@@ -162,10 +164,10 @@ export function ImageLightbox(props: {
             {props.loadingMore && <Spinner />}
           </div>
           <div className="lightbox-tools">
-            <button type="button" className="btn tiny" onClick={() => adjustZoom(zoom - 0.25)} disabled={zoom <= MIN_ZOOM} title="缩小（-）">−</button>
-            <button type="button" className="btn tiny" onClick={resetView} title="重置缩放（0）">{Math.round(zoom * 100)}%</button>
-            <button type="button" className="btn tiny" onClick={() => adjustZoom(zoom + 0.25)} disabled={zoom >= MAX_ZOOM} title="放大（+）">+</button>
-            <button type="button" className="btn tiny" data-dialog-close onClick={props.onClose} title="关闭（Esc）">关闭</button>
+            <button type="button" className="btn tiny" onClick={() => adjustZoom(zoom - 0.25)} disabled={zoom <= MIN_ZOOM} title={td("lightbox.zoomOut")}>−</button>
+            <button type="button" className="btn tiny" onClick={resetView} title={td("lightbox.resetZoom")}>{Math.round(zoom * 100)}%</button>
+            <button type="button" className="btn tiny" onClick={() => adjustZoom(zoom + 0.25)} disabled={zoom >= MAX_ZOOM} title={td("lightbox.zoomIn")}>+</button>
+            <button type="button" className="btn tiny" data-dialog-close onClick={props.onClose} title={td("lightbox.closeTitle")}>{td("lightbox.close")}</button>
           </div>
         </div>
 
@@ -182,7 +184,7 @@ export function ImageLightbox(props: {
           onPointerCancel={onPointerUp}
         >
           {slides.length > 1 && (
-            <button type="button" className="lightbox-nav prev" onClick={() => step(-1)} aria-label="上一张" title="上一张（←）">‹</button>
+            <button type="button" className="lightbox-nav prev" onClick={() => step(-1)} aria-label={td("lightbox.prevAria")} title={td("lightbox.prevTitle")}>‹</button>
           )}
           {current ? (
             displaySrc ? (
@@ -195,18 +197,18 @@ export function ImageLightbox(props: {
                 style={{ transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})` }}
               />
             ) : (
-              <div className="empty">图片加载失败</div>
+              <div className="empty">{td("lightbox.loadFailed")}</div>
             )
           ) : (
-            <div className="empty">暂无可预览图片</div>
+            <div className="empty">{td("lightbox.noImages")}</div>
           )}
           {slides.length > 1 && (
-            <button type="button" className="lightbox-nav next" onClick={() => step(1)} aria-label="下一张" title="下一张（→）">›</button>
+            <button type="button" className="lightbox-nav next" onClick={() => step(1)} aria-label={td("lightbox.nextAria")} title={td("lightbox.nextTitle")}>›</button>
           )}
         </div>
 
         {slides.length > 1 && (
-          <div className="lightbox-strip" role="listbox" aria-label="图集缩略图">
+          <div className="lightbox-strip" role="listbox" aria-label={td("lightbox.stripAria")}>
             {slides.map((slide, i) => (
               <button
                 key={slide.id}
@@ -216,7 +218,7 @@ export function ImageLightbox(props: {
                 aria-selected={i === index}
                 className={"lightbox-thumb" + (i === index ? " on" : "")}
                 onClick={() => { setIndex(i); resetView(); }}
-                title={slide.label || `第 ${i + 1} 张`}
+                title={slide.label || td("lightbox.slideN", { n: i + 1 })}
               >
                 <img src={slide.thumbSrc ?? slide.src} alt="" loading="lazy" />
               </button>

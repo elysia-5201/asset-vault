@@ -2,6 +2,7 @@ pub mod error;
 pub mod middleware;
 pub mod routes;
 pub mod state;
+pub mod watch_daemon;
 pub mod worker;
 
 use av_core::error::{AppError, AppResult};
@@ -41,12 +42,16 @@ pub struct ServerHandle {
     shutdown_tx: Option<watch::Sender<bool>>,
     join_handle: Option<tokio::task::JoinHandle<()>>,
     worker_handle: Option<tokio::task::JoinHandle<()>>,
+    watch_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl ServerHandle {
     pub async fn shutdown(mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(true);
+        }
+        if let Some(wch) = self.watch_handle.take() {
+            let _ = wch.await;
         }
         if let Some(wh) = self.worker_handle.take() {
             let _ = wh.await;
@@ -106,6 +111,7 @@ pub async fn start_server(opts: StartOptions) -> AppResult<ServerHandle> {
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let worker_handle = worker::spawn_worker(state.clone(), shutdown_rx.clone());
+    let watch_handle = watch_daemon::spawn_watch_daemon(state.clone(), shutdown_rx.clone());
     let url = format!("http://127.0.0.1:{port}");
     tracing::info!("AssetVault Rust server listening on {url}");
 
@@ -129,5 +135,6 @@ pub async fn start_server(opts: StartOptions) -> AppResult<ServerHandle> {
         shutdown_tx: Some(shutdown_tx),
         join_handle: Some(join_handle),
         worker_handle: Some(worker_handle),
+        watch_handle: Some(watch_handle),
     })
 }

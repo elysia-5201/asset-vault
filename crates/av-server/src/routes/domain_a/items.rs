@@ -1638,7 +1638,7 @@ pub async fn link_booth(
     // Automatically download BOOTH cover & gallery images and set cover if missing.
     let img_stats = download_booth_images_for_item(&state, id, &meta.images).await;
 
-    // Optional Layer-2 auto-translate title into Chinese when enabled.
+    // Optional Layer-2 auto-translate title into configured target language when enabled.
     let auto_tx_cfg = {
         state.db.conn().ok().and_then(|conn| {
             if !is_auto_translate_enabled(&conn) {
@@ -1648,10 +1648,10 @@ pub async fn link_booth(
         })
     };
     if let Some(tx_cfg) = auto_tx_cfg {
-        if av_core::translate::needs_zh_translation(&meta.title) {
+        if av_core::translate::needs_translation(&meta.title, &tx_cfg.target_lang) {
             let client = state.booth.client();
             if let Ok(zh) =
-                av_core::translate::translate_to_zh(&client, &tx_cfg, &meta.title, false).await
+                av_core::translate::translate_text(&client, &tx_cfg, &meta.title, false).await
             {
                 if !zh.trim().is_empty() {
                     if let Ok(conn) = state.db.conn() {
@@ -2056,6 +2056,13 @@ pub async fn translate_item_handler(
 ) -> ApiResult<Json<Value>> {
     let payload = body.map(|b| b.0).unwrap_or_else(|| json!({}));
     let force = payload.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+    let explicit_lang = payload
+        .get("targetLang")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        .map(|s| av_core::translate::normalize_target_lang(s).to_string());
+    let persist = payload.get("persist").and_then(|v| v.as_bool()).unwrap_or(true);
     let fields: Vec<String> = payload
         .get("fields")
         .and_then(|v| v.as_array())
@@ -2069,7 +2076,7 @@ pub async fn translate_item_handler(
     let want_title = fields.iter().any(|f| f == "title");
     let want_desc = fields.iter().any(|f| f == "description");
 
-    let (title, desc, cur_title_zh, cur_desc_zh, cfg) = {
+    let (title, desc, cur_title_zh, cur_desc_zh, mut cfg) = {
         let conn = state.db.conn()?;
         let row: Option<(String, String, Option<String>, Option<String>)> = conn
             .query_row(
@@ -2084,15 +2091,19 @@ pub async fn translate_item_handler(
         let cfg = load_translate_config(&conn);
         (t, d, tz, dz, cfg)
     };
+    let force_run = force || explicit_lang.is_some();
+    if let Some(ref lang) = explicit_lang {
+        cfg.target_lang = lang.clone();
+    }
 
     let client = state.booth.client();
     let mut next_title_zh = cur_title_zh;
     let mut next_desc_zh = cur_desc_zh;
     let mut translated_fields: Vec<&str> = Vec::new();
 
-    if want_title && !title.trim().is_empty() && (force || next_title_zh.as_deref().map(str::trim).unwrap_or("").is_empty()) {
-        if av_core::translate::needs_zh_translation(&title) {
-            let zh = av_core::translate::translate_to_zh(&client, &cfg, &title, false).await?;
+    if want_title && !title.trim().is_empty() && (force_run || next_title_zh.as_deref().map(str::trim).unwrap_or("").is_empty()) {
+        if av_core::translate::needs_translation(&title, &cfg.target_lang) {
+            let zh = av_core::translate::translate_text(&client, &cfg, &title, false).await?;
             if !zh.trim().is_empty() {
                 next_title_zh = Some(zh);
                 translated_fields.push("title");
@@ -2102,9 +2113,9 @@ pub async fn translate_item_handler(
         }
     }
 
-    if want_desc && !desc.trim().is_empty() && (force || next_desc_zh.as_deref().map(str::trim).unwrap_or("").is_empty()) {
-        if av_core::translate::needs_zh_translation(&desc) {
-            let zh = av_core::translate::translate_to_zh(&client, &cfg, &desc, true).await?;
+    if want_desc && !desc.trim().is_empty() && (force_run || next_desc_zh.as_deref().map(str::trim).unwrap_or("").is_empty()) {
+        if av_core::translate::needs_translation(&desc, &cfg.target_lang) {
+            let zh = av_core::translate::translate_text(&client, &cfg, &desc, true).await?;
             if !zh.trim().is_empty() {
                 next_desc_zh = Some(zh);
                 translated_fields.push("description");
@@ -2114,7 +2125,7 @@ pub async fn translate_item_handler(
         }
     }
 
-    {
+    if persist {
         let conn = state.db.conn()?;
         let now = now_iso();
         conn.execute(
@@ -2128,6 +2139,7 @@ pub async fn translate_item_handler(
     Ok(Json(json!({
         "ok": true,
         "itemId": id,
+        "targetLang": cfg.target_lang,
         "titleZh": next_title_zh,
         "descriptionZh": next_desc_zh,
         "translated": translated_fields,
@@ -2144,6 +2156,12 @@ pub async fn start_translate_library(
         .get("includeDescription")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let target_lang = payload
+        .get("targetLang")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        .map(|s| av_core::translate::normalize_target_lang(s).to_string());
 
     let conn = state.db.conn()?;
     let pending: i64 = if force {
@@ -2178,6 +2196,7 @@ pub async fn start_translate_library(
     let job_payload = json!({
         "force": force,
         "includeDescription": include_description,
+        "targetLang": target_lang,
         "total": pending,
         "done": 0,
     })
@@ -2211,15 +2230,25 @@ pub async fn translate_text_handler(
         .get("isDescription")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
-    let cfg = {
+    let explicit_lang = body
+        .get("targetLang")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        .map(|s| av_core::translate::normalize_target_lang(s).to_string());
+    let mut cfg = {
         let conn = state.db.conn()?;
         load_translate_config(&conn)
     };
+    if let Some(lang) = explicit_lang {
+        cfg.target_lang = lang;
+    }
     let client = state.booth.client();
-    let translated = av_core::translate::translate_to_zh(&client, &cfg, &clipped, is_desc).await?;
+    let translated = av_core::translate::translate_text(&client, &cfg, &clipped, is_desc).await?;
     Ok(Json(json!({
         "ok": true,
         "translated": translated,
+        "targetLang": cfg.target_lang,
         "truncated": raw_text.chars().count() > 20_000,
     })))
 }

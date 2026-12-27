@@ -4,6 +4,7 @@
  */
 import type { ContainerKind, ItemStatus, SourceSite } from "@core/contracts";
 import { findComponent } from "@core/categories/facets";
+import { tHelper } from "./i18n/modules/helpers";
 
 export interface FilterState {
   site: SourceSite | "";
@@ -28,11 +29,31 @@ export const EMPTY_FILTERS: FilterState = {
 // 与 components/ui.tsx 的展示标签保持一致（隔离副本，故意只复制这三张映射表，
 // 避免把 React 模块拉进纯逻辑测试）。
 const SITE_LABEL: Record<SourceSite, string> = {
-  booth: "BOOTH", gumroad: "Gumroad", unity_asset_store: "Unity Asset Store", itch: "itch.io", other: "其它", local: "本地",
+  booth: "BOOTH",
+  gumroad: "Gumroad",
+  unity_asset_store: "Unity Asset Store",
+  itch: "itch.io",
+  get other() { return tHelper("uiState.site.other"); },
+  get local() { return tHelper("uiState.site.local"); },
 };
-const STATUS_LABEL: Record<ItemStatus, string> = { inbox: "待整理", active: "在库", archived: "归档", trashed: "回收站" };
-const CONTAINER_LABEL: Record<ContainerKind, string> = { zip: "zip", "7z": "7z", rar: "rar", unitypackage: "unitypackage", dir: "目录", file: "单文件" };
-const IMPORTED_LABEL: Record<"yes" | "no", string> = { yes: "已导入", no: "未导入" };
+const STATUS_LABEL: Record<ItemStatus, string> = {
+  get inbox() { return tHelper("uiState.status.inbox"); },
+  get active() { return tHelper("uiState.status.active"); },
+  get archived() { return tHelper("uiState.status.archived"); },
+  get trashed() { return tHelper("uiState.status.trashed"); },
+};
+const CONTAINER_LABEL: Record<ContainerKind, string> = {
+  zip: "zip",
+  "7z": "7z",
+  rar: "rar",
+  unitypackage: "unitypackage",
+  get dir() { return tHelper("uiState.container.dir"); },
+  get file() { return tHelper("uiState.container.file"); },
+};
+const IMPORTED_LABEL: Record<"yes" | "no", string> = {
+  get yes() { return tHelper("uiState.imported.yes"); },
+  get no() { return tHelper("uiState.imported.no"); },
+};
 
 export interface CategoryLike { id: string; name: string; children?: CategoryLike[] }
 export interface ActiveCondition { key: string; label: string }
@@ -63,19 +84,19 @@ export function activeFilterCount(f: FilterState): number {
 /** 活动条件摘要（顺序固定；未知分类 id 原样显示，绝不静默丢弃）。 */
 export function activeConditions(f: FilterState, cats: CategoryLike[]): ActiveCondition[] {
   const out: ActiveCondition[] = [];
-  if (f.site) out.push({ key: "site", label: "来源：" + SITE_LABEL[f.site] });
-  if (f.status) out.push({ key: "status", label: "状态：" + STATUS_LABEL[f.status] });
-  if (f.container) out.push({ key: "container", label: "容器：" + CONTAINER_LABEL[f.container] });
-  if (f.imported !== "any") out.push({ key: "imported", label: "已导入：" + IMPORTED_LABEL[f.imported] });
-  if (f.pendingCategory) out.push({ key: "pendingCategory", label: "待确认" });
-  if (f.favoriteOnly) out.push({ key: "favoriteOnly", label: "只看收藏" });
-  if (f.composition) out.push({ key: "composition", label: "组合形式：" + f.composition });
-  if (f.component) out.push({ key: "component", label: "部件：" + (findComponent(f.component)?.label ?? f.component) });
+  if (f.site) out.push({ key: "site", label: tHelper("uiState.cond.site", { value: SITE_LABEL[f.site] }) });
+  if (f.status) out.push({ key: "status", label: tHelper("uiState.cond.status", { value: STATUS_LABEL[f.status] }) });
+  if (f.container) out.push({ key: "container", label: tHelper("uiState.cond.container", { value: CONTAINER_LABEL[f.container] }) });
+  if (f.imported !== "any") out.push({ key: "imported", label: tHelper("uiState.cond.imported", { value: IMPORTED_LABEL[f.imported] }) });
+  if (f.pendingCategory) out.push({ key: "pendingCategory", label: tHelper("uiState.cond.pendingCategory") });
+  if (f.favoriteOnly) out.push({ key: "favoriteOnly", label: tHelper("uiState.cond.favoriteOnly") });
+  if (f.composition) out.push({ key: "composition", label: tHelper("uiState.cond.composition", { value: f.composition }) });
+  if (f.component) out.push({ key: "component", label: tHelper("uiState.cond.component", { value: findComponent(f.component)?.label ?? f.component }) });
   if (f.catTop) {
     const top = findCategory(cats, f.catTop);
     const sub = f.catSub ? findCategory(cats, f.catSub) : null;
     const name = top?.name ?? f.catTop;
-    out.push({ key: "category", label: "分类：" + name + (f.catSub ? " / " + (sub?.name ?? f.catSub) : "") });
+    out.push({ key: "category", label: tHelper("uiState.cond.category", { value: name + (f.catSub ? " / " + (sub?.name ?? f.catSub) : "") }) });
   }
   return out;
 }

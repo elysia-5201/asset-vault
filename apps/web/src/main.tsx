@@ -3,6 +3,13 @@ import { createRoot } from "react-dom/client";
 import App from "./App";
 import { initApi } from "./api";
 import { installTauriDesktopBridge } from "./desktop-bridge";
+import {
+  I18nProvider,
+  ensureLocaleLoaded,
+  readStoredLocalePreference,
+  resolveLocale,
+} from "./i18n";
+import { tCore } from "./i18n/modules/categories_core";
 import "./styles.css";
 
 interface ErrorBoundaryState {
@@ -17,7 +24,7 @@ class ErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryStat
   }
 
   componentDidCatch(error: Error, info: ErrorInfo): void {
-    console.error("界面渲染异常:", error, info.componentStack);
+    console.error(tCore("error.logPrefix"), error, info.componentStack);
   }
 
   render(): ReactNode {
@@ -48,10 +55,10 @@ class ErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryStat
             }}
           >
             <h1 style={{ margin: "0 0 10px", fontSize: "18px", fontWeight: 600 }}>
-              界面遇到异常
+              {tCore("error.title")}
             </h1>
             <p style={{ margin: "0 0 16px", fontSize: "13px", color: "#a4abb8", lineHeight: 1.6 }}>
-              {this.state.error.message || "发生了未预期的渲染错误。"}
+              {this.state.error.message || tCore("error.fallback")}
             </p>
             <button
               type="button"
@@ -67,7 +74,7 @@ class ErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryStat
                 cursor: "pointer",
               }}
             >
-              重新加载
+              {tCore("error.reload")}
             </button>
           </div>
         </div>
@@ -79,13 +86,18 @@ class ErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryStat
 
 async function boot(): Promise<void> {
   installTauriDesktopBridge();
-  await initApi();
+  await Promise.all([
+    initApi(),
+    ensureLocaleLoaded(resolveLocale(readStoredLocalePreference())).catch(() => {}),
+  ]);
   const el = document.getElementById("root");
-  if (!el) throw new Error("#root 不存在");
+  if (!el) throw new Error(tCore("error.rootMissing"));
   createRoot(el).render(
     <StrictMode>
       <ErrorBoundary>
-        <App />
+        <I18nProvider>
+          <App />
+        </I18nProvider>
       </ErrorBoundary>
     </StrictMode>,
   );

@@ -6,6 +6,7 @@ import {
 } from "../api";
 import { formatBytes, formatDate, shortenPath } from "../util";
 import { Badge, Collapsible, Section, Spinner } from "./ui";
+import { tImportScan, useImportScanT } from "../i18n/modules/import_scan";
 
 /**
  * 索引流水线监控（v0.6.0 §13）。
@@ -15,12 +16,22 @@ import { Badge, Collapsible, Section, Spinner } from "./ui";
 
 export const PIPELINE_STAGE_ORDER: PipelineStage[] = ["hash", "archive", "unitypackage", "thumbs", "meta", "categorize", "fts"];
 export const PIPELINE_STAGE_LABEL: Record<string, string> = {
-  hash: "哈希", archive: "压缩包", unitypackage: "unitypackage", thumbs: "缩略图",
-  meta: "元数据", categorize: "分类", fts: "全文索引",
+  get hash() { return tImportScan("pipe.stage.hash"); },
+  get archive() { return tImportScan("pipe.stage.archive"); },
+  get unitypackage() { return tImportScan("pipe.stage.unitypackage"); },
+  get thumbs() { return tImportScan("pipe.stage.thumbs"); },
+  get meta() { return tImportScan("pipe.stage.meta"); },
+  get categorize() { return tImportScan("pipe.stage.categorize"); },
+  get fts() { return tImportScan("pipe.stage.fts"); },
 };
 export const PIPELINE_STATE_LABEL: Record<string, string> = {
-  queued: "排队", running: "执行", waiting_retry: "等待重试",
-  failed: "失败", done: "完成", cancelled: "取消", skipped: "跳过",
+  get queued() { return tImportScan("pipe.state.queued"); },
+  get running() { return tImportScan("pipe.state.running"); },
+  get waiting_retry() { return tImportScan("pipe.state.waiting_retry"); },
+  get failed() { return tImportScan("pipe.state.failed"); },
+  get done() { return tImportScan("pipe.state.done"); },
+  get cancelled() { return tImportScan("pipe.state.cancelled"); },
+  get skipped() { return tImportScan("pipe.state.skipped"); },
 };
 
 type Tone = "ok" | "warn" | "bad" | "busy" | "muted" | "violet" | "";
@@ -57,10 +68,10 @@ export function progressOf(t: PipelineTask): { pct: number; text: string } {
     return { pct: Math.max(0, Math.min(100, (t.bytes_done / t.bytes_total) * 100)), text: formatBytes(t.bytes_done) + " / " + formatBytes(t.bytes_total) };
   }
   if (t.items_total && t.items_total > 0) {
-    return { pct: Math.max(0, Math.min(100, (t.items_done / t.items_total) * 100)), text: t.items_done + " / " + t.items_total + " 项" };
+    return { pct: Math.max(0, Math.min(100, (t.items_done / t.items_total) * 100)), text: tImportScan("pipe.progressItems", { done: t.items_done, total: t.items_total }) };
   }
   if (t.bytes_done > 0) return { pct: 0, text: formatBytes(t.bytes_done) };
-  if (t.items_done > 0) return { pct: 0, text: t.items_done + " 项" };
+  if (t.items_done > 0) return { pct: 0, text: tImportScan("pipe.progressDoneItems", { done: t.items_done }) };
   return { pct: 0, text: "" };
 }
 
@@ -77,6 +88,7 @@ interface TaskRowProps {
 }
 
 function TaskRow(props: TaskRowProps) {
+  const ti = useImportScanT();
   const t = props.t;
   const pr = progressOf(t);
   const terminal = t.state === "done" || t.state === "cancelled" || t.state === "skipped";
@@ -86,9 +98,9 @@ function TaskRow(props: TaskRowProps) {
         <span className="mono hint">#{t.id}</span>
         <span className="hint">{PIPELINE_STAGE_LABEL[t.stage] ?? t.stage}</span>
         <Badge tone={pipelineStateTone(t.state)} title={t.state}>{PIPELINE_STATE_LABEL[t.state] ?? t.state}</Badge>
-        {t.attempts > 0 && <span className="hint">重试 {t.attempts}/{t.max_attempts || "?"}</span>}
+        {t.attempts > 0 && <span className="hint">{ti("pipe.attempts", { attempts: t.attempts, max: t.max_attempts || "?" })}</span>}
         <span className="spacer" />
-        <span className="mono hint">资产 #{t.asset_id}</span>
+        <span className="mono hint">{ti("pipe.assetId", { id: t.asset_id })}</span>
       </div>
       {t.path && <div className="hint mono" style={{ wordBreak: "break-all" }}>{shortenPath(t.path, 96)}</div>}
       {pr.text && <div className="pipe-bar"><i style={{ width: pr.pct + "%" }} /></div>}
@@ -99,22 +111,22 @@ function TaskRow(props: TaskRowProps) {
         </div>
       )}
       <div className="row wrap" style={{ gap: "5px" }}>
-        <button className="btn tiny" disabled={props.busy || terminal} onClick={props.onRetry} title="POST /pipeline/tasks/:id/retry">重试</button>
-        <button className="btn tiny danger" disabled={props.busy || terminal} onClick={props.onCancel} title="POST /pipeline/tasks/:id/cancel">取消</button>
-        <button className="btn tiny ghost" disabled={props.busy} onClick={props.onReindex} title="POST /pipeline/assets/:id/reindex —— 整资产重排全部阶段">重排</button>
-        <button className="btn tiny ghost" disabled={props.busy} onClick={props.onBoost} title="POST /pipeline/assets/:id/boost —— 提到队头">优先</button>
-        <button className="btn tiny ghost" onClick={props.onToggle}>{props.open ? "收起" : "详情"}</button>
+        <button className="btn tiny" disabled={props.busy || terminal} onClick={props.onRetry} title="POST /pipeline/tasks/:id/retry">{ti("common.retry")}</button>
+        <button className="btn tiny danger" disabled={props.busy || terminal} onClick={props.onCancel} title="POST /pipeline/tasks/:id/cancel">{ti("common.cancel")}</button>
+        <button className="btn tiny ghost" disabled={props.busy} onClick={props.onReindex} title={ti("pipe.reindexTitle")}>{ti("pipe.reindexBtn")}</button>
+        <button className="btn tiny ghost" disabled={props.busy} onClick={props.onBoost} title={ti("pipe.boostTitle")}>{ti("pipe.boostBtn")}</button>
+        <button className="btn tiny ghost" onClick={props.onToggle}>{props.open ? ti("common.collapse") : ti("common.details")}</button>
         {props.busy && <Spinner />}
       </div>
       {props.open && (
         <div style={{ marginTop: "3px", display: "flex", flexDirection: "column", gap: "3px" }}>
-          <div className="hint mono">创建 {formatDate(t.created_at)} · 开始 {t.started_at ? formatDate(t.started_at) : "—"} · 结束 {t.finished_at ? formatDate(t.finished_at) : "—"}</div>
+          <div className="hint mono">{ti("pipe.timestamps", { created: formatDate(t.created_at), started: t.started_at ? formatDate(t.started_at) : "—", finished: t.finished_at ? formatDate(t.finished_at) : "—" })}</div>
           <div className="hint mono">
-            优先级 {t.priority} · 条目 {t.item_id === null ? "—" : "#" + t.item_id}
-            {t.size !== null && t.size !== undefined ? " · 大小 " + formatBytes(t.size) : ""}
-            {t.next_retry_at ? " · 下次重试 " + formatDate(t.next_retry_at) : ""}
+            {ti("pipe.taskMeta", { priority: t.priority, item: t.item_id === null ? "—" : "#" + t.item_id })}
+            {t.size !== null && t.size !== undefined ? ti("pipe.taskSize", { size: formatBytes(t.size) }) : ""}
+            {t.next_retry_at ? ti("pipe.taskNextRetry", { time: formatDate(t.next_retry_at) }) : ""}
           </div>
-          <div className="hint">事件{props.events.length ? "（最近 " + props.events.length + " 条）" : ""}</div>
+          <div className="hint">{ti("pipe.eventsTitle", { suffix: props.events.length ? ti("pipe.eventsCount", { count: props.events.length }) : "" })}</div>
           <div className="pipe-ev">
             {props.events.length
               ? props.events.map((e) => (
@@ -124,7 +136,7 @@ function TaskRow(props: TaskRowProps) {
                     {e.detail ? " :: " + e.detail : ""}
                   </div>
                 ))
-              : <div>（暂无事件）</div>}
+              : <div>{ti("pipe.noEvents")}</div>}
           </div>
         </div>
       )}
@@ -132,15 +144,16 @@ function TaskRow(props: TaskRowProps) {
   );
 }
 
-const STATE_FILTERS: { value: string; label: string }[] = [
-  { value: "", label: "全部" },
-  { value: "running", label: "执行" },
-  { value: "queued", label: "排队" },
-  { value: "waiting_retry", label: "重试" },
-  { value: "failed", label: "失败" },
-];
+const STATE_FILTER_KEYS = [
+  { value: "", key: "common.all" },
+  { value: "running", key: "pipe.state.running" },
+  { value: "queued", key: "pipe.state.queued" },
+  { value: "waiting_retry", key: "pipe.colRetry" },
+  { value: "failed", key: "pipe.state.failed" },
+] as const;
 
 export function PipelinePanel(props: { onToast: (kind: "ok" | "bad" | "info", text: string) => void }) {
+  const ti = useImportScanT();
   const [ov, setOv] = useState<PipelineOverview | null>(null);
   const [tasks, setTasks] = useState<PipelineTask[]>([]);
   const [events, setEvents] = useState<PipelineEvent[]>([]);
@@ -220,53 +233,53 @@ export function PipelinePanel(props: { onToast: (kind: "ok" | "bad" | "info", te
         {/* 控制条 */}
         <div className="row wrap" style={{ gap: "6px" }}>
           <Badge tone={!ov ? "" : !ov.started ? "muted" : ov.paused ? "warn" : "ok"}>
-            {!ov ? "未知" : !ov.started ? "未启动" : ov.paused ? "已暂停" : "运行中"}
+            {!ov ? ti("common.unknown") : !ov.started ? ti("pipe.statusNotStarted") : ov.paused ? ti("pipe.statusPaused") : ti("pipe.statusRunning")}
           </Badge>
-          <span className="hint" title={updatedAt ? "最后刷新 " + formatDate(updatedAt) : ""}>
-            处理 {ov?.processed ?? 0} · 失败 {ov?.failures ?? 0}
+          <span className="hint" title={updatedAt ? ti("pipe.lastRefreshTitle", { time: formatDate(updatedAt) }) : ""}>
+            {ti("pipe.processedSummary", { processed: ov?.processed ?? 0, failures: ov?.failures ?? 0 })}
           </span>
           <span className="spacer" />
           <button
             className="btn tiny"
             disabled={!ov || isBusy("pipe")}
-            onClick={() => run("pipe", () => (ov?.paused ? resumePipeline() : pausePipeline()), (r) => (r.paused ? "流水线已暂停" : "流水线已继续"))}
+            onClick={() => run("pipe", () => (ov?.paused ? resumePipeline() : pausePipeline()), (r) => (r.paused ? ti("pipe.pausedToast") : ti("pipe.resumedToast")))}
           >
-            {ov?.paused ? "继续" : "暂停"}
+            {ov?.paused ? ti("pipe.resumeBtn") : ti("pipe.pauseBtn")}
           </button>
           <button
             className="btn tiny"
             disabled={isBusy("gc")}
-            onClick={() => run("gc", gcPipeline, (r) => "缓存回收 " + r.removed + " 项 / " + formatBytes(r.bytes))}
+            onClick={() => run("gc", gcPipeline, (r) => ti("pipe.gcToast", { removed: r.removed, bytes: formatBytes(r.bytes) }))}
             title="POST /pipeline/gc"
           >
-            回收缓存
+            {ti("pipe.gcBtn")}
           </button>
-          <button className="btn tiny ghost" onClick={() => void refresh()}>刷新</button>
-          <label className="chk" title="每 2 秒轮询；页面不可见时自动暂停">
-            <input type="checkbox" checked={auto} onChange={(e) => setAuto(e.target.checked)} />自动
+          <button className="btn tiny ghost" onClick={() => void refresh()}>{ti("common.refresh")}</button>
+          <label className="chk" title={ti("pipe.autoTitle")}>
+            <input type="checkbox" checked={auto} onChange={(e) => setAuto(e.target.checked)} />{ti("pipe.autoLabel")}
           </label>
         </div>
 
-        {err && <div className="err">流水线接口不可用：{err}</div>}
-        {loading && !ov && <div className="hint"><Spinner /> 载入流水线…</div>}
+        {err && <div className="err">{ti("pipe.unavailable", { err })}</div>}
+        {loading && !ov && <div className="hint"><Spinner /> {ti("pipe.loading")}</div>}
 
         {/* 总览计数 */}
         <div className="pipe-stats">
-          <div className="pipe-stat busy"><b>{ov?.running ?? 0}</b><span>执行中</span></div>
-          <div className="pipe-stat"><b>{ov?.queued ?? 0}</b><span>排队</span></div>
-          <div className={"pipe-stat" + ((ov?.waitingRetry ?? 0) > 0 ? " warn" : "")}><b>{ov?.waitingRetry ?? 0}</b><span>等待重试</span></div>
-          <div className={"pipe-stat" + ((ov?.failed ?? 0) > 0 ? " bad" : "")}><b>{ov?.failed ?? 0}</b><span>失败</span></div>
-          <div className="pipe-stat ok"><b>{ov?.done ?? 0}</b><span>完成</span></div>
-          <div className="pipe-stat"><b>{ov?.cancelled ?? 0}</b><span>取消</span></div>
-          <div className="pipe-stat"><b>{ov?.skipped ?? 0}</b><span>跳过</span></div>
-          <div className="pipe-stat"><b>{ov ? fmtAge(ov.startedAt) : "—"}</b><span>已运行</span></div>
+          <div className="pipe-stat busy"><b>{ov?.running ?? 0}</b><span>{ti("pipe.statRunning")}</span></div>
+          <div className="pipe-stat"><b>{ov?.queued ?? 0}</b><span>{ti("pipe.state.queued")}</span></div>
+          <div className={"pipe-stat" + ((ov?.waitingRetry ?? 0) > 0 ? " warn" : "")}><b>{ov?.waitingRetry ?? 0}</b><span>{ti("pipe.state.waiting_retry")}</span></div>
+          <div className={"pipe-stat" + ((ov?.failed ?? 0) > 0 ? " bad" : "")}><b>{ov?.failed ?? 0}</b><span>{ti("pipe.state.failed")}</span></div>
+          <div className="pipe-stat ok"><b>{ov?.done ?? 0}</b><span>{ti("pipe.state.done")}</span></div>
+          <div className="pipe-stat"><b>{ov?.cancelled ?? 0}</b><span>{ti("pipe.state.cancelled")}</span></div>
+          <div className="pipe-stat"><b>{ov?.skipped ?? 0}</b><span>{ti("pipe.state.skipped")}</span></div>
+          <div className="pipe-stat"><b>{ov ? fmtAge(ov.startedAt) : "—"}</b><span>{ti("pipe.statUptime")}</span></div>
         </div>
 
         {/* 阶段 */}
-        <Section title="阶段" right={<span className="hint">均耗时取已结束任务</span>}>
+        <Section title={ti("pipe.stagesTitle")} right={<span className="hint">{ti("pipe.avgTimeHint")}</span>}>
           <table className="pipe-table">
             <thead>
-              <tr><th>阶段</th><th>执行</th><th>排队</th><th>重试</th><th>失败</th><th>完成</th><th>跳过</th><th>均耗时</th></tr>
+              <tr><th>{ti("pipe.colStage")}</th><th>{ti("pipe.state.running")}</th><th>{ti("pipe.state.queued")}</th><th>{ti("pipe.colRetry")}</th><th>{ti("pipe.state.failed")}</th><th>{ti("pipe.state.done")}</th><th>{ti("pipe.state.skipped")}</th><th>{ti("pipe.colAvgMs")}</th></tr>
             </thead>
             <tbody>
               {stageRows.map((s) => (
@@ -286,24 +299,24 @@ export function PipelinePanel(props: { onToast: (kind: "ok" | "bad" | "info", te
         </Section>
 
         {/* 缓存 / 内存 */}
-        <Section title="缓存 / 内存">
-          <div className="pipe-kv"><span className="hint">命中率</span><b>{ov ? hitPct.toFixed(1) + "%" : "—"}</b></div>
-          <div className="pipe-kv"><span className="hint">命中 / 条目</span><span className="mono">{ov ? ov.cache.hits + " / " + ov.cache.entries : "—"}</span></div>
+        <Section title={ti("pipe.cacheMemoryTitle")}>
+          <div className="pipe-kv"><span className="hint">{ti("pipe.hitRate")}</span><b>{ov ? hitPct.toFixed(1) + "%" : "—"}</b></div>
+          <div className="pipe-kv"><span className="hint">{ti("pipe.hitsEntries")}</span><span className="mono">{ov ? ov.cache.hits + " / " + ov.cache.entries : "—"}</span></div>
           <div className="pipe-bar" title={ov ? formatBytes(ov.cache.bytes) + " / " + formatBytes(ov.cache.maxBytes) : ""}>
             <i style={{ width: cachePct + "%" }} />
           </div>
-          <div className="pipe-kv"><span className="hint">缓存占用</span><span className="mono">{ov ? formatBytes(ov.cache.bytes) + " / " + formatBytes(ov.cache.maxBytes) : "—"}</span></div>
-          <div className="pipe-kv"><span className="hint">内存 RSS</span><span className="mono">{ov ? formatBytes(ov.memory.rss) : "—"}</span></div>
-          <div className="pipe-kv"><span className="hint">堆 used / total</span><span className="mono">{ov ? formatBytes(ov.memory.heapUsed) + " / " + formatBytes(ov.memory.heapTotal) : "—"}</span></div>
+          <div className="pipe-kv"><span className="hint">{ti("pipe.cacheUsage")}</span><span className="mono">{ov ? formatBytes(ov.cache.bytes) + " / " + formatBytes(ov.cache.maxBytes) : "—"}</span></div>
+          <div className="pipe-kv"><span className="hint">{ti("pipe.memoryRss")}</span><span className="mono">{ov ? formatBytes(ov.memory.rss) : "—"}</span></div>
+          <div className="pipe-kv"><span className="hint">{ti("pipe.heap")}</span><span className="mono">{ov ? formatBytes(ov.memory.heapUsed) + " / " + formatBytes(ov.memory.heapTotal) : "—"}</span></div>
           <div className="pipe-kv"><span className="hint">external</span><span className="mono">{ov ? formatBytes(ov.memory.external) : "—"}</span></div>
         </Section>
 
         {/* 最近失败 */}
-        <Section title="最近失败" right={<span className="hint">{failedTasks.length ? failedTasks.length + " 条" : "无"}</span>}>
+        <Section title={ti("pipe.recentFailures")} right={<span className="hint">{failedTasks.length ? ti("pipe.countItems", { count: failedTasks.length }) : ti("pipe.none")}</span>}>
           {ov?.lastError && (
             <div className="pipe-fail">
               <div>
-                {formatDate(ov.lastError.at)} · {PIPELINE_STAGE_LABEL[ov.lastError.stage] ?? ov.lastError.stage} · 资产 #{ov.lastError.assetId}
+                {formatDate(ov.lastError.at)} · {PIPELINE_STAGE_LABEL[ov.lastError.stage] ?? ov.lastError.stage} · {ti("pipe.assetId", { id: ov.lastError.assetId })}
               </div>
               <div className="mono" style={{ wordBreak: "break-all" }}>{ov.lastError.message}</div>
             </div>
@@ -316,37 +329,37 @@ export function PipelinePanel(props: { onToast: (kind: "ok" | "bad" | "info", te
                 open={openTask === t.id}
                 busy={isBusy("task:" + t.id)}
                 onToggle={() => setOpenTask((v) => (v === t.id ? null : t.id))}
-                onRetry={() => run("task:" + t.id, () => retryPipelineTask(t.id), (r) => "任务 #" + r.id + " 已重排（" + r.state + "）")}
-                onCancel={() => run("task:" + t.id, () => cancelPipelineTask(t.id), (r) => "任务 #" + r.id + " → " + r.state)}
-                onReindex={() => run("asset:" + t.asset_id, () => reindexPipelineAsset(t.asset_id), (r) => "资产 #" + t.asset_id + " 重排 " + r.queued + " 个阶段")}
-                onBoost={() => run("asset:" + t.asset_id, () => boostPipelineAsset(t.asset_id), (r) => "资产 #" + t.asset_id + " 提升 " + r.boosted + " 个任务")}
+                onRetry={() => run("task:" + t.id, () => retryPipelineTask(t.id), (r) => ti("pipe.taskRetried", { id: r.id, state: r.state }))}
+                onCancel={() => run("task:" + t.id, () => cancelPipelineTask(t.id), (r) => ti("pipe.taskStateChanged", { id: r.id, state: r.state }))}
+                onReindex={() => run("asset:" + t.asset_id, () => reindexPipelineAsset(t.asset_id), (r) => ti("pipe.assetReindexed", { id: t.asset_id, count: r.queued }))}
+                onBoost={() => run("asset:" + t.asset_id, () => boostPipelineAsset(t.asset_id), (r) => ti("pipe.assetBoosted", { id: t.asset_id, count: r.boosted }))}
               />
             </div>
           ))}
-          {!ov?.lastError && !failedTasks.length && <div className="hint">没有失败记录</div>}
+          {!ov?.lastError && !failedTasks.length && <div className="hint">{ti("pipe.noFailures")}</div>}
         </Section>
 
         {/* 队列 / 任务列表 */}
         <Section
-          title="任务"
+          title={ti("pipe.tasksTitle")}
           right={
-            <span className="hint">{tasks.length}{tasks.length >= 50 ? "+ (limit 50)" : ""} 条</span>
+            <span className="hint">{ti("pipe.countItems", { count: tasks.length + (tasks.length >= 50 ? "+ (limit 50)" : "") })}</span>
           }
         >
           <div className="row wrap" style={{ gap: "5px", marginBottom: "6px" }}>
             <div className="seg">
-              {STATE_FILTERS.map((f) => (
-                <button key={f.value} className={stateFilter === f.value ? "on" : ""} onClick={() => setStateFilter(f.value)}>{f.label}</button>
+              {STATE_FILTER_KEYS.map((f) => (
+                <button key={f.value} className={stateFilter === f.value ? "on" : ""} onClick={() => setStateFilter(f.value)}>{ti(f.key)}</button>
               ))}
             </div>
-            <select value={stageFilter} onChange={(e) => setStageFilter(e.target.value)} style={{ maxWidth: "120px" }} title="按阶段过滤">
-              <option value="">全部阶段</option>
+            <select value={stageFilter} onChange={(e) => setStageFilter(e.target.value)} style={{ maxWidth: "120px" }} title={ti("pipe.filterStageTitle")}>
+              <option value="">{ti("pipe.allStages")}</option>
               {PIPELINE_STAGE_ORDER.map((s) => <option key={s} value={s}>{PIPELINE_STAGE_LABEL[s]}</option>)}
             </select>
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
-            {loading && !tasks.length && <div className="hint"><Spinner /> 载入任务…</div>}
-            {!loading && !tasks.length && <div className="empty">没有匹配的任务</div>}
+            {loading && !tasks.length && <div className="hint"><Spinner /> {ti("pipe.loadingTasks")}</div>}
+            {!loading && !tasks.length && <div className="empty">{ti("pipe.noMatchingTasks")}</div>}
             {tasks.map((t) => (
               <TaskRow
                 key={t.id}
@@ -355,10 +368,10 @@ export function PipelinePanel(props: { onToast: (kind: "ok" | "bad" | "info", te
                 open={openTask === t.id}
                 busy={isBusy("task:" + t.id)}
                 onToggle={() => setOpenTask((v) => (v === t.id ? null : t.id))}
-                onRetry={() => run("task:" + t.id, () => retryPipelineTask(t.id), (r) => "任务 #" + r.id + " 已重排（" + r.state + "）")}
-                onCancel={() => run("task:" + t.id, () => cancelPipelineTask(t.id), (r) => "任务 #" + r.id + " → " + r.state)}
-                onReindex={() => run("asset:" + t.asset_id, () => reindexPipelineAsset(t.asset_id), (r) => "资产 #" + t.asset_id + " 重排 " + r.queued + " 个阶段")}
-                onBoost={() => run("asset:" + t.asset_id, () => boostPipelineAsset(t.asset_id), (r) => "资产 #" + t.asset_id + " 提升 " + r.boosted + " 个任务")}
+                onRetry={() => run("task:" + t.id, () => retryPipelineTask(t.id), (r) => ti("pipe.taskRetried", { id: r.id, state: r.state }))}
+                onCancel={() => run("task:" + t.id, () => cancelPipelineTask(t.id), (r) => ti("pipe.taskStateChanged", { id: r.id, state: r.state }))}
+                onReindex={() => run("asset:" + t.asset_id, () => reindexPipelineAsset(t.asset_id), (r) => ti("pipe.assetReindexed", { id: t.asset_id, count: r.queued }))}
+                onBoost={() => run("asset:" + t.asset_id, () => boostPipelineAsset(t.asset_id), (r) => ti("pipe.assetBoosted", { id: t.asset_id, count: r.boosted }))}
               />
             ))}
           </div>
@@ -366,14 +379,14 @@ export function PipelinePanel(props: { onToast: (kind: "ok" | "bad" | "info", te
 
         {/* 非默认限制（只在被改过时出现） */}
         {nonDefault.length > 0 && (
-          <Collapsible label={"非默认限制（" + nonDefault.length + "）"} count={nonDefault.length}>
+          <Collapsible label={ti("pipe.nonDefaultLimits", { count: nonDefault.length })} count={nonDefault.length}>
             <div className="mono hint" style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
               {nonDefault.map(([k, v]) => <span key={k}>{k} = {String(v)}</span>)}
             </div>
           </Collapsible>
         )}
 
-        <div className="hint">阶段顺序 {PIPELINE_STAGE_ORDER.map((s) => PIPELINE_STAGE_LABEL[s]).join(" → ")}</div>
+        <div className="hint">{ti("pipe.stageOrder", { order: PIPELINE_STAGE_ORDER.map((s) => PIPELINE_STAGE_LABEL[s]).join(" → ") })}</div>
       </div>
     </div>
   );

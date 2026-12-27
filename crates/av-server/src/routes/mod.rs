@@ -56,16 +56,16 @@ async fn api_health(State(state): State<AppState>) -> Result<Json<serde_json::Va
     })))
 }
 
-async fn fallback_handler(State(state): State<AppState>, uri: Uri) -> Response {
-    let path = uri.path();
-    if path.starts_with("/api/") {
-        return ApiError(AppError::not_found(format!("no route {path}"))).into_response();
-    }
+async fn serve_index_html(state: &AppState) -> Response {
     let index = state.web_dist_dir.join("index.html");
     if let Ok(bytes) = tokio::fs::read(&index).await {
         return (
             StatusCode::OK,
-            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            [
+                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate"),
+                (header::PRAGMA, "no-cache"),
+            ],
             bytes,
         )
             .into_response();
@@ -73,21 +73,35 @@ async fn fallback_handler(State(state): State<AppState>, uri: Uri) -> Response {
     Html(
         "<!doctype html><meta charset=\"utf-8\"><title>AssetVault</title>\
          <body style=\"font:14px/1.6 system-ui;padding:2rem\">\
-         <h1>AssetVault Rust API 已就绪</h1>\
-         <p>前端未构建：npm run build:web</p></body>",
+         <h1>AssetVault Rust API Ready</h1>\
+         <p>Web bundle missing: run npm run build:web</p></body>",
     )
     .into_response()
 }
 
+async fn index_handler(State(state): State<AppState>) -> Response {
+    serve_index_html(&state).await
+}
+
+async fn fallback_handler(State(state): State<AppState>, uri: Uri) -> Response {
+    let path = uri.path();
+    if path.starts_with("/api/") {
+        return ApiError(AppError::not_found(format!("no route {path}"))).into_response();
+    }
+    serve_index_html(&state).await
+}
+
 pub fn build_router(state: AppState) -> Router {
     let api_router = Router::new()
+        .route("/", get(index_handler))
+        .route("/index.html", get(index_handler))
         .route("/api/health", get(api_health))
         .merge(domain_a::router())
         .merge(domain_b::router())
         .merge(domain_c::router())
         .merge(domain_d::router());
 
-    let serve_dir = ServeDir::new(&state.web_dist_dir).append_index_html_on_directories(true);
+    let serve_dir = ServeDir::new(&state.web_dist_dir).append_index_html_on_directories(false);
 
     api_router
         .fallback_service(serve_dir.fallback(get(fallback_handler).with_state(state.clone())))

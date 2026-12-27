@@ -1,4 +1,6 @@
 /** 纯工具：格式化 / 路径解析 / 树构建。无副作用，便于自测。 */
+import { formatLocalizedDateTime, getActiveLocale } from "./i18n";
+import { tHelper } from "./i18n/modules/helpers";
 
 /** 证据来源（avatar evidence）大多是 {"sources":[…],"evidence":[…]}; 也可能是纯文本。 */
 export interface EvidenceGroup { key: string; items: string[] }
@@ -13,7 +15,7 @@ export function parseEvidence(ev: string | null | undefined): { sources: string[
       const map = new Map<string, string[]>();
       for (const e of list) {
         const i = e.indexOf(":");
-        const key = i > 0 ? e.slice(0, i).trim() : "其它";
+        const key = i > 0 ? e.slice(0, i).trim() : tHelper("util.other");
         const val = (i > 0 ? e.slice(i + 1) : e).trim().replace(/^"|"$/g, "");
         const arr = map.get(key) ?? [];
         arr.push(val);
@@ -24,7 +26,7 @@ export function parseEvidence(ev: string | null | undefined): { sources: string[
   }
   if (raw) {
     const i = raw.indexOf(":");
-    return { sources: [], groups: i > 0 ? [{ key: raw.slice(0, i).trim(), items: [raw.slice(i + 1).trim()] }] : [{ key: "证据", items: [raw] }] };
+    return { sources: [], groups: i > 0 ? [{ key: raw.slice(0, i).trim(), items: [raw.slice(i + 1).trim()] }] : [{ key: tHelper("util.evidence"), items: [raw] }] };
   }
   return { sources: [], groups: [] };
 }
@@ -54,17 +56,14 @@ export function formatBytes(n: number | null | undefined): string {
 }
 
 export function formatDate(s: string | null | undefined): string {
-  if (!s) return "—";
-  const d = new Date(s);
-  if (Number.isNaN(d.getTime())) return s;
-  const p = (x: number) => String(x).padStart(2, "0");
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  if (!s) return "";
+  return formatLocalizedDateTime(s, getActiveLocale());
 }
 
 export function formatYen(n: number | null | undefined, text?: string | null): string {
   if (text) return text;
   if (n === null || n === undefined) return "—";
-  return "¥" + n.toLocaleString("ja-JP");
+  return "¥" + new Intl.NumberFormat(getActiveLocale()).format(n);
 }
 
 /** 解析 @avatar 语法：@Name / @"多 词 名" / @'x'；其余文本作为 q。中日文子串原样保留。 */

@@ -5,6 +5,8 @@ import type { CategoryCounts, SearchExpandedTerm } from "../types";
 import { CategoryBars } from "./CategoryBars";
 import { CONTAINERS, CONTAINER_LABEL, SITES, SITE_LABEL, STATUSES, STATUS_LABEL, useDebounced } from "./ui";
 import { getSearchSuggestions } from "../api";
+import { useI18n } from "../i18n";
+import { useCoreT } from "../i18n/modules/categories_core";
 import {
   activeConditions, activeFilterCount, clearFilters, hasAnyCondition, removeCondition,
   type CategoryLike, type FilterState,
@@ -14,17 +16,18 @@ export { EMPTY_FILTERS } from "../ui-state";
 export type { FilterState } from "../ui-state";
 
 export function SearchExpandedHint(props: { expanded?: SearchExpandedTerm[]; query: string }) {
+  const { t } = useI18n();
   const list = props.expanded ?? [];
   if (!list.length || !props.query.trim()) return null;
   const shortText = list.map((item) => {
     const shown = item.synonyms.slice(0, 4);
     const more = item.synonyms.length > 4 ? " …" : "";
     return `${item.term} → ${shown.join(" / ")}${more}`;
-  }).join("；");
+  }).join("; ");
   const fullTitle = list.map((item) => `${item.term} → ${item.synonyms.join(" / ")}`).join("\n");
   return (
     <div className="search-expanded-hint" title={fullTitle} role="status" aria-live="polite">
-      <span className="search-expanded-label">🌐 跨语言搜索：</span>
+      <span className="search-expanded-label">{t("search.crossLangLabel")}</span>
       {shortText}
     </div>
   );
@@ -52,6 +55,8 @@ export function SearchBar(props: {
   searchSuggestions?: boolean;
   expanded?: SearchExpandedTerm[];
 }) {
+  const { t, tc } = useI18n();
+  const tc2 = useCoreT();
   const f = props.filters;
   const [advOpen, setAdvOpen] = useState(false);
   const search = useRef<HTMLInputElement>(null);
@@ -86,6 +91,25 @@ export function SearchBar(props: {
 
   const cats = (props.categories ?? []) as CategoryLike[];
   const active = activeConditions(f, cats);
+  const localizeCond = (c: { key: string; label: string }): string => {
+    switch (c.key) {
+      case "site": return `${t("search.advSite")}: ${f.site === "local" ? t("card.sourceLocal") : f.site === "other" ? t("search.siteOther") : f.site ? SITE_LABEL[f.site] : ""}`;
+      case "status": return `${t("search.statusLabel")}: ${f.status === "active" ? t("search.statusActive") : f.status === "inbox" ? t("search.statusInbox") : f.status === "trashed" ? t("search.statusTrashed") : f.status === "archived" ? t("search.statusArchived") : f.status}`;
+      case "container": return `${t("search.advContainer")}: ${f.container === "dir" ? t("search.containerDir") : f.container === "file" ? t("search.containerFile") : f.container}`;
+      case "imported": return `${t("search.advImported")}: ${f.imported === "yes" ? t("search.valImported") : t("search.valNotImported")}`;
+      case "pendingCategory": return t("search.advPending");
+      case "favoriteOnly": return t("search.onlyFavorites");
+      case "composition": return `${t("search.advComposition")}: ${f.composition === "合集" ? t("card.bundle") : f.composition === "套装" ? t("card.set") : (f.composition ?? "")}`;
+      case "category": {
+        const top = cats.find((x) => x.id === f.catTop);
+        const sub = f.catSub ? (top?.children ?? []).find((x) => x.id === f.catSub) : undefined;
+        const topName = f.catTop === "__uncategorized__" ? t("category.uncategorized") : tc(f.catTop, top?.name ?? f.catTop);
+        const subName = f.catSub ? tc(f.catSub, sub?.name ?? f.catSub) : "";
+        return `${t("category.label")}: ${topName}${subName ? " / " + subName : ""}`;
+      }
+      default: return c.label;
+    }
+  };
   const advCount = activeFilterCount(f);
   const anyCondition = hasAnyCondition(f, props.text, props.avatarCount);
 
@@ -102,8 +126,8 @@ export function SearchBar(props: {
           <input
             ref={search}
             type="search"
-            placeholder="搜商品名、BOOTH 编号、Avatar 或包内文件"
-            aria-label="搜索素材"
+            placeholder={t("search.placeholder")}
+            aria-label={t("search.placeholder")}
             aria-keyshortcuts="Control+k Meta+k"
             aria-controls={visibleSuggestions.length ? "asset-search-suggestions" : undefined}
             aria-activedescendant={activeSuggestion >= 0 && visibleSuggestions[activeSuggestion] ? "asset-search-option-" + activeSuggestion : undefined}
@@ -125,19 +149,19 @@ export function SearchBar(props: {
             }}
           />
           {!props.text && <kbd className="search-kbd" aria-hidden="true">Ctrl K</kbd>}
-          {!!visibleSuggestions.length && <div className="search-suggestions" id="asset-search-suggestions" role="listbox" aria-label="搜索补全">
+          {!!visibleSuggestions.length && <div className="search-suggestions" id="asset-search-suggestions" role="listbox" aria-label={tc2("search.suggestionsAria")}>
             {visibleSuggestions.map((option, index) => <button id={"asset-search-option-" + index} type="button" role="option"
               aria-selected={index === activeSuggestion} key={option.query} onMouseDown={(e) => e.preventDefault()}
               onClick={() => selectSuggestion(option.query)}>{option.label}</button>)}
           </div>}
         </div>
-        <label className="sb-sort" title="排序方式">
-          <span className="hint">排序</span>
-          <select aria-label="排序方式" value={f.sort} onChange={(e) => set({ sort: e.target.value as FilterState["sort"] })}>
-            <option value="relevance">相关度</option>
-            <option value="updated">最近更新</option>
-            <option value="title">标题</option>
-            <option value="size">体积</option>
+        <label className="sb-sort" title={t("search.sortLabel")}>
+          <span className="hint">{t("search.sortLabel")}</span>
+          <select aria-label={t("search.sortLabel")} value={f.sort} onChange={(e) => set({ sort: e.target.value as FilterState["sort"] })}>
+            <option value="relevance">{t("search.sortRelevance")}</option>
+            <option value="updated">{t("search.sortUpdated")}</option>
+            <option value="title">{t("search.sortTitle")}</option>
+            <option value="size">{t("search.sortSize")}</option>
           </select>
         </label>
         <button
@@ -145,13 +169,13 @@ export function SearchBar(props: {
           className={"btn tiny sb-adv" + (advCount > 0 || advOpen ? " on" : "")}
           aria-expanded={advOpen}
           aria-controls="sb-advanced"
-          title={advOpen ? "收起高级筛选" : "展开高级筛选"}
+          title={t("search.filterBtn")}
           onClick={() => setAdvOpen((v) => !v)}
         >
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
             <line x1="4" y1="6" x2="20" y2="6" /><line x1="7" y1="12" x2="17" y2="12" /><line x1="10" y1="18" x2="14" y2="18" />
           </svg>
-          筛选{advCount > 0 ? " (" + advCount + ")" : ""}
+          {t("search.filterBtn")}{advCount > 0 ? " (" + advCount + ")" : ""}
         </button>
       </div>
 
@@ -160,11 +184,11 @@ export function SearchBar(props: {
       {(props.atAvatars.length > 0 || props.unresolved.length > 0) && (
         <div className="chips">
           {props.atAvatars.map((n) => (
-            <span className="chip" key={"at-" + n}>@{n}<button onClick={() => props.onRemoveAt(n)} title={"移除 @" + n} aria-label={"移除 @" + n}>×</button></span>
+            <span className="chip" key={"at-" + n}>@{n}<button onClick={() => props.onRemoveAt(n)} title={tc2("search.removeAt", { name: n })} aria-label={tc2("search.removeAt", { name: n })}>×</button></span>
           ))}
           {props.unresolved.map((n) => (
-            <span className="chip" key={"un-" + n} style={{ borderColor: "rgba(232,98,79,.5)", background: "rgba(232,98,79,.12)", color: "var(--bad)" }} title="未匹配到已知头像">
-              @{n} 未识别
+            <span className="chip" key={"un-" + n} style={{ borderColor: "rgba(232,98,79,.5)", background: "rgba(232,98,79,.12)", color: "var(--bad)" }} title={tc2("search.unresolvedAvatarTitle")}>
+              {tc2("search.unresolvedAvatar", { name: n })}
             </span>
           ))}
         </div>
@@ -185,89 +209,104 @@ export function SearchBar(props: {
       {(active.length > 0 || anyCondition) && (
         <div className="sb-cond-row">
           <div className="sb-cond-chips" aria-live="polite">
-            {active.map((c) => (
+            {active.map((c) => {
+              const condText = localizeCond(c);
+              return (
               <span className="cond-chip" key={c.key}>
-                <span>{c.label}</span>
+                <span>{condText}</span>
                 <button
                   type="button"
                   onClick={() => props.onFilters(removeCondition(f, c.key))}
-                  title={"移除 " + c.label}
-                  aria-label={"移除 " + c.label}
+                  title={condText}
+                  aria-label={condText}
                 >×</button>
               </span>
-            ))}
+              );
+            })}
           </div>
           <span className="spacer" />
           {active.length > 0 && (
             <button
               type="button"
               className="btn tiny"
-              title="只清空筛选条件；搜索词与头像选择保留"
+              title={tc2("search.clearFiltersOnlyTitle")}
               onClick={() => props.onFilters(clearFilters(f))}
-            >清空筛选</button>
+            >{t("search.clearFilters")}</button>
           )}
           {anyCondition && (
             <button
               type="button"
               className="btn tiny danger"
-              title="清空搜索词、头像选择和全部筛选条件"
+              title={t("search.clearAll")}
               onClick={props.onClearAll}
-            >清空全部</button>
+            >{t("search.clearAll")}</button>
           )}
         </div>
       )}
 
       {advOpen && (
         <div className="filters" id="sb-advanced">
-          <label>组合形式
+          <label>{t("search.advComposition")}
             <select value={f.composition ?? ""} onChange={(e) => set({ composition: e.target.value || undefined })}>
-              <option value="">全部</option>
-              {COMPOSITIONS.map((name) => <option key={name} value={name}>{name}</option>)}
+              <option value="">{t("common.all")}</option>
+              {COMPOSITIONS.map((name) => <option key={name} value={name}>{name === "合集" ? t("card.bundle") : name === "套装" ? t("card.set") : name}</option>)}
             </select>
           </label>
-          <label>素材部件
+          <label>{t("search.advComponent")}
             <select value={f.component ?? ""} onChange={(e) => set({ component: e.target.value || undefined })}>
-              <option value="">全部</option>
+              <option value="">{t("common.all")}</option>
               {COMPONENTS.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
             </select>
           </label>
-          <label>来源站
+          <label>{t("search.advSite")}
             <select value={f.site} onChange={(e) => set({ site: e.target.value as SourceSite | "" })}>
-              <option value="">全部</option>
-              {SITES.map((s) => <option key={s} value={s}>{SITE_LABEL[s]}</option>)}
+              <option value="">{t("common.all")}</option>
+              {SITES.map((s) => (
+                <option key={s} value={s}>
+                  {s === "local" ? t("card.sourceLocal") : s === "other" ? t("search.siteOther") : SITE_LABEL[s]}
+                </option>
+              ))}
             </select>
           </label>
-          <label>状态
+          <label>{t("search.statusLabel")}
             <select value={f.status} onChange={(e) => set({ status: e.target.value as ItemStatus | "" })}>
-              <option value="">默认（非回收站）</option>
-              {STATUSES.map((s) => <option key={s} value={s}>{STATUS_LABEL[s]}</option>)}
+              <option value="">{t("search.statusAll")}</option>
+              {STATUSES.map((s) => (
+                <option key={s} value={s}>
+                  {s === "active" ? t("search.statusActive") : s === "inbox" ? t("search.statusInbox") : s === "trashed" ? t("search.statusTrashed") : s === "archived" ? t("search.statusArchived") : STATUS_LABEL[s]}
+                </option>
+              ))}
             </select>
           </label>
-          <label>容器类型
+          <label>{t("search.advContainer")}
             <select value={f.container} onChange={(e) => set({ container: e.target.value as ContainerKind | "" })}>
-              <option value="">全部</option>
-              {CONTAINERS.map((s) => <option key={s} value={s}>{CONTAINER_LABEL[s]}</option>)}
+              <option value="">{t("common.all")}</option>
+              {CONTAINERS.map((s) => (
+                <option key={s} value={s}>
+                  {s === "dir" ? t("search.containerDir") : s === "file" ? t("search.containerFile") : CONTAINER_LABEL[s]}
+                </option>
+              ))}
             </select>
           </label>
-          <label>已导入
+          <label>{t("search.advImported")}
             <select value={f.imported} onChange={(e) => set({ imported: e.target.value as FilterState["imported"] })}>
-              <option value="any">全部</option>
-              <option value="yes">已导入</option>
-              <option value="no">未导入</option>
+              <option value="any">{t("common.all")}</option>
+              <option value="yes">{t("search.valImported")}</option>
+              <option value="no">{t("search.valNotImported")}</option>
             </select>
           </label>
           <div className="filter-field">
-            <span>收藏</span>
+            <span>{t("search.advFavorite")}</span>
             <label className="chk">
               <input type="checkbox" checked={f.favoriteOnly} onChange={(e) => set({ favoriteOnly: e.target.checked })} />
-              只看收藏
+              {t("search.onlyFavorites")}
             </label>
           </div>
           <div className="filter-field">
-            <span>待确认</span>
-            <label className="chk" title="只看有未确认自动分类建议的条目">
+            <span>{t("search.advPending")}</span>
+            <label className="chk" title={t("search.onlyPending")}>
               <input type="checkbox" checked={f.pendingCategory} onChange={(e) => set({ pendingCategory: e.target.checked })} />
-              只看待确认
+              {t("search.onlyPending")}
             </label>
           </div>
         </div>
@@ -275,7 +314,7 @@ export function SearchBar(props: {
 
       <div className="sb-count-row">
         <span className="hint">
-          {props.loading ? <><span className="spin" /> 查询中…</> : <>命中 <b style={{ color: "var(--fg)" }}>{props.total}</b> 条</>}
+          {props.loading ? <><span className="spin" /> {t("common.loading")}</> : <>{t("search.resultSummary", { total: props.total })}</>}
         </span>
         <span className="spacer" />
         {props.homeSearchActions}

@@ -434,6 +434,16 @@ fn settings_payload(state: &AppState) -> ApiResult<Value> {
         "system" => "system",
         _ => "dark",
     };
+    let ui_locale = match get_setting_val(&state.db, "ui_locale")?
+        .unwrap_or_default()
+        .trim()
+    {
+        "zh-CN" => "zh-CN",
+        "en-US" => "en-US",
+        "ja-JP" => "ja-JP",
+        "system" => "system",
+        _ => "zh-CN",
+    };
     let search_synonyms_custom = get_setting_val(&state.db, "search_synonyms_custom")?.unwrap_or_default();
     let translate_enabled = !matches!(
         get_setting_val(&state.db, "translate_enabled")?.as_deref().map(str::trim),
@@ -447,6 +457,17 @@ fn settings_payload(state: &AppState) -> ApiResult<Value> {
     {
         "openai" => "openai",
         _ => "google",
+    };
+    let translate_target_lang = match get_setting_val(&state.db, "translate_target_lang")?
+        .unwrap_or_default()
+        .trim()
+    {
+        "zh-CN" => "zh-CN",
+        "zh-TW" => "zh-TW",
+        "en" => "en",
+        "ja" => "ja",
+        "ko" => "ko",
+        _ => "auto",
     };
     let translate_api_base = get_setting_val(&state.db, "translate_api_base")?
         .unwrap_or_default()
@@ -539,10 +560,12 @@ fn settings_payload(state: &AppState) -> ApiResult<Value> {
         "autoCheckUpdate": auto_check_update,
         "backupKeepCount": backup_keep_count,
         "themeMode": theme_mode,
+        "uiLocale": ui_locale,
         "searchSynonymsCustom": search_synonyms_custom,
         "searchSynonymsBuiltinCount": av_core::synonyms::builtin_group_count(),
         "translateEnabled": translate_enabled,
         "translateProvider": translate_provider,
+        "translateTargetLang": translate_target_lang,
         "translateApiBase": translate_api_base,
         "translateApiKeySet": translate_api_key_set,
         "translateModel": translate_model,
@@ -622,6 +645,24 @@ async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>) ->
         None => None,
     };
 
+    let next_ui_locale: Option<String> = match body.get("uiLocale") {
+        Some(Value::String(s)) => {
+            let v = s.trim();
+            if !matches!(v, "system" | "zh-CN" | "en-US" | "ja-JP") {
+                return Err(ApiError(AppError::invalid(
+                    "uiLocale 只能是 system、zh-CN、en-US 或 ja-JP",
+                )));
+            }
+            Some(v.to_string())
+        }
+        Some(_) => {
+            return Err(ApiError(AppError::invalid(
+                "uiLocale 只能是 system、zh-CN、en-US 或 ja-JP",
+            )))
+        }
+        None => None,
+    };
+
     let has_proxy_mode = body.get("proxyMode").is_some();
     let has_proxy_url = body.get("proxyUrl").is_some();
     let next_proxy_mode_opt: Option<String> = match body.get("proxyMode") {
@@ -661,6 +702,23 @@ async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>) ->
             Some(v)
         }
         Some(_) => return Err(ApiError(AppError::invalid("translateProvider 只能是 google 或 openai"))),
+        None => None,
+    };
+    let next_translate_target_lang: Option<String> = match body.get("translateTargetLang") {
+        Some(Value::String(s)) => {
+            let v = s.trim();
+            if !matches!(v, "auto" | "zh-CN" | "zh-TW" | "en" | "ja" | "ko") {
+                return Err(ApiError(AppError::invalid(
+                    "translateTargetLang 只能是 auto、zh-CN、zh-TW、en、ja 或 ko",
+                )));
+            }
+            Some(v.to_string())
+        }
+        Some(_) => {
+            return Err(ApiError(AppError::invalid(
+                "translateTargetLang 只能是 auto、zh-CN、zh-TW、en、ja 或 ko",
+            )))
+        }
         None => None,
     };
     let next_translate_api_base: Option<String> = match body.get("translateApiBase") {
@@ -786,6 +844,9 @@ async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>) ->
     if let Some(ref tm) = next_theme_mode {
         set_setting_val(&state.db, "theme_mode", Some(tm))?;
     }
+    if let Some(ref loc) = next_ui_locale {
+        set_setting_val(&state.db, "ui_locale", Some(loc))?;
+    }
     if let Some(ref syn) = next_search_synonyms_custom {
         set_setting_val(&state.db, "search_synonyms_custom", Some(syn))?;
     }
@@ -794,6 +855,9 @@ async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>) ->
     }
     if let Some(ref p) = next_translate_provider {
         set_setting_val(&state.db, "translate_provider", Some(p))?;
+    }
+    if let Some(ref tl) = next_translate_target_lang {
+        set_setting_val(&state.db, "translate_target_lang", Some(tl))?;
     }
     if let Some(ref b) = next_translate_api_base {
         set_setting_val(&state.db, "translate_api_base", Some(b))?;
@@ -1058,7 +1122,16 @@ async fn update_check(
 
 async fn list_watches(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let watches = parse_watches(get_setting_val(&state.db, WATCH_KEY)?);
-    Ok(Json(json!({ "watches": watches })))
+    let active_paths = state
+        .active_watches
+        .lock()
+        .map(|v| v.clone())
+        .unwrap_or_default();
+    Ok(Json(json!({
+        "watches": watches,
+        "activeCount": active_paths.len(),
+        "activePaths": active_paths,
+    })))
 }
 
 async fn add_watch(State(state): State<AppState>, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
@@ -1080,6 +1153,7 @@ async fn add_watch(State(state): State<AppState>, Json(body): Json<Value>) -> Ap
         .collect();
     entries.push(json!({ "path": p, "enabled": enabled }));
     set_setting_val(&state.db, WATCH_KEY, Some(&serde_json::to_string(&entries).unwrap_or_else(|_| "[]".into())))?;
+    state.watch_reload.notify_one();
     Ok(Json(json!({ "watches": entries })))
 }
 
@@ -1093,6 +1167,7 @@ async fn remove_watch(
         .filter(|e| e.get("path").and_then(|v| v.as_str()) != Some(p))
         .collect();
     set_setting_val(&state.db, WATCH_KEY, Some(&serde_json::to_string(&entries).unwrap_or_else(|_| "[]".into())))?;
+    state.watch_reload.notify_one();
     Ok(Json(json!({ "watches": entries })))
 }
 

@@ -58,6 +58,7 @@ export function installTauriDesktopBridge(): void {
     registerProtocol: () => invoke<{ ok: boolean; exe: string }>("register_protocol"),
     openDirectory: (path: string) => invoke<boolean>("open_directory", { path }),
     setAlwaysOnTop: (enabled: boolean) => invoke<boolean>("set_always_on_top", { enabled }),
+    setTrayLocale: (locale: string) => invoke<boolean>("set_tray_locale", { locale }),
   };
 
   // Intercept external http(s) link clicks (e.g., BOOTH links, Release links, description links)

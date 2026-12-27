@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { COMPONENTS, CONTENTS, splitFacetKey } from "@core/categories/facets";
 import { addLoadoutItems, describeError, listItems, mediaUrl } from "../api";
+import { useToolsT } from "../i18n/modules/tools";
 import type { ItemCardWeb, ItemsResponse, LoadoutItem } from "../types";
 import { LoadoutMaterialPreview } from "./LoadoutMaterialPreview";
 import { Spinner, useDebounced } from "./ui";
@@ -17,6 +18,7 @@ export function LoadoutMaterialPicker(props: {
   onSaving: (saving: boolean) => void;
   onAdded: (count: number, existing: number) => void;
 }) {
+  const tt = useToolsT();
   const { avatarId, loadoutId, existingItems, disabled, onSaving, onAdded } = props;
   const [search, setSearch] = useState("");
   const query = useDebounced(search.trim(), 250);
@@ -80,7 +82,7 @@ export function LoadoutMaterialPicker(props: {
         completed += batch.length;
       }
     } catch (err) {
-      setSubmitError(completed ? `已处理 ${completed} 项，剩余 ${selected.length - completed} 项仍保留勾选。${describeError(err)}` : describeError(err));
+      setSubmitError(completed ? tt("picker.partialError", { done: completed, remaining: selected.length - completed, err: describeError(err) }) : describeError(err));
     } finally {
       if (completed) {
         const done = new Set(selected.slice(0, completed).map(([id]) => id));
@@ -93,36 +95,36 @@ export function LoadoutMaterialPicker(props: {
   };
 
   return (
-    <section className="loadout-picker" aria-label="挑选素材">
+    <section className="loadout-picker" aria-label={tt("picker.aria")}>
       <div className="row wrap loadout-picker-search">
         <input
           type="search"
-          aria-label="搜索搭配素材"
-          placeholder="搜索素材"
+          aria-label={tt("picker.searchAria")}
+          placeholder={tt("picker.searchPlaceholder")}
           value={search}
           onChange={(e) => { setSearch(e.target.value); setPage(0); }}
         />
         <select
-          aria-label="素材范围"
+          aria-label={tt("picker.scopeAria")}
           value={scope}
           onChange={(e) => { setScope(e.target.value as MaterialScope); setPage(0); }}
         >
-          <option value="all">全部素材</option>
-          <option value="compatible">适配当前模型</option>
-          <option value="compatible-and-unlinked">适配当前模型及未标注素材</option>
+          <option value="all">{tt("picker.scopeAll")}</option>
+          <option value="compatible">{tt("picker.scopeCompatible")}</option>
+          <option value="compatible-and-unlinked">{tt("picker.scopeCompatibleAndUnlinked")}</option>
         </select>
-        <select aria-label="素材部件" value={component} onChange={(e) => { setComponent(e.target.value); setPage(0); }}>
-          <option value="">全部部件</option>
+        <select aria-label={tt("picker.componentAria")} value={component} onChange={(e) => { setComponent(e.target.value); setPage(0); }}>
+          <option value="">{tt("picker.allComponents")}</option>
           {COMPONENTS.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
         </select>
       </div>
       {searchError ? (
         <div className="row wrap">
           <span role="alert">{searchError}</span>
-          <button className="btn" onClick={() => setRetry((attempt) => attempt + 1)}>重试</button>
+          <button className="btn" onClick={() => setRetry((attempt) => attempt + 1)}>{tt("common.retry")}</button>
         </div>
       ) : !result || query !== search.trim() ? (
-        <div className="hint" role="status"><Spinner /> 正在读取素材…</div>
+        <div className="hint" role="status"><Spinner /> {tt("picker.loading")}</div>
       ) : result.items.length ? (
         <div className="loadout-materials">
           {result.items.map((item) => {
@@ -139,39 +141,39 @@ export function LoadoutMaterialPicker(props: {
                     onChange={() => toggle(item.id, item.title)}
                   />
                   {cover && <img src={cover} alt="" loading="lazy" />}
-                  <span>{item.title}{inLoadout && <small>已在清单中</small>}
-                    {included.length > 0 && <small>含{included.map((tag) => tag?.name).join("、")}</small>}
+                  <span>{item.title}{inLoadout && <small>{tt("picker.inLoadout")}</small>}
+                    {included.length > 0 && <small>{tt("picker.includesPrefix")}{included.map((tag) => tag?.name).join(tt("picker.includesSep"))}</small>}
                   </span>
                 </label>
-                <button type="button" className="btn tiny" aria-label={`预览 ${item.title}`} onClick={() => setPreview(item)}>预览</button>
+                <button type="button" className="btn tiny" aria-label={tt("picker.previewAria", { title: item.title })} onClick={() => setPreview(item)}>{tt("picker.preview")}</button>
               </div>
             );
           })}
         </div>
       ) : (
-        <div className="hint">{scope === "all" ? "没有找到素材，试试其他关键词。" : "此范围没有匹配的素材，可以切换到「全部素材」。"}</div>
+        <div className="hint">{scope === "all" ? tt("picker.emptyAll") : tt("picker.emptyScope")}</div>
       )}
       {result && result.total > 0 && (
         <div className="row loadout-picker-pages">
-          {page > 0 && <button className="btn" onClick={() => setPage(page - 1)}>上一页</button>}
-          <span className="hint">共 {result.total} 件{pageCount > 1 ? ` · 第 ${page + 1} / ${pageCount} 页` : ""}</span>
-          {page + 1 < pageCount && <button className="btn" onClick={() => setPage(page + 1)}>下一页</button>}
+          {page > 0 && <button className="btn" onClick={() => setPage(page - 1)}>{tt("common.prevPage")}</button>}
+          <span className="hint">{tt("picker.total", { total: result.total })}{pageCount > 1 ? tt("picker.pageInfo", { page: page + 1, pages: pageCount }) : ""}</span>
+          {page + 1 < pageCount && <button className="btn" onClick={() => setPage(page + 1)}>{tt("common.nextPage")}</button>}
         </div>
       )}
       {selected.length > 0 && (
         <div className="row wrap">
           {selected.map(([id, title]) => (
-            <button key={id} className="btn" disabled={disabled} onClick={() => toggle(id, title)} aria-label={"取消勾选 " + title}>{title} ×</button>
+            <button key={id} className="btn" disabled={disabled} onClick={() => toggle(id, title)} aria-label={tt("picker.deselectAria", { title })}>{title} ×</button>
           ))}
         </div>
       )}
       {submitError && <div role="alert" className="loadout-picker-error">{submitError}</div>}
       <div className="row wrap">
-        <span className="hint" role="status">已选 {selected.length} 件</span>
+        <span className="hint" role="status">{tt("picker.selectedCount", { count: selected.length })}</span>
         <span className="spacer" />
-        {selected.length > 0 && <button className="btn" disabled={disabled} onClick={() => setPicked(new Map())}>清空勾选</button>}
+        {selected.length > 0 && <button className="btn" disabled={disabled} onClick={() => setPicked(new Map())}>{tt("picker.clear")}</button>}
         <button className="btn primary" disabled={disabled || !selected.length} onClick={() => void add()}>
-          {selected.length ? `加入清单（${selected.length}）` : "加入清单"}
+          {selected.length ? tt("picker.addCount", { count: selected.length }) : tt("picker.add")}
         </button>
       </div>
       {preview && <LoadoutMaterialPreview key={preview.id} item={preview} inLoadout={existingIds.has(preview.id)}

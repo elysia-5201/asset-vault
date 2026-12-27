@@ -1,6 +1,7 @@
 import type { AvatarMatch } from "@core/contracts";
 import { useRef, useState } from "react";
 import { addAlias, describeError, listAvatarAliases, removeAlias } from "../api";
+import { useI18n } from "../i18n";
 import type { AvatarAliasRow, AvatarCard } from "../types";
 
 const byAvatarName = new Intl.Collator("en", { sensitivity: "base", numeric: true });
@@ -27,6 +28,7 @@ export function AvatarRail(props: {
   hits: number;
   onAliasesChanged?: () => void;
 }) {
+  const { t } = useI18n();
   const sel = new Set(props.selected);
   const [filter, setFilter] = useState("");
   const [sortBy, setSortBy] = useState<AvatarSort>(readAvatarSort);
@@ -79,7 +81,7 @@ export function AvatarRail(props: {
   return (
     <>
       <div className="pane-head">
-        <h2>头像轨</h2>
+        <h2>{t("avatarRail.title")}</h2>
         <span className="hint">{shown.length}</span>
       </div>
       <div className="pane-body avatar-rail-controls">
@@ -88,40 +90,39 @@ export function AvatarRail(props: {
             type="search"
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
-            placeholder="筛选头像或别名…"
-            aria-label="筛选头像或别名"
+            placeholder={t("avatarRail.filterPlaceholder")}
+            aria-label={t("avatarRail.filterPlaceholder")}
           />
           {filter && (
-            <button type="button" className="avatar-search-clear" onClick={() => setFilter("")} aria-label="清空头像筛选" title="清空">×</button>
+            <button type="button" className="avatar-search-clear" onClick={() => setFilter("")} aria-label={t("avatarRail.clearFilter")} title={t("common.clear")}>×</button>
           )}
         </div>
         <div className="row">
-          <label className="chk" title="只看已拥有（owned=1）的头像">
+          <label className="chk" title={t("avatarRail.owned")}>
             <input type="checkbox" checked={props.ownedOnly} onChange={(e) => props.onOwnedOnly(e.target.checked)} />
-            只看已拥有
+            {t("avatarRail.owned")}
           </label>
           <span className="spacer" />
-          <div className="seg" title="头像列表排序">
-            <button type="button" className={sortBy === "name" ? "on" : ""} aria-pressed={sortBy === "name"} onClick={() => updateSort("name")}>名称</button>
-            <button type="button" className={sortBy === "count" ? "on" : ""} aria-pressed={sortBy === "count"} onClick={() => updateSort("count")}>数量</button>
+          <div className="seg">
+            <button type="button" className={sortBy === "name" ? "on" : ""} aria-pressed={sortBy === "name"} onClick={() => updateSort("name")}>{t("avatarRail.sortName")}</button>
+            <button type="button" className={sortBy === "count" ? "on" : ""} aria-pressed={sortBy === "count"} onClick={() => updateSort("count")}>{t("avatarRail.sortCount")}</button>
           </div>
         </div>
-        <div className="row" title="多选头像时的语义：任一 / 全部">
-          <span className="hint">匹配</span>
+        <div className="row">
           <div className="seg">
-            <button type="button" className={props.match === "any" ? "on" : ""} aria-pressed={props.match === "any"} onClick={() => props.onMatch("any")}>任一</button>
-            <button type="button" className={props.match === "all" ? "on" : ""} aria-pressed={props.match === "all"} onClick={() => props.onMatch("all")}>全部</button>
+            <button type="button" className={props.match === "any" ? "on" : ""} aria-pressed={props.match === "any"} onClick={() => props.onMatch("any")}>{t("avatarRail.matchAny")}</button>
+            <button type="button" className={props.match === "all" ? "on" : ""} aria-pressed={props.match === "all"} onClick={() => props.onMatch("all")}>{t("avatarRail.all")}</button>
           </div>
           <span className="spacer" />
-          <span className="hint">已选 {props.selected.length}</span>
+          <span className="hint">{props.selected.length}</span>
           {props.selected.length > 0 && (
-            <button type="button" className="btn tiny ghost" onClick={props.onClear}>清空</button>
+            <button type="button" className="btn tiny ghost" onClick={props.onClear}>{t("avatarRail.clearSelection")}</button>
           )}
         </div>
       </div>
       <div className="col-scroll">
-        {props.loading && <div className="empty"><span className="spin" /> 载入头像…</div>}
-        {!props.loading && !shown.length && <div className="empty">没有匹配的头像</div>}
+        {props.loading && <div className="empty"><span className="spin" /> {t("common.loading")}</div>}
+        {!props.loading && !shown.length && <div className="empty">{t("avatarRail.empty")}</div>}
         <div className="avatar-list">
           {shown.map((a) => {
             const on = sel.has(a.id);
@@ -132,7 +133,7 @@ export function AvatarRail(props: {
                 className={"avatar-row" + (on ? " on" : "")}
                 aria-pressed={on}
                 onClick={() => props.onToggle(a.id)}
-                title={`${a.name}（${a.kind}）\n别名：${a.aliases.join("、") || "—"}\n拥有：${a.owned ? "是" : "否"}\n命中条目：${a.itemCount}`}
+                title={`${a.name} (${a.kind})\n${t("avatarRail.aliases")}: ${a.aliases.join(", ") || "—"}\n${a.owned ? t("avatarRail.ownedYes") : t("avatarRail.ownedNo")} · ${t("search.resultSummary", { total: a.itemCount })}`}
               >
                 {isUrlLike(a.coverPath)
                   ? <img className="avatar-cover" src={a.coverPath as string} alt={a.name} loading="lazy" />
@@ -140,27 +141,28 @@ export function AvatarRail(props: {
                 <span style={{ minWidth: 0 }}>
                   <span className="avatar-name" style={{ display: "block" }}>{a.name}</span>
                   <span className="avatar-sub" style={{ display: "block" }}>
-                    {a.kind} · {a.aliases.length} 别名
+                    {a.kind} · {t("avatarRail.aliasCount", { count: a.aliases.length })}
                   </span>
                 </span>
                 <span className="row" style={{ gap: "6px" }}>
-                  <span className={a.owned ? "owned-dot" : "unowned-dot"} title={a.owned ? "已拥有" : "未拥有"} />
-                  <span className="badge" title="命中条目数">{a.itemCount}</span>
+                  <span className={a.owned ? "owned-dot" : "unowned-dot"} title={a.owned ? t("avatarRail.ownedYes") : t("avatarRail.ownedNo")} />
+                  <span className="badge" title={t("search.resultSummary", { total: a.itemCount })}>{a.itemCount}</span>
                 </span>
               </button>
               <button type="button" className="btn tiny avatar-alias-toggle" disabled={aliasBusy}
-                aria-label={`编辑 ${a.name} 的别名`} aria-expanded={aliasAvatarId === a.id}
-                title="编辑别名" onClick={() => openAliases(a.id)}>别名</button>
+                aria-label={`${t("avatarRail.aliases")}: ${a.name}`} aria-expanded={aliasAvatarId === a.id}
+                title={t("avatarRail.aliases")} onClick={() => openAliases(a.id)}>{t("avatarRail.aliases")}</button>
                 </div>
               {aliasAvatarId === a.id && (
                 <div className="avatar-alias-editor">
+                  {!aliasRows.length && <div className="hint">{t("avatarRail.noAliases")}</div>}
                   {aliasRows.map((row) => <div className="row" key={row.id}>
                     <span className="hint" style={{ flex: 1 }}>{row.alias}</span>
-                    <button className="btn tiny ghost" disabled={aliasBusy} onClick={() => void deleteAlias(row)} aria-label={`移除别名 ${row.alias}`}>×</button>
+                    <button className="btn tiny ghost" disabled={aliasBusy} onClick={() => void deleteAlias(row)} aria-label={`${t("common.remove")} ${row.alias}`}>×</button>
                   </div>)}
                   <form className="row" onSubmit={(event) => { event.preventDefault(); void saveAlias(); }}>
-                    <input type="text" aria-label="新别名" value={aliasText} onChange={(e) => setAliasText(e.target.value)} placeholder="输入别名" />
-                    <button type="submit" className="btn tiny" disabled={aliasBusy || !aliasText.trim()}>{aliasBusy ? "保存中…" : "添加"}</button>
+                    <input type="text" aria-label={t("avatarRail.aliasPlaceholder")} value={aliasText} onChange={(e) => setAliasText(e.target.value)} placeholder={t("avatarRail.aliasPlaceholder")} />
+                    <button type="submit" className="btn tiny" disabled={aliasBusy || !aliasText.trim()}>{aliasBusy ? t("common.saving") : t("avatarRail.addAlias")}</button>
                   </form>
                   {aliasError && <div className="hint" role="alert">{aliasError}</div>}
                 </div>

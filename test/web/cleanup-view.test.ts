@@ -21,6 +21,7 @@ import {
   ApiError, createCleanupFilter, deleteCleanupFilter, ignoreCleanupTodo, listCleanupFilters,
   listCleanupIgnores, listCleanupTodos, restoreCleanupIgnore, updateCleanupFilter,
 } from "../../apps/web/src/api";
+import { tTools } from "../../apps/web/src/i18n/modules/tools";
 
 // ---------------- 纯函数 ----------------
 
@@ -260,7 +261,7 @@ test("面板接到 8 个真实端点；四 tabs/搜索/头像分类/已忽略/�
     assert.ok(imports.includes(fn), "CleanupPanel 未从 ../api 导入 " + fn);
   }
   const text = readFileSync(PANEL_PATH, "utf8");
-  for (const s of ["整理待办", "已忽略管理", "保存筛选", "排除本地条目", "包含本地条目", "恢复", "忽略", "搜索"]) {
+  for (const s of ["cleanup.title", "cleanup.openIgnoreMgmt", "cleanup.saveFilter", "cleanup.excludeLocal", "cleanup.includeLocal", "cleanup.restore", "cleanup.ignore", "cleanup.searchAria"]) {
     assert.ok(text.includes(s), "面板缺少文案/入口：" + s);
   }
   assert.ok(text.includes("MISSING_FILE_NOTE"), "missing_file 行必须显示非实时磁盘检查提示");
@@ -296,8 +297,8 @@ function buildHandler(sf: ts.SourceFile, name: string, deps: string[]): (...vals
   const js = ts.transpileModule("const __h = " + expr + ";", {
     compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS },
   }).outputText;
-  const factory = new Function(...deps, js + "\nreturn __h;") as (...vals: unknown[]) => (...args: unknown[]) => unknown;
-  return factory;
+  const factory = new Function(...deps, "tt", js + "\nreturn __h;") as (...vals: unknown[]) => (...args: unknown[]) => unknown;
+  return (...vals: unknown[]) => factory(...vals, tTools);
 }
 
 const flush = () => new Promise((r) => setTimeout(r, 0));

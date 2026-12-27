@@ -8,45 +8,48 @@ import type {
 } from "../types";
 import type { UnityLiveStatus } from "../use-unity-live-status";
 import { compareMcpSemver, installCanApply, installChangeLabel } from "../unity-install-view";
+import { useI18n } from "../i18n";
+import { tWorkbench, useWorkbenchT } from "../i18n/modules/workbench";
 import { formatDate } from "../util";
 import { Badge, Spinner } from "./ui";
 
-const PREREQ_LABEL: Record<string, string> = {
-  unity_version: "Unity 版本",
-  uv: "uv 环境",
-  git: "Git",
-  writable: "目录可写",
-  editor: "Editor 状态",
-};
+const PREREQ_KEY = {
+  unity_version: "mcp.prereq.unity_version",
+  uv: "mcp.prereq.uv",
+  git: "mcp.prereq.git",
+  writable: "mcp.prereq.writable",
+  editor: "mcp.prereq.editor",
+} as const;
 
 function statusBadge(
   kind: "server" | "bridge" | "tool" | "compile" | "upm",
   value: string,
+  t: ReturnType<typeof useI18n>["t"],
 ): { label: string; tone: "ok" | "warn" | "bad" | "muted" } {
   if (kind === "server") {
-    if (value === "connected") return { label: "已连接", tone: "ok" };
-    if (value === "unreachable") return { label: "未连接", tone: "warn" };
-    return { label: "未检测", tone: "muted" };
+    if (value === "connected") return { label: t("mcp.stConnected"), tone: "ok" };
+    if (value === "unreachable") return { label: t("mcp.stDisconnected"), tone: "warn" };
+    return { label: t("mcp.stUnchecked"), tone: "muted" };
   }
   if (kind === "bridge") {
-    if (value === "connected") return { label: "已匹配当前工程", tone: "ok" };
-    if (value === "editor_not_open") return { label: "Unity 未打开", tone: "warn" };
-    if (value === "project_mismatch") return { label: "打开了其他工程", tone: "warn" };
-    return { label: "未检测", tone: "muted" };
+    if (value === "connected") return { label: t("mcp.stMatched"), tone: "ok" };
+    if (value === "editor_not_open") return { label: t("mcp.stEditorClosed"), tone: "warn" };
+    if (value === "project_mismatch") return { label: t("mcp.stMismatch"), tone: "warn" };
+    return { label: t("mcp.stUnchecked"), tone: "muted" };
   }
   if (kind === "tool") {
-    if (value === "compatible") return { label: "兼容可用", tone: "ok" };
-    if (value === "incompatible") return { label: "不兼容", tone: "bad" };
-    return { label: "未检测", tone: "muted" };
+    if (value === "compatible") return { label: t("mcp.stCompatible"), tone: "ok" };
+    if (value === "incompatible") return { label: t("mcp.stIncompatible"), tone: "bad" };
+    return { label: t("mcp.stUnchecked"), tone: "muted" };
   }
   if (kind === "compile") {
-    if (value === "ok") return { label: "无报错", tone: "ok" };
-    if (value === "errors") return { label: "存在编译错误", tone: "bad" };
-    return { label: "未检测", tone: "muted" };
+    if (value === "ok") return { label: t("mcp.stCompileOk"), tone: "ok" };
+    if (value === "errors") return { label: t("mcp.stCompileErr"), tone: "bad" };
+    return { label: t("mcp.stUnchecked"), tone: "muted" };
   }
-  if (value === "resolved") return { label: "已解析", tone: "ok" };
-  if (value === "pending") return { label: "等待 Unity 解析", tone: "warn" };
-  return { label: "未知", tone: "muted" };
+  if (value === "resolved") return { label: t("mcp.stResolved"), tone: "ok" };
+  if (value === "pending") return { label: t("mcp.stPending"), tone: "warn" };
+  return { label: t("mcp.stUnchecked"), tone: "muted" };
 }
 
 export function UnityMcpPanel(props: {
@@ -55,6 +58,8 @@ export function UnityMcpPanel(props: {
   onClose: () => void;
   onToast: (kind: "ok" | "bad" | "info", text: string) => void;
 }) {
+  const { t } = useI18n();
+  const tw = useWorkbenchT();
   const currentEditor = props.unity.status?.ok ? props.unity.status.editor : undefined;
   const [projectPath, setProjectPath] = useState(() => currentEditor?.projectPath ?? props.projects[0]?.path ?? "");
   const [latest, setLatest] = useState<UnityMcpLatestRelease | null>(null);
@@ -89,11 +94,11 @@ export function UnityMcpPanel(props: {
       const info = await unityInstallLatest(refresh);
       setLatest(info);
       if (refresh) {
-        if (info.latestVersion) onToastRef.current("ok", `已获取最新版本：v${info.latestVersion}`);
-        else onToastRef.current("info", info.error || "暂无法联网获取最新版，已使用内置稳定版");
+        if (info.latestVersion) onToastRef.current("ok", tWorkbench("mcp.toastLatestOk", { ver: info.latestVersion }));
+        else onToastRef.current("info", info.error || tWorkbench("mcp.toastLatestFallback"));
       }
     } catch (e) {
-      if (refresh) onToastRef.current("bad", "检查最新版本失败：" + describeError(e));
+      if (refresh) onToastRef.current("bad", tWorkbench("mcp.toastLatestErr", { err: describeError(e) }));
     } finally {
       setCheckingLatest(false);
     }
@@ -152,7 +157,7 @@ export function UnityMcpPanel(props: {
     } catch (e) {
       const msg = describeError(e);
       setError(msg);
-      onToastRef.current("bad", "选择工程目录失败：" + msg);
+      onToastRef.current("bad", tWorkbench("mcp.toastBrowseErr", { err: msg }));
     }
   };
 
@@ -162,11 +167,11 @@ export function UnityMcpPanel(props: {
       const live = await props.unity.refresh();
       const ed = live?.ok ? live.editor : undefined;
       if (!ed?.projectPath) {
-        props.onToast("bad", "未检测到已连接的 Unity 工程");
+        props.onToast("bad", tw("mcp.toastNoEditor"));
         return;
       }
       selectProjectPath(ed.projectPath);
-      props.onToast("ok", "已切换到当前 Unity 工程：" + (ed.projectName || ed.projectPath));
+      props.onToast("ok", tw("mcp.toastSwitchedEditor", { name: ed.projectName || ed.projectPath }));
     } finally {
       setBusy("");
     }
@@ -174,8 +179,8 @@ export function UnityMcpPanel(props: {
 
   const runPreview = async () => {
     const p = projectPath.trim();
-    if (!p) { props.onToast("bad", "请先选择 Unity 工程路径"); return; }
-    if (!targetVersion) { props.onToast("bad", "请输入有效的目标版本号（如 10.0.0）"); return; }
+    if (!p) { props.onToast("bad", tw("mcp.toastNeedProject")); return; }
+    if (!targetVersion) { props.onToast("bad", tw("mcp.toastNeedVersion")); return; }
     setBusy("preview");
     setError("");
     setConfirmReplace(false);
@@ -184,14 +189,14 @@ export function UnityMcpPanel(props: {
       setPreview(next);
       setProbe(null);
       if (next.package.change === "none") {
-        props.onToast("info", `当前工程已安装 v${next.package.targetVersion}，无需更改`);
+        props.onToast("info", tw("mcp.toastAlreadyInstalled", { ver: next.package.targetVersion }));
       } else {
-        props.onToast("info", `已生成变更预览（未写入文件）：${installChangeLabel(next.package.change)}`);
+        props.onToast("info", tw("mcp.toastPreviewReady", { change: installChangeLabel(next.package.change) }));
       }
     } catch (e) {
       const msg = describeError(e);
       setError(msg);
-      props.onToast("bad", "预览失败：" + msg);
+      props.onToast("bad", tw("mcp.toastPreviewErr", { err: msg }));
     } finally {
       setBusy("");
     }
@@ -200,7 +205,7 @@ export function UnityMcpPanel(props: {
   const runApply = async () => {
     if (!preview) return;
     if (!installCanApply(preview, confirmReplace)) {
-      props.onToast("bad", preview.package.change === "conflict" ? "存在冲突，无法自动写入" : "请先勾选确认更新/替换版本");
+      props.onToast("bad", preview.package.change === "conflict" ? tw("mcp.toastConflict") : tw("mcp.toastConfirmReplace"));
       return;
     }
     setBusy("apply");
@@ -209,7 +214,7 @@ export function UnityMcpPanel(props: {
     try {
       const res = await unityInstallApply(preview.previewId, confirmReplace);
       applied = true;
-      const actionText = preview.package.change === "replace" ? "更新" : "安装";
+      const actionText = preview.package.change === "replace" ? tw("mcp.actionUpdate") : tw("mcp.actionInstall");
       setPreview(null);
       setConfirmReplace(false);
       let opFetchError = "";
@@ -226,21 +231,21 @@ export function UnityMcpPanel(props: {
       }
       await refreshStatus(projectPath, targetVersion);
       if (opFetchError) {
-        const notice = `manifest.json 已写入，但读取操作详情失败：${opFetchError}`;
+        const notice = tw("mcp.toastOpFetchErr", { err: opFetchError });
         setError(notice);
         props.onToast("info", notice);
       } else {
         props.onToast(
           "ok",
           res.status === "already_installed"
-            ? "该版本已安装，未修改文件"
-            : `MCP ${actionText}配置已安全写入 manifest.json（已自动备份）`,
+            ? tw("mcp.toastNoChange")
+            : tw("mcp.toastApplied", { action: actionText }),
         );
       }
     } catch (e) {
       const msg = describeError(e);
       setError(msg);
-      props.onToast("bad", (applied ? "manifest.json 已写入，但后续刷新失败：" : "写入失败：") + msg);
+      props.onToast("bad", applied ? tw("mcp.toastApplyPostErr", { err: msg }) : tw("mcp.toastApplyErr", { err: msg }));
     } finally {
       setBusy("");
     }
@@ -263,7 +268,7 @@ export function UnityMcpPanel(props: {
   const runProbe = async () => {
     const p = projectPath.trim();
     if (!p && !preview && !operation) {
-      props.onToast("bad", "请先选择 Unity 工程");
+      props.onToast("bad", tw("mcp.toastNeedProjectShort"));
       return;
     }
     setBusy("probe");
@@ -284,14 +289,14 @@ export function UnityMcpPanel(props: {
       setProbe(next);
       await refreshStatus(p, targetVersion);
       if (next.server === "connected" && next.projectMatch && next.tool === "compatible") {
-        props.onToast("ok", "Unity MCP 连接正常，工具兼容可用！");
+        props.onToast("ok", tw("mcp.toastProbeOk"));
       } else {
-        props.onToast("info", next.warnings[0] || "已更新探测结果，请查看下方状态指示灯");
+        props.onToast("info", next.warnings[0] || tw("mcp.toastProbeUpdated"));
       }
     } catch (e) {
       const msg = describeError(e);
       setError(msg);
-      props.onToast("bad", "验证连接失败：" + msg);
+      props.onToast("bad", tw("mcp.toastProbeErr", { err: msg }));
     } finally {
       if (tempPreviewId) {
         void unityInstallCancelPreview(tempPreviewId).catch(() => {});
@@ -302,18 +307,18 @@ export function UnityMcpPanel(props: {
 
   const runRollback = async () => {
     if (!operation?.operationId) return;
-    if (!window.confirm("确认回滚本次 manifest.json 修改并恢复到操作前的备份？")) return;
+    if (!window.confirm(tw("mcp.confirmRollback"))) return;
     setBusy("rollback");
     setError("");
     try {
       const rolled = await unityInstallRollback(operation.operationId);
       setOperation(rolled);
       await refreshStatus(projectPath, targetVersion);
-      props.onToast("ok", "已回滚 manifest.json 到修改前的备份");
+      props.onToast("ok", tw("mcp.toastRollbackOk"));
     } catch (e) {
       const msg = describeError(e);
       setError(msg);
-      props.onToast("bad", "回滚失败：" + msg);
+      props.onToast("bad", tw("mcp.toastRollbackErr", { err: msg }));
     } finally {
       setBusy("");
     }
@@ -325,14 +330,14 @@ export function UnityMcpPanel(props: {
   const hasVersionSwitch = status?.config === "not_applied" && !!currentVer && versionDiff !== 0;
 
   const primaryActionLabel = useMemo(() => {
-    if (!status) return `检查并预览 v${targetVersion || bundledVersion}`;
-    if (status.config === "conflict") return "存在配置冲突";
-    if (status.config === "applied") return `已安装 v${targetVersion}（重新预览）`;
-    if (hasUpgrade) return `预览更新（v${currentVer} → v${targetVersion}）`;
-    if (hasVersionSwitch) return `预览切换（v${currentVer} → v${targetVersion}）`;
-    if (currentVer) return `预览修复配置（→ v${targetVersion}）`;
-    return `预览安装 v${targetVersion}`;
-  }, [status, targetVersion, bundledVersion, hasUpgrade, hasVersionSwitch, currentVer]);
+    if (!status) return tw("mcp.btnCheckPreview", { ver: targetVersion || bundledVersion });
+    if (status.config === "conflict") return tw("mcp.btnConflict");
+    if (status.config === "applied") return tw("mcp.btnInstalledRepreview", { ver: targetVersion });
+    if (hasUpgrade) return tw("mcp.btnPreviewUpdate", { from: currentVer, to: targetVersion });
+    if (hasVersionSwitch) return tw("mcp.btnPreviewSwitch", { from: currentVer, to: targetVersion });
+    if (currentVer) return tw("mcp.btnPreviewRepair", { ver: targetVersion });
+    return tw("mcp.btnPreviewInstall", { ver: targetVersion });
+  }, [status, targetVersion, bundledVersion, hasUpgrade, hasVersionSwitch, currentVer, tw]);
 
   const effectiveProbe = probe ?? (status ? {
     server: status.server,
@@ -347,68 +352,68 @@ export function UnityMcpPanel(props: {
   return (
     <div className="drawer mcp-panel">
       <div className="drawer-head">
-        <h3>Unity MCP 安装与更新</h3>
+        <h3>{t("mcp.title")}</h3>
         <button type="button" className="btn tiny" disabled={checkingLatest} onClick={() => void fetchLatest(true)}>
-          {checkingLatest ? "检查中…" : "检查最新版"}
+          {checkingLatest ? t("mcp.checking") : t("mcp.checkLatest")}
         </button>
-        <button type="button" className="btn" data-dialog-close onClick={props.onClose}>关闭</button>
+        <button type="button" className="btn" data-dialog-close onClick={props.onClose}>{t("common.close")}</button>
       </div>
 
       <div className="mcp-body">
         <section className="mcp-card">
           <div className="mcp-card-head">
             <div className="row wrap" style={{ gap: "8px" }}>
-              <b>MCP 插件版本</b>
-              <span className="hint">官方包 <code className="mono">com.coplaydev.unity-mcp</code></span>
+              <b>{t("mcp.pluginVersion")}</b>
+              <span className="hint">{t("mcp.officialPkg")} <code className="mono">com.coplaydev.unity-mcp</code></span>
             </div>
             <div className="row" style={{ gap: "6px" }}>
               {latest?.latestVersion ? (
-                <Badge tone="ok">GitHub 最新 v{latest.latestVersion}</Badge>
+                <Badge tone="ok">{t("mcp.githubLatest", { ver: latest.latestVersion })}</Badge>
               ) : (
-                <Badge tone="muted">{checkingLatest ? "正在检查最新…" : `内置稳定版 v${bundledVersion}`}</Badge>
+                <Badge tone="muted">{checkingLatest ? t("mcp.checking") : t("mcp.bundledVer", { ver: bundledVersion })}</Badge>
               )}
               {latest?.releaseUrl && (
-                <a className="btn tiny ghost" href={latest.releaseUrl} target="_blank" rel="noreferrer">发布说明 ↗</a>
+                <a className="btn tiny ghost" href={latest.releaseUrl} target="_blank" rel="noreferrer">{t("mcp.releaseNotes")}</a>
               )}
             </div>
           </div>
 
           <div className="mcp-ver-row">
-            <div className="seg" role="group" aria-label="目标版本">
+            <div className="seg" role="group" aria-label={tw("mcp.verGroupAria")}>
               <button
                 type="button"
                 className={versionMode === "latest" ? "on" : ""}
                 onClick={() => { setVersionMode("latest"); setPreview(null); }}
               >
-                最新版 {latest?.latestVersion ? `v${latest.latestVersion}` : `(v${bundledVersion})`}
+                {t("mcp.modeLatest")} {latest?.latestVersion ? `v${latest.latestVersion}` : `(v${bundledVersion})`}
               </button>
               <button
                 type="button"
                 className={versionMode === "bundled" ? "on" : ""}
                 onClick={() => { setVersionMode("bundled"); setPreview(null); }}
               >
-                稳定版 v{bundledVersion}
+                {t("mcp.modeBundled")} v{bundledVersion}
               </button>
               <button
                 type="button"
                 className={versionMode === "custom" ? "on" : ""}
                 onClick={() => { setVersionMode("custom"); setPreview(null); }}
               >
-                指定版本
+                {t("mcp.modeCustom")}
               </button>
             </div>
             {versionMode === "custom" && (
               <input
                 type="text"
                 className="mcp-ver-input"
-                aria-label="自定义版本号"
-                placeholder="例如 10.0.0"
+                aria-label={tw("mcp.customVerAria")}
+                placeholder={tw("mcp.customVerPlaceholder")}
                 value={customVersion}
                 onChange={(e) => { setCustomVersion(e.target.value); setPreview(null); }}
               />
             )}
             {latest?.publishedAt && (
-              <span className="hint">发布于 {formatDate(latest.publishedAt)}</span>
+              <span className="hint">{tw("mcp.publishedAt", { date: formatDate(latest.publishedAt) })}</span>
             )}
             {latest?.error && <span className="hint" style={{ color: "var(--warn)" }}>{latest.error}</span>}
           </div>
@@ -416,24 +421,24 @@ export function UnityMcpPanel(props: {
 
         <section className="mcp-card">
           <div className="mcp-card-head">
-            <b>目标 Unity 工程</b>
+            <b>{t("mcp.targetProject")}</b>
             <div className="row wrap" style={{ gap: "6px" }}>
               {props.projects.length > 0 && (
                 <select
                   className="mcp-proj-select"
-                  aria-label="选择已登记的 Unity 工程"
+                  aria-label={tw("mcp.registeredAria")}
                   value={props.projects.some((p) => p.path === projectPath) ? projectPath : ""}
                   onChange={(e) => { if (e.target.value) selectProjectPath(e.target.value); }}
                 >
-                  <option value="">已登记工程…</option>
+                  <option value="">{t("mcp.registeredProjects")}</option>
                   {props.projects.map((p) => <option key={p.id} value={p.path}>{p.name}</option>)}
                 </select>
               )}
               <button type="button" className="btn tiny" disabled={!!busy} onClick={() => void useCurrentEditor()}>
-                {busy === "editor" ? "读取中…" : currentEditor ? `当前工程 (${currentEditor.projectName || "Unity"})` : "读取当前 Unity"}
+                {busy === "editor" ? tw("mcp.reading") : currentEditor ? t("mcp.currentProjectBtn", { name: currentEditor.projectName || "Unity" }) : t("mcp.readCurrentUnity")}
               </button>
               {canBrowseFolder && (
-                <button type="button" className="btn tiny" disabled={!!busy} onClick={() => void browseFolder()}>浏览文件夹…</button>
+                <button type="button" className="btn tiny" disabled={!!busy} onClick={() => void browseFolder()}>{t("mcp.browseFolder")}</button>
               )}
             </div>
           </div>
@@ -442,8 +447,8 @@ export function UnityMcpPanel(props: {
             <input
               type="text"
               value={projectPath}
-              aria-label="Unity 工程根目录"
-              placeholder="选择或粘贴 Unity 工程根目录（需含 Packages/manifest.json）"
+              aria-label={tw("mcp.rootPathAria")}
+              placeholder={t("mcp.pathPlaceholder")}
               onChange={(e) => selectProjectPath(e.target.value)}
             />
             <button
@@ -452,7 +457,7 @@ export function UnityMcpPanel(props: {
               disabled={statusLoading || !projectPath.trim()}
               onClick={() => void refreshStatus(projectPath, targetVersion)}
             >
-              {statusLoading ? <Spinner /> : "检测"}
+              {statusLoading ? <Spinner /> : t("mcp.detectBtn")}
             </button>
           </div>
 
@@ -463,14 +468,14 @@ export function UnityMcpPanel(props: {
               <div className="mcp-status-meta">
                 <b>{status.projectName}</b>
                 <Badge tone="muted">Unity {status.unityVersion}</Badge>
-                {status.config === "applied" && <Badge tone="ok">已安装 v{status.targetVersion}（最新目标）</Badge>}
-                {status.config === "not_applied" && !currentVer && <Badge tone="warn">尚未安装 Unity MCP</Badge>}
-                {hasUpgrade && <Badge tone="violet">可更新：v{currentVer} → v{targetVersion}</Badge>}
+                {status.config === "applied" && <Badge tone="ok">{t("mcp.installedLatest", { ver: status.targetVersion })}</Badge>}
+                {status.config === "not_applied" && !currentVer && <Badge tone="warn">{t("mcp.notInstalled")}</Badge>}
+                {hasUpgrade && <Badge tone="violet">{t("mcp.upgradable", { from: currentVer, to: targetVersion })}</Badge>}
                 {status.config === "not_applied" && !!currentVer && !hasUpgrade && (
-                  <Badge tone="warn">当前 v{currentVer} ≠ 目标 v{targetVersion}</Badge>
+                  <Badge tone="warn">{tw("mcp.verMismatchBadge", { from: currentVer, to: targetVersion })}</Badge>
                 )}
-                {status.config === "conflict" && <Badge tone="bad">配置冲突（如本地路径）</Badge>}
-                <Badge tone={statusBadge("upm", status.upm).tone}>UPM：{statusBadge("upm", status.upm).label}</Badge>
+                {status.config === "conflict" && <Badge tone="bad">{t("mcp.conflict")}</Badge>}
+                <Badge tone={statusBadge("upm", status.upm, t).tone}>UPM：{statusBadge("upm", status.upm, t).label}</Badge>
               </div>
               <div className="row wrap" style={{ gap: "6px" }}>
                 <button
@@ -487,7 +492,7 @@ export function UnityMcpPanel(props: {
                   disabled={!!busy || !projectPath.trim()}
                   onClick={() => void runProbe()}
                 >
-                  {busy === "probe" ? "验证中…" : "验证 Unity 连接"}
+                  {busy === "probe" ? t("mcp.verifying") : t("mcp.verifyConn")}
                 </button>
               </div>
             </div>
@@ -498,26 +503,26 @@ export function UnityMcpPanel(props: {
           <section className="mcp-card mcp-preview-card">
             <div className="mcp-card-head">
               <div className="row wrap" style={{ gap: "8px" }}>
-                <b>变更预览</b>
+                <b>{t("mcp.previewChanges")}</b>
                 <Badge tone={preview.package.change === "conflict" ? "bad" : preview.package.change === "none" ? "ok" : "violet"}>
                   {preview.package.change === "replace"
-                    ? `更新/替换 → v${preview.package.targetVersion}`
+                    ? tw("mcp.replaceLabel", { ver: preview.package.targetVersion })
                     : `${installChangeLabel(preview.package.change)} v${preview.package.targetVersion}`}
                 </Badge>
               </div>
-              <button type="button" className="btn tiny ghost" disabled={!!busy} onClick={() => void runCancelPreview()}>取消预览</button>
+              <button type="button" className="btn tiny ghost" disabled={!!busy} onClick={() => void runCancelPreview()}>{t("mcp.cancelPreview")}</button>
             </div>
 
             <div className="mcp-prereqs">
               {preview.prerequisites.filter((p) => p.id !== "editor").map((p) => (
                 <Badge key={p.id} tone={p.status === "ok" ? "ok" : "warn"} title={p.detail}>
-                  {PREREQ_LABEL[p.id] ?? p.id} {p.status === "ok" ? "✓" : "⚠"}
+                  {p.id in PREREQ_KEY ? tw(PREREQ_KEY[p.id as keyof typeof PREREQ_KEY]) : p.id} {p.status === "ok" ? "✓" : "⚠"}
                 </Badge>
               ))}
             </div>
 
             {preview.diff ? (
-              <div className="mcp-diff" role="region" aria-label="manifest.json 变更差异">
+              <div className="mcp-diff" role="region" aria-label={tw("mcp.diffAria")}>
                 {preview.diff.split(/\r?\n/).map((line, i) => (
                   <div key={i} className={`mcp-diff-line ${line.startsWith("+") ? "add" : line.startsWith("-") ? "del" : ""}`}>
                     {line}
@@ -525,12 +530,10 @@ export function UnityMcpPanel(props: {
                 ))}
               </div>
             ) : (
-              <div className="hint">manifest.json 无需改动。</div>
+              <div className="hint">{t("mcp.noManifestChange")}</div>
             )}
 
-            <div className="hint">
-              仅修改 <span className="mono">Packages/manifest.json</span> 的目标依赖，写入前会自动备份到本机备份目录，随时可一键回滚。建议先在 Unity 中保存当前场景。
-            </div>
+            <div className="hint">{tw("mcp.manifestSafeHint")}</div>
 
             {preview.warnings.filter((w) => !w.includes("Editor 未提供")).length > 0 && (
               <div className="notice warn">
@@ -542,8 +545,8 @@ export function UnityMcpPanel(props: {
               <label className="chk">
                 <input type="checkbox" checked={confirmReplace} onChange={(e) => setConfirmReplace(e.target.checked)} />
                 <span>
-                  确认将 <code className="mono">{preview.package.id}</code>
-                  {preview.package.current?.version ? ` 从 v${preview.package.current.version}` : ""} 更新为 <b>v{preview.package.targetVersion}</b>
+                  {tw("mcp.confirmReplacePrefix")} <code className="mono">{preview.package.id}</code>
+                  {preview.package.current?.version ? ` ${tw("mcp.confirmReplaceFrom", { ver: preview.package.current.version })}` : ""} {tw("mcp.confirmReplaceTo")} <b>v{preview.package.targetVersion}</b>
                 </span>
               </label>
             )}
@@ -556,9 +559,9 @@ export function UnityMcpPanel(props: {
                   disabled={!!busy || !installCanApply(preview, confirmReplace)}
                   onClick={() => void runApply()}
                 >
-                  {busy === "apply" ? <Spinner /> : preview.package.change === "replace" ? `确认更新到 v${preview.package.targetVersion}` : `确认安装 v${preview.package.targetVersion}`}
+                  {busy === "apply" ? <Spinner /> : preview.package.change === "replace" ? t("mcp.confirmUpdate", { ver: preview.package.targetVersion }) : t("mcp.confirmInstall", { ver: preview.package.targetVersion })}
                 </button>
-                <button type="button" className="btn ghost" disabled={!!busy} onClick={() => void runCancelPreview()}>取消</button>
+                <button type="button" className="btn ghost" disabled={!!busy} onClick={() => void runCancelPreview()}>{t("common.cancel")}</button>
               </div>
             )}
           </section>
@@ -569,27 +572,25 @@ export function UnityMcpPanel(props: {
             <div className="mcp-card-head">
               <div className="row wrap" style={{ gap: "8px" }}>
                 <Badge tone={operation.status === "config_applied" ? "ok" : operation.status === "rolled_back" ? "warn" : "muted"}>
-                  {operation.status === "config_applied" ? "配置已写入" : operation.status === "rolled_back" ? "已回滚" : operation.status}
+                  {operation.status === "config_applied" ? t("mcp.appliedBadge") : operation.status === "rolled_back" ? t("mcp.rolledBackBadge") : operation.status}
                 </Badge>
-                <b>目标版本 v{operation.targetVersion}</b>
+                <b>{tw("mcp.targetVerLabel", { ver: operation.targetVersion })}</b>
               </div>
               <div className="row" style={{ gap: "6px" }}>
                 {operation.status === "config_applied" && (
                   <>
                     <button type="button" className="btn tiny primary" disabled={!!busy} onClick={() => void runProbe()}>
-                      {busy === "probe" ? "验证中…" : "验证 Unity 连接"}
+                      {busy === "probe" ? t("mcp.verifying") : t("mcp.verifyConn")}
                     </button>
                     <button type="button" className="btn tiny danger" disabled={!!busy} onClick={() => void runRollback()}>
-                      {busy === "rollback" ? "回滚中…" : "回滚本次修改"}
+                      {busy === "rollback" ? tw("mcp.rollingBack") : t("mcp.rollbackBtn")}
                     </button>
                   </>
                 )}
               </div>
             </div>
             {operation.status === "config_applied" && (
-              <div className="hint">
-                下一步：切回 Unity 窗口等待 Package Manager 自动拉取并完成编译，确认 MCP Server 启动后再点击「验证 Unity 连接」。
-              </div>
+              <div className="hint">{tw("mcp.nextStepHint")}</div>
             )}
           </section>
         )}
@@ -597,15 +598,15 @@ export function UnityMcpPanel(props: {
         {effectiveProbe && (
           <section className="mcp-card">
             <div className="mcp-card-head">
-              <b>连接与就绪状态</b>
+              <b>{t("mcp.connStatus")}</b>
               <button type="button" className="btn tiny ghost" disabled={!!busy || !projectPath.trim()} onClick={() => void runProbe()}>
-                {busy === "probe" ? "探测中…" : "重新验证"}
+                {busy === "probe" ? t("mcp.verifying") : t("mcp.reverify")}
               </button>
             </div>
             <div className="mcp-steps-grid">
               {(["server", "bridge", "tool", "compile"] as const).map((k) => {
-                const info = statusBadge(k, effectiveProbe[k]);
-                const titles = { server: "MCP 服务", bridge: "Editor 桥接", tool: "工具兼容", compile: "脚本编译" };
+                const info = statusBadge(k, effectiveProbe[k], t);
+                const titles = { server: t("mcp.stepServer"), bridge: t("mcp.stepBridge"), tool: t("mcp.stepTool"), compile: t("mcp.stepCompile") };
                 return (
                   <div className="mcp-step-cell" key={k}>
                     <span className="hint">{titles[k]}</span>
@@ -616,12 +617,12 @@ export function UnityMcpPanel(props: {
             </div>
             {probe?.editor && (
               <div className="hint">
-                当前连接 Editor：{probe.editor.projectName}（Unity {probe.editor.unityVersion}）
+                {tw("mcp.currentEditor", { name: probe.editor.projectName, ver: probe.editor.unityVersion })}
               </div>
             )}
             {effectiveProbe.warnings.length > 0 && (
               <div className="hint" style={{ color: "var(--warn)" }}>
-                提示：{effectiveProbe.warnings.join("；")}
+                {tw("mcp.warningsPrefix", { warnings: effectiveProbe.warnings.join("；") })}
               </div>
             )}
           </section>

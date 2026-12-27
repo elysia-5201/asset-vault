@@ -1,4 +1,5 @@
 import { describeError, getItem, workbenchItems, type ProjectRow } from "./api";
+import { tHelper } from "./i18n/modules/helpers";
 import type { WorkbenchItem } from "./types";
 import type { LoadoutCompatibility, LoadoutPackagePin } from "@core/loadout-outfit";
 import { sameSlot } from "./workbench-focus";
@@ -32,17 +33,17 @@ async function loadMaterial(item: Material): Promise<LoadoutPackages> {
     }
     if (units.some((unit) => unit.importable)) return { ...item, units };
     if (units.length) {
-      if (units.every((unit) => unit.assetStatus === "missing")) return { ...item, units, notice: "源文件缺失" };
+      if (units.every((unit) => unit.assetStatus === "missing")) return { ...item, units, notice: tHelper("loadoutWb.missingSource") };
       const unknown = units.some((unit) => unit.policy === "unknown_structure" && unit.assetStatus !== "missing");
-      return { ...item, units, notice: unknown ? "包内结构待确认" : "没有可导入的 Unity 包", canAnalyze: unknown };
+      return { ...item, units, notice: tHelper(unknown ? "loadoutWb.structurePending" : "loadoutWb.noUnityPackage"), canAnalyze: unknown };
     }
     const detail = await getItem(item.id);
-    if (detail.item.status === "trashed") return { ...item, units, notice: "素材已在回收站" };
-    if (!detail.assets.length) return { ...item, units, notice: "未关联本地文件" };
-    if (detail.assets.every((asset) => asset.status === "missing")) return { ...item, units, notice: "源文件缺失" };
-    return { ...item, units, notice: "待分析包内结构", canAnalyze: true };
+    if (detail.item.status === "trashed") return { ...item, units, notice: tHelper("loadoutWb.inTrash") };
+    if (!detail.assets.length) return { ...item, units, notice: tHelper("loadoutWb.noLocalFile") };
+    if (detail.assets.every((asset) => asset.status === "missing")) return { ...item, units, notice: tHelper("loadoutWb.missingSource") };
+    return { ...item, units, notice: tHelper("loadoutWb.needsAnalysis"), canAnalyze: true };
   } catch (error) {
-    return { ...item, units: [], notice: "读取失败：" + describeError(error) };
+    return { ...item, units: [], notice: tHelper("loadoutWb.readFailed", { error: describeError(error) }) };
   }
 }
 

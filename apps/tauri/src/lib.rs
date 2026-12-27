@@ -13,12 +13,116 @@ use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowB
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
+struct TrayHandles {
+    tray: tauri::tray::TrayIcon,
+    show_item: MenuItem<tauri::Wry>,
+    browser_item: MenuItem<tauri::Wry>,
+    data_item: MenuItem<tauri::Wry>,
+    quit_item: MenuItem<tauri::Wry>,
+}
+
 struct DesktopState {
     server_url: String,
     data_dir: PathBuf,
     server_state: av_server::state::AppState,
     native_drag_active: Arc<AtomicBool>,
     quitting: Arc<AtomicBool>,
+    tray_handles: Arc<Mutex<Option<TrayHandles>>>,
+}
+
+fn normalize_tray_locale(raw: &str) -> &'static str {
+    let low = raw.trim().to_ascii_lowercase();
+    if low.starts_with("ja") {
+        "ja-JP"
+    } else if low.starts_with("en") {
+        "en-US"
+    } else {
+        "zh-CN"
+    }
+}
+
+fn detect_os_locale() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(hkcu) = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+            .open_subkey("Control Panel\\International")
+        {
+            if let Ok(name) = hkcu.get_value::<String, _>("LocaleName") {
+                return normalize_tray_locale(&name);
+            }
+        }
+    }
+    if let Ok(lang) = std::env::var("LC_ALL").or_else(|_| std::env::var("LANG")) {
+        return normalize_tray_locale(&lang);
+    }
+    "zh-CN"
+}
+
+fn resolve_initial_tray_locale(db: &av_db::pool::DbPool) -> &'static str {
+    let saved = av_db::repo::get_setting(db, "ui_locale")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    match saved.trim() {
+        "en-US" => "en-US",
+        "ja-JP" => "ja-JP",
+        "zh-CN" => "zh-CN",
+        "system" => detect_os_locale(),
+        other if !other.is_empty() => normalize_tray_locale(other),
+        _ => "zh-CN",
+    }
+}
+
+fn tray_strings(
+    locale: &str,
+) -> (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+) {
+    match normalize_tray_locale(locale) {
+        "en-US" => (
+            "Open AssetVault Window",
+            "Open in Browser (Low Memory)",
+            "Open Data Folder",
+            "Quit AssetVault",
+            "AssetVault Library (Rust Core)",
+        ),
+        "ja-JP" => (
+            "AssetVault ウィンドウを開く",
+            "ブラウザで開く（省メモリ）",
+            "データフォルダを開く",
+            "AssetVault を完全に終了",
+            "AssetVault ライブラリ（Rust 軽量コア）",
+        ),
+        _ => (
+            "打开 AssetVault 窗口",
+            "在浏览器中打开（超低内存）",
+            "打开数据目录",
+            "彻底退出 AssetVault",
+            "AssetVault 资源库（Rust 轻量内核）",
+        ),
+    }
+}
+
+#[tauri::command]
+fn set_tray_locale(state: State<DesktopState>, locale: String) -> Result<bool, String> {
+    let (show_lbl, browser_lbl, data_lbl, quit_lbl, tooltip) = tray_strings(&locale);
+    let guard = state
+        .tray_handles
+        .lock()
+        .map_err(|_| "tray state lock poisoned".to_string())?;
+    if let Some(handles) = guard.as_ref() {
+        let _ = handles.show_item.set_text(show_lbl);
+        let _ = handles.browser_item.set_text(browser_lbl);
+        let _ = handles.data_item.set_text(data_lbl);
+        let _ = handles.quit_item.set_text(quit_lbl);
+        let _ = handles.tray.set_tooltip(Some(tooltip));
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn normalize_os_path(path: PathBuf) -> PathBuf {
@@ -245,7 +349,7 @@ fn open_or_focus_main_window(app: &AppHandle, server_url: &str) {
     let app_for_new_win = app.clone();
     let app_for_nav = app.clone();
     let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(parsed))
-        .title("AssetVault 资源库")
+        .title("AssetVault")
         .inner_size(width, height)
         .min_inner_size(1100.0, 700.0)
         .resizable(true)
@@ -918,12 +1022,17 @@ pub fn run() {
     let quitting = Arc::new(AtomicBool::new(false));
     let quitting_tray = quitting.clone();
 
+    let tray_handles = Arc::new(Mutex::new(None));
+    let tray_handles_setup = tray_handles.clone();
+    let initial_tray_locale = resolve_initial_tray_locale(&server_state.db);
+
     let desktop_state = DesktopState {
         server_url: server_url.clone(),
         data_dir: data_dir.clone(),
         server_state,
         native_drag_active: Arc::new(AtomicBool::new(false)),
         quitting,
+        tray_handles,
     };
 
     let url_for_single = server_url.clone();
@@ -952,13 +1061,16 @@ pub fn run() {
             open_directory,
             open_external_url,
             set_always_on_top,
+            set_tray_locale,
         ])
         .setup(move |app| {
-            let show_item = MenuItem::with_id(app, "show", "打开 AssetVault 窗口", true, None::<&str>)?;
-            let browser_item = MenuItem::with_id(app, "open_browser", "在浏览器中打开（超低内存）", true, None::<&str>)?;
-            let data_item = MenuItem::with_id(app, "open_data", "打开数据目录", true, None::<&str>)?;
+            let (show_lbl, browser_lbl, data_lbl, quit_lbl, tooltip) =
+                tray_strings(initial_tray_locale);
+            let show_item = MenuItem::with_id(app, "show", show_lbl, true, None::<&str>)?;
+            let browser_item = MenuItem::with_id(app, "open_browser", browser_lbl, true, None::<&str>)?;
+            let data_item = MenuItem::with_id(app, "open_data", data_lbl, true, None::<&str>)?;
             let sep = PredefinedMenuItem::separator(app)?;
-            let quit_item = MenuItem::with_id(app, "quit", "彻底退出 AssetVault", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", quit_lbl, true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_item, &browser_item, &data_item, &sep, &quit_item])?;
 
             let url_click = url_for_setup.clone();
@@ -967,9 +1079,9 @@ pub fn run() {
             let data_dir_menu = data_dir.clone();
             let quitting_menu = quitting_tray.clone();
 
-            let _tray = TrayIconBuilder::new()
+            let tray = TrayIconBuilder::new()
                 .icon(app.default_window_icon().cloned().expect("default icon"))
-                .tooltip("AssetVault 资源库（Rust 轻量内核）")
+                .tooltip(tooltip)
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_tray_icon_event(move |tray, event| {
@@ -1007,6 +1119,16 @@ pub fn run() {
                     _ => {}
                 })
                 .build(app)?;
+
+            if let Ok(mut guard) = tray_handles_setup.lock() {
+                *guard = Some(TrayHandles {
+                    tray,
+                    show_item,
+                    browser_item,
+                    data_item,
+                    quit_item,
+                });
+            }
 
             let start_minimized_pref = app
                 .try_state::<DesktopState>()

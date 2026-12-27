@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import { dropEscLayer, isTopEscLayer, pushEscLayer } from "../ui-state";
+import { useToolsT } from "../i18n/modules/tools";
 import { UndoBar } from "./UndoBar";
 
 export function UndoHistoryPanel({ onClose, onChanged, onToast }: {
@@ -7,6 +8,7 @@ export function UndoHistoryPanel({ onClose, onChanged, onToast }: {
   onChanged: () => void;
   onToast: (kind: "ok" | "bad" | "info", text: string) => void;
 }) {
+  const tt = useToolsT();
   const close = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     close.current?.focus();
@@ -26,11 +28,11 @@ export function UndoHistoryPanel({ onClose, onChanged, onToast }: {
   return <div className="backdrop undo-history-backdrop" onClick={onClose}>
     <div className="drawer undo-history-dialog" role="dialog" aria-modal="true" aria-labelledby="undo-history-title" onClick={(event) => event.stopPropagation()}>
       <div className="drawer-head">
-        <h3 id="undo-history-title">撤销记录</h3>
-        <button type="button" className="btn" data-dialog-close onClick={onClose} ref={close}>关闭</button>
+        <h3 id="undo-history-title">{tt("undo.historyTitle")}</h3>
+        <button type="button" className="btn" data-dialog-close onClick={onClose} ref={close}>{tt("common.close")}</button>
       </div>
       <div className="library-health-body">
-        <p className="hint">选择要撤销的扫描应用、素材归属、批量分类或标签操作。确认后会核对受影响的记录。</p>
+        <p className="hint">{tt("undo.historyHint")}</p>
         <UndoBar onToast={onToast} onUndone={onChanged} showEmpty />
       </div>
     </div>

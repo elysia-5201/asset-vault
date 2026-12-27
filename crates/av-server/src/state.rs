@@ -32,8 +32,12 @@ pub struct AppState {
     pub confirm_tokens: Arc<Mutex<HashMap<String, ConfirmationToken>>>,
     pub timeline_jobs: Arc<Mutex<HashMap<String, Value>>>,
     pub avatar_health_reports: Arc<Mutex<HashMap<String, Value>>>,
+    pub avatar_health_build: Arc<Mutex<Option<Value>>>,
+    pub avatar_health_diagnosing: Arc<std::sync::atomic::AtomicBool>,
     pub pipeline_paused: Arc<std::sync::atomic::AtomicBool>,
     pub search_paused: Arc<std::sync::atomic::AtomicBool>,
+    pub watch_reload: Arc<tokio::sync::Notify>,
+    pub active_watches: Arc<Mutex<Vec<String>>>,
 }
 
 impl AppState {
@@ -71,8 +75,12 @@ impl AppState {
             confirm_tokens: Arc::new(Mutex::new(HashMap::new())),
             timeline_jobs: Arc::new(Mutex::new(HashMap::new())),
             avatar_health_reports: Arc::new(Mutex::new(HashMap::new())),
+            avatar_health_build: Arc::new(Mutex::new(None)),
+            avatar_health_diagnosing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pipeline_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             search_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            watch_reload: Arc::new(tokio::sync::Notify::new()),
+            active_watches: Arc::new(Mutex::new(Vec::new())),
         }
     }
 

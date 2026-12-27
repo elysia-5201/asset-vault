@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { LibraryRootRow } from "@core/contracts";
 import { describeError, request } from "../api";
+import { useToolsT } from "../i18n/modules/tools";
 import { formatBytes } from "../util";
 
 type View = "duplicates" | "unused" | "orphans";
@@ -35,22 +36,22 @@ interface CleanupResult {
   undoIds: number[];
 }
 
-const views: { id: View; label: string }[] = [
-  { id: "duplicates", label: "内容相同" },
-  { id: "unused", label: "暂无使用记录" },
-  { id: "orphans", label: "未登记文件" },
+const VIEW_KEYS = [
+  { id: "duplicates" as const, key: "safeCleanup.view.duplicates" as const },
+  { id: "unused" as const, key: "safeCleanup.view.unused" as const },
+  { id: "orphans" as const, key: "safeCleanup.view.orphans" as const },
 ];
 
-const blockerLabels: Record<string, string> = {
-  project_guid_reference: "有工程 GUID 引用",
-  project_import_record: "有工程导入记录",
-  active_index_task: "索引任务尚未结束",
-  saved_loadout_reference: "有搭配清单",
-  indexed_structure_dependency: "有素材单元依赖关系",
-  confirmed_version_link: "有已确认的版本关系",
-  active_import_plan: "Unity 导入作业尚未结束",
-  file_verification_limit: "文件超过本次复核上限",
-  usage_coverage_unknown: "已登记的工程使用情况有待核对",
+const BLOCKER_KEYS: Record<string, Parameters<ReturnType<typeof useToolsT>>[0]> = {
+  project_guid_reference: "safeCleanup.blocker.project_guid_reference",
+  project_import_record: "safeCleanup.blocker.project_import_record",
+  active_index_task: "safeCleanup.blocker.active_index_task",
+  saved_loadout_reference: "safeCleanup.blocker.saved_loadout_reference",
+  indexed_structure_dependency: "safeCleanup.blocker.indexed_structure_dependency",
+  confirmed_version_link: "safeCleanup.blocker.confirmed_version_link",
+  active_import_plan: "safeCleanup.blocker.active_import_plan",
+  file_verification_limit: "safeCleanup.blocker.file_verification_limit",
+  usage_coverage_unknown: "safeCleanup.blocker.usage_coverage_unknown",
 };
 
 export function SafeCleanupPanel({ roots, onClose, onChanged, onOpenItem }: {
@@ -59,6 +60,7 @@ export function SafeCleanupPanel({ roots, onClose, onChanged, onOpenItem }: {
   onChanged: () => void;
   onOpenItem: (id: number) => void;
 }) {
+  const tt = useToolsT();
   const [view, setView] = useState<View>("duplicates");
   const [rootId, setRootId] = useState("");
   const [preview, setPreview] = useState<CleanupPreview>();
@@ -104,7 +106,7 @@ export function SafeCleanupPanel({ roots, onClose, onChanged, onOpenItem }: {
 
   async function recycle() {
     if (!preview || !selected.length || applying) return;
-    if (!window.confirm(`将选中的 ${selected.length} 条文件记录移入回收站？可从撤销记录恢复，原文件保留在原路径。`)) return;
+    if (!window.confirm(tt("safeCleanup.confirmTrash", { count: selected.length }))) return;
     setApplying(true);
     setError("");
     try {
@@ -125,57 +127,57 @@ export function SafeCleanupPanel({ roots, onClose, onChanged, onOpenItem }: {
   return <div className="backdrop" onClick={() => { if (!applying) onClose(); }}>
     <div className="drawer project-inventory-dialog" role="dialog" aria-labelledby="safe-cleanup-title" onClick={(event) => event.stopPropagation()}>
       <div className="drawer-head">
-        <h3 id="safe-cleanup-title">安全清理</h3>
-        <button type="button" className="btn" data-dialog-close disabled={applying} onClick={onClose}>关闭</button>
+        <h3 id="safe-cleanup-title">{tt("safeCleanup.title")}</h3>
+        <button type="button" className="btn" data-dialog-close disabled={applying} onClick={onClose}>{tt("common.close")}</button>
       </div>
       <div className="library-health-body">
         <div className="row wrap library-health-toolbar">
-          {views.map(({ id, label }) => <button className="btn" type="button" key={id} aria-pressed={view === id}
-            disabled={applying} onClick={() => { if (view !== id) { resetScan(); setResult(undefined); setView(id); } }}>{label}</button>)}
+          {VIEW_KEYS.map(({ id, key }) => <button className="btn" type="button" key={id} aria-pressed={view === id}
+            disabled={applying} onClick={() => { if (view !== id) { resetScan(); setResult(undefined); setView(id); } }}>{tt(key)}</button>)}
         </div>
         <div className="row wrap library-health-toolbar">
-          {view === "orphans" && <select aria-label="素材库目录" value={rootId} onChange={(event) => {
+          {view === "orphans" && <select aria-label={tt("safeCleanup.rootAria")} value={rootId} onChange={(event) => {
             resetScan();
             setRootId(event.target.value);
           }}>
-            <option value="">选择已登记的库目录</option>
+            <option value="">{tt("safeCleanup.selectRoot")}</option>
             {roots.filter((root) => root.enabled).map((root) => <option key={root.id} value={root.id}>{root.path}</option>)}
           </select>}
           <button type="button" className="btn primary" disabled={busy || applying || (view === "orphans" && !rootId)}
-            onClick={() => void scan()}>{busy ? "检查中…" : "检查候选"}</button>
+            onClick={() => void scan()}>{busy ? tt("safeCleanup.scanning") : tt("safeCleanup.scan")}</button>
           {preview && selected.length > 0 && <button type="button" className="btn danger" disabled={applying}
-            onClick={() => void recycle()}>{applying ? "复核文件中…" : `移入回收站（${selected.length}）`}</button>}
+            onClick={() => void recycle()}>{applying ? tt("safeCleanup.applying") : tt("safeCleanup.trashSelected", { count: selected.length })}</button>}
         </div>
-        <p className="hint">{view === "duplicates" ? "移入回收站前会复核内容和依赖，原文件保留在原路径。"
-          : view === "unused" ? "仅根据 AssetVault 当前掌握的记录列出候选。工程扫描范围和时效会影响结果。"
-            : "按所选库目录检查尚未登记的文件，结果供人工核对。"}</p>
+        <p className="hint">{view === "duplicates" ? tt("safeCleanup.hint.duplicates")
+          : view === "unused" ? tt("safeCleanup.hint.unused")
+            : tt("safeCleanup.hint.orphans")}</p>
         {error && <p className="err" role="alert">{error}</p>}
         {result && <div className="notice" role="status">
-          {result.results.filter((row) => row.ok).length} 条记录已移入回收站。
-          {result.undoIds.length > 0 && "可从「更多工具 → 撤销记录」恢复。"}
-          {result.results.filter((row) => !row.ok).map((row) => <div key={row.assetId}>文件 #{row.assetId} · {row.reason ?? "检查未通过"}</div>)}
+          {tt("safeCleanup.resultTrashed", { count: result.results.filter((row) => row.ok).length })}
+          {result.undoIds.length > 0 && tt("safeCleanup.resultUndoHint")}
+          {result.results.filter((row) => !row.ok).map((row) => <div key={row.assetId}>{tt("safeCleanup.resultFailedRow", { id: row.assetId, reason: row.reason ?? tt("safeCleanup.checkFailed") })}</div>)}
         </div>}
         {preview && <>
-          <p className="hint" role="status">已检查 {preview.coverage.examined} / {preview.coverage.totalAssets} 个文件 · {preview.candidates.length} 个候选
-            {(!preview.coverage.complete || preview.coverage.candidatesTruncated) && " · 本次覆盖有限"}</p>
-          {preview.candidates.length === 0 && <p className="hint">当前检查范围内没有候选。</p>}
+          <p className="hint" role="status">{tt("safeCleanup.previewSummary", { examined: preview.coverage.examined, total: preview.coverage.totalAssets, count: preview.candidates.length })}
+            {(!preview.coverage.complete || preview.coverage.candidatesTruncated) && tt("safeCleanup.limitedCoverage")}</p>
+          {preview.candidates.length === 0 && <p className="hint">{tt("safeCleanup.noCandidates")}</p>}
           <ul className="library-health-results">
             {preview.candidates.map((row) => <li key={row.assetId} className="library-health-entry">
               <div className="row wrap">
-                {row.canTrash && <input type="checkbox" aria-label={`选择 ${row.path}`} checked={selected.includes(row.assetId)}
+                {row.canTrash && <input type="checkbox" aria-label={tt("safeCleanup.selectAria", { path: row.path })} checked={selected.includes(row.assetId)}
                   disabled={applying || (selected.length >= 100 && !selected.includes(row.assetId))}
                   onChange={(event) => setSelected((ids) => event.target.checked ? [...ids, row.assetId] : ids.filter((id) => id !== row.assetId))} />}
-                <button type="button" className="btn tiny" disabled={applying} onClick={() => onOpenItem(row.itemId)}>{row.title || `素材 #${row.itemId}`}</button>
+                <button type="button" className="btn tiny" disabled={applying} onClick={() => onOpenItem(row.itemId)}>{row.title || tt("safeCleanup.itemFallback", { id: row.itemId })}</button>
                 <span className="hint">{formatBytes(row.size)}</span>
               </div>
               <div className="library-health-path">{row.path}</div>
-              {row.keeperPath && <p className="hint library-health-path">保留 {row.keeperPath}</p>}
-              {row.blockers.length > 0 && <p className="hint">{row.blockers.map((blocker) => blockerLabels[blocker] ?? blocker).join(" · ")}</p>}
+              {row.keeperPath && <p className="hint library-health-path">{tt("safeCleanup.keep", { path: row.keeperPath })}</p>}
+              {row.blockers.length > 0 && <p className="hint">{row.blockers.map((blocker) => BLOCKER_KEYS[blocker] ? tt(BLOCKER_KEYS[blocker]) : blocker).join(" · ")}</p>}
             </li>)}
           </ul>
         </>}
         {orphans && <>
-          <p className="hint" role="status">已检查 {orphans.scanned} 项 · {orphans.files.length} 个未登记文件{!orphans.complete && " · 本次覆盖有限"}</p>
+          <p className="hint" role="status">{tt("safeCleanup.orphanSummary", { scanned: orphans.scanned, count: orphans.files.length })}{!orphans.complete && tt("safeCleanup.limitedCoverage")}</p>
           <ul className="library-health-results">
             {orphans.files.map((row) => <li key={row.path} className="library-health-entry">
               <div className="library-health-path">{row.path}</div>

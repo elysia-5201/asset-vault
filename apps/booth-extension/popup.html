@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>AssetVault BOOTH 状态</title>
+  <title data-i18n="popupTitle">AssetVault BOOTH 状态</title>
   <style>
     :root {
       color-scheme: dark;
@@ -111,21 +111,21 @@
 </head>
 <body>
   <div class="head">
-    <span class="title">AssetVault BOOTH 状态</span>
-    <span class="ver" id="version">v1.2.0</span>
+    <span class="title" data-i18n="popupTitle">AssetVault BOOTH 状态</span>
+    <span class="ver" id="version">v1.3.0</span>
   </div>
   <div class="card">
     <div class="status-row">
       <span class="dot" id="dot"></span>
-      <span id="statusText">正在检测连接…</span>
+      <span id="statusText" data-i18n="statusChecking">正在检测连接…</span>
     </div>
-    <div class="meta" id="meta">正在探测本机 AssetVault 服务 (127.0.0.1:7317–7321)…</div>
+    <div class="meta" id="meta" data-i18n="statusCheckingMeta">正在探测本机 AssetVault 服务 (127.0.0.1:7317–7321)…</div>
   </div>
   <div class="actions">
-    <button type="button" id="refreshBtn">重新检测</button>
-    <button type="button" class="primary" id="openBtn" disabled>打开 AssetVault</button>
+    <button type="button" id="refreshBtn" data-i18n="btnRefresh">重新检测</button>
+    <button type="button" class="primary" id="openBtn" data-i18n="btnOpenApp" disabled>打开 AssetVault</button>
   </div>
-  <div class="foot">仅连接本机 127.0.0.1，用于同步 BOOTH 商品入库状态与一键收件箱。</div>
+  <div class="foot" data-i18n="popupFooter">仅连接本机 127.0.0.1，用于同步 BOOTH 商品入库状态与一键收件箱。</div>
   <script src="popup.js"></script>
 </body>
 </html>

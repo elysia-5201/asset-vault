@@ -16,25 +16,29 @@ import {
   type MigrationRoot,
 } from "../library-migration-api";
 import { formatBytes, shortenPath } from "../util";
+import { useI18n } from "../i18n";
+import { tImportScan, useImportScanT } from "../i18n/modules/import_scan";
 
-function rootLabel(root: MigrationRoot): string {
-  const count = typeof root.assetCount === "number" ? `（${root.assetCount} 个文件）` : "";
-  const disabled = root.enabled !== 1 ? "（已停用）" : "";
+function rootLabel(root: MigrationRoot, ti: ReturnType<typeof useImportScanT>): string {
+  const count = typeof root.assetCount === "number" ? ti("mig.rootCount", { count: root.assetCount }) : "";
+  const disabled = root.enabled !== 1 ? ti("mig.rootDisabled") : "";
   return `${root.path}${count}${disabled}`;
 }
 
 function actionMeta(action: FullMigrationSampleItem["action"]): { label: string; cls: string } {
   switch (action) {
     case "copy":
-      return { label: "待复制", cls: "copy" };
+      return { label: tImportScan("mig.actionCopy"), cls: "copy" };
     case "verify_existing":
-      return { label: "校验已有", cls: "verify" };
+      return { label: tImportScan("mig.actionVerify"), cls: "verify" };
     case "missing_source":
-      return { label: "源盘缺失", cls: "missing" };
+      return { label: tImportScan("mig.actionMissing"), cls: "missing" };
   }
 }
 
 export function LibraryMigrationPanel(props: { onClose: () => void; onChanged: () => void }) {
+  const { t } = useI18n();
+  const ti = useImportScanT();
   const [directory, setDirectory] = useState("");
   const [roots, setRoots] = useState<MigrationRoot[]>([]);
   const [sourceRootId, setSourceRootId] = useState(0);
@@ -162,10 +166,17 @@ export function LibraryMigrationPanel(props: { onClose: () => void; onChanged: (
     const migratableCount = plan.totalAssets - plan.missingSourceCount;
     if (migratableCount <= 0) return;
     const deleteLine = deleteSourceAfterVerify
-      ? "\n\n【高风险】已勾选校验通过并改绑后永久删除源目录旧文件！"
-      : "\n\n默认保留源目录原件。";
+      ? ti("mig.confirmDeleteLine")
+      : ti("mig.confirmKeepLine");
     const ok = window.confirm(
-      `确认开始全量迁移？\n\n源目录：${plan.sourcePath}\n目标目录：${plan.destPath}\n文件数：${plan.totalAssets} 个（可处理 ${migratableCount} 个）\n总大小：${formatBytes(plan.totalBytes)}${deleteLine}`
+      ti("mig.confirmStart", {
+        source: plan.sourcePath,
+        dest: plan.destPath,
+        total: plan.totalAssets,
+        migratable: migratableCount,
+        size: formatBytes(plan.totalBytes),
+        deleteLine,
+      })
     );
     if (!ok) return;
 
@@ -232,7 +243,7 @@ export function LibraryMigrationPanel(props: { onClose: () => void; onChanged: (
 
   const apply = async () => {
     if (!preview || selected.length === 0) return;
-    if (!window.confirm(`将 ${selected.length} 个已校验文件记录重新绑定到目标目录？不会移动或修改任何磁盘文件。`)) return;
+    if (!window.confirm(ti("mig.confirmLegacyApply", { count: selected.length }))) return;
     setLegacyBusy(true);
     setLegacyError("");
     try {
@@ -276,17 +287,17 @@ export function LibraryMigrationPanel(props: { onClose: () => void; onChanged: (
         onClick={(e) => e.stopPropagation()}
       >
         <div className="drawer-head">
-          <h3 id="migration-title">迁移素材库</h3>
+          <h3 id="migration-title">{t("migration.title")}</h3>
           <button className="btn" data-dialog-close disabled={dialogBusy} onClick={props.onClose}>
-            关闭
+            {t("common.close")}
           </button>
         </div>
         <div className="library-health-body mig-body">
           <p className="hint" style={{ marginTop: 0 }}>
-            自动将源库目录下的全部素材复制到目标目录，逐文件回读计算 SHA-256 与源文件及数据库哈希比对，确认完全一致、无损坏后再自动改绑路径。
+            {ti("mig.intro")}
           </p>
 
-          <label className="hint mig-label">源库目录</label>
+          <label className="hint mig-label">{t("migration.sourceRoot")}</label>
           <select
             className="mig-select"
             value={sourceRootId}
@@ -295,24 +306,24 @@ export function LibraryMigrationPanel(props: { onClose: () => void; onChanged: (
           >
             {roots.map((root) => (
               <option key={root.id} value={root.id}>
-                {rootLabel(root)}
+                {rootLabel(root, ti)}
               </option>
             ))}
           </select>
-          {!roots.length && <p className="hint">没有已登记的源库目录。请先在设置中添加旧库根目录。</p>}
+          {!roots.length && <p className="hint">{ti("mig.noRoots")}</p>}
 
-          <label className="hint mig-label">目标素材目录</label>
+          <label className="hint mig-label">{t("migration.targetDir")}</label>
           <div className="row wrap mig-dest-row">
             <input
               style={{ flex: 1, minWidth: "220px" }}
               value={directory}
               onChange={(e) => handleDirectoryChange(e.target.value)}
-              placeholder="例如 D:\AssetVault-Library"
+              placeholder={ti("mig.destPlaceholder")}
               disabled={formBusy}
             />
             {chooseFolder && (
               <button type="button" className="btn" disabled={formBusy} onClick={() => void handleBrowse()}>
-                浏览…
+                {t("common.browse")}
               </button>
             )}
             <button
@@ -321,7 +332,7 @@ export function LibraryMigrationPanel(props: { onClose: () => void; onChanged: (
               disabled={formBusy || !sourceRootId || !directory.trim()}
               onClick={() => void runFullPlan()}
             >
-              {planning ? "正在扫描…" : "扫描并生成全量迁移计划"}
+              {planning ? t("common.loading") : t("migration.planBtn")}
             </button>
           </div>
 
@@ -335,31 +346,31 @@ export function LibraryMigrationPanel(props: { onClose: () => void; onChanged: (
             <div className="mig-section">
               <div className="mig-stats">
                 <div className="mig-stat-card">
-                  <div className="mig-stat-label">需迁移文件</div>
-                  <div className="mig-stat-value">{plan.totalAssets} 个</div>
+                  <div className="mig-stat-label">{ti("mig.statFiles")}</div>
+                  <div className="mig-stat-value">{ti("mig.statFilesValue", { count: plan.totalAssets })}</div>
                   <div className="mig-stat-sub">
-                    新复制 {plan.copyCount} · 目标已有待校验 {plan.alreadyAtDestCount} · 源盘缺失跳过 {plan.missingSourceCount}
+                    {ti("mig.statFilesSub", { copy: plan.copyCount, existing: plan.alreadyAtDestCount, missing: plan.missingSourceCount })}
                   </div>
                 </div>
                 <div className="mig-stat-card">
-                  <div className="mig-stat-label">迁移总大小</div>
+                  <div className="mig-stat-label">{ti("mig.statSize")}</div>
                   <div className="mig-stat-value">{formatBytes(plan.totalBytes)}</div>
-                  <div className="mig-stat-sub">待写入 {formatBytes(plan.bytesToCopy)}</div>
+                  <div className="mig-stat-sub">{ti("mig.statBytesToCopy", { size: formatBytes(plan.bytesToCopy) })}</div>
                 </div>
                 <div className={`mig-stat-card${!plan.spaceSufficient ? " is-bad" : ""}`}>
-                  <div className="mig-stat-label">目标磁盘剩余空间</div>
+                  <div className="mig-stat-label">{ti("mig.statFreeSpace")}</div>
                   <div className="mig-stat-value">
-                    {plan.destFreeBytes != null ? formatBytes(plan.destFreeBytes) : "未知"}
+                    {plan.destFreeBytes != null ? formatBytes(plan.destFreeBytes) : ti("common.unknown")}
                   </div>
                   <div className="mig-stat-sub">
-                    {!plan.spaceSufficient ? "空间不足，请更换磁盘或清理空间" : plan.destExists ? "目标目录已存在" : "将自动创建目标目录"}
+                    {!plan.spaceSufficient ? ti("mig.spaceInsufficient") : plan.destExists ? ti("mig.destExists") : ti("mig.destWillCreate")}
                   </div>
                 </div>
               </div>
 
               {plan.sampleItems.length > 0 && (
                 <details className="mig-details">
-                  <summary>查看文件样本清单（显示前 {plan.sampleItems.length} 项）</summary>
+                  <summary>{ti("mig.sampleSummary", { count: plan.sampleItems.length })}</summary>
                   <div className="mig-sample-list">
                     {plan.sampleItems.map((item) => {
                       const meta = actionMeta(item.action);
@@ -378,18 +389,18 @@ export function LibraryMigrationPanel(props: { onClose: () => void; onChanged: (
               )}
 
               <div className="mig-warn-card">
-                <div className="mig-warn-title">⚠ 迁移前警告与确认</div>
+                <div className="mig-warn-title">{ti("mig.warnTitle")}</div>
                 <ul className="mig-warn-list">
                   <li>
-                    软件将把源库 <code className="mono">{plan.sourcePath}</code> 下的全部文件自动复制到{" "}
-                    <code className="mono">{plan.destPath}</code>（保持原目录结构），并
-                    <strong>逐文件回读计算 SHA-256</strong>，同时比对源文件与数据库哈希，确认完全一致、无损坏后才会自动改绑数据库路径；
+                    {ti("mig.warnItem1a")}<code className="mono">{plan.sourcePath}</code>{ti("mig.warnItem1b")}{" "}
+                    <code className="mono">{plan.destPath}</code>{ti("mig.warnItem1c")}
+                    <strong>{ti("mig.warnItem1Strong")}</strong>{ti("mig.warnItem1d")}
                   </li>
                   <li>
-                    迁移过程中<strong>请勿关闭 AssetVault、勿手动移动或修改源/目标目录中的文件、勿在 Unity 中执行导包</strong>；
+                    {ti("mig.warnItem2a")}<strong>{ti("mig.warnItem2Strong")}</strong>{ti("mig.warnItem2b")}
                   </li>
                   <li>
-                    如检测到任何文件校验不一致或疑似损坏，将立即清理该损坏副本、保留源记录不变并在结果报告中标红列出；
+                    {ti("mig.warnItem3")}
                   </li>
                   {plan.warnings.map((w, idx) => (
                     <li key={idx}>{w}</li>
@@ -403,11 +414,11 @@ export function LibraryMigrationPanel(props: { onClose: () => void; onChanged: (
                     disabled={starting}
                     onChange={(e) => setDeleteSourceAfterVerify(e.target.checked)}
                   />
-                  <span>校验 100% 一致并完成数据库改绑后，自动删除源目录对应旧文件（高风险，默认保留原件）</span>
+                  <span>{t("migration.deleteSource")}</span>
                 </label>
                 {deleteSourceAfterVerify && (
                   <p className="mig-delete-alert">
-                    ⚠ 已勾选删除源文件：每个文件在回读 SHA-256 完全一致且改绑成功后会被永久删除，请务必确认目标磁盘可靠！
+                    {ti("mig.deleteAlert")}
                   </p>
                 )}
 
@@ -418,7 +429,7 @@ export function LibraryMigrationPanel(props: { onClose: () => void; onChanged: (
                     disabled={starting}
                     onChange={(e) => setConfirmed(e.target.checked)}
                   />
-                  <span>我已核对源目录与目标目录路径，知晓迁移注意事项，手动确认开始全量迁移</span>
+                  <span>{t("migration.confirmCheck")}</span>
                 </label>
 
                 <div className="row wrap" style={{ gap: "8px", marginTop: "10px" }}>
@@ -428,13 +439,13 @@ export function LibraryMigrationPanel(props: { onClose: () => void; onChanged: (
                     disabled={!confirmed || !plan.spaceSufficient || migratableCount <= 0 || starting}
                     onClick={() => void handleStartFullMigration()}
                   >
-                    {starting ? "正在启动…" : "确认开始全量迁移"}
+                    {starting ? t("common.loading") : t("migration.startBtn")}
                   </button>
                   {!plan.spaceSufficient && (
-                    <span className="mig-inline-bad">目标磁盘可用空间不足，无法开始迁移。</span>
+                    <span className="mig-inline-bad">{ti("mig.spaceInsufficientInline")}</span>
                   )}
                   {plan.spaceSufficient && migratableCount <= 0 && (
-                    <span className="hint">没有可迁移的源文件（全部缺失）。</span>
+                    <span className="hint">{ti("mig.noMigratable")}</span>
                   )}
                 </div>
               </div>
@@ -444,11 +455,11 @@ export function LibraryMigrationPanel(props: { onClose: () => void; onChanged: (
           {task && (
             <div className="mig-section mig-progress-card">
               <div className="row" style={{ justifyContent: "space-between", alignItems: "center", gap: "8px" }}>
-                <strong>{task.state === "running" ? "正在执行全量迁移与校验…" : "全量迁移结果报告"}</strong>
+                <strong>{task.state === "running" ? ti("mig.runningTitle") : ti("mig.reportTitle")}</strong>
                 <span className="mono hint">{progressPct}%</span>
               </div>
 
-              <div className="mig-progress-track" aria-label="迁移进度">
+              <div className="mig-progress-track" aria-label={ti("mig.progressLabel")}>
                 <div
                   className={`mig-progress-fill is-${task.state}`}
                   style={{ width: `${progressPct}%` }}
@@ -456,7 +467,7 @@ export function LibraryMigrationPanel(props: { onClose: () => void; onChanged: (
               </div>
 
               <div className="hint" style={{ marginTop: "6px" }}>
-                {task.processedFiles} / {task.totalFiles} 个文件 · {formatBytes(task.copiedBytes)} / {formatBytes(task.totalBytes)}
+                {ti("mig.progressFiles", { done: task.processedFiles, total: task.totalFiles, copiedBytes: formatBytes(task.copiedBytes), totalBytes: formatBytes(task.totalBytes) })}
               </div>
               <div className="hint mono" style={{ marginTop: "2px", wordBreak: "break-all" }}>
                 {shortenPath(task.sourcePath, 60)} → {shortenPath(task.destPath, 60)}
@@ -464,7 +475,7 @@ export function LibraryMigrationPanel(props: { onClose: () => void; onChanged: (
 
               {task.state === "running" && (
                 <div className="mig-current">
-                  <div className="mig-current-step">{task.currentStep || "处理中…"}</div>
+                  <div className="mig-current-step">{task.currentStep || ti("mig.processing")}</div>
                   {task.currentFile && (
                     <div className="hint mono" title={task.currentFile}>
                       {shortenPath(task.currentFile, 96)}
@@ -474,16 +485,16 @@ export function LibraryMigrationPanel(props: { onClose: () => void; onChanged: (
               )}
 
               <div className="mig-counters">
-                <span className="mig-counter is-ok">✓ 校验一致 {task.verifiedOk}</span>
-                <span className="mig-counter is-info">♻ 复用一致 {task.reusedExisting}</span>
+                <span className="mig-counter is-ok">{ti("mig.counterVerified", { count: task.verifiedOk })}</span>
+                <span className="mig-counter is-info">{ti("mig.counterReused", { count: task.reusedExisting })}</span>
                 <span className={`mig-counter${task.corruptedCount > 0 ? " is-bad" : ""}`}>
-                  ⚠ 损坏/不一致 {task.corruptedCount}
+                  {ti("mig.counterCorrupted", { count: task.corruptedCount })}
                 </span>
                 <span className={`mig-counter${task.failedCount > 0 ? " is-bad" : ""}`}>
-                  ✕ 失败 {task.failedCount}
+                  {ti("mig.counterFailed", { count: task.failedCount })}
                 </span>
                 {task.sourceDeletedCount > 0 && (
-                  <span className="mig-counter is-warn">🗑 已删旧件 {task.sourceDeletedCount}</span>
+                  <span className="mig-counter is-warn">{ti("mig.counterDeleted", { count: task.sourceDeletedCount })}</span>
                 )}
               </div>
 
@@ -495,9 +506,9 @@ export function LibraryMigrationPanel(props: { onClose: () => void; onChanged: (
                     disabled={cancelling}
                     onClick={() => void handleCancel()}
                   >
-                    {cancelling ? "正在中止…" : "安全中止"}
+                    {cancelling ? t("common.loading") : t("migration.cancelBtn")}
                   </button>
-                  <span className="hint">中止后已完成校验并改绑的文件将保留有效，未完成副本会被安全清理。</span>
+                  <span className="hint">{ti("mig.cancelHint")}</span>
                 </div>
               ) : (
                 <>
@@ -513,23 +524,25 @@ export function LibraryMigrationPanel(props: { onClose: () => void; onChanged: (
                   >
                     {task.state === "done" && (
                       <>
-                        迁移完成：已改绑 {task.reboundAssets} 个文件，全部通过 SHA-256 回读校验
-                        {task.skippedMissing > 0 ? `（跳过源盘缺失 ${task.skippedMissing} 个）` : ""}。
+                        {ti("mig.doneBanner", {
+                          rebound: task.reboundAssets,
+                          skipped: task.skippedMissing > 0 ? ti("mig.doneSkippedSuffix", { count: task.skippedMissing }) : "",
+                        })}
                       </>
                     )}
                     {task.state === "done_with_errors" && (
                       <>
-                        迁移完成但存在异常：已改绑 {task.reboundAssets} 个文件；损坏/不一致 {task.corruptedCount} 个，失败 {task.failedCount} 个。损坏副本已清理，源记录保持不变。
+                        {ti("mig.doneWithErrorsBanner", { rebound: task.reboundAssets, corrupted: task.corruptedCount, failed: task.failedCount })}
                       </>
                     )}
                     {task.state === "cancelled" && (
                       <>
-                        迁移已安全中止：中止前已改绑 {task.reboundAssets} 个文件。可重新扫描并生成计划继续迁移剩余文件。
+                        {ti("mig.cancelledBanner", { rebound: task.reboundAssets })}
                       </>
                     )}
                     {task.state === "failed" && (
                       <>
-                        迁移失败：已改绑 {task.reboundAssets} 个文件；失败 {task.failedCount} 个，损坏/不一致 {task.corruptedCount} 个。请检查下方错误列表后重试。
+                        {ti("mig.failedBanner", { rebound: task.reboundAssets, failed: task.failedCount, corrupted: task.corruptedCount })}
                       </>
                     )}
                   </div>
@@ -542,8 +555,8 @@ export function LibraryMigrationPanel(props: { onClose: () => void; onChanged: (
                           key={`${err.assetId}-${idx}`}
                         >
                           <div>
-                            <strong>{err.title || `项目 #${err.itemId}`}</strong>
-                            {err.corrupted && <span className="mig-badge is-missing" style={{ marginLeft: "6px" }}>损坏/不一致</span>}
+                            <strong>{err.title || ti("common.itemFallback", { id: err.itemId })}</strong>
+                            {err.corrupted && <span className="mig-badge is-missing" style={{ marginLeft: "6px" }}>{ti("mig.corruptBadge")}</span>}
                           </div>
                           <div className="hint mono" title={err.relPath}>
                             {shortenPath(err.relPath, 90)}
@@ -556,7 +569,7 @@ export function LibraryMigrationPanel(props: { onClose: () => void; onChanged: (
 
                   <div className="row" style={{ marginTop: "10px", gap: "8px" }}>
                     <button type="button" className="btn primary" onClick={handleResetTask}>
-                      开始新迁移
+                      {ti("mig.newMigrationBtn")}
                     </button>
                   </div>
                 </>
@@ -565,10 +578,10 @@ export function LibraryMigrationPanel(props: { onClose: () => void; onChanged: (
           )}
 
           <details className="mig-details mig-legacy">
-            <summary>旧版手动模式：已手动复制文件，仅重新绑定路径</summary>
+            <summary>{ti("mig.legacySummary")}</summary>
             <div style={{ marginTop: "8px" }}>
               <p className="hint" style={{ marginTop: 0 }}>
-                先把源磁盘上的素材复制到目标目录，保持目录结构不变。预览会按相对路径匹配，并校验目标文件 SHA-256 与数据库记录一致。应用只重新绑定记录，不会移动或删除旧文件。
+                {ti("mig.legacyIntro")}
               </p>
               <div className="row wrap" style={{ gap: "6px" }}>
                 <button
@@ -577,7 +590,7 @@ export function LibraryMigrationPanel(props: { onClose: () => void; onChanged: (
                   disabled={legacyBusy || !sourceRootId || !directory.trim()}
                   onClick={() => void runPreview()}
                 >
-                  {legacyBusy ? "正在处理…" : "预览迁移"}
+                  {legacyBusy ? ti("mig.processing") : ti("mig.legacyPreviewBtn")}
                 </button>
               </div>
               {legacyError && (
@@ -587,17 +600,17 @@ export function LibraryMigrationPanel(props: { onClose: () => void; onChanged: (
               )}
               {legacyResult && (
                 <p className="notice ok" role="status" style={{ marginTop: "8px" }}>
-                  已重新绑定 {legacyResult.applied} 个记录；失败 {legacyResult.failed} 个。文件仍在原位置。
+                  {ti("mig.legacyResult", { applied: legacyResult.applied, failed: legacyResult.failed })}
                 </p>
               )}
               {preview && (
                 <div style={{ marginTop: "12px" }}>
                   <div className="hint">
-                    扫描 {preview.visited} 项，校验 {preview.hashed} 个文件；发现 {preview.available} 个唯一匹配，歧义或已登记目标 {preview.ambiguous} 组，跳过 {preview.skipped} 项。
+                    {ti("mig.legacyStats", { visited: preview.visited, hashed: preview.hashed, available: preview.available, ambiguous: preview.ambiguous, skipped: preview.skipped })}
                   </div>
                   {(preview.truncated || preview.available > preview.candidates.length) && (
                     <div className="notice warn" style={{ marginTop: "6px" }}>
-                      本次最多显示 {preview.applyLimit} 个匹配项。应用后可再次预览剩余记录。
+                      {ti("mig.legacyTruncated", { limit: preview.applyLimit })}
                     </div>
                   )}
                   {preview.candidates.length > 0 ? (
@@ -609,13 +622,13 @@ export function LibraryMigrationPanel(props: { onClose: () => void; onChanged: (
                           disabled={legacyBusy}
                           onClick={() => setSelected(preview.candidates.map((row) => row.assetId))}
                         >
-                          全选唯一匹配
+                          {ti("mig.legacySelectAll")}
                         </button>
                         <button type="button" className="btn tiny" disabled={legacyBusy} onClick={() => setSelected([])}>
-                          清空选择
+                          {ti("mig.legacyClearSelection")}
                         </button>
                         <span className="hint">
-                          已选 {selected.length} / {preview.candidates.length}
+                          {ti("mig.legacySelectedCount", { selected: selected.length, total: preview.candidates.length })}
                         </span>
                       </div>
                       <div className="library-health-results">
@@ -623,8 +636,8 @@ export function LibraryMigrationPanel(props: { onClose: () => void; onChanged: (
                           <label className="row" key={row.assetId} style={{ gap: "8px", padding: "5px 0", alignItems: "flex-start" }}>
                             <input type="checkbox" checked={selected.includes(row.assetId)} onChange={() => toggle(row.assetId)} />
                             <span style={{ minWidth: 0, flex: 1 }}>
-                              <strong>{row.title || `项目 #${row.itemId}`}</strong> · {formatBytes(row.size)}
-                              <span className="hint"> · {row.sourceUnavailable ? "旧文件不可用" : "旧文件仍可读取，保留原件"}</span>
+                              <strong>{row.title || ti("common.itemFallback", { id: row.itemId })}</strong> · {formatBytes(row.size)}
+                              <span className="hint"> · {row.sourceUnavailable ? ti("mig.legacySourceUnavailable") : ti("mig.legacySourceKept")}</span>
                               <div className="hint mono" title={row.oldPath}>
                                 {shortenPath(row.oldPath, 90)}
                               </div>
@@ -642,12 +655,12 @@ export function LibraryMigrationPanel(props: { onClose: () => void; onChanged: (
                         disabled={legacyBusy || selected.length === 0}
                         onClick={() => void apply()}
                       >
-                        重新绑定所选记录
+                        {ti("mig.legacyApplyBtn")}
                       </button>
                     </>
                   ) : (
                     <p className="hint" style={{ marginTop: "8px" }}>
-                      没有可安全自动匹配的缺失记录。歧义项和已登记目标不会自动改绑。
+                      {ti("mig.legacyEmpty")}
                     </p>
                   )}
                 </div>

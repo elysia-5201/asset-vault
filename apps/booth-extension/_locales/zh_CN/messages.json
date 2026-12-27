@@ -1,0 +1,180 @@
+{
+  "extName": {
+    "message": "AssetVault BOOTH 状态提示"
+  },
+  "extDesc": {
+    "message": "在 BOOTH 商品页显示 AssetVault 连接与入库状态，可打开本地条目或添加到收件箱。"
+  },
+  "popupTitle": {
+    "message": "AssetVault BOOTH 状态"
+  },
+  "statusChecking": {
+    "message": "正在检测连接…"
+  },
+  "statusCheckingMeta": {
+    "message": "正在探测本机 AssetVault 服务 (127.0.0.1:7317–7321)…"
+  },
+  "statusConnected": {
+    "message": "已连接 AssetVault"
+  },
+  "statusOffline": {
+    "message": "未连接到 AssetVault"
+  },
+  "localAddressLabel": {
+    "message": "本机地址："
+  },
+  "libraryCount": {
+    "message": "库内素材：$TOTAL$ 条",
+    "placeholders": {
+      "total": { "content": "$1" }
+    }
+  },
+  "libraryCountWithBooth": {
+    "message": "库内素材：$TOTAL$ 条（BOOTH $BOOTH$ 条）",
+    "placeholders": {
+      "total": { "content": "$1" },
+      "booth": { "content": "$2" }
+    }
+  },
+  "lastChecked": {
+    "message": "上次检测：$TIME$",
+    "placeholders": {
+      "time": { "content": "$1" }
+    }
+  },
+  "lastCheckedWithReason": {
+    "message": "上次检测：$TIME$（$REASON$）",
+    "placeholders": {
+      "time": { "content": "$1" },
+      "reason": { "content": "$2" }
+    }
+  },
+  "offlineHint": {
+    "message": "请确认 AssetVault 桌面端已启动（并确保代理未接管 127.0.0.1），然后点击「重新检测」。"
+  },
+  "btnRefresh": {
+    "message": "重新检测"
+  },
+  "btnOpenApp": {
+    "message": "打开 AssetVault"
+  },
+  "popupFooter": {
+    "message": "仅连接本机 127.0.0.1，用于同步 BOOTH 商品入库状态与一键收件箱。"
+  },
+  "errorTimeout": {
+    "message": "连接超时"
+  },
+  "errorUnreachable": {
+    "message": "无法连接"
+  },
+  "errorCheckFailed": {
+    "message": "检测异常"
+  },
+  "badgeCounts": {
+    "message": " · 库内 $TOTAL$ 条",
+    "placeholders": {
+      "total": { "content": "$1" }
+    }
+  },
+  "badgeCountsWithBooth": {
+    "message": " · 库内 $TOTAL$ 条（BOOTH $BOOTH$ 条）",
+    "placeholders": {
+      "total": { "content": "$1" },
+      "booth": { "content": "$2" }
+    }
+  },
+  "actionTitleConnected": {
+    "message": "AssetVault 已连接 (127.0.0.1:$PORT$)$COUNTS$",
+    "placeholders": {
+      "port": { "content": "$1" },
+      "counts": { "content": "$2" }
+    }
+  },
+  "actionTitleOffline": {
+    "message": "AssetVault 未连接 — 请启动 AssetVault 桌面端"
+  },
+  "actionTitleChecking": {
+    "message": "正在检测 AssetVault 连接…"
+  },
+  "badgeImported": {
+    "message": "已导入 AssetVault"
+  },
+  "badgeSaved": {
+    "message": "已入库 AssetVault · 无本地文件"
+  },
+  "badgeSavedShort": {
+    "message": "库"
+  },
+  "badgeOffline": {
+    "message": "AssetVault 暂不可连接"
+  },
+  "pillCollapseTitle": {
+    "message": "折叠状态角标"
+  },
+  "pillConnected": {
+    "message": "AssetVault 已连接"
+  },
+  "pillConnectedTitle": {
+    "message": "AssetVault 已连接 · 点击刷新状态"
+  },
+  "pillConnectedTitlePort": {
+    "message": "AssetVault 已连接 (127.0.0.1:$PORT$) · 点击刷新状态",
+    "placeholders": {
+      "port": { "content": "$1" }
+    }
+  },
+  "pillOffline": {
+    "message": "AssetVault 未连接 · 重试"
+  },
+  "pillOfflineTitle": {
+    "message": "未连接到 AssetVault 桌面端 · 点击重试"
+  },
+  "pillChecking": {
+    "message": "AssetVault 连接中…"
+  },
+  "pillCheckingTitle": {
+    "message": "正在检测 AssetVault 连接…"
+  },
+  "btnAddInbox": {
+    "message": "添加到 AssetVault 收件箱"
+  },
+  "btnAdding": {
+    "message": "正在添加…"
+  },
+  "msgExtUpdated": {
+    "message": "扩展已更新，请刷新页面"
+  },
+  "msgAlreadyInLibrary": {
+    "message": "已在 AssetVault 中"
+  },
+  "msgAddedInbox": {
+    "message": "已添加到 AssetVault 收件箱"
+  },
+  "errCannotAdd": {
+    "message": "无法添加此商品"
+  },
+  "errTrashed": {
+    "message": "该商品已在 AssetVault 回收站，请先恢复"
+  },
+  "errServerError": {
+    "message": "AssetVault 服务异常，请稍后重试"
+  },
+  "errUnavailableRetry": {
+    "message": "AssetVault 不可用，点击重试"
+  },
+  "btnOpenInApp": {
+    "message": "在 AssetVault 中打开商品"
+  },
+  "btnOpening": {
+    "message": "正在打开 AssetVault…"
+  },
+  "msgOpened": {
+    "message": "已在 AssetVault 中打开"
+  },
+  "errNotFound": {
+    "message": "库中未找到该商品"
+  },
+  "errInvalidId": {
+    "message": "无效的商品编号"
+  }
+}

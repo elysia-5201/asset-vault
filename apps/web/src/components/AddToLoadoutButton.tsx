@@ -9,6 +9,7 @@
  */
 import { useEffect, useState } from "react";
 import { addLoadoutItems, describeError, listAvatarLoadouts } from "../api";
+import { useDetailT } from "../i18n/modules/detail";
 import type { Loadout } from "../types";
 import { Spinner } from "./ui";
 
@@ -24,6 +25,7 @@ export interface AddToLoadoutButtonProps {
 }
 
 export function AddToLoadoutButton(props: AddToLoadoutButtonProps) {
+  const td = useDetailT();
   const [open, setOpen] = useState(false);
   const [list, setList] = useState<Loadout[]>(props.loadouts ?? []);
   const [picked, setPicked] = useState<number | null>(null);
@@ -47,7 +49,7 @@ export function AddToLoadoutButton(props: AddToLoadoutButtonProps) {
     setBusy(true); setErr("");
     addLoadoutItems(picked, { itemIds: [props.itemId] })
       .then((r) => {
-        props.onToast?.("ok", "已加入清单 #" + picked + "（新增 " + r.added + "，复活 " + r.revived + "，已存在 " + r.existing + "）");
+        props.onToast?.("ok", td("loadout.addedToast", { id: picked, added: r.added, revived: r.revived, existing: r.existing }));
         props.onAdded?.({ loadoutId: picked, added: r.added, revived: r.revived, existing: r.existing });
         setOpen(false);
       })
@@ -57,19 +59,19 @@ export function AddToLoadoutButton(props: AddToLoadoutButtonProps) {
 
   return (
     <div>
-      <button className="btn tiny" onClick={() => setOpen((v) => !v)}>{props.label ?? "加入搭配清单…"}</button>
+      <button className="btn tiny" onClick={() => setOpen((v) => !v)}>{props.label ?? td("loadout.defaultLabel")}</button>
       {open && (
         <div className="row wrap" style={{ gap: "6px", marginTop: "4px" }}>
           {props.avatarId === null
-            ? <span className="hint">先在左侧头像轨选择模型（不自动从条目适配模型推断）</span>
+            ? <span className="hint">{td("loadout.pickAvatarHint")}</span>
             : (
               <>
                 <select value={picked ?? ""} onChange={(e) => setPicked(e.target.value === "" ? null : Number(e.target.value))}>
-                  <option value="">选择清单…</option>
-                  {list.map((l) => <option key={l.id} value={l.id}>{l.name}（{l.itemCount}）</option>)}
+                  <option value="">{td("loadout.selectOption")}</option>
+                  {list.map((l) => <option key={l.id} value={l.id}>{l.name} ({l.itemCount})</option>)}
                 </select>
-                <button className="btn tiny" disabled={picked === null || busy} onClick={add}>{busy ? <Spinner /> : "添加"}</button>
-                <button className="btn tiny ghost" onClick={() => setOpen(false)}>取消</button>
+                <button className="btn tiny" disabled={picked === null || busy} onClick={add}>{busy ? <Spinner /> : td("loadout.add")}</button>
+                <button className="btn tiny ghost" onClick={() => setOpen(false)}>{td("loadout.cancel")}</button>
               </>
             )}
           {err && <span className="hint" style={{ color: "var(--bad)" }}>{err}</span>}

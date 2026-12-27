@@ -22,6 +22,7 @@ import {
   conflictHint, countsCaption, evidenceLabel, evidenceMark, formatPackageOptions, listTotalCaption,
   reorderPayload, shortPackageLabel, stateLabel, visibleReorderIds,
 } from "../loadout-view";
+import { useToolsT } from "../i18n/modules/tools";
 import { Badge, Section, Spinner } from "./ui";
 import { LoadoutMaterialPicker } from "./LoadoutMaterialPicker";
 import type { LoadoutWorkbenchScope } from "../loadout-workbench";
@@ -29,15 +30,15 @@ import type { LoadoutCheck, LoadoutCheckState, LoadoutCompatibility, LoadoutImpo
 import "./outfit.css";
 
 const STATES: LoadoutState[] = ["planned", "imported", "verified"];
-const CHECK_LABEL: Record<LoadoutCheckState, string> = {
-  ready: "已锁定", missing: "缺少本地素材", needs_choice: "待选包", changed: "包已变化", unindexed: "待分析",
+const CHECK_KEYS: Record<LoadoutCheckState, Parameters<ReturnType<typeof useToolsT>>[0]> = {
+  ready: "loadout.check.ready", missing: "loadout.check.missing", needs_choice: "loadout.check.needs_choice", changed: "loadout.check.changed", unindexed: "loadout.check.unindexed",
 };
-const COMPAT_LABEL: Record<LoadoutCompatibility, string> = {
-  confirmed: "已确认适配", needs_confirmation: "适配待确认", incompatible: "不适配",
+const COMPAT_KEYS: Record<LoadoutCompatibility, Parameters<ReturnType<typeof useToolsT>>[0]> = {
+  confirmed: "loadout.compat.confirmed", needs_confirmation: "loadout.compat.needs_confirmation", incompatible: "loadout.compat.incompatible",
 };
-const IMPORT_LABEL: Record<LoadoutImportState, string> = {
-  pending: "待导入", importing: "导入中", verified: "Unity 已验证", partial_success: "部分验证", failed: "导入失败",
-  unknown: "结果待核对", cancelled: "已取消",
+const IMPORT_KEYS: Record<LoadoutImportState, Parameters<ReturnType<typeof useToolsT>>[0]> = {
+  pending: "loadout.import.pending", importing: "loadout.import.importing", verified: "loadout.import.verified", partial_success: "loadout.import.partial_success", failed: "loadout.import.failed",
+  unknown: "loadout.import.unknown", cancelled: "loadout.import.cancelled",
 };
 
 /**
@@ -53,6 +54,7 @@ function LoadoutPackagePicker(props: {
   disabled: boolean;
   onSelect: (unitId: number | null) => void;
 }) {
+  const tt = useToolsT();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [pos, setPos] = useState<CSSProperties | null>(null);
@@ -117,7 +119,7 @@ function LoadoutPackagePicker(props: {
     ? selected.name
     : props.pinnedLabel
       ? shortPackageLabel(props.pinnedLabel)
-      : `选择素材包 (${props.options.length})`;
+      : tt("loadout.pkg.select", { count: props.options.length });
 
   return (
     <>
@@ -125,11 +127,11 @@ function LoadoutPackagePicker(props: {
         ref={triggerRef}
         type="button"
         className={`btn tiny outfit-pkg-trigger${selected ? " pinned" : ""}`}
-        aria-label={`为 ${props.itemTitle} 选包`}
+        aria-label={tt("loadout.pkg.aria", { title: props.itemTitle })}
         aria-haspopup="listbox"
         aria-expanded={open}
         disabled={props.disabled}
-        title={selected?.fullLabel ?? props.pinnedLabel ?? `有 ${props.options.length} 个候选素材包`}
+        title={selected?.fullLabel ?? props.pinnedLabel ?? tt("loadout.pkg.candidatesTitle", { count: props.options.length })}
         onClick={() => { setQuery(""); setOpen((v) => !v); }}
       >
         <span className="outfit-pkg-trigger-label">{triggerText}</span>
@@ -142,18 +144,18 @@ function LoadoutPackagePicker(props: {
             className="outfit-pkg-popover"
             style={pos}
             role="dialog"
-            aria-label={`选择 ${props.itemTitle} 的素材包`}
+            aria-label={tt("loadout.pkg.dialogAria", { title: props.itemTitle })}
             onClick={(e) => e.stopPropagation()}
           >
             <div className="outfit-pkg-pop-head">
-              <span className="hint">候选素材包（{formatted.length}）</span>
+              <span className="hint">{tt("loadout.pkg.candidates", { count: formatted.length })}</span>
               {props.pinnedLabel && (
                 <button
                   type="button"
                   className="btn tiny ghost"
                   onClick={() => { setOpen(false); props.onSelect(null); }}
                 >
-                  解除锁定
+                  {tt("loadout.pkg.unpin")}
                 </button>
               )}
             </div>
@@ -162,7 +164,7 @@ function LoadoutPackagePicker(props: {
                 <input
                   type="search"
                   autoFocus
-                  placeholder="筛选包名或子目录…"
+                  placeholder={tt("loadout.pkg.filterPlaceholder")}
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
                 />
@@ -189,7 +191,7 @@ function LoadoutPackagePicker(props: {
                   </button>
                 );
               })}
-              {filtered.length === 0 && <div className="hint" style={{ padding: "12px", textAlign: "center" }}>没有匹配的素材包</div>}
+              {filtered.length === 0 && <div className="hint" style={{ padding: "12px", textAlign: "center" }}>{tt("loadout.pkg.noMatch")}</div>}
             </div>
           </div>
         );
@@ -216,6 +218,7 @@ export interface LoadoutPanelProps {
 }
 
 export function LoadoutPanel(props: LoadoutPanelProps) {
+  const tt = useToolsT();
   const [loadouts, setLoadouts] = useState<Loadout[]>([]);
   const [selectedId, setSelectedId] = useState<number | null>(props.initialLoadoutId ?? null);
   const [loadedDetail, setDetail] = useState<LoadoutDetail | null>(null);
@@ -301,11 +304,11 @@ export function LoadoutPanel(props: LoadoutPanelProps) {
     try {
       const result = await scanProjectUsage(project.id);
       if (result.truncated || result.remaining) {
-        setScanNotice("本次只扫描了部分文件，未确认的素材可能已在工程中。");
+        setScanNotice(tt("loadout.scanPartialNotice"));
       }
       reloadUsage();
     } catch (e) {
-      toast("bad", "扫描工程引用失败 · " + describeError(e));
+      toast("bad", tt("loadout.scanFailed", { err: describeError(e) }));
     } finally {
       setScanning(false);
     }
@@ -339,7 +342,7 @@ export function LoadoutPanel(props: LoadoutPanelProps) {
       while (items.length < first.total && request === detailRequest.current) {
         const page = await getLoadout(selectedId, { ...options, offset: items.length });
         if (page.total !== first.total || page.loadout.version !== first.loadout.version || !page.items.length
-          || page.items.some((item) => seen.has(item.itemId))) throw new Error("搭配已更新，请刷新后重试。");
+          || page.items.some((item) => seen.has(item.itemId))) throw new Error(tt("loadout.updatedReload"));
         for (const item of page.items) seen.add(item.itemId);
         items.push(...page.items);
       }
@@ -382,7 +385,7 @@ export function LoadoutPanel(props: LoadoutPanelProps) {
     p.then(() => { toast("ok", okText); after?.(); loadList(); loadDetail(); props.onChanged?.(); })
       .catch((e) => {
         if (e instanceof ApiError && e.status === 409) {
-          toast("bad", "已被其他操作修改，请刷新（" + describeError(e) + "）");
+          toast("bad", tt("common.conflictReload", { err: describeError(e) }));
           loadList(); loadDetail();
         } else toast("bad", describeError(e));
       })
@@ -391,14 +394,14 @@ export function LoadoutPanel(props: LoadoutPanelProps) {
 
   const create = () => {
     const name = newName.trim();
-    if (!name) { toast("bad", "清单名不能为空"); return; }
+    if (!name) { toast("bad", tt("loadout.nameRequired")); return; }
     setBusy("create");
     createLoadout(props.avatarId, { name })
       .then((res) => {
         setNewName("");
         setSelectedId(res.loadout.id);
         setPickingFor(res.loadout.id);
-        toast("ok", "已新建清单「" + res.loadout.name + "」");
+        toast("ok", tt("loadout.created", { name: res.loadout.name }));
         loadList();
         props.onChanged?.();
       })
@@ -408,13 +411,13 @@ export function LoadoutPanel(props: LoadoutPanelProps) {
 
   const clone = () => {
     if (!detail) return;
-    const name = (cloneName || `${detail.loadout.name} 副本`).trim();
-    if (!name) { toast("bad", "请输入副本名称"); return; }
+    const name = (cloneName || `${detail.loadout.name} ${tt("loadout.copySuffix")}`).trim();
+    if (!name) { toast("bad", tt("loadout.cloneNameRequired")); return; }
     setBusy("clone");
     cloneLoadout(detail.loadout.id, { name })
       .then(({ loadout, copied }) => {
         setCloneName(""); setSelectedId(loadout.id); loadList();
-        toast("ok", `已复制清单，并复制 ${copied} 个资源条目`);
+        toast("ok", tt("loadout.cloned", { copied }));
         props.onChanged?.();
       })
       .catch((e) => toast("bad", describeError(e)))
@@ -425,13 +428,14 @@ export function LoadoutPanel(props: LoadoutPanelProps) {
     if (busy !== "") return;
     const base = Array.from(source.name).slice(0, 68).join("");
     const names = new Set(loadouts.map((loadout) => loadout.name.toLowerCase()));
-    let name = base + " 副本";
-    for (let suffix = 2; names.has(name.toLowerCase()); suffix++) name = base + " 副本 " + suffix;
+    const suffixLabel = tt("loadout.copySuffix");
+    let name = base + " " + suffixLabel;
+    for (let suffix = 2; names.has(name.toLowerCase()); suffix++) name = base + " " + suffixLabel + " " + suffix;
     setBusy("clone-card:" + source.id);
     cloneLoadout(source.id, { name })
       .then(({ loadout, copied }) => {
         setSelectedId(loadout.id); loadList();
-        toast("ok", `已复制搭配和 ${copied} 件素材`);
+        toast("ok", tt("loadout.clonedCard", { copied }));
         props.onChanged?.();
       })
       .catch((e) => toast("bad", describeError(e)))
@@ -441,16 +445,16 @@ export function LoadoutPanel(props: LoadoutPanelProps) {
   const rename = () => {
     if (!detail) return;
     const name = renaming.trim();
-    if (!name) { toast("bad", "清单名不能为空"); return; }
+    if (!name) { toast("bad", tt("loadout.nameRequired")); return; }
     const version = detail.loadout.version;
     // 真正 CAS：必须用详情里的数值 version；缺就拒绝，不拿 0/undefined 兜底。
-    if (typeof version !== "number") { toast("bad", "缺少清单 version，先刷新详情再改名"); return; }
-    run("rename", patchLoadout(detail.loadout.id, { name, expectedVersion: version }), "已改名为「" + name + "」", () => setRenaming(""));
+    if (typeof version !== "number") { toast("bad", tt("loadout.missingVersion")); return; }
+    run("rename", patchLoadout(detail.loadout.id, { name, expectedVersion: version }), tt("loadout.renamed", { name }), () => setRenaming(""));
   };
 
   const saveOutfitMetadata = (patch: { coverImageId?: number | null; avatarVersion?: string | null }) => {
     if (!detail || typeof detail.loadout.version !== "number") return;
-    run("outfit-meta", patchLoadout(detail.loadout.id, { ...patch, expectedVersion: detail.loadout.version }), "搭配设置已保存", () => {
+    run("outfit-meta", patchLoadout(detail.loadout.id, { ...patch, expectedVersion: detail.loadout.version }), tt("loadout.settingsSaved"), () => {
       if (patch.avatarVersion !== undefined) setAvatarVersionDraft(patch.avatarVersion ?? "");
     });
   };
@@ -463,7 +467,7 @@ export function LoadoutPanel(props: LoadoutPanelProps) {
     try {
       const result = await collectLoadout(detail.loadout.id, { expectedVersion: detail.loadout.version, projectPath });
       setChecked({ report: result, projectPath }); loadList(); loadDetail(); props.onChanged?.();
-      toast("ok", result.collected ? `已收集并锁定 ${result.collected} 个素材包` : "已检查素材，请处理待选包或缺件");
+      toast("ok", result.collected ? tt("loadout.collected", { count: result.collected }) : tt("loadout.collectNeedsAction"));
     } catch (e) {
       toast("bad", describeError(e));
       if (e instanceof ApiError && e.status === 409) { loadList(); loadDetail(); }
@@ -480,7 +484,7 @@ export function LoadoutPanel(props: LoadoutPanelProps) {
     setBusy("delete:" + l.id);
     return deleteLoadout(l.id)
       .then(() => {
-        toast("ok", "已删除清单「" + l.name + "」（只删清单，不删素材）");
+        toast("ok", tt("loadout.deleted", { name: l.name }));
         if (selectedId === l.id) { setSelectedId(null); setDetail(null); setError(""); }
         loadList();
         props.onChanged?.();
@@ -492,7 +496,7 @@ export function LoadoutPanel(props: LoadoutPanelProps) {
   const setState = (it: LoadoutItem, state: LoadoutState) => {
     if (!detail) return;
     run("state:" + it.itemId, patchLoadoutItem(detail.loadout.id, it.itemId, { state, expectedVersion: it.version }),
-      "已改为「" + stateLabel(state) + "」（手动声明）");
+      tt("loadout.stateChanged", { state: stateLabel(state) }));
   };
 
   const saveNote = (it: LoadoutItem) => {
@@ -500,12 +504,12 @@ export function LoadoutPanel(props: LoadoutPanelProps) {
     const raw = noteDraft[it.itemId] ?? it.note ?? "";
     const note = raw.trim();
     run("note:" + it.itemId, patchLoadoutItem(detail.loadout.id, it.itemId, { note: note === "" ? null : note, expectedVersion: it.version }),
-      "备注已保存（本清单内独立）");
+      tt("loadout.noteSaved"));
   };
 
   const removeItem = (it: LoadoutItem) => {
     if (!detail) return;
-    run("remove:" + it.itemId, removeLoadoutItem(detail.loadout.id, it.itemId), "已移出清单（条目与素材都保留）",
+    run("remove:" + it.itemId, removeLoadoutItem(detail.loadout.id, it.itemId), tt("loadout.itemRemoved"),
       () => setWorkbenchSelection((ids) => ids.filter((id) => id !== it.itemId)));
   };
 
@@ -515,7 +519,7 @@ export function LoadoutPanel(props: LoadoutPanelProps) {
     // 截断门（handler 侧）：只显示前 limit 行时，提交的可见集不完整，server 会判 400；直接拒绝。
     if (detail.total > detail.items.length) {
       setDragId(null);
-      toast("bad", "列表被截断（显示 " + detail.items.length + " / 共 " + detail.total + " 条），不能拖拽排序");
+      toast("bad", tt("loadout.reorderTruncated", { shown: detail.items.length, total: detail.total }));
       return;
     }
     const ids = visibleReorderIds(detail.items);
@@ -526,14 +530,14 @@ export function LoadoutPanel(props: LoadoutPanelProps) {
     const next = ids.slice();
     const moved = next.splice(from, 1)[0];
     next.splice(to, 0, moved);
-    run("reorder", reorderLoadoutItems(detail.loadout.id, reorderPayload(next, [])), "顺序已保存");
+    run("reorder", reorderLoadoutItems(detail.loadout.id, reorderPayload(next, [])), tt("loadout.reordered"));
   };
 
   const selected = loadouts.find((l) => l.id === selectedId) ?? null;
   const availableItems = detail?.items.filter((it) => it.item.status !== "trashed") ?? [];
   const selectedItems = availableItems.filter((it) => workbenchSelection.includes(it.itemId));
   const categoryCounts = availableItems.reduce<Record<string, number>>((counts, it) => {
-    const name = it.item.category?.categoryName || "未分类";
+    const name = it.item.category?.categoryName || tt("common.uncategorized");
     counts[name] = (counts[name] ?? 0) + 1;
     return counts;
   }, {});
@@ -574,21 +578,21 @@ export function LoadoutPanel(props: LoadoutPanelProps) {
   const needsCollect = !!check && check.importReady < check.total;
   return (
     <Section
-      title={<>搭配清单 {loadouts.length > 0 && <Badge tone="muted">{loadouts.length}</Badge>}</>}
+      title={<>{tt("loadout.title")} {loadouts.length > 0 && <Badge tone="muted">{loadouts.length}</Badge>}</>}
       right={
         <div className="outfit-head-actions">
           <form className="outfit-create-form" onSubmit={(e) => { e.preventDefault(); if (!loading && busy === "" && newName.trim()) create(); }}>
-            <input type="text" value={newName} aria-label="新清单名称" placeholder="输入新清单名…" maxLength={80} onChange={(e) => setNewName(e.target.value)} />
-            <button className="btn tiny" disabled={loading || busy !== "" || !newName.trim()}>{busy === "create" ? <Spinner /> : "新建"}</button>
+            <input type="text" value={newName} aria-label={tt("loadout.newNameAria")} placeholder={tt("loadout.newNamePlaceholder")} maxLength={80} onChange={(e) => setNewName(e.target.value)} />
+            <button className="btn tiny" disabled={loading || busy !== "" || !newName.trim()}>{busy === "create" ? <Spinner /> : tt("loadout.create")}</button>
           </form>
           <button className="btn tiny ghost" onClick={() => { loadList(); loadDetail(); refreshCheck(); if (project) reloadUsage(); }}
-            disabled={loading || detailLoading || busy !== "" || scanning}>{loading || detailLoading ? "…" : "刷新"}</button>
+            disabled={loading || detailLoading || busy !== "" || scanning}>{loading || detailLoading ? "…" : tt("common.refresh")}</button>
         </div>
       }
     >
       {error && <div className="err-text" role="alert">{error}</div>}
 
-      {loadouts.length > 0 && <div className="outfit-card-grid" aria-label="搭配方案">
+      {loadouts.length > 0 && <div className="outfit-card-grid" aria-label={tt("loadout.cardsAria")}>
         {loadouts.map((l) => {
           const isSelected = l.id === selectedId;
           const coverItem = isSelected ? selectedCover ?? fallbackCover : null;
@@ -599,23 +603,23 @@ export function LoadoutPanel(props: LoadoutPanelProps) {
               <span className="outfit-cover">{image ? <img src={image} alt="" loading="lazy" /> : <span className="outfit-cover-fallback">{l.name.slice(0, 2)}</span>}</span>
               <span className="outfit-card-content">
                 <b className="outfit-card-name" title={l.name}>{l.name}</b>
-                <span className="outfit-card-meta">{l.itemCount} 件{l.avatarVersion ? ` · ${l.avatarVersion}` : ""}</span>
+                <span className="outfit-card-meta">{tt("loadout.itemCount", { count: l.itemCount })}{l.avatarVersion ? ` · ${l.avatarVersion}` : ""}</span>
                 {isSelected && Object.keys(categoryCounts).length > 0 && (
                   <span className="outfit-categories">{Object.entries(categoryCounts).map(([name, count]) => `${name} ${count}`).join(" · ")}</span>
                 )}
               </span>
             </button>
             <div className="outfit-card-actions">
-              {isSelected && check && <span className="hint">本地 {check.localReady}/{check.total}</span>}
+              {isSelected && check && <span className="hint">{tt("loadout.localProgress", { ready: check.localReady, total: check.total })}</span>}
               <span className="spacer" />
-              <button className="btn tiny ghost" disabled={busy !== ""} onClick={() => cloneCard(l)} title={`复制搭配 ${l.name}`}>复制</button>
+              <button className="btn tiny ghost" disabled={busy !== ""} onClick={() => cloneCard(l)} title={tt("loadout.cloneCardTitle", { name: l.name })}>{tt("common.copy")}</button>
             </div>
           </article>;
         })}
       </div>}
 
       {!loading && !error && loadouts.length === 0 && (
-        <div className="empty" style={{ padding: "24px 12px" }}>在右上角输入名称新建清单，即可开始搭配。</div>
+        <div className="empty" style={{ padding: "24px 12px" }}>{tt("loadout.emptyList")}</div>
       )}
 
       {selected && detail && (
@@ -628,31 +632,31 @@ export function LoadoutPanel(props: LoadoutPanelProps) {
                 {detail.loadout.avatarVersion && <Badge tone="muted">{detail.loadout.avatarVersion}</Badge>}
                 {check && (
                   <div className="outfit-pills" role="status">
-                    <Badge tone={check.localReady === check.total && check.total ? "ok" : "warn"}>本地 {check.localReady}/{check.total}</Badge>
-                    <Badge tone={check.importReady === check.total && check.total ? "ok" : "muted"}>可导入 {check.importReady}/{check.total}</Badge>
-                    {project && <Badge tone={check.verified === check.total && check.total ? "ok" : "muted"}>已验证 {check.verified}/{check.total}</Badge>}
+                    <Badge tone={check.localReady === check.total && check.total ? "ok" : "warn"}>{tt("loadout.localProgress", { ready: check.localReady, total: check.total })}</Badge>
+                    <Badge tone={check.importReady === check.total && check.total ? "ok" : "muted"}>{tt("loadout.importReady", { ready: check.importReady, total: check.total })}</Badge>
+                    {project && <Badge tone={check.verified === check.total && check.total ? "ok" : "muted"}>{tt("loadout.verifiedProgress", { verified: check.verified, total: check.total })}</Badge>}
                   </div>
                 )}
               </div>
               <div className="outfit-bar-btns">
                 <button className="btn tiny" disabled={!detail || busy !== ""} aria-expanded={pickingFor === selected.id}
                   onClick={() => setPickingFor(pickingFor === selected.id ? null : selected.id)}>
-                  {pickingFor === selected.id ? "收起选材" : "＋ 添加素材"}
+                  {pickingFor === selected.id ? tt("loadout.closePicker") : tt("loadout.addAssets")}
                 </button>
-                <button className="btn tiny ghost" disabled={checking || detailLoading || busy !== ""} onClick={refreshCheck} title="重新检查本地文件与素材包状态">
-                  {checking ? "检查中…" : "重新检查"}
+                <button className="btn tiny ghost" disabled={checking || detailLoading || busy !== ""} onClick={refreshCheck} title={tt("loadout.recheckTitle")}>
+                  {checking ? tt("loadout.checking") : tt("loadout.recheck")}
                 </button>
                 <button
                   className={`btn tiny${needsCollect ? " primary" : ""}`}
                   disabled={detailLoading || busy !== "" || !availableItems.length || detailVersion === undefined}
                   onClick={() => void collect()}
-                  title="自动识别并锁定每个素材的可用包"
+                  title={tt("loadout.collectTitle")}
                 >
-                  {busy === "collect" ? <Spinner /> : "检查并收集"}
+                  {busy === "collect" ? <Spinner /> : tt("loadout.collect")}
                 </button>
                 {props.onOpenWorkbench && readyItems.length > 0 && (
                   <button className="btn tiny primary" disabled={!canSend} onClick={() => sendToWorkbench(readyItems)}>
-                    {check && readyItems.length === check.total ? "导入整套到 Unity" : `导入可用 (${readyItems.length})`}
+                    {check && readyItems.length === check.total ? tt("loadout.importAll") : tt("loadout.importReadyCount", { count: readyItems.length })}
                   </button>
                 )}
               </div>
@@ -662,25 +666,25 @@ export function LoadoutPanel(props: LoadoutPanelProps) {
             <div className="outfit-bar-sub">
               {props.projects && (
                 <div className="outfit-proj-inline">
-                  <label htmlFor="loadout-project" className="hint">Unity 工程</label>
+                  <label htmlFor="loadout-project" className="hint">{tt("loadout.unityProject")}</label>
                   <select id="loadout-project" value={projectId ?? ""} title={project?.path} disabled={scanning || registering}
                     onChange={(e) => selectProject(e.target.value ? Number(e.target.value) : null)}>
-                    <option value="">未关联工程</option>
+                    <option value="">{tt("loadout.noProject")}</option>
                     {props.projects.map((p) => <option key={p.id} value={p.id} title={p.path}>{p.name}</option>)}
                   </select>
                   {project && (
                     <button className="btn tiny" disabled={scanning || registering || !project.path.trim()} onClick={() => void scan()}>
-                      {scanning ? "扫描中…" : "扫描引用"}
+                      {scanning ? tt("loadout.scanning") : tt("loadout.scanRefs")}
                     </button>
                   )}
                   {props.onRegisterCurrentProject && (
                     <button className="btn tiny ghost" disabled={registering || scanning} onClick={() => void register()}>
-                      {registering ? "登记中…" : "登记当前工程"}
+                      {registering ? tt("loadout.registering") : tt("loadout.registerCurrentProject")}
                     </button>
                   )}
                   {projectRefs && (
                     <span className="hint" role="status">
-                      已引用 {availableItems.length - unconfirmedItems.length} · 未确认 {unconfirmedItems.length}
+                      {tt("loadout.projectRefSummary", { referenced: availableItems.length - unconfirmedItems.length, unconfirmed: unconfirmedItems.length })}
                     </span>
                   )}
                 </div>
@@ -697,27 +701,27 @@ export function LoadoutPanel(props: LoadoutPanelProps) {
                       disabled={detailLoading || busy !== ""}
                       onChange={() => setWorkbenchSelection(selectedItems.length === availableItems.length ? [] : availableItems.map((item) => item.itemId))}
                     />
-                    <span>全选 ({selectedItems.length}/{availableItems.length})</span>
+                    <span>{tt("loadout.selectAll", { selected: selectedItems.length, total: availableItems.length })}</span>
                   </label>
                   {projectRefs && unconfirmedItems.length > 0 && (
-                    <button className="btn tiny" disabled={!canSend} onClick={() => sendToWorkbench(unconfirmedItems)}>送未确认 ({unconfirmedItems.length})</button>
+                    <button className="btn tiny" disabled={!canSend} onClick={() => sendToWorkbench(unconfirmedItems)}>{tt("loadout.sendUnconfirmed", { count: unconfirmedItems.length })}</button>
                   )}
                   {retryItems.length > 0 && (
-                    <button className="btn tiny" disabled={!canSend} onClick={() => sendToWorkbench(retryItems)}>重试失败 ({retryItems.length})</button>
+                    <button className="btn tiny" disabled={!canSend} onClick={() => sendToWorkbench(retryItems)}>{tt("loadout.retryFailed", { count: retryItems.length })}</button>
                   )}
                   {selectedItems.length > 0 && (
-                    <button className="btn tiny" disabled={!canSend} onClick={() => sendToWorkbench(selectedItems)}>工作台查看 ({selectedItems.length})</button>
+                    <button className="btn tiny" disabled={!canSend} onClick={() => sendToWorkbench(selectedItems)}>{tt("loadout.openInWorkbench", { count: selectedItems.length })}</button>
                   )}
                 </div>
               )}
             </div>
 
             {checkError && <div className="err-text" role="alert">{checkError}</div>}
-            {project && !currentUsage && <div className="hint" role="status">正在读取工程引用…</div>}
+            {project && !currentUsage && <div className="hint" role="status">{tt("loadout.loadingRefs")}</div>}
             {currentUsage && "error" in currentUsage && (
               <div className="row wrap" style={{ gap: "6px" }}>
                 <span className="err-text" role="alert">{currentUsage.error}</span>
-                <button className="btn tiny" disabled={scanning} onClick={reloadUsage}>重试</button>
+                <button className="btn tiny" disabled={scanning} onClick={reloadUsage}>{tt("common.retry")}</button>
               </div>
             )}
             {scanNotice && <div className="hint">{scanNotice}</div>}
@@ -725,46 +729,46 @@ export function LoadoutPanel(props: LoadoutPanelProps) {
             {/* 低频设置全部收进单一折叠区 */}
             <details className="loadout-settings">
               <summary>
-                <span>清单设置</span>
+                <span>{tt("loadout.settings")}</span>
                 <span className="hint" style={{ marginLeft: "8px", fontWeight: 400 }}>
                   {countsCaption({ stateCounts: detail.stateCounts, trashedCount: detail.trashedCount })}
                   {" · "}{listTotalCaption(detail.total, { state: null, includeTrashed })}
-                  {detail.trashedCount > 0 && !includeTrashed ? "（回收站已隐藏）" : ""}
+                  {detail.trashedCount > 0 && !includeTrashed ? tt("loadout.trashedHidden") : ""}
                 </span>
               </summary>
               <div className="outfit-settings-grid">
                 <div className="outfit-setting-row">
-                  <span className="hint">搭配封面</span>
-                  <select aria-label="搭配封面" value={detail.loadout.coverImageId ?? ""} disabled={busy !== ""}
+                  <span className="hint">{tt("loadout.cover")}</span>
+                  <select aria-label={tt("loadout.cover")} value={detail.loadout.coverImageId ?? ""} disabled={busy !== ""}
                     onChange={(e) => saveOutfitMetadata({ coverImageId: e.target.value ? Number(e.target.value) : null })}>
-                    <option value="">自动使用素材封面</option>
+                    <option value="">{tt("loadout.coverAuto")}</option>
                     {coverOptions.map((it) => <option key={it.item.coverImageId} value={it.item.coverImageId!}>{it.item.title}</option>)}
                   </select>
                 </div>
                 <div className="outfit-setting-row">
-                  <label htmlFor="outfit-avatar-version" className="hint">Avatar 版本</label>
-                  <input id="outfit-avatar-version" value={avatarVersionDraft} maxLength={80} placeholder="例如 v2.0" onChange={(e) => setAvatarVersionDraft(e.target.value)} />
-                  <button className="btn tiny" disabled={busy !== "" || avatarVersionDraft.trim() === (detail.loadout.avatarVersion ?? "")} onClick={() => saveOutfitMetadata({ avatarVersion: avatarVersionDraft.trim() || null })}>保存</button>
+                  <label htmlFor="outfit-avatar-version" className="hint">{tt("loadout.avatarVersion")}</label>
+                  <input id="outfit-avatar-version" value={avatarVersionDraft} maxLength={80} placeholder={tt("loadout.avatarVersionPlaceholder")} onChange={(e) => setAvatarVersionDraft(e.target.value)} />
+                  <button className="btn tiny" disabled={busy !== "" || avatarVersionDraft.trim() === (detail.loadout.avatarVersion ?? "")} onClick={() => saveOutfitMetadata({ avatarVersion: avatarVersionDraft.trim() || null })}>{tt("common.save")}</button>
                 </div>
                 <div className="outfit-setting-row">
-                  <span className="hint">重命名</span>
-                  <input type="text" value={renaming} aria-label="修改清单名称" placeholder={selected.name} maxLength={80} onChange={(e) => setRenaming(e.target.value)} />
-                  <button className="btn tiny" disabled={busy !== "" || !renaming.trim()} onClick={rename}>改名</button>
+                  <span className="hint">{tt("loadout.rename")}</span>
+                  <input type="text" value={renaming} aria-label={tt("loadout.renameAria")} placeholder={selected.name} maxLength={80} onChange={(e) => setRenaming(e.target.value)} />
+                  <button className="btn tiny" disabled={busy !== "" || !renaming.trim()} onClick={rename}>{tt("loadout.renameBtn")}</button>
                 </div>
                 <form className="outfit-setting-row" onSubmit={(e) => { e.preventDefault(); if (busy === "") clone(); }}>
-                  <span className="hint">另存副本</span>
-                  <input type="text" value={cloneName} aria-label="副本名称" placeholder={`${selected.name} 副本`} maxLength={80} onChange={(e) => setCloneName(e.target.value)} />
-                  <button className="btn tiny" disabled={busy !== ""}>{busy === "clone" ? <Spinner /> : "复制"}</button>
+                  <span className="hint">{tt("loadout.saveAsCopy")}</span>
+                  <input type="text" value={cloneName} aria-label={tt("loadout.copyNameAria")} placeholder={`${selected.name} ${tt("loadout.copySuffix")}`} maxLength={80} onChange={(e) => setCloneName(e.target.value)} />
+                  <button className="btn tiny" disabled={busy !== ""}>{busy === "clone" ? <Spinner /> : tt("common.copy")}</button>
                 </form>
                 <div className="outfit-setting-foot">
                   <label className="chk">
                     <input type="checkbox" checked={includeTrashed} onChange={(e) => setIncludeTrashed(e.target.checked)} disabled={busy !== ""} />
-                    显示回收站
+                    {tt("loadout.showTrashed")}
                   </label>
                   <span className="spacer" />
                   {confirmDelete === selected.id
-                    ? <><button className="btn tiny" onClick={() => setConfirmDelete(null)}>取消</button><button className="btn tiny danger" disabled={busy !== ""} onClick={() => removeLoadout(selected)}>确认删除清单（只删清单，不删素材）</button></>
-                    : <button className="btn tiny danger" disabled={busy !== ""} onClick={() => setConfirmDelete(selected.id)}>删除清单</button>}
+                    ? <><button className="btn tiny" onClick={() => setConfirmDelete(null)}>{tt("common.cancel")}</button><button className="btn tiny danger" disabled={busy !== ""} onClick={() => removeLoadout(selected)}>{tt("loadout.confirmDelete")}</button></>
+                    : <button className="btn tiny danger" disabled={busy !== ""} onClick={() => setConfirmDelete(selected.id)}>{tt("loadout.deleteLoadout")}</button>}
                 </div>
               </div>
             </details>
@@ -779,19 +783,19 @@ export function LoadoutPanel(props: LoadoutPanelProps) {
               disabled={busy !== "" || detailLoading}
               onSaving={(saving) => setBusy(saving ? "add" : "")}
               onAdded={(count, existing) => {
-                toast("ok", `已加入 ${count} 项${existing ? `，${existing} 项已在清单中` : ""}`);
+                toast("ok", existing ? tt("loadout.addedWithExistingToast", { count, existing }) : tt("loadout.addedToast", { count }));
                 loadList(); loadDetail(); refreshCheck(); props.onChanged?.();
               }}
             />
           )}
 
           {detail.items.length === 0 && pickingFor !== selectedId && (
-            <div className="empty" style={{ padding: "24px 12px" }}>点击右上角「＋ 添加素材」开始搭配。</div>
+            <div className="empty" style={{ padding: "24px 12px" }}>{tt("loadout.emptyItems")}</div>
           )}
 
           {/* 合并后的统一素材清单：每件素材仅出现一次 */}
           {detail.items.length > 0 && (
-            <div className="outfit-list" role="list" aria-label="搭配素材列表">
+            <div className="outfit-list" role="list" aria-label={tt("loadout.listAria")}>
               {detail.items.map((it) => {
                 const row = checkedItems?.get(it.itemId);
                 const hint = conflictHint(it.state, it.evidence);
@@ -816,11 +820,11 @@ export function LoadoutPanel(props: LoadoutPanelProps) {
                     onDrop={() => dropOn(it.itemId)}
                   >
                     <div className="outfit-row-main">
-                      <span className="outfit-drag-handle" title="拖拽调整顺序">⋮⋮</span>
+                      <span className="outfit-drag-handle" title={tt("loadout.dragTitle")}>⋮⋮</span>
                       {props.onOpenWorkbench && (
                         <input
                           type="checkbox"
-                          aria-label={"导入 " + it.item.title}
+                          aria-label={tt("loadout.importCheckboxAria", { title: it.item.title })}
                           checked={!trashed && workbenchSelection.includes(it.itemId)}
                           disabled={trashed || detailLoading || busy !== ""}
                           onChange={() => toggleWorkbenchItem(it.itemId)}
@@ -831,11 +835,11 @@ export function LoadoutPanel(props: LoadoutPanelProps) {
                         className="outfit-thumb-btn"
                         disabled={!props.onOpenItem}
                         onClick={() => props.onOpenItem?.(it.itemId)}
-                        title={props.onOpenItem ? "打开素材详情" : it.item.title}
+                        title={props.onOpenItem ? tt("loadout.openDetailTitle") : it.item.title}
                       >
                         {it.item.coverUrl
                           ? <img className="outfit-item-thumb" src={it.item.coverUrl} alt="" loading="lazy" />
-                          : <span className="outfit-item-thumb placeholder">无图</span>}
+                          : <span className="outfit-item-thumb placeholder">{tt("loadout.noImage")}</span>}
                       </button>
 
                       <div className="outfit-row-info">
@@ -845,26 +849,26 @@ export function LoadoutPanel(props: LoadoutPanelProps) {
                             : <b className="outfit-item-title" title={it.item.title}>{it.item.title}</b>}
                           {it.item.category?.categoryName && <Badge tone="muted">{it.item.category.categoryName}</Badge>}
                           {row && (
-                            <Badge tone={checkTone} title={`${CHECK_LABEL[row.state]} · ${COMPAT_LABEL[row.compatibility]}`}>
-                              {CHECK_LABEL[row.state]}
+                            <Badge tone={checkTone} title={`${tt(CHECK_KEYS[row.state])} · ${tt(COMPAT_KEYS[row.compatibility])}`}>
+                              {tt(CHECK_KEYS[row.state])}
                             </Badge>
                           )}
-                          {row && row.compatibility === "incompatible" && <Badge tone="bad">不适配</Badge>}
+                          {row && row.compatibility === "incompatible" && <Badge tone="bad">{tt("loadout.compat.incompatible")}</Badge>}
                           {row?.importState && row.importState !== "pending" && (
                             <Badge tone={row.importState === "verified" ? "ok" : row.importState === "failed" ? "bad" : "warn"}>
-                              {IMPORT_LABEL[row.importState]}
+                              {tt(IMPORT_KEYS[row.importState])}
                             </Badge>
                           )}
-                          {trashed && <Badge tone="bad">回收站</Badge>}
+                          {trashed && <Badge tone="bad">{tt("loadout.trashed")}</Badge>}
                           {projectRefs && !trashed && (
-                            <Badge tone={files ? "ok" : "muted"}>{files ? `已引用 ${files}` : "未确认"}</Badge>
+                            <Badge tone={files ? "ok" : "muted"}>{files ? tt("loadout.refCount", { count: files }) : tt("loadout.unconfirmed")}</Badge>
                           )}
                         </div>
 
                         {(subParts.length > 0 || savedNote || hint) && (
                           <div className="outfit-row-sub">
                             {subParts.length > 0 && <span className="outfit-sub-pin" title={subParts.join(" · ")}>{subParts.join(" · ")}</span>}
-                            {savedNote && <span className="outfit-sub-note" title={savedNote}>备注：{savedNote}</span>}
+                            {savedNote && <span className="outfit-sub-note" title={savedNote}>{tt("loadout.notePrefix", { note: savedNote })}</span>}
                             {hint && <span className="outfit-sub-warn" title={hint}>⚠ {hint}</span>}
                           </div>
                         )}
@@ -880,7 +884,7 @@ export function LoadoutPanel(props: LoadoutPanelProps) {
                             disabled={busy !== "" || row.compatibility === "incompatible"}
                             onSelect={(unitId) => {
                               run(`package:${it.itemId}`, patchLoadoutItem(detail.loadout.id, it.itemId, { packageUnitId: unitId, expectedVersion: it.version }),
-                                unitId ? "已锁定素材包" : "已解除包锁定");
+                                unitId ? tt("loadout.pinned") : tt("loadout.unpinned"));
                             }}
                           />
                         )}
@@ -891,24 +895,24 @@ export function LoadoutPanel(props: LoadoutPanelProps) {
                             disabled={busy !== ""}
                             onClick={() => run(`compat:${it.itemId}`, patchLoadoutItem(detail.loadout.id, it.itemId, {
                               packageUnitId: row.unitId, expectedVersion: it.version, confirmAvatarVersion: true,
-                            }), "已记录对此 Avatar 版本的适配确认")}
+                            }), tt("loadout.compatSaved"))}
                           >
-                            确认适配
+                            {tt("loadout.confirmCompat")}
                           </button>
                         )}
                         {(row?.state === "missing" || row?.state === "unindexed") && props.onOpenItem && (
-                          <button type="button" className="btn tiny" disabled={busy !== ""} onClick={() => props.onOpenItem?.(it.itemId)}>打开素材</button>
+                          <button type="button" className="btn tiny" disabled={busy !== ""} onClick={() => props.onOpenItem?.(it.itemId)}>{tt("loadout.openAsset")}</button>
                         )}
                         {row?.state === "missing" && it.item.sourceSite === "booth" && it.item.sourceUrl && (
                           <a className="btn tiny" href={it.item.sourceUrl} target="_blank" rel="noreferrer">BOOTH</a>
                         )}
                         <select
                           className={`outfit-state-select state-${it.state}`}
-                          aria-label={`${it.item.title} 状态`}
+                          aria-label={tt("loadout.stateAria", { title: it.item.title })}
                           value={it.state}
                           disabled={busy !== ""}
                           onChange={(e) => setState(it, e.target.value as LoadoutState)}
-                          title="清单状态（手动声明）"
+                          title={tt("loadout.stateTitle")}
                         >
                           {STATES.map((s) => <option key={s} value={s}>{stateLabel(s)}</option>)}
                         </select>
@@ -917,18 +921,18 @@ export function LoadoutPanel(props: LoadoutPanelProps) {
                           className={`btn tiny ghost outfit-expand-btn${expanded ? " on" : ""}`}
                           aria-expanded={expanded}
                           onClick={() => toggleRowExpanded(it.itemId)}
-                          title="展开备注、工程证据与文件明细"
+                          title={tt("loadout.expandTitle")}
                         >
-                          {savedNote ? "备注" : "更多"} {expanded ? "▴" : "▾"}
+                          {savedNote ? tt("loadout.note") : tt("loadout.more")} {expanded ? "▴" : "▾"}
                         </button>
                         <button
                           type="button"
                           className="btn tiny ghost outfit-remove-btn"
                           disabled={busy !== ""}
                           onClick={() => removeItem(it)}
-                          title="从本清单移出（不删原素材）"
+                          title={tt("loadout.removeTitle")}
                         >
-                          移出
+                          {tt("loadout.remove")}
                         </button>
                       </div>
                     </div>
@@ -939,21 +943,21 @@ export function LoadoutPanel(props: LoadoutPanelProps) {
                           <input
                             type="text"
                             value={draftNote}
-                            placeholder="本清单独立备注（如：换色方案、权重修改说明…）"
+                            placeholder={tt("loadout.notePlaceholder")}
                             onChange={(e) => setNoteDraft((s) => ({ ...s, [it.itemId]: e.target.value }))}
                             onKeyDown={(e) => { if (e.key === "Enter" && busy === "" && noteDirty) { e.preventDefault(); saveNote(it); } }}
                           />
                           <button className={`btn tiny${noteDirty ? " primary" : ""}`} disabled={busy !== "" || !noteDirty} onClick={() => saveNote(it)}>
-                            保存备注
+                            {tt("loadout.saveNote")}
                           </button>
                         </div>
 
                         <div className="outfit-meta-strip">
                           <span className="hint mono">#{it.itemId} · v{it.version}</span>
-                          {row && <span className="hint">{COMPAT_LABEL[row.compatibility]}</span>}
+                          {row && <span className="hint">{tt(COMPAT_KEYS[row.compatibility])}</span>}
                           {!project && (
                             <span className="hint">
-                              工程证据：{evidenceLabel("registered")} {evidenceMark(it.evidence.registered)} · {evidenceLabel("referenced")} {evidenceMark(it.evidence.referenced)} · {evidenceLabel("verified")} {evidenceMark(it.evidence.verified)}
+                              {tt("loadout.evidencePrefix")}{evidenceLabel("registered")} {evidenceMark(it.evidence.registered)} · {evidenceLabel("referenced")} {evidenceMark(it.evidence.referenced)} · {evidenceLabel("verified")} {evidenceMark(it.evidence.verified)}
                             </span>
                           )}
                           {hint && <span className="hint" style={{ color: "var(--warn)" }}>{hint}</span>}
@@ -961,11 +965,11 @@ export function LoadoutPanel(props: LoadoutPanelProps) {
 
                         {!!it.assetMetadata?.total && (
                           <details className="outfit-meta-files">
-                            <summary className="hint">资源文件（{it.assetMetadata.total}）{it.assetMetadata.truncated ? "，仅显示前 40 项" : ""}</summary>
+                            <summary className="hint">{tt("loadout.filesSummary", { total: it.assetMetadata.total })}{it.assetMetadata.truncated ? tt("loadout.filesTruncated") : ""}</summary>
                             <div className="outfit-meta-file-list">
                               {it.assetMetadata.assets.map((asset) => (
                                 <div key={asset.assetId} className="mono hint" style={{ wordBreak: "break-all" }}>
-                                  #{asset.assetId} · {asset.status} · {asset.size} B · {asset.versionKey ?? "版本未知"} · {asset.path}
+                                  #{asset.assetId} · {asset.status} · {asset.size} B · {asset.versionKey ?? tt("loadout.versionUnknown")} · {asset.path}
                                 </div>
                               ))}
                             </div>

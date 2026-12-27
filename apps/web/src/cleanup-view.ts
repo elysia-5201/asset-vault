@@ -12,6 +12,7 @@
 import type {
   CleanupFilter, CleanupRule, CleanupTodosResponse, LocalSourcePolicy,
 } from "./types";
+import { tHelper } from "./i18n/modules/helpers";
 
 /** 四类规则（顺序即 tab 顺序；服务端 CLEANUP_RULES 同序）。 */
 export const CLEANUP_RULES: readonly CleanupRule[] = ["missing_cover", "missing_source", "unlinked_model", "missing_file"];
@@ -20,13 +21,14 @@ export const CLEANUP_RULES: readonly CleanupRule[] = ["missing_cover", "missing_
 export const DEFAULT_LOCAL_POLICY: LocalSourcePolicy = "include_local";
 
 /** missing_file 行的固定提示：库内标记，不是实时磁盘检查。 */
-export const MISSING_FILE_NOTE = "库内标记为缺失（来自上次扫描/确认），不是实时磁盘检查";
+export const MISSING_FILE_NOTE = tHelper("cleanup.missingFileNote");
+export function missingFileNote(): string { return tHelper("cleanup.missingFileNote"); }
 
 const RULE_LABEL: Record<CleanupRule, string> = {
-  missing_cover: "缺封面",
-  missing_source: "缺来源",
-  unlinked_model: "未关联模型",
-  missing_file: "文件失联",
+  get missing_cover() { return tHelper("cleanup.rule.missing_cover"); },
+  get missing_source() { return tHelper("cleanup.rule.missing_source"); },
+  get unlinked_model() { return tHelper("cleanup.rule.unlinked_model"); },
+  get missing_file() { return tHelper("cleanup.rule.missing_file"); },
 };
 
 /** 规则文案（spec §7.2 固定四类）。 */
@@ -36,8 +38,8 @@ export function ruleLabel(r: CleanupRule): string {
 
 /** resolved 文案；null（普通待办行）不冒充已解决/未解决，返回空串。 */
 export function resolvedLabel(resolved: boolean | null): string {
-  if (resolved === true) return "问题当前不存在";
-  if (resolved === false) return "问题当前存在";
+  if (resolved === true) return tHelper("cleanup.resolved.true");
+  if (resolved === false) return tHelper("cleanup.resolved.false");
   return "";
 }
 
@@ -53,24 +55,33 @@ export function countsTotal(c: CleanupCounts): number {
 }
 
 export function countsCaption(c: CleanupCounts): string {
-  const parts = CLEANUP_RULES.map((r) => ruleLabel(r) + " " + c[r].total + "（已忽略 " + c[r].ignored + "）");
+  const parts = CLEANUP_RULES.map((r) => tHelper("cleanup.countsPart", {
+    label: ruleLabel(r),
+    total: c[r].total,
+    ignored: c[r].ignored,
+  }));
   const sum = countsTotal(c);
-  return parts.join(" · ")
-    + " · 合计 " + sum + " 行（规则命中计数，不受「已忽略」筛选影响；已忽略数是当前命中行中的子集）"
-    + " · 被排除 " + c.missing_source.localExcluded + " 条 local 条目（不是待办）";
+  return tHelper("cleanup.countsCaption", {
+    parts: parts.join(" · "),
+    sum,
+    localExcluded: c.missing_source.localExcluded,
+  });
 }
 
 /** 行证据文案：按 rule 读真实字段；非 missing_cover 行不得盲读 imageCount。 */
 export function evidenceText(row: CleanupTodoRowLike): string {
   switch (row.rule) {
     case "missing_cover":
-      return "库内图片 " + row.evidence.imageCount + " 张";
+      return tHelper("cleanup.evidence.missing_cover", { count: row.evidence.imageCount });
     case "missing_source":
-      return "来源站点 " + row.evidence.sourceSite + "；source_gone=" + row.evidence.sourceGone;
+      return tHelper("cleanup.evidence.missing_source", { site: row.evidence.sourceSite, gone: row.evidence.sourceGone });
     case "unlinked_model":
-      return "条目关联模型 " + row.evidence.itemAvatarCount + " 个；资产关联模型 " + row.evidence.assetAvatarCount + " 个";
+      return tHelper("cleanup.evidence.unlinked_model", {
+        itemCount: row.evidence.itemAvatarCount,
+        assetCount: row.evidence.assetAvatarCount,
+      });
     case "missing_file":
-      return "缺失资产 " + row.evidence.missingAssetCount + " 个";
+      return tHelper("cleanup.evidence.missing_file", { count: row.evidence.missingAssetCount });
   }
 }
 

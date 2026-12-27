@@ -16,6 +16,7 @@ import {
 import type { CategoryImpact, CategoryStats, TagListRow } from "../types";
 import { Badge, Spinner } from "./ui";
 import { CategoryReview } from "./CategoryReview";
+import { useCoreT } from "../i18n/modules/categories_core";
 
 const bySort = (a: { sort: number; id: string }, b: { sort: number; id: string }): number => a.sort - b.sort || a.id.localeCompare(b.id);
 
@@ -29,6 +30,7 @@ export function CategoryManager(props: {
   /** 分类/标签写成功后：刷新分类树、计数与列表 */
   onChanged: () => void;
 }) {
+  const tc2 = useCoreT();
   const [tab, setTab] = useState<"cats" | "tags" | "review">("cats");
   const [selId, setSelId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -83,8 +85,8 @@ export function CategoryManager(props: {
       ? list.map((n, idx) => updateCategory(n.id, { sort: (idx + 1) * 10 }))
       : [updateCategory(a.id, { sort: b.sort }), updateCategory(b.id, { sort: a.sort })];
     Promise.all(jobs)
-      .then(() => { props.onToast("ok", "已" + (dir < 0 ? "上移" : "下移") + "「" + node.name + "」"); props.onChanged(); })
-      .catch((e) => props.onToast("bad", categoryApiMessage(e, "调整顺序")))
+      .then(() => { props.onToast("ok", tc2(dir < 0 ? "catMgr.movedUp" : "catMgr.movedDown", { name: node.name })); props.onChanged(); })
+      .catch((e) => props.onToast("bad", categoryApiMessage(e, tc2("catMgr.sortFail"))))
       .finally(() => setBusy(false));
   };
 
@@ -92,7 +94,7 @@ export function CategoryManager(props: {
     setBusy(true);
     getCategoryImpact(node.id)
       .then((data) => { setImpact({ id: node.id, name: node.name, kind, data }); setTransferTo("none"); setMergeInto(""); })
-      .catch((e) => props.onToast("bad", categoryApiMessage(e, kind === "delete" ? "读取删除影响面" : "读取合并影响面")))
+      .catch((e) => props.onToast("bad", categoryApiMessage(e, kind === "delete" ? tc2("catMgr.readDeleteImpact") : tc2("catMgr.readMergeImpact"))))
       .finally(() => setBusy(false));
   };
 
@@ -101,50 +103,50 @@ export function CategoryManager(props: {
     const target = transferTo === "none" ? null : transferTo;
     run(
       deleteCategory(impact.id, transferTo === "none" ? "none" : target),
-      "已删除分类「" + impact.name + "」，素材已转移",
-      "删除分类",
+      tc2("catMgr.deletedToast", { name: impact.name }),
+      tc2("catMgr.delete"),
       () => { setImpact(null); setSelId(null); },
     );
   };
   const doMerge = () => {
     if (!impact || !mergeInto) return;
-    run(mergeCategory(impact.id, mergeInto), "已合并「" + impact.name + "」到目标分类", "合并分类", () => { setImpact(null); setSelId(null); });
+    run(mergeCategory(impact.id, mergeInto), tc2("catMgr.mergedToast", { name: impact.name }), tc2("catMgr.mergeBtn"), () => { setImpact(null); setSelId(null); });
   };
 
   const selectedTags: TagListRow[] = props.tags as TagListRow[];
 
   return (
     <div className="backdrop" onClick={() => { if (!busy) props.onClose(); }}>
-      <div className="drawer cat-manager" role="dialog" aria-label="分类管理" onClick={(e) => e.stopPropagation()}>
+      <div className="drawer cat-manager" role="dialog" aria-label={tc2("catMgr.title")} onClick={(e) => e.stopPropagation()}>
         <div className="drawer-head">
-          <h3>分类管理</h3>
+          <h3>{tc2("catMgr.title")}</h3>
           <div className="seg">
-            <button className={tab === "cats" ? "on" : ""} onClick={() => setTab("cats")}>分类</button>
-            <button className={tab === "tags" ? "on" : ""} onClick={() => setTab("tags")}>标签</button>
-            <button className={tab === "review" ? "on" : ""} disabled={apiMode() === "mock"} title={apiMode() === "mock" ? "连接本地库后可生成分类预览" : undefined} onClick={() => setTab("review")}>分类预览</button>
+            <button className={tab === "cats" ? "on" : ""} onClick={() => setTab("cats")}>{tc2("catMgr.tabCats")}</button>
+            <button className={tab === "tags" ? "on" : ""} onClick={() => setTab("tags")}>{tc2("catMgr.tabTags")}</button>
+            <button className={tab === "review" ? "on" : ""} disabled={apiMode() === "mock"} title={apiMode() === "mock" ? tc2("catMgr.reviewMockTitle") : undefined} onClick={() => setTab("review")}>{tc2("catMgr.tabReview")}</button>
           </div>
           {busy && <Spinner />}
           <span className="spacer" />
-          <button className="btn tiny" onClick={() => { props.onChanged(); }}>刷新</button>
-          <button className="btn" data-dialog-close onClick={props.onClose}>关闭</button>
+          <button className="btn tiny" onClick={() => { props.onChanged(); }}>{tc2("catMgr.refresh")}</button>
+          <button className="btn" data-dialog-close onClick={props.onClose}>{tc2("catMgr.close")}</button>
         </div>
 
         {tab === "review" ? (
-          <CategoryReview onChanged={props.onChanged} onApplied={(count) => props.onToast("ok", "已整理 " + count + " 件素材，可在撤销记录恢复")} />
+          <CategoryReview onChanged={props.onChanged} onApplied={(count) => props.onToast("ok", tc2("catMgr.reviewApplied", { count }))} />
         ) : tab === "cats" ? (
           <div className="drawer-body">
             <div className="left">
               {props.catErr ? <div className="err">{props.catErr}</div> : null}
               <div className="row" style={{ gap: "5px" }}>
                 <input
-                  type="text" placeholder="新增一级分类名称" value={newTop}
+                  type="text" placeholder={tc2("catMgr.newTopPlaceholder")} value={newTop}
                   onChange={(e) => setNewTop(e.target.value)}
-                  onKeyDown={(e) => { if (e.key === "Enter" && !busy && !e.nativeEvent.isComposing && newTop.trim()) { run(createCategory({ name: newTop.trim() }), "已新增一级分类：" + newTop.trim(), "新增一级分类", () => setNewTop("")); } }}
+                  onKeyDown={(e) => { if (e.key === "Enter" && !busy && !e.nativeEvent.isComposing && newTop.trim()) { run(createCategory({ name: newTop.trim() }), tc2("catMgr.addedTop", { name: newTop.trim() }), tc2("catMgr.addTopAction"), () => setNewTop("")); } }}
                 />
                 <button
                   className="btn tiny" disabled={busy || !newTop.trim()}
-                  onClick={() => run(createCategory({ name: newTop.trim() }), "已新增一级分类：" + newTop.trim(), "新增一级分类", () => setNewTop(""))}
-                >新增一级</button>
+                  onClick={() => run(createCategory({ name: newTop.trim() }), tc2("catMgr.addedTop", { name: newTop.trim() }), tc2("catMgr.addTopAction"), () => setNewTop(""))}
+                >{tc2("catMgr.addTop")}</button>
               </div>
 
               <div className="cat-manager-list">
@@ -153,37 +155,37 @@ export function CategoryManager(props: {
                     key={t.id}
                     className={"cat-mgr-row" + (selId === t.id ? " on" : "")}
                     onClick={() => { setSelId(t.id); setRenameFor(null); setImpact(null); }}
-                    title={t.id + (t.builtin ? " · 系统分类" : " · 自建分类")}
+                    title={t.id + " · " + (t.builtin ? tc2("catMgr.systemBadge") : tc2("catMgr.customBadge"))}
                   >
                     <span className="nm">{t.name}</span>
                     <span className="n">{t.itemCount}</span>
-                    {t.builtin && <span className="mark" title="系统内置分类：不可删除、不可停用">系统</span>}
-                    {!t.enabled && <span className="mark off" title="已停用（不出现在选择列表，但已归属的素材仍按原分类显示）">停用</span>}
+                    {t.builtin && <span className="mark" title={tc2("catMgr.systemTitle")}>{tc2("catMgr.system")}</span>}
+                    {!t.enabled && <span className="mark off" title={tc2("catMgr.disabledTitle")}>{tc2("catMgr.disabledShort")}</span>}
                   </button>
                 ))}
               </div>
               <div className="hint">
-                共 {tops.length} 个一级分类 / {tops.reduce((n, t) => n + (t.children?.length ?? 0), 0)} 个子分类 · 数字是「全局」计数（GET /api/categories 的 stats）
-                {props.catStats ? "（在库 " + props.catStats.total + " 条 · 未分类 " + props.catStats.uncategorized + " 条 · 待确认建议 " + props.catStats.pending + " 条）" : ""}
+                {tc2("catMgr.summary", { tops: tops.length, subs: tops.reduce((n, t) => n + (t.children?.length ?? 0), 0) })}
+                {props.catStats ? tc2("catMgr.summaryStats", { total: props.catStats.total, uncat: props.catStats.uncategorized, pending: props.catStats.pending }) : ""}
               </div>
             </div>
 
             <div className="right">
-              {!sel && <div className="hint">← 从左侧选择一个分类，查看/编辑它的子分类与属性。</div>}
+              {!sel && <div className="hint">{tc2("catMgr.pickHint")}</div>}
 
               {sel && (
                 <>
                   <div className="row wrap" style={{ gap: "6px", alignItems: "center" }}>
                     <b>{selParent ? selParent.name + " › " + sel.name : sel.name}</b>
-                    {sel.builtin ? <Badge tone="violet" title="is_system=true：不可删除、不可停用，但可改名/排序/移动">系统分类</Badge> : <Badge tone="muted">自建分类</Badge>}
-                    <Badge tone={sel.enabled ? "ok" : "warn"}>{sel.enabled ? "启用中" : "已停用"}</Badge>
-                    <span className="hint">素材 {sel.itemCount} 条 · id=<span className="mono">{sel.id}</span></span>
+                    {sel.builtin ? <Badge tone="violet" title={tc2("catMgr.systemTitle")}>{tc2("catMgr.systemBadge")}</Badge> : <Badge tone="muted">{tc2("catMgr.customBadge")}</Badge>}
+                    <Badge tone={sel.enabled ? "ok" : "warn"}>{sel.enabled ? tc2("catMgr.enabled") : tc2("catMgr.disabled")}</Badge>
+                    <span className="hint">{tc2("catMgr.metaCount", { count: sel.itemCount })}<span className="mono">{sel.id}</span></span>
                   </div>
 
                   <div className="row wrap" style={{ gap: "5px", alignItems: "center" }}>
                     <input
                       type="text" style={{ maxWidth: "220px" }}
-                      placeholder="改名后的名称"
+                      placeholder={tc2("catMgr.renamePlaceholder")}
                       value={renameFor === sel.id ? rename : sel.name}
                       onFocus={() => { setRenameFor(sel.id); setRename(sel.name); }}
                       onChange={(e) => { setRenameFor(sel.id); setRename(e.target.value); }}
@@ -191,105 +193,105 @@ export function CategoryManager(props: {
                     <button
                       className="btn tiny"
                       disabled={busy || renameFor !== sel.id || !rename.trim() || rename.trim() === sel.name}
-                      onClick={() => run(updateCategory(sel.id, { name: rename.trim() }), "已重命名为「" + rename.trim() + "」", "重命名")}
-                    >重命名</button>
-                    <button className="btn tiny" disabled={busy} title="只改 sort，不动其它分类" onClick={() => shift(sel, -1)}>↑ 上移</button>
-                    <button className="btn tiny" disabled={busy} title="只改 sort，不动其它分类" onClick={() => shift(sel, 1)}>↓ 下移</button>
+                      onClick={() => run(updateCategory(sel.id, { name: rename.trim() }), tc2("catMgr.renamed", { name: rename.trim() }), tc2("catMgr.rename"))}
+                    >{tc2("catMgr.rename")}</button>
+                    <button className="btn tiny" disabled={busy} title={tc2("catMgr.sortTitle")} onClick={() => shift(sel, -1)}>{tc2("catMgr.moveUp")}</button>
+                    <button className="btn tiny" disabled={busy} title={tc2("catMgr.sortTitle")} onClick={() => shift(sel, 1)}>{tc2("catMgr.moveDown")}</button>
                     <button
                       className="btn tiny" disabled={busy || sel.builtin}
-                      title={sel.builtin ? "系统分类不可停用（它必须永远可访问）" : "停用后不出现在筛选/下拉里；已归属的素材保持原样"}
-                      onClick={() => run(updateCategory(sel.id, { enabled: !sel.enabled }), sel.enabled ? "已停用「" + sel.name + "」" : "已启用「" + sel.name + "」", "启停分类")}
-                    >{sel.enabled ? "停用" : "启用"}</button>
+                      title={sel.builtin ? tc2("catMgr.sysNoDisableTitle") : tc2("catMgr.disableTitle")}
+                      onClick={() => run(updateCategory(sel.id, { enabled: !sel.enabled }), sel.enabled ? tc2("catMgr.disabledToast", { name: sel.name }) : tc2("catMgr.enabledToast", { name: sel.name }), tc2("catMgr.toggleFail"))}
+                    >{sel.enabled ? tc2("catMgr.disable") : tc2("catMgr.enable")}</button>
                   </div>
 
                   {selParent && (
                     <div className="row wrap" style={{ gap: "5px", alignItems: "center" }}>
-                      <span className="hint">移动到另一个一级分类</span>
+                      <span className="hint">{tc2("catMgr.moveToLabel")}</span>
                       <select style={{ maxWidth: "220px" }} value={moveTo} onChange={(e) => setMoveTo(e.target.value)}>
-                        <option value="">选择目标一级分类…</option>
+                        <option value="">{tc2("catMgr.moveToPlaceholder")}</option>
                         {tops.filter((t) => t.id !== sel.parentId && t.id !== UNCATEGORIZED_ID).map((t) => (
                           <option key={t.id} value={t.id}>{t.name}</option>
                         ))}
                       </select>
                       <button
                         className="btn tiny" disabled={busy || !moveTo}
-                        title="POST /api/categories/:id/move —— ID 保持不变（ID 是稳定标识）"
-                        onClick={() => run(moveCategory(sel.id, moveTo), "已移动「" + sel.name + "」到目标一级分类", "移动分类", () => setMoveTo(""))}
-                      >移动</button>
+                        title="POST /api/categories/:id/move"
+                        onClick={() => run(moveCategory(sel.id, moveTo), tc2("catMgr.movedToast", { name: sel.name }), tc2("catMgr.moveFail"), () => setMoveTo(""))}
+                      >{tc2("catMgr.moveBtn")}</button>
                     </div>
                   )}
 
                   {sel.parentId === null && (
                     <div>
-                      <div className="hint" style={{ marginBottom: "4px" }}>子分类（{(sel.children ?? []).length}）</div>
+                      <div className="hint" style={{ marginBottom: "4px" }}>{tc2("catMgr.subsHeader", { count: (sel.children ?? []).length })}</div>
                       <div className="cat-manager-list">
                         {[...(sel.children ?? [])].sort(bySort).map((c) => (
                           <div key={c.id} className={"cat-mgr-row sub" + (selId === c.id ? " on" : "")}>
-                            <button className="nm link" onClick={() => { setSelId(c.id); setRenameFor(null); setImpact(null); }} title={"编辑 " + c.name}>{c.name}</button>
+                            <button className="nm link" onClick={() => { setSelId(c.id); setRenameFor(null); setImpact(null); }} title={tc2("catMgr.editNamed", { name: c.name })}>{c.name}</button>
                             <span className="n">{c.itemCount}</span>
-                            {c.builtin && <span className="mark">系统</span>}
-                            {!c.enabled && <span className="mark off">停用</span>}
+                            {c.builtin && <span className="mark">{tc2("catMgr.system")}</span>}
+                            {!c.enabled && <span className="mark off">{tc2("catMgr.disabledShort")}</span>}
                             <span className="spacer" />
-                            <button className="btn tiny" disabled={busy} onClick={() => shift(c, -1)} title="上移">↑</button>
-                            <button className="btn tiny" disabled={busy} onClick={() => shift(c, 1)} title="下移">↓</button>
-                            <button className="btn tiny" disabled={busy || c.builtin} onClick={() => run(updateCategory(c.id, { enabled: !c.enabled }), c.enabled ? "已停用「" + c.name + "」" : "已启用「" + c.name + "」", "启停子分类")}>{c.enabled ? "停用" : "启用"}</button>
-                            <button className="btn tiny danger" disabled={busy || c.builtin} title={c.builtin ? "系统分类不可删除（删除会影响已归属的素材）" : "删除前会显示影响面并要求二次确认"} onClick={() => openImpact(c, "delete")}>删除</button>
+                            <button className="btn tiny" disabled={busy} onClick={() => shift(c, -1)} title={tc2("catMgr.moveUp")}>↑</button>
+                            <button className="btn tiny" disabled={busy} onClick={() => shift(c, 1)} title={tc2("catMgr.moveDown")}>↓</button>
+                            <button className="btn tiny" disabled={busy || c.builtin} onClick={() => run(updateCategory(c.id, { enabled: !c.enabled }), c.enabled ? tc2("catMgr.disabledToast", { name: c.name }) : tc2("catMgr.enabledToast", { name: c.name }), tc2("catMgr.toggleSubFail"))}>{c.enabled ? tc2("catMgr.disable") : tc2("catMgr.enable")}</button>
+                            <button className="btn tiny danger" disabled={busy || c.builtin} title={c.builtin ? tc2("catMgr.sysNoDisableTitle") : tc2("catMgr.dangerHint")} onClick={() => openImpact(c, "delete")}>{tc2("catMgr.delete")}</button>
                           </div>
                         ))}
-                        {(sel.children ?? []).length === 0 && <div className="hint">这个一级分类还没有子分类。</div>}
+                        {(sel.children ?? []).length === 0 && <div className="hint">{tc2("catMgr.noSubs")}</div>}
                       </div>
                       <div className="row" style={{ gap: "5px", marginTop: "6px" }}>
-                        <input type="text" placeholder="新增子分类名称" value={newSub} onChange={(e) => setNewSub(e.target.value)} />
+                        <input type="text" placeholder={tc2("catMgr.newSubPlaceholder")} value={newSub} onChange={(e) => setNewSub(e.target.value)} />
                         <button
                           className="btn tiny" disabled={busy || !newSub.trim()}
-                          onClick={() => run(createCategory({ name: newSub.trim(), parentId: sel.id }), "已新增子分类：" + newSub.trim(), "新增子分类", () => setNewSub(""))}
-                        >新增子分类</button>
+                          onClick={() => run(createCategory({ name: newSub.trim(), parentId: sel.id }), tc2("catMgr.addedSub", { name: newSub.trim() }), tc2("catMgr.addSub"), () => setNewSub(""))}
+                        >{tc2("catMgr.addSub")}</button>
                       </div>
                     </div>
                   )}
 
                   <div className="cat-danger">
                     <div className="row wrap" style={{ gap: "5px", alignItems: "center" }}>
-                      <span className="hint">危险操作（都会先显示影响面并二次确认；绝不删除素材）：</span>
-                      <button className="btn tiny danger" disabled={busy || sel.builtin} title={sel.builtin ? "系统分类不可删除（删了下次启动会按 ID 播种复活，而且会影响已归属素材）" : "先 GET impact，再选择转移目标"} onClick={() => openImpact(sel, "delete")}>删除分类…</button>
-                      <button className="btn tiny danger" disabled={busy || sel.builtin} title={sel.builtin ? "系统分类不能作为合并源（可以合并到系统分类）" : "把本分类的素材与建议迁到同级分类，然后删除本分类"} onClick={() => openImpact(sel, "merge")}>合并到…</button>
+                      <span className="hint">{tc2("catMgr.dangerHint")}</span>
+                      <button className="btn tiny danger" disabled={busy || sel.builtin} title={sel.builtin ? tc2("catMgr.sysNoDisableTitle") : undefined} onClick={() => openImpact(sel, "delete")}>{tc2("catMgr.deleteBtn")}</button>
+                      <button className="btn tiny danger" disabled={busy || sel.builtin} title={sel.builtin ? tc2("catMgr.sysNoDisableTitle") : undefined} onClick={() => openImpact(sel, "merge")}>{tc2("catMgr.mergeBtn")}</button>
                     </div>
-                    {sel.builtin && <div className="hint" style={{ marginTop: "3px" }}>系统分类（builtin=true）为内置兜底分类，不可删除、合并或停用（必须始终可访问），但可改名与排序。</div>}
+                    {sel.builtin && <div className="hint" style={{ marginTop: "3px" }}>{tc2("catMgr.sysNoDeleteHint")}</div>}
                   </div>
 
                   {/* 影响面确认面板：子分类行上的「删除」按钮也会走到这里（impact.id 未必等于当前选中的 sel.id） */}
                   {impact && (
                     <div className="cat-confirm">
-                      <b>{impact.kind === "delete" ? "确认删除" : "确认合并"}「{impact.name}」？</b>
+                      <b>{tc2(impact.kind === "delete" ? "catMgr.confirmDelete" : "catMgr.confirmMerge", { name: impact.name })}</b>
                       <div className="hint">
-                        影响面（GET /api/categories/{impact.id}/impact）：素材 <b>{impact.data.items}</b> 条
-                        {typeof impact.data.direct === "number" ? "（直接归属 " + impact.data.direct + "）" : ""} · 子分类 <b>{impact.data.subs}</b> 个 ·
-                        待确认建议引用 <b>{impact.data.suggestions}</b> 条。删除/合并不会删除任何素材或文件。
+                        {tc2("catMgr.impactLabel", { id: impact.id })}{tc2("catMgr.impactItems")}<b>{impact.data.items}</b>
+                        {typeof impact.data.direct === "number" ? tc2("catMgr.impactDirect", { count: impact.data.direct }) : ""}{tc2("catMgr.impactSubs")}<b>{impact.data.subs}</b>
+                        {tc2("catMgr.impactPending")}<b>{impact.data.suggestions}</b>{tc2("catMgr.impactSafeNote")}
                       </div>
                       {impact.kind === "delete" ? (
                         <div className="row wrap" style={{ gap: "5px", alignItems: "center" }}>
-                          <span className="hint">这些素材转移到</span>
+                          <span className="hint">{tc2("catMgr.transferTo")}</span>
                           <select style={{ maxWidth: "240px" }} value={transferTo} onChange={(e) => setTransferTo(e.target.value)}>
-                            <option value="none">未分类（清空归属）</option>
+                            <option value="none">{tc2("catMgr.transferNone")}</option>
                             {tops.filter((t) => t.id !== impact.id).map((t) => (
-                              <option key={t.id} value={t.id}>{t.builtin ? "（一级）" : ""}{t.name}</option>
+                              <option key={t.id} value={t.id}>{t.builtin ? tc2("catMgr.topPrefix") : ""}{t.name}</option>
                             ))}
                             {tops.flatMap((t) => (t.children ?? []).filter((c) => c.id !== impact.id).map((c) => (
                               <option key={c.id} value={c.id}>{t.name} › {c.name}</option>
                             )))}
                           </select>
-                          <button className="btn tiny danger" disabled={busy} onClick={doDelete}>确认删除</button>
-                          <button className="btn tiny" disabled={busy} onClick={() => setImpact(null)}>取消</button>
+                          <button className="btn tiny danger" disabled={busy} onClick={doDelete}>{tc2("catMgr.confirmDeleteBtn")}</button>
+                          <button className="btn tiny" disabled={busy} onClick={() => setImpact(null)}>{tc2("catMgr.cancel")}</button>
                         </div>
                       ) : (
                         <div className="row wrap" style={{ gap: "5px", alignItems: "center" }}>
-                          <span className="hint">合并到（同级）</span>
+                          <span className="hint">{tc2("catMgr.mergeIntoLabel")}</span>
                           <select style={{ maxWidth: "240px" }} value={mergeInto} onChange={(e) => setMergeInto(e.target.value)}>
-                            <option value="">选择目标…</option>
+                            <option value="">{tc2("catMgr.pickTarget")}</option>
                             {(impactNode ? sameLevel(impactNode) : []).map((n) => <option key={n.id} value={n.id}>{n.name}</option>)}
                           </select>
-                          <button className="btn tiny danger" disabled={busy || !mergeInto} onClick={doMerge}>确认合并</button>
-                          <button className="btn tiny" disabled={busy} onClick={() => setImpact(null)}>取消</button>
+                          <button className="btn tiny danger" disabled={busy || !mergeInto} onClick={doMerge}>{tc2("catMgr.confirmMergeBtn")}</button>
+                          <button className="btn tiny" disabled={busy} onClick={() => setImpact(null)}>{tc2("catMgr.cancel")}</button>
                         </div>
                       )}
                     </div>
@@ -302,15 +304,15 @@ export function CategoryManager(props: {
           <div className="drawer-body">
             <div className="left">
               <div className="row" style={{ gap: "5px" }}>
-                <input type="text" placeholder="新标签名称" value={tagName} onChange={(e) => setTagName(e.target.value)} />
-                <input type="color" style={{ width: "42px", padding: "1px" }} value={tagColor} onChange={(e) => setTagColor(e.target.value)} title="标签颜色（不是身份，改名/改色都不影响关联）" />
+                <input type="text" placeholder={tc2("catMgr.newTagPlaceholder")} value={tagName} onChange={(e) => setTagName(e.target.value)} />
+                <input type="color" style={{ width: "42px", padding: "1px" }} value={tagColor} onChange={(e) => setTagColor(e.target.value)} title={tc2("catMgr.tagColorTitle")} />
                 <button
                   className="btn tiny" disabled={busy || !tagName.trim()}
-                  title="POST /api/tags —— 同名幂等：已存在就直接返回那个，不重复创建"
-                  onClick={() => run(createTag({ name: tagName.trim(), color: tagColor }), "已新建标签：" + tagName.trim(), "新建标签", () => setTagName(""))}
-                >新建</button>
+                  title="POST /api/tags"
+                  onClick={() => run(createTag({ name: tagName.trim(), color: tagColor }), tc2("catMgr.createdTag", { name: tagName.trim() }), tc2("catMgr.createTag"), () => setTagName(""))}
+                >{tc2("catMgr.createTag")}</button>
               </div>
-              <div className="hint">标签身份 = (namespace, name)，颜色不是身份；删除标签只删关联，不删素材。</div>
+              <div className="hint">{tc2("catMgr.tagHint")}</div>
             </div>
             <div className="right">
               <div className="cat-manager-list">
@@ -322,32 +324,32 @@ export function CategoryManager(props: {
                       <input
                         type="color" value={draft.color} style={{ width: "36px", padding: "1px" }}
                         onChange={(e) => setTagEdits((m) => ({ ...m, [t.id]: { ...draft, color: e.target.value } }))}
-                        title="改色"
+                        title={tc2("catMgr.changeColor")}
                       />
                       <input
                         type="text" value={draft.name}
                         onChange={(e) => setTagEdits((m) => ({ ...m, [t.id]: { ...draft, name: e.target.value } }))}
                       />
-                      <span className="n" title="使用该标签的素材数">{t.itemCount ?? "?"}</span>
+                      <span className="n" title={tc2("catMgr.tagUseCount")}>{t.itemCount ?? "?"}</span>
                       {t.namespace && <span className="mark">{t.namespace}</span>}
                       <button
                         className="btn tiny" disabled={busy || !dirty || !draft.name.trim()}
-                        title="PATCH /api/tags/:id —— 改名后素材关联按 id 自动跟随"
-                        onClick={() => run(updateTag(t.id, { name: draft.name.trim(), color: draft.color }), "已更新标签：" + draft.name.trim(), "更新标签")}
-                      >保存</button>
+                        title="PATCH /api/tags/:id"
+                        onClick={() => run(updateTag(t.id, { name: draft.name.trim(), color: draft.color }), tc2("catMgr.updatedTag", { name: draft.name.trim() }), tc2("catMgr.save"))}
+                      >{tc2("catMgr.save")}</button>
                       {tagDeleteId === t.id ? (
                         <>
-                          <span className="hint">确认删除？（{t.itemCount ?? 0} 条素材的该标签关联会被移除，素材不受影响）</span>
-                          <button className="btn tiny danger" disabled={busy} onClick={() => run(deleteTag(t.id), "已删除标签：" + t.name, "删除标签", () => setTagDeleteId(null))}>确认删除</button>
-                          <button className="btn tiny" onClick={() => setTagDeleteId(null)}>取消</button>
+                          <span className="hint">{tc2("catMgr.confirmDeleteTag", { count: t.itemCount ?? 0 })}</span>
+                          <button className="btn tiny danger" disabled={busy} onClick={() => run(deleteTag(t.id), tc2("catMgr.deletedTag", { name: t.name }), tc2("catMgr.delete"), () => setTagDeleteId(null))}>{tc2("catMgr.confirmDeleteBtn")}</button>
+                          <button className="btn tiny" onClick={() => setTagDeleteId(null)}>{tc2("catMgr.cancel")}</button>
                         </>
                       ) : (
-                        <button className="btn tiny danger" disabled={busy} onClick={() => setTagDeleteId(t.id)}>删除</button>
+                        <button className="btn tiny danger" disabled={busy} onClick={() => setTagDeleteId(t.id)}>{tc2("catMgr.delete")}</button>
                       )}
                     </div>
                   );
                 })}
-                {!selectedTags.length && <div className="hint">还没有标签（GET /api/tags 返回空）。</div>}
+                {!selectedTags.length && <div className="hint">{tc2("catMgr.noTags")}</div>}
               </div>
             </div>
           </div>

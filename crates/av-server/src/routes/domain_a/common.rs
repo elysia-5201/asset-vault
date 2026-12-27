@@ -745,11 +745,22 @@ pub fn load_translate_config(conn: &Connection) -> av_core::translate::Translate
             }
         }
     }
+    let raw_target = get_s("translate_target_lang");
+    let target_lang = if raw_target.is_empty() || raw_target.eq_ignore_ascii_case("auto") {
+        match get_s("ui_locale").as_str() {
+            "en-US" => "en".to_string(),
+            "ja-JP" => "ja".to_string(),
+            _ => "zh-CN".to_string(),
+        }
+    } else {
+        av_core::translate::normalize_target_lang(&raw_target).to_string()
+    };
     av_core::translate::TranslateConfig {
         provider,
         api_base,
         api_key,
         model,
+        target_lang,
     }
 }
 

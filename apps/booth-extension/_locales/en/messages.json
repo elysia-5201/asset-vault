@@ -1,0 +1,180 @@
+{
+  "extName": {
+    "message": "AssetVault BOOTH Status"
+  },
+  "extDesc": {
+    "message": "Show AssetVault connection and library status on BOOTH item pages, open local items, or add to Inbox."
+  },
+  "popupTitle": {
+    "message": "AssetVault BOOTH Status"
+  },
+  "statusChecking": {
+    "message": "Checking connection…"
+  },
+  "statusCheckingMeta": {
+    "message": "Probing local AssetVault service (127.0.0.1:7317–7321)…"
+  },
+  "statusConnected": {
+    "message": "Connected to AssetVault"
+  },
+  "statusOffline": {
+    "message": "Not connected to AssetVault"
+  },
+  "localAddressLabel": {
+    "message": "Local address: "
+  },
+  "libraryCount": {
+    "message": "Library items: $TOTAL$",
+    "placeholders": {
+      "total": { "content": "$1" }
+    }
+  },
+  "libraryCountWithBooth": {
+    "message": "Library items: $TOTAL$ (BOOTH: $BOOTH$)",
+    "placeholders": {
+      "total": { "content": "$1" },
+      "booth": { "content": "$2" }
+    }
+  },
+  "lastChecked": {
+    "message": "Last checked: $TIME$",
+    "placeholders": {
+      "time": { "content": "$1" }
+    }
+  },
+  "lastCheckedWithReason": {
+    "message": "Last checked: $TIME$ ($REASON$)",
+    "placeholders": {
+      "time": { "content": "$1" },
+      "reason": { "content": "$2" }
+    }
+  },
+  "offlineHint": {
+    "message": "Make sure AssetVault desktop is running (and no proxy intercepts 127.0.0.1), then click Retry."
+  },
+  "btnRefresh": {
+    "message": "Retry"
+  },
+  "btnOpenApp": {
+    "message": "Open AssetVault"
+  },
+  "popupFooter": {
+    "message": "Connects only to local 127.0.0.1 to sync BOOTH library status and quick Inbox."
+  },
+  "errorTimeout": {
+    "message": "Timed out"
+  },
+  "errorUnreachable": {
+    "message": "Unreachable"
+  },
+  "errorCheckFailed": {
+    "message": "Check failed"
+  },
+  "badgeCounts": {
+    "message": " · $TOTAL$ items",
+    "placeholders": {
+      "total": { "content": "$1" }
+    }
+  },
+  "badgeCountsWithBooth": {
+    "message": " · $TOTAL$ items (BOOTH: $BOOTH$)",
+    "placeholders": {
+      "total": { "content": "$1" },
+      "booth": { "content": "$2" }
+    }
+  },
+  "actionTitleConnected": {
+    "message": "AssetVault connected (127.0.0.1:$PORT$)$COUNTS$",
+    "placeholders": {
+      "port": { "content": "$1" },
+      "counts": { "content": "$2" }
+    }
+  },
+  "actionTitleOffline": {
+    "message": "AssetVault offline — please start AssetVault desktop"
+  },
+  "actionTitleChecking": {
+    "message": "Checking AssetVault connection…"
+  },
+  "badgeImported": {
+    "message": "Imported in AssetVault"
+  },
+  "badgeSaved": {
+    "message": "In AssetVault · no local file"
+  },
+  "badgeSavedShort": {
+    "message": "★"
+  },
+  "badgeOffline": {
+    "message": "AssetVault unavailable"
+  },
+  "pillCollapseTitle": {
+    "message": "Collapse status badge"
+  },
+  "pillConnected": {
+    "message": "AssetVault Connected"
+  },
+  "pillConnectedTitle": {
+    "message": "AssetVault connected · Click to refresh"
+  },
+  "pillConnectedTitlePort": {
+    "message": "AssetVault connected (127.0.0.1:$PORT$) · Click to refresh",
+    "placeholders": {
+      "port": { "content": "$1" }
+    }
+  },
+  "pillOffline": {
+    "message": "AssetVault Offline · Retry"
+  },
+  "pillOfflineTitle": {
+    "message": "Not connected to AssetVault desktop · Click to retry"
+  },
+  "pillChecking": {
+    "message": "Connecting to AssetVault…"
+  },
+  "pillCheckingTitle": {
+    "message": "Checking AssetVault connection…"
+  },
+  "btnAddInbox": {
+    "message": "Add to AssetVault Inbox"
+  },
+  "btnAdding": {
+    "message": "Adding…"
+  },
+  "msgExtUpdated": {
+    "message": "Extension updated, please refresh"
+  },
+  "msgAlreadyInLibrary": {
+    "message": "Already in AssetVault"
+  },
+  "msgAddedInbox": {
+    "message": "Added to AssetVault Inbox"
+  },
+  "errCannotAdd": {
+    "message": "Cannot add this item"
+  },
+  "errTrashed": {
+    "message": "Item is in AssetVault trash — restore it first"
+  },
+  "errServerError": {
+    "message": "AssetVault server error, try again later"
+  },
+  "errUnavailableRetry": {
+    "message": "AssetVault unavailable, click to retry"
+  },
+  "btnOpenInApp": {
+    "message": "Open in AssetVault"
+  },
+  "btnOpening": {
+    "message": "Opening AssetVault…"
+  },
+  "msgOpened": {
+    "message": "Opened in AssetVault"
+  },
+  "errNotFound": {
+    "message": "Item not found in library"
+  },
+  "errInvalidId": {
+    "message": "Invalid item ID"
+  }
+}

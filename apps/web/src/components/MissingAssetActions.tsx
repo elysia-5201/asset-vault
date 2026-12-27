@@ -4,6 +4,7 @@ import {
   describeError, getAssetRelocationCandidates, relocateMissingAsset, removeMissingAsset,
   type AssetRelocationCandidate,
 } from "../api";
+import { useDetailT } from "../i18n/modules/detail";
 
 export function MissingAssetActions(props: {
   asset: AssetRow;
@@ -11,6 +12,7 @@ export function MissingAssetActions(props: {
   onToast: (kind: "ok" | "bad" | "info", text: string) => void;
 }) {
   const { asset } = props;
+  const td = useDetailT();
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -102,7 +104,7 @@ export function MissingAssetActions(props: {
       setSelectedId(null);
       setNewPath("");
       setConfirmRemove(false);
-      props.onToast("ok", "已重新关联文件");
+      props.onToast("ok", td("missing.relinkedToast"));
       props.onChanged();
     } catch (e) {
       setError(describeError(e));
@@ -121,7 +123,7 @@ export function MissingAssetActions(props: {
       setCandidates(null);
       setSelectedId(null);
       setConfirmRemove(false);
-      props.onToast("ok", "缺失文件记录已移除");
+      props.onToast("ok", td("missing.removedToast"));
       props.onChanged();
     } catch (e) {
       setError(describeError(e));
@@ -137,63 +139,63 @@ export function MissingAssetActions(props: {
     <div className="missing-asset-actions">
       <div className="row wrap" style={{ gap: "5px" }}>
         <button className="btn tiny" disabled={busy || loading || picking || !hasHash} onClick={() => void findCandidates()}>
-          {loading ? "正在查找…" : "重新关联"}
+          {loading ? td("missing.finding") : td("missing.relink")}
         </button>
         <button className="btn tiny danger" disabled={busy || picking} onClick={askToRemove}>
-          移除缺失记录
+          {td("missing.removeRecord")}
         </button>
-        {!hasHash && <span className="hint">此记录没有可用的文件校验值，无法核对新位置。</span>}
+        {!hasHash && <span className="hint">{td("missing.noHashHint")}</span>}
       </div>
 
       {open && (
         <div className="missing-asset-recovery">
           {error && <div className="err" role="alert">{error}</div>}
-          {loading && <div className="hint" role="status">正在查找相同文件…</div>}
+          {loading && <div className="hint" role="status">{td("missing.searchingSame")}</div>}
           {!loading && candidates && candidates.length === 0 && (
-            <div className="hint" role="status">{reason || "没有找到可重新定位的文件。可以重试查找，或移除此缺失记录。"}</div>
+            <div className="hint" role="status">{reason || td("missing.noCandidates")}</div>
           )}
           {!loading && candidates && candidates.length > 0 && (
             <>
-              <div className="hint">选择一个匹配文件。将把这条缺失记录转到所选路径。</div>
+              <div className="hint">{td("missing.pickCandidate")}</div>
               {candidates.map((candidate) => (
                 <label className="missing-asset-candidate" key={candidate.assetId}>
                   <input type="radio" name={"missing-asset-" + asset.id} checked={selectedId === candidate.assetId}
                     disabled={busy || picking} onChange={() => { setSelectedId(candidate.assetId); setNewPath(""); }} />
-                  <span><b>{candidate.title}</b> <span className="hint">素材 #{candidate.itemId}</span><br />
+                  <span><b>{candidate.title}</b> <span className="hint">{td("missing.itemRef", { id: candidate.itemId })}</span><br />
                     <span className="mono missing-asset-path">{candidate.path}</span></span>
                 </label>
               ))}
             </>
           )}
           {!confirmRemove && !loading && hasHash && <>
-            <label htmlFor={"missing-new-path-" + asset.id}>新位置</label>
+            <label htmlFor={"missing-new-path-" + asset.id}>{td("missing.newLocation")}</label>
             <div className="row wrap">
-              <input id={"missing-new-path-" + asset.id} value={newPath} placeholder="输入文件的完整路径"
+              <input id={"missing-new-path-" + asset.id} value={newPath} placeholder={td("missing.newPathPlaceholder")}
                 style={{ flex: 1, minWidth: "160px" }} disabled={busy || picking}
                 onChange={(e) => { setNewPath(e.target.value); setSelectedId(null); setError(""); }} />
-              {chooseFile && <button className="btn tiny" disabled={busy || picking} onClick={() => void chooseNewLocation()}>选择文件…</button>}
+              {chooseFile && <button className="btn tiny" disabled={busy || picking} onClick={() => void chooseNewLocation()}>{td("missing.chooseFile")}</button>}
             </div>
             {targetPath && <div className="missing-asset-confirm">
               {selected && (selected.itemId === asset.item_id
-                ? <div>两条登记将合并为一条，保留新位置。</div>
-                : <div>该文件将从《{selected.title}》转到当前素材。两张卡片和其他文件都会保留。</div>)}
-              <div className="hint">新位置：<span className="mono missing-asset-path">{targetPath}</span></div>
+                ? <div>{td("missing.mergeSameItem")}</div>
+                : <div>{td("missing.moveFromOther", { title: selected.title })}</div>)}
+              <div className="hint">{td("missing.newLocationLabel")}<span className="mono missing-asset-path">{targetPath}</span></div>
               <button className="btn tiny primary" disabled={busy || picking} onClick={() => void doRelocate()}>
-                {busy ? "正在核对文件内容…" : "确认重新关联"}
+                {busy ? td("missing.verifying") : td("missing.confirmRelink")}
               </button>
             </div>}
           </>}
           {confirmRemove && <div className="missing-asset-confirm">
-            <div>确认仅清除这条文件登记？磁盘文件、当前素材卡片和历史记录都会保留。</div>
-            <div className="hint">待移除的登记路径：<span className="mono missing-asset-path">{asset.path}</span></div>
+            <div>{td("missing.confirmRemoveText")}</div>
+            <div className="hint">{td("missing.pendingRemovePath")}<span className="mono missing-asset-path">{asset.path}</span></div>
             <div className="row wrap">
-              <button className="btn tiny danger" disabled={busy} onClick={() => void doRemove()}>{busy ? "正在移除…" : "确认移除缺失记录"}</button>
-              <button className="btn tiny" disabled={busy} onClick={closeAction}>取消</button>
+              <button className="btn tiny danger" disabled={busy} onClick={() => void doRemove()}>{busy ? td("missing.removing") : td("missing.confirmRemoveBtn")}</button>
+              <button className="btn tiny" disabled={busy} onClick={closeAction}>{td("missing.cancel")}</button>
             </div>
           </div>}
           {!confirmRemove && <div className="row wrap" style={{ marginTop: "5px" }}>
-            {(error || candidates?.length === 0) && <button className="btn tiny" disabled={busy || loading || picking} onClick={() => void findCandidates()}>重试查找</button>}
-            <button className="btn tiny" disabled={busy || picking} onClick={closeAction}>关闭</button>
+            {(error || candidates?.length === 0) && <button className="btn tiny" disabled={busy || loading || picking} onClick={() => void findCandidates()}>{td("missing.retry")}</button>}
+            <button className="btn tiny" disabled={busy || picking} onClick={closeAction}>{td("missing.close")}</button>
           </div>}
         </div>
       )}

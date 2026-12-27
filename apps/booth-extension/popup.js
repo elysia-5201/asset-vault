@@ -10,6 +10,22 @@
   const versionEl = document.getElementById("version");
   let lastConnectedPort = null;
 
+  function t(key, subs, fallback) {
+    try { return chrome.i18n?.getMessage?.(key, subs) || fallback; } catch { return fallback; }
+  }
+
+  try {
+    const uiLang = chrome.i18n?.getUILanguage?.();
+    if (uiLang) document.documentElement.lang = uiLang;
+    document.title = t("popupTitle", undefined, document.title);
+    for (const el of document.querySelectorAll("[data-i18n]")) {
+      const key = el.getAttribute("data-i18n");
+      if (!key) continue;
+      const msg = t(key, undefined, el.textContent);
+      if (msg) el.textContent = msg;
+    }
+  } catch { /* optional */ }
+
   try {
     const manifest = chrome.runtime.getManifest();
     if (manifest?.version && versionEl) versionEl.textContent = "v" + manifest.version;
@@ -62,7 +78,7 @@
       }
       return { ok: false, reason: "HTTP " + res.status };
     } catch (e) {
-      return { ok: false, reason: e?.name === "TimeoutError" ? "连接超时" : "无法连接" };
+      return { ok: false, reason: e?.name === "TimeoutError" ? t("errorTimeout", undefined, "连接超时") : t("errorUnreachable", undefined, "无法连接") };
     }
   }
 
@@ -83,14 +99,16 @@
       chrome.action.setBadgeBackgroundColor({ color: "#16a34a" }).catch(() => {});
       chrome.action.setBadgeTextColor?.({ color: "#ffffff" }).catch?.(() => {});
       const counts = typeof info.totalItems === "number"
-        ? " · 库内 " + info.totalItems + " 条" + (typeof info.boothItems === "number" ? "（BOOTH " + info.boothItems + " 条）" : "")
+        ? (typeof info.boothItems === "number"
+          ? t("badgeCountsWithBooth", [String(info.totalItems), String(info.boothItems)], " · 库内 " + info.totalItems + " 条（BOOTH " + info.boothItems + " 条）")
+          : t("badgeCounts", [String(info.totalItems)], " · 库内 " + info.totalItems + " 条"))
         : "";
-      chrome.action.setTitle({ title: "AssetVault 已连接 (127.0.0.1:" + info.port + ")" + counts }).catch(() => {});
+      chrome.action.setTitle({ title: t("actionTitleConnected", [String(info.port), counts], "AssetVault 已连接 (127.0.0.1:" + info.port + ")" + counts) }).catch(() => {});
     } else if (info?.state === "offline") {
       chrome.action.setBadgeText({ text: "OFF" }).catch(() => {});
       chrome.action.setBadgeBackgroundColor({ color: "#dc2626" }).catch(() => {});
       chrome.action.setBadgeTextColor?.({ color: "#ffffff" }).catch?.(() => {});
-      chrome.action.setTitle({ title: "AssetVault 未连接 — 请启动 AssetVault 桌面端" }).catch(() => {});
+      chrome.action.setTitle({ title: t("actionTitleOffline", undefined, "AssetVault 未连接 — 请启动 AssetVault 桌面端") }).catch(() => {});
     }
   }
 
@@ -98,17 +116,17 @@
     meta.replaceChildren();
     if (info && info.state === "checking") {
       dot.className = "dot";
-      statusText.textContent = "正在检测连接…";
-      meta.textContent = "正在探测本机 AssetVault 服务 (127.0.0.1:7317–7321)…";
+      statusText.textContent = t("statusChecking", undefined, "正在检测连接…");
+      meta.textContent = t("statusCheckingMeta", undefined, "正在探测本机 AssetVault 服务 (127.0.0.1:7317–7321)…");
       openBtn.disabled = true;
       return;
     }
     if (info?.ok && info.state === "connected") {
       lastConnectedPort = info.port ?? lastConnectedPort;
       dot.className = "dot ok";
-      statusText.textContent = "已连接 AssetVault";
+      statusText.textContent = t("statusConnected", undefined, "已连接 AssetVault");
       const line1 = document.createElement("div");
-      line1.append("本机地址：");
+      line1.append(t("localAddressLabel", undefined, "本机地址："));
       const addr = document.createElement("span");
       addr.className = "mono";
       addr.textContent = "http://127.0.0.1:" + info.port;
@@ -116,23 +134,26 @@
       meta.append(line1);
       if (typeof info.totalItems === "number") {
         const line2 = document.createElement("div");
-        line2.textContent = "库内素材：" + info.totalItems + " 条"
-          + (typeof info.boothItems === "number" ? "（BOOTH " + info.boothItems + " 条）" : "");
+        line2.textContent = typeof info.boothItems === "number"
+          ? t("libraryCountWithBooth", [String(info.totalItems), String(info.boothItems)], "库内素材：" + info.totalItems + " 条（BOOTH " + info.boothItems + " 条）")
+          : t("libraryCount", [String(info.totalItems)], "库内素材：" + info.totalItems + " 条");
         meta.append(line2);
       }
       const line3 = document.createElement("div");
-      line3.textContent = "上次检测：" + formatTime(info.checkedAt);
+      line3.textContent = t("lastChecked", [formatTime(info.checkedAt)], "上次检测：" + formatTime(info.checkedAt));
       meta.append(line3);
       openBtn.disabled = false;
     } else {
       lastConnectedPort = null;
       dot.className = "dot bad";
-      statusText.textContent = "未连接到 AssetVault";
+      statusText.textContent = t("statusOffline", undefined, "未连接到 AssetVault");
       const line1 = document.createElement("div");
-      line1.textContent = "请确认 AssetVault 桌面端已启动（并确保代理未接管 127.0.0.1），然后点击「重新检测」。";
+      line1.textContent = t("offlineHint", undefined, "请确认 AssetVault 桌面端已启动（并确保代理未接管 127.0.0.1），然后点击「重新检测」。");
       const line2 = document.createElement("div");
-      line2.textContent = "上次检测：" + formatTime(info?.checkedAt ?? Date.now())
-        + (info?.reason ? "（" + info.reason + "）" : "");
+      const checkedTime = formatTime(info?.checkedAt ?? Date.now());
+      line2.textContent = info?.reason
+        ? t("lastCheckedWithReason", [checkedTime, info.reason], "上次检测：" + checkedTime + "（" + info.reason + "）")
+        : t("lastChecked", [checkedTime], "上次检测：" + checkedTime);
       meta.append(line1, line2);
       openBtn.disabled = true;
     }
@@ -154,7 +175,7 @@
       syncBadge(reply);
       render(reply);
     } catch {
-      const fallback = { ok: false, state: "offline", checkedAt: Date.now(), reason: "检测异常" };
+      const fallback = { ok: false, state: "offline", checkedAt: Date.now(), reason: t("errorCheckFailed", undefined, "检测异常") };
       syncBadge(fallback);
       render(fallback);
     } finally {

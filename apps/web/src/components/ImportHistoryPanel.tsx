@@ -3,6 +3,8 @@ import { describeError, getImportRun, listImportRuns } from "../api";
 import type { ImportRun } from "../types";
 import { GUID_SCOPE_NOTE, consoleErrorCauseText, runCountsText, runVerdictOf, verificationText } from "../run-display";
 import { HISTORY_LIMIT, emptyStateText, historyPage, isStale, loadingText, previewText } from "../import-history";
+import { useI18n } from "../i18n";
+import { useWorkbenchT } from "../i18n/modules/workbench";
 import { dropEscLayer, isTopEscLayer, pushEscLayer } from "../ui-state";
 import { formatDate } from "../util";
 import { Badge, Spinner } from "./ui";
@@ -37,6 +39,8 @@ function BoundedText(props: { text: string; className?: string }) {
  * - 非模态右侧浮层：浏览区不被替换；Esc 只关本层，关闭后焦点回入口。
  */
 export function ImportHistoryPanel(props: { onClose: () => void; embedded?: boolean }) {
+  const { t } = useI18n();
+  const tw = useWorkbenchT();
   const [runs, setRuns] = useState<ImportRun[]>([]);
   const [total, setTotal] = useState<number | null>(null);
   const [offset, setOffset] = useState(0);
@@ -144,29 +148,29 @@ export function ImportHistoryPanel(props: { onClose: () => void; embedded?: bool
   const rangeText = loading ? loadingText(offset) : page.text;
 
   return (
-    <aside className={"history-panel" + (props.embedded ? " history-panel-embedded" : "")} role="region" aria-label="导入历史（只读）" data-testid="import-history">
+    <aside className={"history-panel" + (props.embedded ? " history-panel-embedded" : "")} role="region" aria-label={t("ih.title")} data-testid="import-history">
       <div className="drawer-head">
-        <h3>导入历史</h3>
-        <Badge tone="muted">{total === null ? "总数未提供" : "共 " + total + " 条"}</Badge>
+        <h3>{t("ih.title")}</h3>
+        <Badge tone="muted">{total === null ? t("ih.totalUnknown") : t("ih.totalCount", { count: total })}</Badge>
         <span className="spacer" />
         {/* 刷新保持可点（幂等，序号保护）：置 disabled 会让正在键盘聚焦的按钮丢焦点。 */}
-        <button className="btn tiny" onClick={refresh} title="重新查询（回到第一页）">刷新</button>
+        <button className="btn tiny" onClick={refresh} title={tw("ih.refreshTitle")}>{t("common.refresh")}</button>
         {!props.embedded && (
-          <button className="btn tiny" ref={closeRef} onClick={props.onClose} title="关闭（Esc）" aria-label="关闭导入历史">关闭</button>
+          <button className="btn tiny" ref={closeRef} onClick={props.onClose} title={tw("ih.closeTitle")} aria-label={t("common.close")}>{t("common.close")}</button>
         )}
       </div>
 
       <div className="history-body">
-        <div className="hint" data-testid="history-range">{rangeText} · 只读查询，不生成计划、不导入</div>
+        <div className="hint" data-testid="history-range">{rangeText} · {t("ih.readOnlyHint")}</div>
 
         {listErr ? (
           <div className="row" style={{ gap: "8px", alignItems: "flex-start" }}>
-            <BoundedText text={"历史列表加载失败：" + listErr} />
-            <button className="btn tiny" onClick={() => setReloadSeq((n) => n + 1)}>重试</button>
+            <BoundedText text={tw("ih.listErr", { err: listErr })} />
+            <button className="btn tiny" onClick={() => setReloadSeq((n) => n + 1)}>{t("common.retry")}</button>
           </div>
         ) : null}
 
-        {loading && !runs.length ? <div className="hint"><Spinner /> 载入执行记录…</div> : null}
+        {loading && !runs.length ? <div className="hint"><Spinner /> {t("ih.loadingRuns")}</div> : null}
         {!loading && !listErr && !runs.length ? (
           <div className="empty" data-testid="history-empty" data-empty-kind={empty.kind}>
             {empty.title}
@@ -189,43 +193,43 @@ export function ImportHistoryPanel(props: { onClose: () => void; embedded?: bool
               aria-pressed={on}
               onClick={() => selectRun(r.id)}
               disabled={loading}
-              title={"查看 run #" + r.id + " 的只读详情"}
+              title={tw("ih.viewRunTitle", { id: r.id })}
             >
               <div className="row" style={{ gap: "6px", alignItems: "center" }}>
                 <b className="mono">run #{r.id}</b>
-                {r.planId > 0 ? <span className="hint mono">计划 #{r.planId}</span> : null}
+                {r.planId > 0 ? <span className="hint mono">{t("ih.planLabel", { id: r.planId })}</span> : null}
                 <Badge tone={verdict.tone} title={"status=" + r.state}>{verdict.label}</Badge>
                 <span className="spacer" />
                 <span className="hint">{formatDate(r.startedAt)}{r.finishedAt ? " → " + formatDate(r.finishedAt) : ""}</span>
               </div>
               <div className="hint">{runCountsText(r.counts)}</div>
-              <div className="hint mono">{ver && ver.scope !== "unknown" ? "GUID 覆盖 — " + verificationText(ver) : "GUID 覆盖：未提供"}</div>
+              <div className="hint mono">{ver && ver.scope !== "unknown" ? `${t("ih.guidCoverage")} — ${verificationText(ver)}` : t("ih.guidUnknown")}</div>
               <div className="hint">{consoleErrorCauseText(r.consoleErrors, ver?.missing ?? null)}</div>
             </button>
           );
         })}
 
         <div className="row" style={{ gap: "6px", alignItems: "center" }} data-testid="history-pager">
-          <button className="btn tiny" disabled={!page.hasPrev || loading} onClick={() => goPage(offset - HISTORY_LIMIT)}>上一页</button>
+          <button className="btn tiny" disabled={!page.hasPrev || loading} onClick={() => goPage(offset - HISTORY_LIMIT)}>{t("wb.prevPage")}</button>
           <span className="hint mono">{rangeText}</span>
-          <button className="btn tiny" disabled={!page.hasNext || loading} onClick={() => goPage(offset + HISTORY_LIMIT)}>下一页</button>
+          <button className="btn tiny" disabled={!page.hasNext || loading} onClick={() => goPage(offset + HISTORY_LIMIT)}>{t("wb.nextPage")}</button>
         </div>
 
         {selectedId !== null ? (
           <div className="history-detail" data-testid="history-detail" data-run-id={selectedId}>
-            <div className="hint">run #{selectedId} 详情（只读，仅查询）</div>
-            {detailLoading ? <div className="hint"><Spinner /> 载入详情…</div> : null}
+            <div className="hint">{t("ih.detailHeader", { id: selectedId })}</div>
+            {detailLoading ? <div className="hint"><Spinner /> {tw("ih.loadingDetail")}</div> : null}
             {detailErr ? (
               <div className="row" style={{ gap: "8px", alignItems: "flex-start" }}>
-                <BoundedText text={"详情加载失败：" + detailErr} />
-                <button className="btn tiny" onClick={() => selectRun(selectedId)}>重试</button>
+                <BoundedText text={tw("ih.detailErr", { err: detailErr })} />
+                <button className="btn tiny" onClick={() => selectRun(selectedId)}>{t("common.retry")}</button>
               </div>
             ) : null}
             {detail && !detailLoading && !detailErr ? <RunCard run={detail} /> : null}
             <div className="hint">{GUID_SCOPE_NOTE}</div>
           </div>
         ) : (
-          <div className="hint">选一条记录看它的单元状态、GUID 覆盖与控制台原因（只读）。</div>
+          <div className="hint">{t("ih.selectHint")}</div>
         )}
       </div>
     </aside>

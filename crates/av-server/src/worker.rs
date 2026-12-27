@@ -601,9 +601,9 @@ async fn handle_import_url_job(
     };
     let mut translated_title_zh: Option<String> = None;
     if let Some(cfg) = auto_tx {
-        if av_core::translate::needs_zh_translation(&meta.title) {
+        if av_core::translate::needs_translation(&meta.title, &cfg.target_lang) {
             let client = state.booth.client();
-            if let Ok(zh) = av_core::translate::translate_to_zh(&client, &cfg, &meta.title, false).await {
+            if let Ok(zh) = av_core::translate::translate_text(&client, &cfg, &meta.title, false).await {
                 if !zh.trim().is_empty() {
                     translated_title_zh = Some(zh);
                 }
@@ -652,8 +652,15 @@ async fn handle_translate_library_job(
         .get("includeDescription")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let job_target_lang = job
+        .payload
+        .get("targetLang")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        .map(|s| av_core::translate::normalize_target_lang(s).to_string());
 
-    let (cfg, targets) = {
+    let (mut cfg, targets) = {
         let db = state.db.clone();
         tokio::task::spawn_blocking(move || -> Result<_, String> {
             let conn = db.conn().map_err(|e| e.to_string())?;
@@ -674,6 +681,9 @@ async fn handle_translate_library_job(
         .await
         .map_err(|e| e.to_string())??
     };
+    if let Some(lang) = job_target_lang {
+        cfg.target_lang = lang;
+    }
 
     let total = targets.len();
     let client = state.booth.client();
@@ -691,7 +701,7 @@ async fn handle_translate_library_job(
         if !title.trim().is_empty()
             && (force || cur_tz.as_deref().map(str::trim).unwrap_or("").is_empty())
         {
-            if av_core::translate::needs_zh_translation(&title) {
+            if av_core::translate::needs_translation(&title, &cfg.target_lang) {
                 to_translate.push((iid, title, desc, cur_tz, cur_dz));
             } else {
                 direct_updates.push((iid, Some(title.trim().to_string()), cur_dz));
@@ -740,11 +750,11 @@ async fn handle_translate_library_job(
         let slice = &to_translate[idx..batch_end];
         let batch_titles: Vec<String> = slice.iter().map(|x| x.1.clone()).collect();
 
-        let mut batch_res = av_core::translate::translate_batch_to_zh(&client, &cfg, &batch_titles).await;
+        let mut batch_res = av_core::translate::translate_batch(&client, &cfg, &batch_titles).await;
         if let Err(ref e) = batch_res {
             if e.code == "RATE_LIMITED" {
                 tokio::time::sleep(Duration::from_millis(1500)).await;
-                batch_res = av_core::translate::translate_batch_to_zh(&client, &cfg, &batch_titles).await;
+                batch_res = av_core::translate::translate_batch(&client, &cfg, &batch_titles).await;
             }
         }
 
@@ -765,9 +775,9 @@ async fn handle_translate_library_job(
                     if include_desc
                         && !desc.trim().is_empty()
                         && (force || next_dz.as_deref().map(str::trim).unwrap_or("").is_empty())
-                        && av_core::translate::needs_zh_translation(desc)
+                        && av_core::translate::needs_translation(desc, &cfg.target_lang)
                     {
-                        if let Ok(dz) = av_core::translate::translate_to_zh(&client, &cfg, desc, true).await {
+                        if let Ok(dz) = av_core::translate::translate_text(&client, &cfg, desc, true).await {
                             if !dz.trim().is_empty() {
                                 next_dz = Some(dz);
                             }

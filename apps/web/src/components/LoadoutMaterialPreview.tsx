@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { describeError, getItem, mediaUrl } from "../api";
+import { useToolsT } from "../i18n/modules/tools";
 import type { ItemCardWeb, ItemDetailWeb } from "../types";
 import { Badge, Spinner } from "./ui";
 
@@ -12,6 +13,7 @@ export function LoadoutMaterialPreview({ item, inLoadout, selected, disabled, on
   onToggle: () => void;
   onClose: () => void;
 }) {
+  const tt = useToolsT();
   const [detail, setDetail] = useState<ItemDetailWeb | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [error, setError] = useState("");
@@ -52,22 +54,22 @@ export function LoadoutMaterialPreview({ item, inLoadout, selected, disabled, on
         }}>
         <div className="drawer-head">
           <h3 id="loadout-preview-title">{card.title}</h3>
-          <button type="button" className="btn" data-dialog-close onClick={onClose}>关闭预览</button>
+          <button type="button" className="btn" data-dialog-close onClick={onClose}>{tt("preview.close")}</button>
         </div>
         <div className="loadout-preview-content">
           <div className="loadout-preview-image">
             {image && failedImage !== image.url ? (
               <img key={image.url} src={image.url} alt={`${card.title} · ${index + 1} / ${gallery.length}`} onError={() => setFailedImage(image.url)} />
-            ) : <span className="hint" role="status">{image ? "这张图片无法读取" : detail ? "暂无预览图" : error ? "无法读取预览图" : <><Spinner /> 正在加载预览…</>}</span>}
+            ) : <span className="hint" role="status">{image ? tt("preview.imageError") : detail ? tt("preview.noImage") : error ? tt("preview.loadError") : <><Spinner /> {tt("preview.loading")}</>}</span>}
           </div>
           {gallery.length > 1 && <>
             <div className="row loadout-preview-nav">
-              <button type="button" className="btn tiny" onClick={() => move(-1)}>上一张</button>
+              <button type="button" className="btn tiny" onClick={() => move(-1)}>{tt("preview.prevImage")}</button>
               <span className="hint" role="status">{index + 1} / {gallery.length}</span>
-              <button type="button" className="btn tiny" onClick={() => move(1)}>下一张</button>
+              <button type="button" className="btn tiny" onClick={() => move(1)}>{tt("preview.nextImage")}</button>
             </div>
-            <div className="loadout-preview-thumbnails" aria-label="素材图集">
-              {gallery.map((entry, position) => <button type="button" key={entry.url} className="btn" aria-label={`查看第 ${position + 1} 张`}
+            <div className="loadout-preview-thumbnails" aria-label={tt("preview.galleryAria")}>
+              {gallery.map((entry, position) => <button type="button" key={entry.url} className="btn" aria-label={tt("preview.viewImageAria", { num: position + 1 })}
                 aria-pressed={position === index} onClick={() => setIndex(position)}>
                 <img src={entry.thumbnail} alt="" loading="lazy" />
               </button>)}
@@ -75,18 +77,18 @@ export function LoadoutMaterialPreview({ item, inLoadout, selected, disabled, on
           </>}
           {error && <div className="row wrap" role="alert">
             <span>{error}</span>
-            <button type="button" className="btn tiny" onClick={() => { setError(""); setAttempt((value) => value + 1); }}>重试</button>
+            <button type="button" className="btn tiny" onClick={() => { setError(""); setAttempt((value) => value + 1); }}>{tt("common.retry")}</button>
           </div>}
           <div className="row wrap loadout-preview-meta">
             {card.category?.categoryName && <Badge tone="muted">{card.category.categoryName}</Badge>}
-            <span>{card.assetCount} 个本地资源</span>
-            <span>{avatars.length ? `适配 ${avatars.join("、")}` : "未标注适配模型"}</span>
+            <span>{tt("preview.assetCount", { count: card.assetCount })}</span>
+            <span>{avatars.length ? tt("preview.compatibleWith", { avatars: avatars.join(tt("picker.includesSep")) }) : tt("preview.noAvatarTag")}</span>
           </div>
         </div>
         <div className="row wrap loadout-preview-footer">
           <span className="spacer" />
           <button type="button" className="btn primary" disabled={disabled || inLoadout} onClick={onToggle}>
-            {inLoadout ? "已在清单中" : selected ? "取消勾选" : "勾选素材"}
+            {inLoadout ? tt("preview.inLoadout") : selected ? tt("preview.deselect") : tt("preview.select")}
           </button>
         </div>
       </div>

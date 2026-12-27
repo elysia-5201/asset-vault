@@ -9,6 +9,8 @@ import {
   type ProjectSnapshot, type ProjectTimelineDiff, type ProjectTimelineJob, type ProjectTimelineFilePreview,
 } from "../project-timeline-api";
 import { attachInlineHighlights, buildSplitRows, computeTextDiff, type DiffHunk, type DiffLine } from "../text-diff";
+import { useI18n } from "../i18n";
+import { tWorkbench, useWorkbenchT } from "../i18n/modules/workbench";
 import "./project-timeline.css";
 
 export function ProjectTimeline({ projects, onClose, onRegisterCurrentProject, onProjectsChanged, preferredProjectPath, refreshSignal }: {
@@ -19,6 +21,8 @@ export function ProjectTimeline({ projects, onClose, onRegisterCurrentProject, o
   preferredProjectPath?: string | null;
   refreshSignal?: number;
 }) {
+  const { t } = useI18n();
+  const tw = useWorkbenchT();
   const matchedPreferredId = useMemo(() => {
     const target = preferredProjectPath?.trim().replace(/[\\/]+/g, "/").replace(/\/+$/u, "").toLowerCase();
     if (!target) return 0;
@@ -108,7 +112,7 @@ export function ProjectTimeline({ projects, onClose, onRegisterCurrentProject, o
       if (controller.signal.aborted) return;
       setError(describeError(e));
       if (e instanceof ApiError && e.status === 404) {
-        setJob((current) => current?.id === job.id ? { ...current, state: "failed", error: "任务记录不存在，请刷新项目时间线后确认状态。" } : current);
+        setJob((current) => current?.id === job.id ? { ...current, state: "failed", error: tWorkbench("tl.jobNotFound") } : current);
       } else {
         retryTimer = window.setTimeout(() => {
           if (!controller.signal.aborted) setPollTick((tick) => tick + 1);
@@ -197,68 +201,68 @@ export function ProjectTimeline({ projects, onClose, onRegisterCurrentProject, o
     finally { launchLock.current = false; setLaunching(false); }
   }
 
-  return <div className="backdrop" onClick={onClose}><section className="drawer project-timeline" role="dialog" aria-label="Unity 工程时间机器" onClick={(e) => e.stopPropagation()}>
-    <header className="drawer-head"><div><h3>Unity 工程时间机器</h3><p>为工程创建命名快照、查看文件变化，并预览后恢复。</p></div><button className="btn" data-dialog-close ref={closeRef} onClick={onClose}>关闭</button></header>
+  return <div className="backdrop" onClick={onClose}><section className="drawer project-timeline" role="dialog" aria-label={t("timeline.title")} onClick={(e) => e.stopPropagation()}>
+    <header className="drawer-head"><div><h3>{t("timeline.title")}</h3><p>{t("timeline.subtitle")}</p></div><button className="btn" data-dialog-close ref={closeRef} onClick={onClose}>{t("common.close")}</button></header>
     <div className="project-timeline-body">
-      {!!projects.length && <label className="timeline-project">Unity 工程
+      {!!projects.length && <label className="timeline-project">{t("timeline.projectLabel")}
         <select disabled={busy || launching || registering} value={projectId} onChange={(e) => selectProject(Number(e.target.value))}>
           {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
         </select>
         <small>{project?.path}</small>
       </label>}
       <details className="timeline-register" open={!projects.length || undefined}>
-        <summary>登记 Unity 工程</summary>
+        <summary>{t("timeline.registerSummary")}</summary>
         <form className="row wrap" onSubmit={(e) => {
           e.preventDefault();
           if (projectPath.trim() && !busy && !launching && !registering) void register(projectPath.trim());
         }}>
           <input value={projectPath} onChange={(e) => setProjectPath(e.target.value)}
-            aria-label="Unity 工程文件夹路径" placeholder="Unity 工程文件夹路径" />
-          <button className="btn" disabled={registering || busy || launching || !projectPath.trim()}>登记此路径</button>
+            aria-label={t("timeline.registerPlaceholder")} placeholder={t("timeline.registerPlaceholder")} />
+          <button className="btn" disabled={registering || busy || launching || !projectPath.trim()}>{t("timeline.registerPathBtn")}</button>
           <button className="btn" type="button" disabled={registering || busy || launching}
-            onClick={() => void register()}>{registering ? "正在登记…" : "登记当前打开的工程"}</button>
+            onClick={() => void register()}>{registering ? t("timeline.registering") : t("timeline.registerCurrentBtn")}</button>
         </form>
       </details>
       {error && <div className="err timeline-message" role="alert">{error}</div>}
       {project && <>
-        <div className="timeline-capture"><div><strong>创建快照</strong><span>先在 Unity 中保存编辑，再为当前工程创建快照。</span></div>
-          <div className="timeline-capture-fields"><input value={name} onChange={(e) => setName(e.target.value)} maxLength={80} placeholder="快照名称，例如：角色材质调整前" aria-label="快照名称" />
-            <input value={note} onChange={(e) => setNote(e.target.value)} maxLength={500} placeholder="备注（可选）" aria-label="快照备注" />
-            <button className="btn primary" disabled={busy || launching || recoveryRequired || !name.trim()} onClick={() => void begin({ type: "capture", name: name.trim(), note: note.trim() || undefined })}>{busy || launching ? "处理中…" : "创建快照"}</button></div>
+        <div className="timeline-capture"><div><strong>{t("timeline.captureTitle")}</strong><span>{t("timeline.captureHint")}</span></div>
+          <div className="timeline-capture-fields"><input value={name} onChange={(e) => setName(e.target.value)} maxLength={80} placeholder={t("timeline.namePlaceholder")} aria-label={t("timeline.namePlaceholder")} />
+            <input value={note} onChange={(e) => setNote(e.target.value)} maxLength={500} placeholder={t("timeline.notePlaceholder")} aria-label={t("timeline.notePlaceholder")} />
+            <button className="btn primary" disabled={busy || launching || recoveryRequired || !name.trim()} onClick={() => void begin({ type: "capture", name: name.trim(), note: note.trim() || undefined })}>{busy || launching ? t("timeline.processing") : t("timeline.captureBtn")}</button></div>
         </div>
-        {recoveryRequired && <div className="timeline-recovery" role="alert"><strong>检测到中断的恢复操作</strong><p>先关闭 Unity，确认项目文件没有被占用，再撤销未完成的恢复操作。</p><button className="btn danger" disabled={busy} onClick={() => void recoverInterrupted()}>撤销中断的恢复</button></div>}
-        {busy && <div className="timeline-progress" role="status"><span className="timeline-spinner" />{phaseText(job?.phase, job?.state)}{job?.processed != null && <> · 已处理 {job.processed} 个</>}</div>}
-        {job?.state === "failed" && <div className="err timeline-message" role="alert">操作失败：{job.error || "请重试"}</div>}
-        {job?.state === "done" && job.operation === "capture" && job.result?.snapshot && <div className="ok timeline-message" role="status">快照“{job.result.snapshot.name}”已创建。</div>}
-        {job?.state === "done" && job.operation === "restore" && <div className="ok timeline-message" role="status">已恢复至“{job.result?.snapshot?.name ?? "所选快照"}”，并保存恢复前备份。</div>}
-        {job?.state === "done" && lastOperation === "recover" && <div className="ok timeline-message" role="status">已撤销中断的恢复操作。</div>}
+        {recoveryRequired && <div className="timeline-recovery" role="alert"><strong>{t("timeline.recoveryTitle")}</strong><p>{t("timeline.recoveryHint")}</p><button className="btn danger" disabled={busy} onClick={() => void recoverInterrupted()}>{t("timeline.recoveryBtn")}</button></div>}
+        {busy && <div className="timeline-progress" role="status"><span className="timeline-spinner" />{phaseText(job?.phase, job?.state, tw)}{job?.processed != null && <>{tw("tl.processedCount", { count: job.processed })}</>}</div>}
+        {job?.state === "failed" && <div className="err timeline-message" role="alert">{tw("tl.jobFailed", { error: job.error || tw("tl.retryFallback") })}</div>}
+        {job?.state === "done" && job.operation === "capture" && job.result?.snapshot && <div className="ok timeline-message" role="status">{tw("tl.captureDone", { name: job.result.snapshot.name })}</div>}
+        {job?.state === "done" && job.operation === "restore" && <div className="ok timeline-message" role="status">{tw("tl.restoreDone", { name: job.result?.snapshot?.name ?? tw("tl.selectedSnap") })}</div>}
+        {job?.state === "done" && lastOperation === "recover" && <div className="ok timeline-message" role="status">{tw("tl.recoverDone")}</div>}
         {job?.state === "done" && job.result?.deletion && <div className="ok timeline-message" role="status">
-          已删除快照“{job.result.deletion.snapshot.name}”，回收 {formatBytes(job.result.deletion.reclaimedBytes)}。
-          {job.result.deletion.cleanupFailures > 0 && `有 ${job.result.deletion.cleanupFailures} 个内容文件暂未清理。`}
+          {tw("tl.deleteDone", { name: job.result.deletion.snapshot.name, bytes: formatBytes(job.result.deletion.reclaimedBytes) })}
+          {job.result.deletion.cleanupFailures > 0 && tw("tl.cleanupFailures", { count: job.result.deletion.cleanupFailures })}
         </div>}
-        <div className="timeline-compare"><div><strong>比较快照</strong><span>选择两个时间点，检查新增、修改和删除的文件。</span></div>
-          <select value={from} onChange={(e) => setFrom(e.target.value)} aria-label="比较起点"><option value="">选择快照</option>{sorted.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}</select>
-          <span className="timeline-arrow">→</span><select value={to} onChange={(e) => setTo(e.target.value)} aria-label="比较终点"><option value="current">当前项目</option>{sorted.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}</select>
-          <button className="btn" disabled={busy || recoveryRequired || !from || from === to} onClick={() => void begin({ type: "compare", from, to })}>比较</button>
+        <div className="timeline-compare"><div><strong>{t("timeline.compareTitle")}</strong><span>{t("timeline.compareHint")}</span></div>
+          <select value={from} onChange={(e) => setFrom(e.target.value)} aria-label={tw("tl.compareFrom")}><option value="">{t("timeline.selectSnapshot")}</option>{sorted.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}</select>
+          <span className="timeline-arrow">→</span><select value={to} onChange={(e) => setTo(e.target.value)} aria-label={tw("tl.compareTo")}><option value="current">{t("timeline.currentProject")}</option>{sorted.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}</select>
+          <button className="btn" disabled={busy || recoveryRequired || !from || from === to} onClick={() => void begin({ type: "compare", from, to })}>{t("timeline.compareBtn")}</button>
         </div>
         {diff && <DiffView key={job?.id} projectId={projectId} jobId={job?.id} diff={diff} restoreMode={!!restoreTarget} onRestore={() => setConfirmRestore(true)} />}
-        <div className="timeline-list-head"><h4>快照</h4><button className="btn tiny" disabled={loading || busy} onClick={() => void refresh()}>刷新</button></div>
-        {loading ? <div className="timeline-empty">正在读取快照…</div> : !sorted.length ? <div className="timeline-empty">暂无快照。创建第一个快照，记录项目当前状态。</div> : <ol className="timeline-list">{sorted.map((s) => <li key={s.id} className="timeline-entry"><div className="timeline-dot" /><div className="timeline-card"><div className="timeline-card-top"><div><strong>{s.name}</strong>{s.kind === "before_restore" && <span className="timeline-badge">恢复前备份</span>}</div><time>{formatDate(s.createdAt)}</time></div>
-          {s.note && <p>{s.note}</p>}<div className="timeline-meta">{s.files.toLocaleString()} 个文件 · {formatBytes(s.bytes)} · 新增存储 {formatBytes(s.storedBytes)}</div>
+        <div className="timeline-list-head"><h4>{t("timeline.snapshotsTitle")}</h4><button className="btn tiny" disabled={loading || busy} onClick={() => void refresh()}>{t("common.refresh")}</button></div>
+        {loading ? <div className="timeline-empty">{t("timeline.loadingSnapshots")}</div> : !sorted.length ? <div className="timeline-empty">{t("timeline.emptySnapshots")}</div> : <ol className="timeline-list">{sorted.map((s) => <li key={s.id} className="timeline-entry"><div className="timeline-dot" /><div className="timeline-card"><div className="timeline-card-top"><div><strong>{s.name}</strong>{s.kind === "before_restore" && <span className="timeline-badge">{t("timeline.beforeRestoreBadge")}</span>}</div><time>{formatDate(s.createdAt)}</time></div>
+          {s.note && <p>{s.note}</p>}<div className="timeline-meta">{t("timeline.filesMeta", { files: s.files.toLocaleString(), bytes: formatBytes(s.bytes), stored: formatBytes(s.storedBytes) })}</div>
           <div className="timeline-actions">
             <button className="btn tiny" disabled={busy || recoveryRequired} onClick={() => {
               setFrom(s.id); setTo("current"); void begin({ type: "compare", from: s.id, to: "current" });
-            }}>与当前比较</button>
-            <button className="btn tiny" disabled={busy || recoveryRequired} onClick={() => previewRestore(s)}>预览恢复</button>
+            }}>{t("timeline.compareCurrent")}</button>
+            <button className="btn tiny" disabled={busy || recoveryRequired} onClick={() => previewRestore(s)}>{t("timeline.previewRestore")}</button>
             <button className="btn tiny" disabled={busy || launching || recoveryRequired} aria-expanded={deleteTarget === s.id}
-              onClick={() => setDeleteTarget((open) => open === s.id ? null : s.id)}>删除快照</button>
+              onClick={() => setDeleteTarget((open) => open === s.id ? null : s.id)}>{t("timeline.deleteSnapshot")}</button>
           </div>
           {deleteTarget === s.id && <div className="timeline-delete-confirm">
-            <p>删除后将无法恢复至“{s.name}”。只有此快照使用的内容会被回收。</p>
+            <p>{tw("tl.deleteWarn", { name: s.name })}</p>
             <div className="timeline-actions">
-              <button className="btn tiny" onClick={() => setDeleteTarget(null)}>取消</button>
+              <button className="btn tiny" onClick={() => setDeleteTarget(null)}>{t("common.cancel")}</button>
               <button className="btn tiny danger" disabled={busy || launching || recoveryRequired}
-                onClick={() => void begin({ type: "delete", snapshotId: s.id, confirmed: true })}>确认删除</button>
+                onClick={() => void begin({ type: "delete", snapshotId: s.id, confirmed: true })}>{t("timeline.confirmDelete")}</button>
             </div>
           </div>}
         </div></li>)}</ol>}
@@ -268,11 +272,11 @@ export function ProjectTimeline({ projects, onClose, onRegisterCurrentProject, o
       ? createPortal(
           <div className="timeline-confirm-backdrop" role="presentation" onClick={() => setConfirmRestore(false)}>
             <div className="timeline-confirm" role="alertdialog" aria-labelledby="timeline-confirm-title" onClick={(e) => e.stopPropagation()}>
-              <h4 id="timeline-confirm-title">确认恢复项目？</h4>
-              <p>将完整恢复到“{restoreTarget.name}”。当前项目会先自动创建恢复前备份快照。请先关闭 Unity，确保项目文件没有被占用。</p>
+              <h4 id="timeline-confirm-title">{t("timeline.confirmRestoreTitle")}</h4>
+              <p>{tw("tl.restoreConfirmBody", { name: restoreTarget.name })}</p>
               <div>
-                <button className="btn" onClick={() => setConfirmRestore(false)}>返回检查</button>
-                <button className="btn danger" disabled={!diff?.token || busy || launching} onClick={() => void confirmRestoreNow()}>确认完整恢复</button>
+                <button className="btn" onClick={() => setConfirmRestore(false)}>{t("timeline.confirmRestoreCancel")}</button>
+                <button className="btn danger" disabled={!diff?.token || busy || launching} onClick={() => void confirmRestoreNow()}>{t("timeline.confirmRestoreOk")}</button>
               </div>
             </div>
           </div>,
@@ -283,13 +287,17 @@ export function ProjectTimeline({ projects, onClose, onRegisterCurrentProject, o
 }
 
 function DiffView({ projectId, jobId, diff, restoreMode, onRestore }: { projectId: number; jobId?: string; diff: ProjectTimelineDiff; restoreMode: boolean; onRestore: () => void }) {
+  const { t } = useI18n();
+  const tw = useWorkbenchT();
   const counts = restoreMode ? { added: diff.removed, modified: diff.modified, removed: diff.added } : diff;
-  const labels = restoreMode ? { added: "将恢复", modified: "将覆盖", removed: "将移除" } : { added: "新增", modified: "修改", removed: "删除" };
-  return <section className="timeline-diff" aria-label="文件变化预览"><div className="timeline-diff-head"><strong>{restoreMode ? "恢复预览" : "文件变化"}</strong><div><span className="diff-added">+{counts.added} {labels.added}</span><span className="diff-modified">~{counts.modified} {labels.modified}</span><span className="diff-removed">−{counts.removed} {labels.removed}</span></div></div>
-    {restoreMode && <p className="timeline-restore-note">恢复范围为 Assets、Packages、ProjectSettings。请先关闭 Unity，执行时会自动保存当前工程快照。</p>}
+  const labels = restoreMode
+    ? { added: t("timeline.diffWillRestore"), modified: t("timeline.diffWillOverwrite"), removed: t("timeline.diffWillRemove") }
+    : { added: t("timeline.diffAdded"), modified: t("timeline.diffModified"), removed: t("timeline.diffRemoved") };
+  return <section className="timeline-diff" aria-label={restoreMode ? t("timeline.restorePreview") : t("timeline.fileChanges")}><div className="timeline-diff-head"><strong>{restoreMode ? t("timeline.restorePreview") : t("timeline.fileChanges")}</strong><div><span className="diff-added">+{counts.added} {labels.added}</span><span className="diff-modified">~{counts.modified} {labels.modified}</span><span className="diff-removed">−{counts.removed} {labels.removed}</span></div></div>
+    {restoreMode && <p className="timeline-restore-note">{tw("tl.restoreScope")}</p>}
     <ul>{diff.entries.map((entry, index) => <li key={`${entry.path}:${index}`}><span className={`diff-kind ${restoreMode ? (entry.kind === "added" ? "removed" : entry.kind === "removed" ? "added" : "modified") : entry.kind}`}>{restoreMode ? (entry.kind === "added" ? "−" : entry.kind === "removed" ? "+" : "~") : entry.kind === "added" ? "+" : entry.kind === "removed" ? "−" : "~"}</span><code>{entry.path}</code><small>{entry.beforeBytes != null || entry.afterBytes != null ? `${entry.beforeBytes == null ? "—" : formatBytes(entry.beforeBytes)} → ${entry.afterBytes == null ? "—" : formatBytes(entry.afterBytes)}` : ""}</small>{jobId && canPreviewTimelineFile(entry.path) && <TimelineTextPreview projectId={projectId} jobId={jobId} path={entry.path} />}</li>)}</ul>
-    {diff.truncated && <div className="hint">文件列表已截断；上方统计包含全部变化。</div>}
-    {restoreMode && <button className="btn danger timeline-restore-button" disabled={!diff.token || diff.total === 0} onClick={onRestore}>继续到恢复确认</button>}
+    {diff.truncated && <div className="hint">{tw("tl.diffTruncated")}</div>}
+    {restoreMode && <button className="btn danger timeline-restore-button" disabled={!diff.token || diff.total === 0} onClick={onRestore}>{t("timeline.continueRestore")}</button>}
   </section>;
 }
 
@@ -305,6 +313,8 @@ function DiffCodeText({ line }: { line: DiffLine }) {
 }
 
 function TimelineTextPreview({ projectId, jobId, path }: { projectId: number; jobId: string; path: string }) {
+  const { t } = useI18n();
+  const tw = useWorkbenchT();
   const [open, setOpen] = useState(false);
   const [preview, setPreview] = useState<ProjectTimelineFilePreview | null>(null);
   const [loading, setLoading] = useState(false);
@@ -361,12 +371,12 @@ function TimelineTextPreview({ projectId, jobId, path }: { projectId: number; jo
   return (
     <div className="timeline-text-preview">
       <button type="button" className="btn tiny" aria-expanded={open} onClick={() => setOpen((value) => !value)}>
-        {open ? "收起内容" : "查看内容"}
+        {open ? t("timeline.hideContent") : t("timeline.viewContent")}
       </button>
       {open && (
         <div className="timeline-text-preview-body">
           {loading ? (
-            <span>正在读取文本内容…</span>
+            <span>{tw("tl.loadingText")}</span>
           ) : error ? (
             <span className="err" role="alert">{error}</span>
           ) : preview?.unavailable ? (
@@ -379,20 +389,20 @@ function TimelineTextPreview({ projectId, jobId, path }: { projectId: number; jo
                   <span className="gd-stat-del">−{diff.removed}</span>
                   <span className="hint">
                     {!hasChanges
-                      ? "文本内容完全一致"
-                      : `${diff.hunks.length} 处改动片段（仅显示修改上下 3 行）${diff.truncatedDiff ? " · 差异较大，按块对比" : ""}${diff.truncatedHunks ? " · 改动过多，已截断后续片段" : ""}`}
+                      ? tw("tl.textIdentical")
+                      : `${tw("tl.hunksSummary", { count: diff.hunks.length })}${diff.truncatedDiff ? tw("tl.hunksTruncDiff") : ""}${diff.truncatedHunks ? tw("tl.hunksTruncHunks") : ""}`}
                   </span>
                 </div>
                 <div className="gd-controls">
-                  <div className="seg" role="group" aria-label="对比视图">
-                    <button type="button" className={viewMode === "unified" ? "on" : ""} onClick={() => setViewMode("unified")}>Git 统一</button>
-                    <button type="button" className={viewMode === "split" ? "on" : ""} onClick={() => setViewMode("split")}>左右分栏</button>
+                  <div className="seg" role="group" aria-label={tw("tl.diffViewAria")}>
+                    <button type="button" className={viewMode === "unified" ? "on" : ""} onClick={() => setViewMode("unified")}>{t("timeline.diffUnified")}</button>
+                    <button type="button" className={viewMode === "split" ? "on" : ""} onClick={() => setViewMode("split")}>{t("timeline.diffSplit")}</button>
                   </div>
                 </div>
               </div>
 
               {!hasChanges ? (
-                <div className="hint" style={{ padding: "8px 10px" }}>文本内容无行级改动。</div>
+                <div className="hint" style={{ padding: "8px 10px" }}>{tw("tl.noLineDiff")}</div>
               ) : viewMode === "unified" ? (
                 <div className="gd-scroll">
                   <table className="gd-table gd-unified">
@@ -408,8 +418,8 @@ function TimelineTextPreview({ projectId, jobId, path }: { projectId: number; jo
                   <table className="gd-table gd-split">
                     <thead>
                       <tr>
-                        <th colSpan={3}>起点版本{!hasBefore ? "（不存在）" : ""}</th>
-                        <th colSpan={3}>终点版本{!hasAfter ? "（不存在）" : ""}</th>
+                        <th colSpan={3}>{tw("tl.fromVer")}{!hasBefore ? tw("tl.notExist") : ""}</th>
+                        <th colSpan={3}>{tw("tl.toVer")}{!hasAfter ? tw("tl.notExist") : ""}</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -422,7 +432,7 @@ function TimelineTextPreview({ projectId, jobId, path }: { projectId: number; jo
               )}
             </div>
           ) : (
-            <span>没有可显示的文本内容。</span>
+            <span>{tw("tl.noTextContent")}</span>
           )}
         </div>
       )}
@@ -473,7 +483,14 @@ function FragmentHunkSplit({ header, lines }: { header: string; lines: DiffLine[
   );
 }
 
-function phaseText(phase?: string, state?: string): string {
-  const labels: Record<string, string> = { queued: "等待处理", checking: "检查项目", capturing_before_restore: "创建恢复前备份", staging: "准备恢复文件", verifying: "校验恢复内容", swapping: "应用恢复内容", cleanup: "清理临时文件", complete: "完成", recovery_check: "检查中断状态", recovery_rollback: "撤销未完成恢复", recovery_cleanup: "清理恢复文件", recovery_complete: "撤销完成", delete_checking: "检查快照引用", delete_reclaiming: "回收未引用的内容" };
-  return labels[phase ?? ""] ?? (state === "queued" ? labels.queued : "正在处理项目文件");
+function phaseText(phase?: string, state?: string, tw: (k: Parameters<typeof tWorkbench>[0]) => string = (k) => tWorkbench(k)): string {
+  const keys = {
+    queued: "tl.phase.queued", checking: "tl.phase.checking", capturing_before_restore: "tl.phase.capturing_before_restore",
+    staging: "tl.phase.staging", verifying: "tl.phase.verifying", swapping: "tl.phase.swapping",
+    cleanup: "tl.phase.cleanup", complete: "tl.phase.complete", recovery_check: "tl.phase.recovery_check",
+    recovery_rollback: "tl.phase.recovery_rollback", recovery_cleanup: "tl.phase.recovery_cleanup",
+    recovery_complete: "tl.phase.recovery_complete", delete_checking: "tl.phase.delete_checking", delete_reclaiming: "tl.phase.delete_reclaiming",
+  } as const;
+  const key = phase && phase in keys ? keys[phase as keyof typeof keys] : undefined;
+  return key ? tw(key) : state === "queued" ? tw("tl.phase.queued") : tw("tl.phase.default");
 }

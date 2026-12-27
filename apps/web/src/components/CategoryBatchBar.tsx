@@ -8,6 +8,7 @@ import { addLoadoutItems, batchDeleteItems, batchRestoreItems, batchSetItemCateg
 import type { AvatarCard, Loadout, TagListRow } from "../types";
 import type { ToastAction } from "./ui";
 import { UndoBar } from "./UndoBar";
+import { useCoreT } from "../i18n/modules/categories_core";
 
 const NEW_LOADOUT_VALUE = "__new__";
 
@@ -34,6 +35,7 @@ export function CategoryBatchBar(props: {
   /** 结果中未成功的条目可留在选择中重试。 */
   onDone: (failedIds: number[]) => void;
 }) {
+  const tc2 = useCoreT();
   const [catId, setCatId] = useState("");
   const [subId, setSubId] = useState("");
   const [onlyUncat, setOnlyUncat] = useState(false);
@@ -103,14 +105,14 @@ export function CategoryBatchBar(props: {
 
   const run = (action: "set" | "clear_category" | "clear_sub" | "resuggest") => {
     if (anyBusy || !targets.length || (action === "set" && (!category || (subId && !subCategory)))) return;
-    const name = action === "set" ? "设置分类"
-      : action === "clear_category" ? "清除分类归属"
-      : action === "clear_sub" ? "移除子分类" : "重新生成分类建议";
+    const name = action === "set" ? tc2("batch.setCat")
+      : action === "clear_category" ? tc2("batch.clearCat")
+      : action === "clear_sub" ? tc2("batch.clearSub") : tc2("batch.resuggest");
     const targetName = category?.name + (subCategory ? " › " + subCategory.name : "");
-    const prompt = action === "set" ? "将 " + targets.length + " 条素材设为「" + targetName + "」？"
-      : action === "clear_category" ? "将 " + targets.length + " 条素材设为未分类？"
-      : action === "clear_sub" ? "移除 " + targets.length + " 条素材的子分类，保留主分类？"
-      : "为 " + targets.length + " 条素材重新生成分类建议？现有分类会保留。";
+    const prompt = action === "set" ? tc2("batch.confirmSet", { count: targets.length, target: targetName })
+      : action === "clear_category" ? tc2("batch.confirmClearCat", { count: targets.length })
+      : action === "clear_sub" ? tc2("batch.confirmClearSub", { count: targets.length })
+      : tc2("batch.confirmResuggest", { count: targets.length });
     if (!window.confirm(prompt)) return;
     setBusy(true); setFailed(null); setNote("");
     batchSetItemCategory({
@@ -122,33 +124,36 @@ export function CategoryBatchBar(props: {
       .then((r) => {
         setHistoryVersion((v) => v + 1);
         setFailed(r.failed);
-        setNote("请求 " + r.requested + " 条 · 成功 " + r.updated + " 条 · 失败 " + r.failed.length + " 条");
+        setNote(tc2("batch.resultNote", { req: r.requested, ok: r.updated, fail: r.failed.length }));
         props.onToast(
           r.failed.length ? "bad" : "ok",
-          name + "：成功 " + r.updated + " / " + r.requested + (r.failed.length ? "，失败 " + r.failed.length + " 条（见下方明细）" : ""),
-          r.updated > 0 && props.onUndoLatest ? { label: "撤销", onClick: props.onUndoLatest } : undefined,
+          tc2("batch.toastResult", { name, ok: r.updated, req: r.requested, fail: r.failed.length ? tc2("batch.toastFailSuffix", { fail: r.failed.length }) : "" }),
+          r.updated > 0 && props.onUndoLatest ? { label: tc2("batch.undo"), onClick: props.onUndoLatest } : undefined,
         );
         props.onDone(r.failed.map((f) => f.itemId));
       })
-      .catch((e) => props.onToast("bad", categoryApiMessage(e, "批量分类")))
+      .catch((e) => props.onToast("bad", categoryApiMessage(e, tc2("batch.catFailAction"))))
       .finally(() => setBusy(false));
   };
 
   const runTag = async (mode: "add" | "remove") => {
     if (anyBusy || !targets.length || !tagId) return;
     const tag = tags.find((t) => t.id === Number(tagId));
-    if (!tag || !window.confirm(`${mode === "add" ? "为" : "从"} ${targets.length} 个素材${mode === "add" ? "添加" : "移除"}标签“${tag.namespace ? tag.namespace + ":" : ""}${tag.name}”？`)) return;
+    const tagDisplay = tag ? (tag.namespace ? tag.namespace + ":" : "") + tag.name : "";
+    if (!tag || !window.confirm(tc2(mode === "add" ? "batch.confirmAddTag" : "batch.confirmRemoveTag", { count: targets.length, tag: tagDisplay }))) return;
     setTagBusy(true);
     try {
       const r = await batchSetItemTags({ itemIds: targets, tagId: tag.id, mode });
       setHistoryVersion((v) => v + 1);
       props.onToast(
         r.failed.length ? "bad" : "ok",
-        `${mode === "add" ? "添加" : "移除"}标签：成功 ${r.updated}/${r.requested}${r.failed.length ? `，失败 ${r.failed.length} 项` : ""}`,
-        r.updated > 0 && props.onUndoLatest ? { label: "撤销", onClick: props.onUndoLatest } : undefined,
+        tc2(mode === "add" ? "batch.toastAddTag" : "batch.toastRemoveTag", {
+          ok: r.updated, req: r.requested, fail: r.failed.length ? tc2("batch.toastTagFailSuffix", { fail: r.failed.length }) : "",
+        }),
+        r.updated > 0 && props.onUndoLatest ? { label: tc2("batch.undo"), onClick: props.onUndoLatest } : undefined,
       );
       props.onDone(r.failed.map((f) => f.itemId));
-    } catch (e) { props.onToast("bad", categoryApiMessage(e, "批量标签操作")); }
+    } catch (e) { props.onToast("bad", categoryApiMessage(e, tc2("batch.tagFailAction"))); }
     finally { setTagBusy(false); }
   };
 
@@ -159,8 +164,10 @@ export function CategoryBatchBar(props: {
     const trimmedName = newLoadoutName.trim();
     const existing = creating ? null : loadouts.find((l) => String(l.id) === loadoutId);
     if (creating ? !trimmedName : !existing) return;
-    const targetLabel = creating ? `新搭配清单「${trimmedName}」` : `搭配清单「${existing!.name}」`;
-    if (!window.confirm(`将 ${targets.length} 条素材加入${targetLabel}？`)) return;
+    const confirmMsg = creating
+      ? tc2("batch.confirmNewLoadout", { count: targets.length, name: trimmedName })
+      : tc2("batch.confirmExistingLoadout", { count: targets.length, name: existing!.name });
+    if (!window.confirm(confirmMsg)) return;
     setLoadoutBusy(true);
     try {
       let targetId: number;
@@ -179,18 +186,18 @@ export function CategoryBatchBar(props: {
       const refreshed = await listAvatarLoadouts(avatarId).catch(() => null);
       if (refreshed) setLoadouts(refreshed.loadouts);
       const parts = [
-        res.added > 0 ? `新增 ${res.added}` : "",
-        res.revived > 0 ? `恢复 ${res.revived}` : "",
-        res.existing > 0 ? `已在清单 ${res.existing}` : "",
-      ].filter(Boolean).join("，") || `共处理 ${targets.length} 条`;
+        res.added > 0 ? tc2("batch.loadoutAdded", { count: res.added }) : "",
+        res.revived > 0 ? tc2("batch.loadoutRevived", { count: res.revived }) : "",
+        res.existing > 0 ? tc2("batch.loadoutExisting", { count: res.existing }) : "",
+      ].filter(Boolean).join(", ") || tc2("batch.loadoutProcessed", { count: targets.length });
       props.onToast(
         "ok",
-        `已加入「${targetName}」：${parts}`,
-        props.onOpenLoadout ? { label: "查看清单", onClick: () => props.onOpenLoadout?.(avatarId) } : undefined,
+        tc2("batch.loadoutToast", { name: targetName, parts }),
+        props.onOpenLoadout ? { label: tc2("batch.viewLoadout"), onClick: () => props.onOpenLoadout?.(avatarId) } : undefined,
       );
       props.onDone([]);
     } catch (e) {
-      props.onToast("bad", "批量加入搭配清单失败：" + describeError(e));
+      props.onToast("bad", tc2("batch.loadoutFail", { err: describeError(e) }));
     } finally {
       setLoadoutBusy(false);
     }
@@ -200,8 +207,8 @@ export function CategoryBatchBar(props: {
     const ids = props.selectedIds;
     if (anyBusy || !ids.length) return;
     const prompt = permanent
-      ? `彻底删除选中的 ${ids.length} 条素材记录？\n此操作不可撤销，但不会删除你硬盘上的原始文件。`
-      : `将选中的 ${ids.length} 条素材移入回收站？\n仅移除素材库记录，硬盘原文件保留，可随时在「筛选 → 状态 → 回收站」恢复。`;
+      ? tc2("batch.confirmPermanentDelete", { count: ids.length })
+      : tc2("batch.confirmTrash", { count: ids.length });
     if (!window.confirm(prompt)) return;
     setDeleteBusy(true);
     setFailed(null);
@@ -212,7 +219,7 @@ export function CategoryBatchBar(props: {
       let remainingFailed = r.failed;
       if (!permanent && remainingFailed.length > 0) {
         const depIds = remainingFailed.filter((f) => f.code === "ITEM_HAS_DEPENDENCIES").map((f) => f.itemId);
-        if (depIds.length > 0 && window.confirm(`其中 ${depIds.length} 条素材关联了 Unity 工程或搭配清单，是否仍将它们一并移入回收站？（不删硬盘原文件）`)) {
+        if (depIds.length > 0 && window.confirm(tc2("batch.confirmTrashDeps", { count: depIds.length }))) {
           const r2 = await batchDeleteItems({ itemIds: depIds, force: true });
           totalDeleted += r2.deleted;
           const retriedSet = new Set(depIds);
@@ -221,14 +228,20 @@ export function CategoryBatchBar(props: {
       }
       setHistoryVersion((v) => v + 1);
       setFailed(remainingFailed);
-      setNote(`请求 ${ids.length} 条 · 成功 ${totalDeleted} 条 · 失败 ${remainingFailed.length} 条`);
+      setNote(tc2("batch.resultNote", { req: ids.length, ok: totalDeleted, fail: remainingFailed.length }));
+      const actionLabel = permanent ? tc2("batch.batchPermanentLabel") : tc2("batch.moveToTrash", { count: ids.length });
       props.onToast(
         remainingFailed.length ? "bad" : "ok",
-        (permanent ? "彻底删除" : "移入回收站") + `：成功 ${totalDeleted}/${ids.length}` + (remainingFailed.length ? `，失败 ${remainingFailed.length} 条` : "（硬盘原文件未动）"),
+        tc2("batch.toastDeleted", {
+          label: actionLabel,
+          ok: totalDeleted,
+          total: ids.length,
+          tail: remainingFailed.length ? tc2("batch.toastDeleteFail", { fail: remainingFailed.length }) : tc2("batch.toastDeleteKept"),
+        }),
       );
       props.onDone(remainingFailed.map((f) => f.itemId));
     } catch (e) {
-      props.onToast("bad", (permanent ? "批量彻底删除" : "批量删除") + "失败：" + describeError(e));
+      props.onToast("bad", tc2("batch.deleteFailAction", { label: permanent ? tc2("batch.batchPermanentLabel") : tc2("batch.batchDeleteLabel"), err: describeError(e) }));
     } finally {
       setDeleteBusy(false);
     }
@@ -237,7 +250,7 @@ export function CategoryBatchBar(props: {
   const runBatchRestore = async () => {
     const ids = props.selectedIds;
     if (anyBusy || !ids.length) return;
-    if (!window.confirm(`从回收站恢复选中的 ${ids.length} 条素材？`)) return;
+    if (!window.confirm(tc2("batch.confirmRestore", { count: ids.length }))) return;
     setDeleteBusy(true);
     setFailed(null);
     setNote("");
@@ -245,14 +258,14 @@ export function CategoryBatchBar(props: {
       const r = await batchRestoreItems({ itemIds: ids });
       setHistoryVersion((v) => v + 1);
       setFailed(r.failed);
-      setNote(`请求 ${r.requested} 条 · 恢复 ${r.restored} 条 · 失败 ${r.failed.length} 条`);
+      setNote(tc2("batch.restoreResultNote", { req: r.requested, ok: r.restored, fail: r.failed.length }));
       props.onToast(
         r.failed.length ? "bad" : "ok",
-        `批量恢复：成功 ${r.restored}/${r.requested}` + (r.failed.length ? `，失败 ${r.failed.length} 条` : ""),
+        tc2("batch.toastRestored", { ok: r.restored, req: r.requested, tail: r.failed.length ? tc2("batch.toastDeleteFail", { fail: r.failed.length }) : "" }),
       );
       props.onDone(r.failed.map((f) => f.itemId));
     } catch (e) {
-      props.onToast("bad", "批量恢复失败：" + describeError(e));
+      props.onToast("bad", tc2("batch.restoreFail", { err: describeError(e) }));
     } finally {
       setDeleteBusy(false);
     }
@@ -262,93 +275,93 @@ export function CategoryBatchBar(props: {
     <div className="batch-bar">
       <UndoBar onToast={props.onToast} onUndone={props.onUndone} refreshKey={historyVersion} />
       <div className="row wrap" style={{ gap: "6px", alignItems: "center" }}>
-        <b>批量整理</b>
-        <span className="hint">已选 {props.selectedIds.length} 条{props.uncategorizedIds.length ? "（其中未分类 " + props.uncategorizedIds.length + " 条）" : ""}</span>
+        <b>{tc2("batch.title")}</b>
+        <span className="hint">{tc2("batch.selectedCount", { count: props.selectedIds.length })}{props.uncategorizedIds.length ? tc2("batch.selectedUncat", { count: props.uncategorizedIds.length }) : ""}</span>
         <span className="spacer" />
-        <button className="btn tiny" onClick={props.onClearSelection} disabled={anyBusy || !props.selectedIds.length}>清空选择</button>
-        <button className="btn tiny" onClick={props.onExitSelectMode} disabled={anyBusy}>退出批量整理</button>
+        <button className="btn tiny" onClick={props.onClearSelection} disabled={anyBusy || !props.selectedIds.length}>{tc2("batch.clearSelection")}</button>
+        <button className="btn tiny" onClick={props.onExitSelectMode} disabled={anyBusy}>{tc2("batch.exit")}</button>
       </div>
 
       {props.catErr && <div className="err" style={{ marginTop: "5px" }}>{props.catErr}</div>}
 
       <div className="row wrap" style={{ gap: "6px", alignItems: "flex-end", marginTop: "6px" }}>
-        <label className="cat-field">主分类
+        <label className="cat-field">{tc2("batch.mainCat")}
           <select value={catId} disabled={anyBusy} onChange={(e) => { setCatId(e.target.value); setSubId(""); }}>
-            <option value="">选择主分类</option>
+            <option value="">{tc2("batch.pickMainCat")}</option>
             {tops.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
           </select>
         </label>
-        <label className="cat-field">子分类
+        <label className="cat-field">{tc2("batch.subCat")}
           <select value={subId} onChange={(e) => setSubId(e.target.value)} disabled={anyBusy || !category}>
-            <option value="">（不指定）</option>
+            <option value="">{tc2("batch.unspecified")}</option>
             {subs.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
           </select>
         </label>
-        <label className="row" style={{ gap: "4px", alignItems: "center", cursor: "pointer" }} title="只处理选中项里尚未归属任何分类的条目">
+        <label className="row" style={{ gap: "4px", alignItems: "center", cursor: "pointer" }} title={tc2("batch.onlyUncatTitle")}>
           <input type="checkbox" checked={onlyUncat} disabled={anyBusy} onChange={(e) => setOnlyUncat(e.target.checked)} />
-          <span className="hint">仅对未分类（{props.uncategorizedIds.length} 条）</span>
+          <span className="hint">{tc2("batch.onlyUncat", { count: props.uncategorizedIds.length })}</span>
         </label>
       </div>
 
       <div className="row wrap" style={{ gap: "5px", alignItems: "center", marginTop: "6px" }}>
-        <span className="hint">将影响 <b style={{ color: "var(--fg)" }}>{targets.length}</b> 条</span>
-        <button className="btn tiny primary" disabled={anyBusy || !targets.length || !category || (!!subId && !subCategory)} onClick={() => run("set")}>设置分类</button>
+        <span className="hint">{tc2("batch.willAffectPrefix")}<b style={{ color: "var(--fg)" }}>{targets.length}</b>{tc2("batch.willAffectSuffix")}</span>
+        <button className="btn tiny primary" disabled={anyBusy || !targets.length || !category || (!!subId && !subCategory)} onClick={() => run("set")}>{tc2("batch.setCat")}</button>
         <details className="batch-secondary">
-          <summary>其他分类操作</summary>
+          <summary>{tc2("batch.otherCatActions")}</summary>
           <div className="row wrap">
-            <button className="btn tiny" disabled={anyBusy || !targets.length} onClick={() => run("resuggest")}>重新生成建议</button>
-            <button className="btn tiny" disabled={anyBusy || !targets.length} onClick={() => run("clear_sub")}>仅移除子分类</button>
-            <button className="btn tiny danger" disabled={anyBusy || !targets.length} onClick={() => run("clear_category")}>清除分类归属</button>
+            <button className="btn tiny" disabled={anyBusy || !targets.length} onClick={() => run("resuggest")}>{tc2("batch.resuggest")}</button>
+            <button className="btn tiny" disabled={anyBusy || !targets.length} onClick={() => run("clear_sub")}>{tc2("batch.clearSub")}</button>
+            <button className="btn tiny danger" disabled={anyBusy || !targets.length} onClick={() => run("clear_category")}>{tc2("batch.clearCat")}</button>
           </div>
         </details>
         {busy && <span className="spin" />}
       </div>
 
       <div className="row wrap" style={{ gap: "6px", alignItems: "center", marginTop: "8px" }}>
-        <b>批量标签</b>
-        <select aria-label="选择标签" value={tagId} disabled={anyBusy || !tags.length} onChange={(e) => setTagId(e.target.value)}>
-          <option value="">选择已有标签</option>
+        <b>{tc2("batch.tagsTitle")}</b>
+        <select aria-label={tc2("batch.pickTagAria")} value={tagId} disabled={anyBusy || !tags.length} onChange={(e) => setTagId(e.target.value)}>
+          <option value="">{tc2("batch.pickExistingTag")}</option>
           {tags.map((t) => <option key={t.id} value={t.id}>{t.namespace ? t.namespace + ":" : ""}{t.name}</option>)}
         </select>
-        <button className="btn tiny primary" disabled={anyBusy || !targets.length || !tagId} onClick={() => void runTag("add")}>添加</button>
-        <button className="btn tiny" disabled={anyBusy || !targets.length || !tagId} onClick={() => void runTag("remove")}>移除</button>
+        <button className="btn tiny primary" disabled={anyBusy || !targets.length || !tagId} onClick={() => void runTag("add")}>{tc2("batch.add")}</button>
+        <button className="btn tiny" disabled={anyBusy || !targets.length || !tagId} onClick={() => void runTag("remove")}>{tc2("batch.remove")}</button>
         {tagBusy && <span className="spin" />}
       </div>
 
       {props.avatars && props.avatars.length > 0 && (
         <div className="row wrap batch-loadout" style={{ gap: "6px", alignItems: "center", marginTop: "8px" }}>
-          <b>批量搭配</b>
+          <b>{tc2("batch.loadoutTitle")}</b>
           <select
-            aria-label="选择目标模型"
+            aria-label={tc2("batch.pickAvatarAria")}
             value={loadoutAvatarId}
             disabled={anyBusy}
             onChange={(e) => { setAvatarTouched(true); setLoadoutAvatarId(e.target.value); }}
           >
-            <option value="">选择模型…</option>
+            <option value="">{tc2("batch.pickAvatar")}</option>
             {props.avatars.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
           </select>
           <select
-            aria-label="选择搭配清单"
+            aria-label={tc2("batch.pickLoadoutAria")}
             value={loadoutId}
             disabled={anyBusy || !loadoutAvatarId || loadoutsLoading}
             onChange={(e) => setLoadoutId(e.target.value)}
           >
-            {!loadoutAvatarId && <option value="">请先选模型</option>}
-            {loadoutAvatarId && loadoutsLoading && <option value="">读取清单中…</option>}
+            {!loadoutAvatarId && <option value="">{tc2("batch.pickAvatarFirst")}</option>}
+            {loadoutAvatarId && loadoutsLoading && <option value="">{tc2("batch.loadingLoadouts")}</option>}
             {loadoutAvatarId && !loadoutsLoading && (
               <>
                 {loadouts.map((l) => (
-                  <option key={l.id} value={l.id}>{l.name}（{l.itemCount} 项）</option>
+                  <option key={l.id} value={l.id}>{tc2("batch.loadoutOption", { name: l.name, count: l.itemCount })}</option>
                 ))}
-                <option value={NEW_LOADOUT_VALUE}>＋ 新建搭配清单…</option>
+                <option value={NEW_LOADOUT_VALUE}>{tc2("batch.newLoadoutOption")}</option>
               </>
             )}
           </select>
           {loadoutAvatarId && loadoutId === NEW_LOADOUT_VALUE && (
             <input
               className="batch-loadout-input"
-              aria-label="新搭配清单名称"
-              placeholder="输入新清单名…"
+              aria-label={tc2("batch.newLoadoutAria")}
+              placeholder={tc2("batch.newLoadoutPlaceholder")}
               value={newLoadoutName}
               disabled={anyBusy}
               onChange={(e) => setNewLoadoutName(e.target.value)}
@@ -367,43 +380,43 @@ export function CategoryBatchBar(props: {
             }
             onClick={() => void runLoadout()}
           >
-            加入清单
+            {tc2("batch.addToLoadout")}
           </button>
           {loadoutBusy && <span className="spin" />}
         </div>
       )}
 
       <div className="row wrap" style={{ gap: "6px", alignItems: "center", marginTop: "8px" }}>
-        <b>{props.isTrashView ? "回收站操作" : "批量删除"}</b>
+        <b>{props.isTrashView ? tc2("batch.trashTitle") : tc2("batch.deleteTitle")}</b>
         {props.isTrashView ? (
           <>
             <button type="button" className="btn tiny primary" disabled={anyBusy || !props.selectedIds.length} onClick={() => void runBatchRestore()}>
-              恢复所选（{props.selectedIds.length}）
+              {tc2("batch.restoreSelected", { count: props.selectedIds.length })}
             </button>
             <button type="button" className="btn tiny danger" disabled={anyBusy || !props.selectedIds.length} onClick={() => void runBatchDelete(true)}>
-              彻底删除记录（{props.selectedIds.length}）
+              {tc2("batch.permanentDelete", { count: props.selectedIds.length })}
             </button>
           </>
         ) : (
           <button type="button" className="btn tiny danger" disabled={anyBusy || !props.selectedIds.length} onClick={() => void runBatchDelete(false)}>
-            移入回收站（{props.selectedIds.length}）
+            {tc2("batch.moveToTrash", { count: props.selectedIds.length })}
           </button>
         )}
-        <span className="hint">仅操作素材库记录，不删硬盘原文件</span>
+        <span className="hint">{tc2("batch.recordsOnlyHint")}</span>
         {deleteBusy && <span className="spin" />}
       </div>
 
       {note && <div className="hint" style={{ marginTop: "5px" }}>{note}</div>}
       {failed && failed.length > 0 && (
         <div className="cat-failed">
-          <div className="hint">失败明细（逐条）：</div>
+          <div className="hint">{tc2("batch.failedListTitle")}</div>
           {failed.slice(0, 50).map((f) => (
             <div className="cat-fail-row" key={f.itemId}>
               <span className="mono">#{f.itemId}</span>
               <span className="why">{f.reason}</span>
             </div>
           ))}
-          {failed.length > 50 && <div className="hint">…还有 {failed.length - 50} 条</div>}
+          {failed.length > 50 && <div className="hint">{tc2("batch.moreFailed", { count: failed.length - 50 })}</div>}
         </div>
       )}
     </div>

@@ -1,0 +1,180 @@
+{
+  "extName": {
+    "message": "AssetVault BOOTH ステータス"
+  },
+  "extDesc": {
+    "message": "BOOTH 商品ページに AssetVault の接続・登録状態を表示し、ローカル項目の表示やインボックス追加ができます。"
+  },
+  "popupTitle": {
+    "message": "AssetVault BOOTH ステータス"
+  },
+  "statusChecking": {
+    "message": "接続を確認中…"
+  },
+  "statusCheckingMeta": {
+    "message": "ローカルの AssetVault サービスを確認中 (127.0.0.1:7317–7321)…"
+  },
+  "statusConnected": {
+    "message": "AssetVault に接続済み"
+  },
+  "statusOffline": {
+    "message": "AssetVault に未接続"
+  },
+  "localAddressLabel": {
+    "message": "ローカルアドレス："
+  },
+  "libraryCount": {
+    "message": "ライブラリ素材：$TOTAL$ 件",
+    "placeholders": {
+      "total": { "content": "$1" }
+    }
+  },
+  "libraryCountWithBooth": {
+    "message": "ライブラリ素材：$TOTAL$ 件（BOOTH $BOOTH$ 件）",
+    "placeholders": {
+      "total": { "content": "$1" },
+      "booth": { "content": "$2" }
+    }
+  },
+  "lastChecked": {
+    "message": "最終確認：$TIME$",
+    "placeholders": {
+      "time": { "content": "$1" }
+    }
+  },
+  "lastCheckedWithReason": {
+    "message": "最終確認：$TIME$（$REASON$）",
+    "placeholders": {
+      "time": { "content": "$1" },
+      "reason": { "content": "$2" }
+    }
+  },
+  "offlineHint": {
+    "message": "AssetVault デスクトップが起動していること（プロキシが 127.0.0.1 を経由しないこと）を確認し、「再検出」を押してください。"
+  },
+  "btnRefresh": {
+    "message": "再検出"
+  },
+  "btnOpenApp": {
+    "message": "AssetVault を開く"
+  },
+  "popupFooter": {
+    "message": "ローカルの 127.0.0.1 のみに接続し、BOOTH 商品の登録状態同期とインボックス追加を行います。"
+  },
+  "errorTimeout": {
+    "message": "タイムアウト"
+  },
+  "errorUnreachable": {
+    "message": "接続できません"
+  },
+  "errorCheckFailed": {
+    "message": "検出エラー"
+  },
+  "badgeCounts": {
+    "message": " · $TOTAL$ 件",
+    "placeholders": {
+      "total": { "content": "$1" }
+    }
+  },
+  "badgeCountsWithBooth": {
+    "message": " · $TOTAL$ 件（BOOTH $BOOTH$ 件）",
+    "placeholders": {
+      "total": { "content": "$1" },
+      "booth": { "content": "$2" }
+    }
+  },
+  "actionTitleConnected": {
+    "message": "AssetVault 接続済み (127.0.0.1:$PORT$)$COUNTS$",
+    "placeholders": {
+      "port": { "content": "$1" },
+      "counts": { "content": "$2" }
+    }
+  },
+  "actionTitleOffline": {
+    "message": "AssetVault 未接続 — AssetVault デスクトップを起動してください"
+  },
+  "actionTitleChecking": {
+    "message": "AssetVault への接続を確認中…"
+  },
+  "badgeImported": {
+    "message": "AssetVault にインポート済み"
+  },
+  "badgeSaved": {
+    "message": "AssetVault 登録済み・ローカルなし"
+  },
+  "badgeSavedShort": {
+    "message": "済"
+  },
+  "badgeOffline": {
+    "message": "AssetVault に接続できません"
+  },
+  "pillCollapseTitle": {
+    "message": "ステータス表示を折りたたむ"
+  },
+  "pillConnected": {
+    "message": "AssetVault 接続済み"
+  },
+  "pillConnectedTitle": {
+    "message": "AssetVault 接続済み・クリックで更新"
+  },
+  "pillConnectedTitlePort": {
+    "message": "AssetVault 接続済み (127.0.0.1:$PORT$)・クリックで更新",
+    "placeholders": {
+      "port": { "content": "$1" }
+    }
+  },
+  "pillOffline": {
+    "message": "AssetVault 未接続・再試行"
+  },
+  "pillOfflineTitle": {
+    "message": "AssetVault デスクトップに未接続・クリックで再試行"
+  },
+  "pillChecking": {
+    "message": "AssetVault に接続中…"
+  },
+  "pillCheckingTitle": {
+    "message": "AssetVault への接続を確認中…"
+  },
+  "btnAddInbox": {
+    "message": "AssetVault インボックスに追加"
+  },
+  "btnAdding": {
+    "message": "追加中…"
+  },
+  "msgExtUpdated": {
+    "message": "拡張機能が更新されました。再読み込みしてください"
+  },
+  "msgAlreadyInLibrary": {
+    "message": "AssetVault に登録済み"
+  },
+  "msgAddedInbox": {
+    "message": "AssetVault インボックスに追加しました"
+  },
+  "errCannotAdd": {
+    "message": "この商品は追加できません"
+  },
+  "errTrashed": {
+    "message": "ゴミ箱にあります。先に復元してください"
+  },
+  "errServerError": {
+    "message": "AssetVault サーバーエラー。後ほど再試行してください"
+  },
+  "errUnavailableRetry": {
+    "message": "AssetVault 利用不可・クリックで再試行"
+  },
+  "btnOpenInApp": {
+    "message": "AssetVault で開く"
+  },
+  "btnOpening": {
+    "message": "AssetVault を起動中…"
+  },
+  "msgOpened": {
+    "message": "AssetVault で開きました"
+  },
+  "errNotFound": {
+    "message": "ライブラリ内に見つかりません"
+  },
+  "errInvalidId": {
+    "message": "無効な商品 ID"
+  }
+}

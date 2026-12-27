@@ -26,6 +26,11 @@ import { UnityDependencyPanel } from "./UnityDependencyPanel";
 import { Badge, Collapsible, EvidenceLine, MATCH_LABEL, Section, SITE_LABEL, STATUS_LABEL, Spinner } from "./ui";
 import { ImageLightbox, type LightboxSlide } from "./ImageLightbox";
 import { dropEscLayer, isTopEscLayer, pushEscLayer } from "../ui-state";
+import {
+  getTranslateTargetLabel, matchesTranslateTargetLang,
+  shouldShowTranslatedSubtitle, useI18n,
+} from "../i18n";
+import { tDetail, useDetailT } from "../i18n/modules/detail";
 
 const ITEM_DETAIL_ESC_LAYER = "item-detail";
 
@@ -41,11 +46,12 @@ export interface ProjectLite { id: number; name: string; path: string }
 const orderKey = (id: number) => "av.imgorder." + id;
 
 /** 「疑似重复」的 level 徽章文案 / 色调（契约：exact | same-content | near）。 */
-const DUP_LEVEL_LABEL: Record<DuplicateLevel, string> = { exact: "完全相同", "same-content": "内容一致", near: "高度相似" };
+const DUP_LEVEL_KEY: Record<DuplicateLevel, Parameters<typeof tDetail>[0]> = { exact: "dup.exact", "same-content": "dup.sameContent", near: "dup.near" };
 const DUP_LEVEL_TONE: Record<DuplicateLevel, "bad" | "warn" | "muted"> = { exact: "bad", "same-content": "warn", near: "muted" };
 
 /** 差异三组里的一组：最多铺 10 条，其余折成 "+N 更多"（避免大包差异把面板淹掉）。 */
 function DiffGroup(props: { label: string; items: DuplicateFileDiff[] }) {
+  const td = useDetailT();
   if (!props.items.length) return null;
   const shown = props.items.slice(0, 10);
   return (
@@ -57,7 +63,7 @@ function DiffGroup(props: { label: string; items: DuplicateFileDiff[] }) {
           <span className="sz">{formatBytes(x.size)}</span>
         </div>
       ))}
-      {props.items.length > shown.length && <div className="hint">+{props.items.length - shown.length} 更多</div>}
+      {props.items.length > shown.length && <div className="hint">{td("dup.moreCount", { count: props.items.length - shown.length })}</div>}
     </div>
   );
 }
@@ -82,13 +88,15 @@ function DetailDisclosure({ label, meta, children, onOpen }: {
   );
 }
 
-function ItemRecycleCheck({ itemId, disabled, onConfirm, buttonClass = "btn tiny danger", label = "删除素材" }: {
+function ItemRecycleCheck({ itemId, disabled, onConfirm, buttonClass = "btn tiny danger", label }: {
   itemId: number;
   disabled: boolean;
   onConfirm: (force: boolean) => void;
   buttonClass?: string;
   label?: string;
 }) {
+  const { t } = useI18n();
+  const td = useDetailT();
   const [usage, setUsage] = useState<ItemDependencyReport>();
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
@@ -111,22 +119,23 @@ function ItemRecycleCheck({ itemId, disabled, onConfirm, buttonClass = "btn tiny
 
   return <div>
     {!usage && <button type="button" className={buttonClass} disabled={disabled || pending} onClick={() => void checkDependencies()}>
-      {pending ? "检查依赖中…" : label}
+      {pending ? td("recycle.checking") : (label ?? td("recycle.deleteItem"))}
     </button>}
     {error && <p className="err" role="alert">{error}</p>}
     {usage && <div className="row wrap" style={{ gap: "6px", alignItems: "center" }}>
       <span className="hint" role="status">{blocked
-        ? `发现 ${projectCount} 个工程和 ${loadoutCount} 个搭配的使用记录。仅移入回收站（不删硬盘原文件），仍要删除？`
-        : "已登记记录中暂无使用。确认后将素材条目移入回收站，原文件保留在原路径。"}</span>
+        ? td("recycle.blocked", { projects: projectCount, loadouts: loadoutCount })
+        : td("recycle.unblocked")}</span>
       <button type="button" className="btn tiny danger" disabled={disabled} onClick={() => { setUsage(undefined); onConfirm(blocked); }}>
-        {blocked ? "仍要移入回收站" : "移入回收站"}
+        {blocked ? td("recycle.forceTrash") : t("detail.trash")}
       </button>
-      <button type="button" className="btn tiny" disabled={disabled} onClick={() => setUsage(undefined)}>取消</button>
+      <button type="button" className="btn tiny" disabled={disabled} onClick={() => setUsage(undefined)}>{t("common.cancel")}</button>
     </div>}
   </div>;
 }
 
 function ItemUnityImportHistory({ itemId }: { itemId: number }) {
+  const { t } = useI18n();
   const [records, setRecords] = useState<ImportPlan[] | null>(null);
   const [error, setError] = useState("");
   useEffect(() => {
@@ -138,10 +147,10 @@ function ItemUnityImportHistory({ itemId }: { itemId: number }) {
     });
     return () => { active = false; };
   }, [itemId]);
-  return <Section title="Unity 导入记录">
+  return <Section title={t("detail.unityImportHistory")}>
     {error ? <div className="err" role="alert">{error}</div>
       : records === null ? <Spinner />
-      : records.length === 0 ? <div className="hint">暂无 Unity 导入记录</div>
+      : records.length === 0 ? <div className="hint">{t("detail.noUnityImportHistory")}</div>
       : records.map((plan) => <ImportResult key={plan.id} plan={plan} />)}
   </Section>;
 }
@@ -202,6 +211,8 @@ export function ItemDetail(props: {
   onLocateInUnity?: (itemId: number, projectPath: string) => Promise<{ path: string }>;
 }) {
   const { itemId } = props;
+  const { locale, translateTargetLang, t, tc } = useI18n();
+  const td = useDetailT();
   const [detail, setDetail] = useState<ItemDetailWeb | null>(null);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState("");
@@ -269,13 +280,13 @@ export function ItemDetail(props: {
   const [locateBusy, setLocateBusy] = useState(false);
   const [descExpanded, setDescExpanded] = useState(false);
   const [localTitleZh, setLocalTitleZh] = useState<string | null>(null);
-  const [localDescZh, setLocalDescZh] = useState<string | null>(null);
+  const [descByLang, setDescByLang] = useState<Record<string, string>>({});
   const [showDescZh, setShowDescZh] = useState(false);
   const [translating, setTranslating] = useState(false);
   useEffect(() => {
     setDescExpanded(false);
     setLocalTitleZh(null);
-    setLocalDescZh(null);
+    setDescByLang({});
     setShowDescZh(false);
     setTranslating(false);
   }, [itemId]);
@@ -290,18 +301,18 @@ export function ItemDetail(props: {
 
   /** 把某条「疑似同商品」与本条归入同一套装（保留各自条目）；套装名优先用输入框，其次共有产品名。 */
   const doRelateCollect = (m: RelatedMatch) => {
-    const name = collName.trim() || m.shared[0] || m.title || detail?.title || "同商品";
-    guard(createCollection(name, [m.itemId, itemId]), "已把 #" + m.itemId + " 与本条归入套装「" + name + "」");
+    const name = collName.trim() || m.shared[0] || m.title || detail?.title || tDetail("detail.relatedDefaultColl");
+    guard(createCollection(name, [m.itemId, itemId]), tDetail("detail.addedRelatedCollToast", { id: m.itemId, name }));
   };
 
   /** 把某条「疑似同商品」并进本条（对方进回收站，可恢复）——与「合并到本条」同风格。 */
   const doRelateMerge = (m: RelatedMatch) => {
     if (busy) return;
-    if (!window.confirm("把 #" + m.itemId + "「" + m.title + "」并入本条？\n它的压缩包/图片/标签/模型会归到本条，#" + m.itemId + " 进回收站（可恢复）。")) return;
+    if (!window.confirm(tDetail("detail.confirmRelateMerge", { id: m.itemId, title: m.title }))) return;
     setBusy(true);
     mergeItems(m.itemId, itemId)
       .then(() => {
-        props.onToast("ok", "已把 #" + m.itemId + " 并入本条");
+        props.onToast("ok", tDetail("dup.mergedToast", { id: m.itemId }));
         setRelated((prev) => (prev ?? []).filter((x) => x.itemId !== m.itemId));
         load();
         props.onChanged();
@@ -363,11 +374,11 @@ export function ItemDetail(props: {
   /** 把某个疑似重复的条目并进本条（对方进回收站，可恢复）。 */
   const doMergeDuplicate = (m: DuplicateMatch) => {
     if (busy) return;
-    if (!window.confirm("把 #" + m.otherItemId + "「" + m.otherTitle + "」合并到本条？\n它的压缩包/图片/标签/模型会归到本条，#" + m.otherItemId + " 进回收站（可恢复）。")) return;
+    if (!window.confirm(tDetail("dup.confirmMerge", { id: m.otherItemId, title: m.otherTitle }))) return;
     setBusy(true);
     mergeItems(m.otherItemId, itemId)
       .then(() => {
-        props.onToast("ok", "已把 #" + m.otherItemId + " 并入本条");
+        props.onToast("ok", tDetail("dup.mergedToast", { id: m.otherItemId }));
         load();
         loadDups();
         props.onChanged();
@@ -413,24 +424,30 @@ export function ItemDetail(props: {
         try { localStorage.removeItem(orderKey(itemId)); } catch { /* 忽略 */ }
         setOrder(null);
         load();
-        props.onToast("ok", "缩略图顺序已写入服务端（POST /items/:id/images/reorder）");
+        props.onToast("ok", tDetail("detail.reorderSavedToast"));
       })
       .catch((e) => {
         try { localStorage.setItem(orderKey(itemId), JSON.stringify(next)); } catch { /* 存储满则仅会话内生效 */ }
-        props.onToast("bad", "重排未落库，顺序仅本机生效：" + describeError(e));
+        props.onToast("bad", tDetail("detail.reorderLocalToast", { err: describeError(e) }));
       })
       .finally(() => setBusy(false));
   };
 
   /** 一键校正：去掉"只有商品页证据"的适配模型（保留有包内路径/文件名证据的）。 */
   const doPruneAvatars = () => {
-    if (!weakAvatars.length) { props.onToast("info", "这个条目没有「只有商品页证据」的适配模型"); return; }
-    const names = weakAvatars.map((a) => "@" + a.name).join("、");
-    if (!window.confirm("只保留素材内容里真的有痕迹的适配模型？\n\n将移除：" + names + "\n（它们只在商品页的标题/标签/描述里出现过，压缩包/包内路径里没有任何对应文件）")) return;
+    if (!weakAvatars.length) { props.onToast("info", tDetail("detail.pruneNoWeak")); return; }
+    const names = weakAvatars.map((a) => "@" + a.name).join(", ");
+    if (!window.confirm(tDetail("detail.pruneConfirm", { names }))) return;
     setBusy(true);
     pruneItemAvatars(itemId)
       .then((r) => {
-        props.onToast("ok", r.removed.length ? "已移除 " + r.removed.length + " 个仅声明的适配模型：" + r.removed.map((x) => "@" + x.name).join("、") + "（保留 " + r.kept.join("、") + "）" : (r.note ?? "没有可校正的"));
+        props.onToast("ok", r.removed.length
+          ? tDetail("detail.pruneDone", {
+              count: r.removed.length,
+              removed: r.removed.map((x) => "@" + x.name).join(", "),
+              kept: r.kept.join(", "),
+            })
+          : (r.note ?? tDetail("detail.pruneNone")));
         load();
         props.onChanged();
       })
@@ -450,7 +467,7 @@ export function ItemDetail(props: {
       .then(() => {
         setDetail((current) => current ? { ...current, notes: textToSave, item: { ...current.item, notes: textToSave } } : current);
         setNotesDraft((current) => current === textToSave ? null : current);
-        props.onToast("ok", "备注已保存");
+        props.onToast("ok", tDetail("detail.notesSavedToast"));
         props.onChanged();
       })
       .catch((e) => props.onToast("bad", describeError(e)))
@@ -459,7 +476,7 @@ export function ItemDetail(props: {
 
   const confirmLeaveNotes = useCallback(() => {
     if (!notesDirty) return true;
-    return window.confirm("备注有未保存的改动，确定放弃并离开吗？");
+    return window.confirm(tDetail("detail.notesLeaveConfirm"));
   }, [notesDirty]);
 
   const requestClose = useCallback(() => {
@@ -560,10 +577,10 @@ export function ItemDetail(props: {
       ? addItemTags(itemId, next.filter((t) => !prev.includes(t)))
       : patchItem(itemId, { tags: next });
     req
-      .then(() => { setLocalTags(null); load(); props.onChanged(); props.onToast("ok", mode === "add" ? "标签已追加（POST /items/:id/tags）" : "标签已更新（PATCH /items/:id {tags}）"); })
+      .then(() => { setLocalTags(null); load(); props.onChanged(); props.onToast("ok", mode === "add" ? tDetail("detail.tagAddedToast") : tDetail("detail.tagUpdatedToast")); })
       .catch((e) => {
         setLocalTagNote(true);
-        props.onToast("bad", "服务端未接受标签改动，已仅本机生效：" + describeError(e));
+        props.onToast("bad", tDetail("detail.tagLocalFallbackToast", { err: describeError(e) }));
       });
   };
 
@@ -575,8 +592,8 @@ export function ItemDetail(props: {
       setImageRevision(Date.now());
       load();
       props.onChanged();
-      const message = "已获取 " + result.downloaded + " 张图片，新增 " + result.added + " 张";
-      props.onToast(result.failed ? "info" : "ok", result.failed ? message + "，" + result.failed + " 张获取失败" : message);
+      const message = tDetail("detail.refreshImagesSummary", { downloaded: result.downloaded, added: result.added });
+      props.onToast(result.failed ? "info" : "ok", result.failed ? message + tDetail("detail.refreshImagesFailed", { failed: result.failed }) : message);
     } catch (error) {
       props.onToast("bad", describeError(error));
     } finally {
@@ -611,12 +628,18 @@ export function ItemDetail(props: {
     setUsageBusy(p.id);
     scanProjectUsage(p.id)
       .then((r) => {
-        props.onToast("ok", "「" + p.name + "」扫到 " + r.scannedFiles + " 个文件 / " + r.guidCount + " 个 GUID：命中 "
-          + r.matchedItems + " 个素材（" + r.matchedGuids + " 个 GUID / " + r.matchedAssets + " 个资产）"
-          + (r.remaining ? "；预算用尽还有资产没查完，可再扫一次" : "；已扫完"));
+        props.onToast("ok", tDetail("detail.scanUsageDone", {
+          name: p.name,
+          files: r.scannedFiles,
+          guids: r.guidCount,
+          items: r.matchedItems,
+          matchedGuids: r.matchedGuids,
+          assets: r.matchedAssets,
+          tail: r.remaining ? tDetail("detail.scanUsageRemaining") : tDetail("detail.scanUsageFinished"),
+        }));
         loadUsage();
       })
-      .catch((e) => props.onToast("bad", "扫描工程引用失败：" + describeError(e)))
+      .catch((e) => props.onToast("bad", tDetail("detail.scanUsageFailed", { err: describeError(e) })))
       .finally(() => setUsageBusy(0));
   };
 
@@ -639,16 +662,16 @@ export function ItemDetail(props: {
   if (loading) return (
     <div {...backdropProps} onClick={requestClose}>
       <div className="drawer" onClick={(e) => e.stopPropagation()}>
-        <div className="drawer-head"><h3>条目 #{itemId}</h3><button className="btn" data-dialog-close onClick={requestClose}>关闭</button></div>
-        <div className="empty"><Spinner /> 载入条目 #{itemId}…</div>
+        <div className="drawer-head"><h3>{td("detail.itemTitle", { id: itemId })}</h3><button className="btn" data-dialog-close onClick={requestClose}>{t("common.close")}</button></div>
+        <div className="empty"><Spinner /> {t("common.loading")}</div>
       </div>
     </div>
   );
   if (!detail) return (
     <div {...backdropProps} onClick={requestClose}>
       <div className="drawer" onClick={(e) => e.stopPropagation()}>
-        <div className="drawer-head"><h3>条目 #{itemId}</h3><button className="btn" data-dialog-close onClick={requestClose}>关闭</button></div>
-        <div className="pane-body"><div className="err">{err || "无数据"}</div></div>
+        <div className="drawer-head"><h3>{td("detail.itemTitle", { id: itemId })}</h3><button className="btn" data-dialog-close onClick={requestClose}>{t("common.close")}</button></div>
+        <div className="pane-body"><div className="err">{err || td("detail.noData")}</div></div>
       </div>
     </div>
   );
@@ -665,8 +688,17 @@ export function ItemDetail(props: {
   const refreshedImageUrl = (url: string) => imageRevision && url.startsWith("/api/media/")
     ? url + (url.includes("?") ? "&" : "?") + "v=" + imageRevision
     : url;
-  const category = [detail.category?.categoryName, detail.category?.subCategoryName].filter(Boolean).join(" › ");
-  const sourceName = [SITE_LABEL[it.source_site], it.source_item_id].filter(Boolean).join(" ");
+  const category = [
+    detail.category?.categoryName ? tc(detail.category.categoryId, detail.category.categoryName) : null,
+    detail.category?.subCategoryName ? tc(detail.category.subCategoryId, detail.category.subCategoryName) : null,
+  ].filter(Boolean).join(" › ");
+  const siteLabel = it.source_site === "local" ? t("card.sourceLocal") : it.source_site === "other" ? t("search.siteOther") : SITE_LABEL[it.source_site];
+  const sourceName = [siteLabel, it.source_item_id].filter(Boolean).join(" ");
+  const statusBadgeText = detail.status === "inbox" ? t("search.statusInbox")
+    : detail.status === "active" ? t("search.statusActive")
+      : detail.status === "archived" ? t("search.statusArchived")
+        : detail.status === "trashed" ? t("search.statusTrashed")
+          : STATUS_LABEL[detail.status];
   const visibleFiles = 4;
   const availableFiles = detail.assets.filter((asset) => asset.status === "present");
   const missingFiles = detail.assets.filter((asset) => asset.status === "missing");
@@ -677,30 +709,38 @@ export function ItemDetail(props: {
 
   const coverIndex = Math.max(0, images.findIndex((image) => image.id === detail.coverImageId));
   const resolvedTitleZh = (localTitleZh ?? detail.titleZh ?? it.title_zh ?? "").trim();
-  const displayTitleZh = resolvedTitleZh && resolvedTitleZh !== detail.title.trim() ? resolvedTitleZh : "";
-  const resolvedDescZh = (localDescZh ?? detail.descriptionZh ?? it.description_zh ?? "").trim();
+  const displayTitleZh = shouldShowTranslatedSubtitle(resolvedTitleZh, detail.title, locale) ? resolvedTitleZh : "";
+  const storedDesc = (detail.descriptionZh ?? it.description_zh ?? "").trim();
+  const storedDescMatches = matchesTranslateTargetLang(storedDesc, translateTargetLang);
+  const resolvedDescForLang = (descByLang[translateTargetLang] ?? (storedDescMatches ? storedDesc : "")).trim();
   const toggleTranslateDesc = async () => {
     if (translating) return;
     if (showDescZh) {
       setShowDescZh(false);
       return;
     }
-    if (resolvedDescZh) {
+    if (resolvedDescForLang) {
       setShowDescZh(true);
       return;
     }
     setTranslating(true);
     try {
-      const res = await translateItem(itemId, { fields: ["title", "description"] });
+      const res = await translateItem(itemId, {
+        fields: ["title", "description"],
+        targetLang: translateTargetLang,
+        force: true,
+        persist: true,
+      });
       if (res.titleZh !== undefined) setLocalTitleZh(res.titleZh);
-      if (res.descriptionZh !== undefined) setLocalDescZh(res.descriptionZh);
-      if ((res.descriptionZh ?? "").trim()) {
+      const textOut = (res.descriptionZh ?? "").trim();
+      if (textOut) {
+        setDescByLang((prev) => ({ ...prev, [translateTargetLang]: textOut }));
         setShowDescZh(true);
       } else {
-        props.onToast("info", "未能生成中文译文，请检查翻译设置或网络代理");
+        props.onToast("info", t("settings.translateTargetLang") + ": " + getTranslateTargetLabel(translateTargetLang));
       }
     } catch (e) {
-      props.onToast("bad", "翻译失败：" + describeError(e));
+      props.onToast("bad", describeError(e));
     } finally {
       setTranslating(false);
     }
@@ -710,7 +750,7 @@ export function ItemDetail(props: {
         id: im.id,
         src: refreshedImageUrl(mediaUrl(im.id, 1600)),
         thumbSrc: refreshedImageUrl(im.thumbUrl ?? mediaUrl(im.id, 240)),
-        label: `${detail.title} · 第 ${i + 1} 张`,
+        label: td("detail.slideLabel", { title: detail.title, index: i + 1 }),
         meta: [im.width && im.height ? `${im.width} × ${im.height}` : "", im.role].filter(Boolean).join(" · "),
       }))
     : (coverUrl ? [{ id: "cover", src: refreshedImageUrl(coverUrl), label: detail.title }] : []);
@@ -723,21 +763,21 @@ export function ItemDetail(props: {
             <h3 id="item-detail-title" title={detail.title}>{detail.title}</h3>
             {displayTitleZh && <div className="detail-title-zh" title={displayTitleZh}>{displayTitleZh}</div>}
           </div>
-          <Badge tone={detail.status === "inbox" ? "warn" : "muted"}>{STATUS_LABEL[detail.status]}</Badge>
-          {imported && <Badge tone="ok">已导入</Badge>}
+          <Badge tone={detail.status === "inbox" ? "warn" : "muted"}>{statusBadgeText}</Badge>
+          {imported && <Badge tone="ok">{t("card.imported")}</Badge>}
           {busy && <Spinner />}
           {hasNav && (
-            <div className="detail-nav" role="group" aria-label="条目切换">
+            <div className="detail-nav" role="group" aria-label={td("detail.navGroup")}>
               <button
                 type="button"
                 className="btn tiny"
                 disabled={props.prevItemId == null}
-                title="上一条（←）"
-                aria-label="上一条"
+                title={td("detail.prevItemTitle")}
+                aria-label={td("detail.prevItem")}
                 onClick={() => props.prevItemId != null && requestOpenItem(props.prevItemId)}
               >‹</button>
               {props.itemPosition && (
-                <span className="detail-nav-pos" title="使用键盘 ← / → 快速切换，Esc 关闭">
+                <span className="detail-nav-pos" title={td("detail.navPosTitle")}>
                   {props.itemPosition.index}/{props.itemPosition.total}
                 </span>
               )}
@@ -745,19 +785,19 @@ export function ItemDetail(props: {
                 type="button"
                 className="btn tiny"
                 disabled={props.nextItemId == null}
-                title="下一条（→）"
-                aria-label="下一条"
+                title={td("detail.nextItemTitle")}
+                aria-label={td("detail.nextItem")}
                 onClick={() => props.nextItemId != null && requestOpenItem(props.nextItemId)}
               >›</button>
             </div>
           )}
-          <button className="btn" data-dialog-close title="关闭（Esc）" onClick={requestClose}>关闭</button>
+          <button className="btn" data-dialog-close title={t("common.close")} onClick={requestClose}>{t("common.close")}</button>
         </div>
         <div className="item-detail-body">
-          {err && <div className="err" role="status">刷新失败：{err}</div>}
+          {err && <div className="err" role="status">{td("detail.refreshFailed", { err })}</div>}
           {(() => {
             const descText = (detail.description ?? "").trim();
-            const shownDesc = showDescZh && resolvedDescZh ? resolvedDescZh : descText;
+            const shownDesc = showDescZh && resolvedDescForLang ? resolvedDescForLang : descText;
             const descLong = shownDesc.length > 260 || shownDesc.split(/\r?\n/).length > 7;
             return (
               <div className={"item-detail-top" + (descText ? " has-desc" : "")}>
@@ -767,33 +807,33 @@ export function ItemDetail(props: {
                       <button
                         type="button"
                         className="item-detail-cover item-detail-cover-btn"
-                        title="点击查看大图画廊（支持缩放与 ← / → 切换）"
+                        title={t("card.viewImages")}
                         onClick={() => setLightboxIndex(images.length ? coverIndex : 0)}
                       >
-                        <img src={refreshedImageUrl(coverUrl)} alt="素材封面" />
-                        <span className="cover-zoom-pill" aria-hidden="true">查看大图</span>
+                        <img src={refreshedImageUrl(coverUrl)} alt="" />
+                        <span className="cover-zoom-pill" aria-hidden="true">{t("card.viewImages")}</span>
                       </button>
                     ) : (
-                      <div className="item-detail-cover"><span>暂无封面</span></div>
+                      <div className="item-detail-cover"><span>{t("card.noImage")}</span></div>
                     )}
                     <dl className="item-detail-facts">
                       <div>
-                        <dt>来源</dt>
+                        <dt>{t("search.advSite")}</dt>
                         <dd className="row wrap">
                           <span>
                             {it.source_url ? <a href={it.source_url} target="_blank" rel="noreferrer">{sourceName}</a> : sourceName}
                             {it.shop_name && <> · {it.shop_name}</>}
                           </span>
                           {canRefreshImages && <button type="button" className="btn tiny" disabled={refreshingImages || boothBusy}
-                            onClick={() => void doRefreshImages()}>{refreshingImages ? "正在获取图片…" : "重新获取图片"}</button>}
+                            onClick={() => void doRefreshImages()}>{refreshingImages ? t("common.loading") : t("detail.refreshImages")}</button>}
                         </dd>
                       </div>
-                      <div><dt>分类</dt><dd>{category || "未分类"}</dd></div>
+                      <div><dt>{t("detail.mainCategory")}</dt><dd>{category || t("common.uncategorized")}</dd></div>
                       <div>
-                        <dt>适配模型</dt>
+                        <dt>{t("detail.avatars")}</dt>
                         <dd>
-                          {detail.avatars.length ? detail.avatars.slice(0, 3).map((avatar) => avatar.name).join("、") : "未标注"}
-                          {detail.avatars.length > 3 && <span className="hint"> · 另有 {detail.avatars.length - 3} 个</span>}
+                          {detail.avatars.length ? detail.avatars.slice(0, 3).map((avatar) => avatar.name).join(", ") : t("detail.notTagged")}
+                          {detail.avatars.length > 3 && <span className="hint"> · {t("detail.moreCount", { count: detail.avatars.length - 3 })}</span>}
                         </dd>
                       </div>
                     </dl>
@@ -802,46 +842,49 @@ export function ItemDetail(props: {
                   {props.unitySource && (
                     <div className="unity-source-summary">
                       <div className="row wrap">
-                        <strong>Unity 选中来源</strong>
-                        {props.unitySource.status === "missing" && <span className="hint">本地文件缺失</span>}
-                        {props.unitySource.boothUrl && <a href={props.unitySource.boothUrl} target="_blank" rel="noreferrer">打开 BOOTH 页面</a>}
+                        <strong>{td("detail.unitySource")}</strong>
+                        {props.unitySource.status === "missing" && <span className="hint">{td("detail.localFileMissing")}</span>}
+                        {props.unitySource.boothUrl && <a href={props.unitySource.boothUrl} target="_blank" rel="noreferrer">{t("detail.openBooth")}</a>}
                       </div>
                       <div className="mono unity-source-path">{props.unitySource.packagePath}</div>
                       {props.unitySource.packageEntry && <div className="hint mono unity-source-path">{props.unitySource.packageEntry}</div>}
                     </div>
                   )}
-                  <Section title={"本地文件 " + availableFiles.length} right={detail.assets.length > 0 && detail.status !== "trashed" ? (
+                  <Section title={t("detail.localFiles") + " " + availableFiles.length} right={detail.assets.length > 0 && detail.status !== "trashed" ? (
                     <>
                       <span className="hint">{formatBytes(availableFiles.reduce((total, file) => total + file.size, 0))}</span>
                       <button className="btn tiny" disabled={fileScanBusy} onClick={() => void scanFiles()}>
-                        {fileScanBusy ? "扫描中…" : "扫描本条"}
+                        {fileScanBusy ? t("common.loading") : t("detail.scanItem")}
                       </button>
                     </>
                   ) : undefined}>
                     <div className="item-detail-file-list">
-                      {fileScanError && <div className="err" role="alert">扫描失败：{fileScanError}</div>}
+                      {fileScanError && <div className="err" role="alert">{td("detail.scanFailed", { err: fileScanError })}</div>}
                       {fileScan && (
                         <div className="hint" role="status">
-                          已检查 {fileScan.files.length} 个路径 · {fileScan.files.filter((file) => file.state === "missing").length} 个缺失
-                          {unavailable.length > 0 && <> · {unavailable.length} 个无法确认</>}
+                          {td("detail.scanSummary", {
+                            total: fileScan.files.length,
+                            missing: fileScan.files.filter((file) => file.state === "missing").length,
+                          })}
+                          {unavailable.length > 0 && <>{td("detail.scanUnavailableCount", { count: unavailable.length })}</>}
                         </div>
                       )}
                       {unavailable.length > 0 && (
-                        <DetailDisclosure label="无法确认的路径" meta={unavailable.length}>
+                        <DetailDisclosure label={td("detail.unavailablePaths")} meta={unavailable.length}>
                           {unavailable.map((file) => <div key={file.assetId}><span className="mono">{file.path}</span> · {file.reason}</div>)}
                         </DetailDisclosure>
                       )}
                       {availableFiles.slice(0, visibleFiles).map((asset) => <DetailFile key={asset.id} asset={asset} onToast={props.onToast} />)}
-                      {!availableFiles.length && <span className="hint">暂无可用本地文件</span>}
+                      {!availableFiles.length && <span className="hint">{t("detail.noLocalFiles")}</span>}
                       {availableFiles.length > visibleFiles && (
-                        <DetailDisclosure label={"其余 " + (availableFiles.length - visibleFiles) + " 个文件"}>
+                        <DetailDisclosure label={t("detail.remainingFiles", { count: availableFiles.length - visibleFiles })}>
                           <div className="item-detail-file-list">
                             {availableFiles.slice(visibleFiles).map((asset) => <DetailFile key={asset.id} asset={asset} onToast={props.onToast} />)}
                           </div>
                         </DetailDisclosure>
                       )}
                       {missingFiles.length > 0 && (
-                        <DetailDisclosure label="缺失记录" meta={missingFiles.length}>
+                        <DetailDisclosure label={t("detail.missingRecords")} meta={missingFiles.length}>
                           {missingFiles.map((asset) => (
                             <div className="missing-asset-row" key={asset.id}>
                               <div className="mono missing-asset-path">{asset.path}</div>
@@ -857,27 +900,27 @@ export function ItemDetail(props: {
                     <button
                       className="btn"
                       disabled={locateBusy || !props.currentUnityProjectPath || detail.status === "trashed"}
-                      title={props.currentUnityProjectPath ? "在当前工程选中并高亮匹配的素材" : "打开 Unity 工程并连接 MCP 后可定位"}
+                      title={t("inv.locateInUnity")}
                       onClick={async () => {
                         if (!props.currentUnityProjectPath || locateBusy) return;
                         setLocateBusy(true);
                         try {
                           const result = await props.onLocateInUnity!(itemId, props.currentUnityProjectPath);
-                          props.onToast("ok", "已在 Unity 定位 " + result.path);
+                          props.onToast("ok", `${t("inv.locateInUnity")}: ${result.path}`);
                         } catch (error) {
                           props.onToast("bad", describeError(error));
                         } finally {
                           setLocateBusy(false);
                         }
                       }}
-                    >{locateBusy ? "正在定位…" : "在 Unity 定位"}</button>
+                    >{locateBusy ? t("inv.locating") : t("inv.locateInUnity")}</button>
                   )}
                 </div>
 
                 {descText && (
-                  <aside className={"item-detail-desc-card" + (descExpanded ? " expanded" : "")} aria-label="商品说明">
+                  <aside className={"item-detail-desc-card" + (descExpanded ? " expanded" : "")} aria-label={t("detail.description")}>
                     <div className="item-detail-desc-head">
-                      <span>商品说明{showDescZh && resolvedDescZh ? "（中文译文）" : ""}</span>
+                      <span>{t("detail.description")}{showDescZh && resolvedDescForLang ? ` (${getTranslateTargetLabel(translateTargetLang)})` : ""}</span>
                       <div className="item-detail-desc-actions">
                         <button
                           type="button"
@@ -885,14 +928,14 @@ export function ItemDetail(props: {
                           disabled={translating}
                           onClick={() => void toggleTranslateDesc()}
                         >
-                          {translating ? "翻译中…" : showDescZh ? "显示原文" : resolvedDescZh ? "查看译文" : "🌐 译成中文"}
+                          {translating ? t("modding.translating") : showDescZh ? t("modding.showOriginal") : t("modding.translateDesc")}
                         </button>
                         {descLong && (
                           <button
                             type="button"
                             className="btn tiny"
                             onClick={() => setDescExpanded((v) => !v)}
-                          >{descExpanded ? "收起" : "展开全部"}</button>
+                          >{descExpanded ? t("modding.collapse") : t("modding.expandAll")}</button>
                         )}
                       </div>
                     </div>
@@ -909,7 +952,7 @@ export function ItemDetail(props: {
             {props.onOpenWorkbench && detail.status !== "trashed" && (
               <button className="btn primary item-detail-import" onClick={() => props.onOpenWorkbench?.({
                 itemId, title: detail.title, assetIds: [], units: [],
-              })}>导入到 Unity</button>
+              })}>{t("card.importUnity")}</button>
             )}
             <div className="row wrap" style={{ gap: "6px", alignItems: "center" }}>
               {detail.status === "trashed" ? (
@@ -918,20 +961,20 @@ export function ItemDetail(props: {
                     type="button"
                     className="btn primary"
                     disabled={busy}
-                    title="从回收站恢复条目到素材库"
-                    onClick={() => guard(restoreItem(itemId), "已从回收站恢复")}
-                  >从回收站恢复</button>
+                    title={td("detail.restoreTitle")}
+                    onClick={() => guard(restoreItem(itemId), td("detail.restoredToast"))}
+                  >{t("detail.restore")}</button>
                   <button
                     type="button"
                     className="btn danger"
                     disabled={busy}
-                    title="彻底删除素材库记录（不会删除硬盘上的原始文件）"
+                    title={td("detail.permanentDeleteTitle")}
                     onClick={async () => {
-                      if (!window.confirm(`彻底删除「${detail.title}」的素材库记录？\n此操作不可撤销，但不会删除你硬盘上的原始文件。`)) return;
+                      if (!window.confirm(td("detail.confirmPermanentDelete", { title: detail.title }))) return;
                       setBusy(true);
                       try {
                         await deleteItem(itemId, { permanent: true, force: true });
-                        props.onToast("ok", "已彻底删除素材记录（硬盘原文件未动）");
+                        props.onToast("ok", td("detail.permanentDeletedToast"));
                         props.onChanged();
                         props.onClose();
                       } catch (e) {
@@ -940,7 +983,7 @@ export function ItemDetail(props: {
                         setBusy(false);
                       }
                     }}
-                  >彻底删除记录</button>
+                  >{t("detail.permanentDelete")}</button>
                 </>
               ) : (
                 <ItemRecycleCheck
@@ -948,12 +991,12 @@ export function ItemDetail(props: {
                   itemId={itemId}
                   disabled={busy}
                   buttonClass="btn danger"
-                  label="删除素材"
+                  label={t("detail.trash")}
                   onConfirm={async (force) => {
                     setBusy(true);
                     try {
                       await deleteItem(itemId, { force });
-                      props.onToast("ok", "已移入回收站（原文件保留在硬盘；可在筛选→状态→回收站中恢复或彻底删除）");
+                      props.onToast("ok", td("detail.trashedToast"));
                       props.onChanged();
                       props.onClose();
                     } catch (e) {
@@ -965,53 +1008,58 @@ export function ItemDetail(props: {
                 />
               )}
             </div>
-            <DetailDisclosure label="素材依赖">
+            <DetailDisclosure label={t("detail.dependencies")}>
               <UnityDependencyPanel key={itemId} itemId={itemId} />
             </DetailDisclosure>
-            <DetailDisclosure label="工程使用记录" onOpen={loadUsage}>
+            <DetailDisclosure label={t("detail.projectUsage")} onOpen={loadUsage}>
               <ItemUnityImportHistory key={itemId} itemId={itemId} />
-              <Section title="已登记的工程">
+              <Section title={t("detail.registeredProjects")}>
                 <div className="row wrap">
                   {props.projects.map((p) => {
                     const u = usage ? usage.find((x) => x.projectId === p.id) ?? null : null;
                     return (
                       <span key={p.id} className="row" style={{ gap: "4px", alignItems: "center" }}>
-                        <button className="btn tiny" onClick={() => props.onMarkImported(itemId, p.id)} title={p.path}>仅登记：已导入 → {p.name}</button>
+                        <button className="btn tiny" onClick={() => props.onMarkImported(itemId, p.id)} title={p.path}>{td("detail.markImported", { name: p.name })}</button>
                         {u && u.files > 0 ? (
                           <button
                             className="btn tiny"
                             onClick={() => setUsageOpen(usageOpen === p.id ? null : p.id)}
-                            title={"工程里真的在用（GUID 求交命中 " + u.files + " 个文件）：" + u.paths.slice(0, 10).join(" / ")}
-                          >项目里真的在用：{u.name || p.name}（{u.files} 个文件）</button>
+                            title={td("detail.usedInProjectTitle", { files: u.files, paths: u.paths.slice(0, 10).join(" / ") })}
+                          >{td("detail.usedInProject", { name: u.name || p.name, files: u.files })}</button>
                         ) : usage ? (
-                          <span className="hint">未扫描</span>
+                          <span className="hint">{td("detail.notScanned")}</span>
                         ) : null}
                         <button className="btn tiny" disabled={usageBusy !== 0} onClick={() => doScanUsage(p)}>
-                          {usageBusy === p.id ? "扫描中…（最多 45s）" : "扫描工程引用"}
+                          {usageBusy === p.id ? td("detail.scanningUsage") : td("detail.scanUsage")}
                         </button>
                       </span>
                     );
                   })}
-                  {!props.projects.length && <span className="hint">无已登记工程</span>}
+                  {!props.projects.length && <span className="hint">{t("detail.noRegisteredProjects")}</span>}
                 </div>
                 {usageOpen !== null && (() => {
                   const u = usage ? usage.find((x) => x.projectId === usageOpen) : null;
                   if (!u || !u.paths.length) return null;
                   return (
                     <div className="hint mono" style={{ marginTop: "4px", wordBreak: "break-all", fontSize: "10px" }}>
-                      {u.name || "#" + u.projectId} 实际引用（前 {Math.min(5, u.paths.length)}/{u.files}）：{u.paths.slice(0, 5).join(" ｜ ")}
+                      {td("detail.actualRefs", {
+                        name: u.name || "#" + u.projectId,
+                        shown: Math.min(5, u.paths.length),
+                        total: u.files,
+                        paths: u.paths.slice(0, 5).join(" | "),
+                      })}
                     </div>
                   );
                 })()}
-                <div className="hint" style={{ marginTop: "4px" }}>已导入登记只更新素材库记录。扫描引用可核对工程实际使用的文件。</div>
+                <div className="hint" style={{ marginTop: "4px" }}>{td("detail.usageHint")}</div>
               </Section>
             </DetailDisclosure>
-            <DetailDisclosure label="素材管理">
+            <DetailDisclosure label={t("detail.management")}>
               <div className="item-detail-manage">
-                <DetailDisclosure label="图片与封面" meta={images.length ? images.length + " 张" : undefined}>
+                <DetailDisclosure label={t("detail.images")} meta={images.length ? td("detail.imageCountMeta", { count: images.length }) : undefined}>
                   <Section
-                    title="图片与封面"
-                    right={order ? <span className="hint">使用本地排序</span> : undefined}
+                    title={t("detail.images")}
+                    right={order ? <span className="hint">{td("detail.usingLocalOrder")}</span> : undefined}
                   >
                     <div className="img-grid">
                       {images.map((im, i) => (
@@ -1021,75 +1069,78 @@ export function ItemDetail(props: {
                             alt={im.role}
                             loading="lazy"
                             style={{ cursor: "zoom-in" }}
-                            title="点击查看大图"
+                            title={td("detail.clickToZoom")}
                             onClick={() => setLightboxIndex(i)}
                           />
                           <div className="tags">
-                            {detail.coverImageId === im.id && <Badge tone="ok">封面</Badge>}
+                            {detail.coverImageId === im.id && <Badge tone="ok">{td("detail.coverBadge")}</Badge>}
                             <Badge tone="muted">{im.role}</Badge>
                           </div>
                           <div className="ops">
-                            <button className="btn tiny" disabled={busy || i === 0} onClick={() => moveImage(im.id, -1)} title="本地前移">↑</button>
-                            <button className="btn tiny" disabled={busy || i === images.length - 1} onClick={() => moveImage(im.id, 1)} title="本地后移">↓</button>
-                            <button className="btn tiny" disabled={busy} onClick={() => guard(setCover(itemId, im.id), "已设为封面")}>封面</button>
-                            <button className="btn tiny danger" disabled={busy} onClick={() => guard(deleteImage(itemId, im.id), "已删除图片")}>删</button>
+                            <button className="btn tiny" disabled={busy || i === 0} onClick={() => moveImage(im.id, -1)} title={td("detail.moveUp")}>↑</button>
+                            <button className="btn tiny" disabled={busy || i === images.length - 1} onClick={() => moveImage(im.id, 1)} title={td("detail.moveDown")}>↓</button>
+                            <button className="btn tiny" disabled={busy} onClick={() => guard(setCover(itemId, im.id), td("detail.coverSetToast"))}>{t("detail.setCover")}</button>
+                            <button className="btn tiny danger" disabled={busy} onClick={() => guard(deleteImage(itemId, im.id), td("detail.imageDeletedToast"))}>{td("detail.deleteShort")}</button>
                           </div>
                         </div>
                       ))}
-                      {!images.length && <div className="hint">暂无图片</div>}
+                      {!images.length && <div className="hint">{td("detail.noImages")}</div>}
                     </div>
                     <div className="hr" />
-                    <label className="hint">加图片 URL（新导入的第一张会设为封面）</label>
+                    <label className="hint">{td("detail.addImgUrlLabel")}</label>
                     <div className="row">
                       <input type="url" placeholder="https://booth.pximg.net/…" value={imgUrl} onChange={(e) => setImgUrl(e.target.value)} style={{ flex: 1, minWidth: 0 }} />
-                      <button className="btn" disabled={!imgUrl.trim()} onClick={() => { guard(addImages(itemId, { url: imgUrl.trim(), origin: "user", role: "user" }), "已添加 URL 图片"); setImgUrl(""); }}>加图</button>
+                      <button className="btn" disabled={!imgUrl.trim()} onClick={() => { guard(addImages(itemId, { url: imgUrl.trim(), origin: "user", role: "user" }), td("detail.addImgUrlToast")); setImgUrl(""); }}>{td("detail.addImgUrlBtn")}</button>
                     </div>
-                    <label className="hint" style={{ display: "block", marginTop: "6px" }}>加本地图片路径（每行一个）</label>
-                    <textarea rows={2} placeholder="%LIBRARY%/素材库/1/extra.png" value={imgPaths} onChange={(e) => setImgPaths(e.target.value)} />
+                    <label className="hint" style={{ display: "block", marginTop: "6px" }}>{td("detail.addLocalImgLabel")}</label>
+                    <textarea rows={2} placeholder={td("detail.addLocalImgPlaceholder")} value={imgPaths} onChange={(e) => setImgPaths(e.target.value)} />
                     <div className="row wrap">
                       {canPickLocalFiles && (
-                        <button type="button" className="btn tiny" onClick={() => void chooseLocalImages()}>选择图片…</button>
+                        <button type="button" className="btn tiny" onClick={() => void chooseLocalImages()}>{td("detail.chooseImages")}</button>
                       )}
                       <span className="spacer" />
-                      <button className="btn" disabled={!imgPaths.trim()} onClick={() => { guard(addImages(itemId, { paths: imgPaths.split(/[\r\n]+/).map((s) => s.trim()).filter(Boolean), origin: "user", role: "user" }), "已添加本地图片"); setImgPaths(""); }}>添加</button>
+                      <button className="btn" disabled={!imgPaths.trim()} onClick={() => { guard(addImages(itemId, { paths: imgPaths.split(/[\r\n]+/).map((s) => s.trim()).filter(Boolean), origin: "user", role: "user" }), td("detail.addLocalImgToast")); setImgPaths(""); }}>{td("detail.addBtn")}</button>
                     </div>
                   </Section>
                 </DetailDisclosure>
-                <DetailDisclosure label="适配模型">
+                <DetailDisclosure label={t("detail.avatars")}>
                   <Section
-                    title={<>适配模型 {detail.avatars.length}</>}
+                    title={<>{t("detail.avatars")} {detail.avatars.length}</>}
                     right={weakAvatars.length > 0 ? (
                       <button
                         className="btn tiny"
                         disabled={busy}
-                        title={"移除只在商品页标题/标签/描述里出现过的适配模型：" + weakAvatars.map((a) => "@" + a.name).join("、") + "\n注意：若是「全アバター対応 / N アバター対応」的工具类素材，这些标签本身是有意义的，别删。"}
+                        title={td("detail.pruneAvatarsTitle", { names: weakAvatars.map((a) => "@" + a.name).join(", ") })}
                         onClick={doPruneAvatars}
-                      >按包内证据校正（去 {weakAvatars.length} 个）</button>
+                      >{td("detail.pruneAvatarsBtn", { count: weakAvatars.length })}</button>
                     ) : undefined}
                   >
                     <div className="row wrap" style={{ marginBottom: "6px" }}>
                       {detail.avatars.map((a) => (
-                        <span className="tag-chip" key={a.id} title={a.evidence ?? "无证据字段"}>
+                        <span className="tag-chip" key={a.id} title={a.evidence ?? td("detail.noEvidenceField")}>
                           @{a.name} · {MATCH_LABEL[a.match]}{a.confidence !== undefined && a.confidence !== null ? " · " + a.confidence.toFixed(2) : ""}
-                          <button disabled={busy} onClick={() => guard(removeItemAvatar(itemId, a.id), "已移除适配模型 @" + a.name)} title="移除">×</button>
+                          <button disabled={busy} onClick={() => guard(removeItemAvatar(itemId, a.id), td("detail.removedAvatarToast", { name: a.name }))} title={td("detail.removeBtn")}>×</button>
                         </span>
                       ))}
-                      {!detail.avatars.length && <span className="hint">未标注适配模型</span>}
+                      {!detail.avatars.length && <span className="hint">{td("detail.noCompatAvatars")}</span>}
                     </div>
                     {/* 模型多的时候这一列会很长：默认收起，只占一行。 */}
-                    <Collapsible label="适配证据" count={detail.avatars.length}>
+                    <Collapsible label={td("detail.compatEvidence")} count={detail.avatars.length}>
                       <div className="asset-list">
                         {detail.avatars.map((a) => (
                           <EvidenceLine key={"ev" + a.id} name={a.name} source={a.source} evidence={a.evidence} confidence={a.confidence} />
                         ))}
-                        {!detail.avatars.length && <div className="hint">没有证据行（先跑「重跑头像匹配」）</div>}
+                        {!detail.avatars.length && <div className="hint">{td("detail.noEvidenceRows")}</div>}
                       </div>
                     </Collapsible>
                     {weakAvatars.length > 0 && (
                       <div className="notice" style={{ marginTop: "6px" }}>
-                        {weakAvatars.length} 个适配模型（{weakAvatars.map((a) => "@" + a.name).join("、")}）只有商品页证据 —— 标题/标签/描述里有，
-                        但压缩包和包内路径里没有任何对应文件。多 avatar 商品里你只下了某一个变体时，这就是假适配，可点右上「按包内证据校正」删掉；
-                        <b>但「全アバター対応 / N アバター対応」的工具类素材（插件、姿势、着色器）本来就该匹配一大堆</b>，那种别删。
+                        {td("detail.weakAvatarsNoticeLead", {
+                          count: weakAvatars.length,
+                          names: weakAvatars.map((a) => "@" + a.name).join(", "),
+                        })}
+                        <b>{td("detail.weakAvatarsNoticeBold")}</b>
+                        {td("detail.weakAvatarsNoticeTail")}
                       </div>
                     )}
                     {/* 加入搭配清单（spec §7.1）：模型由父传入的显式选择，未选只提示、不推断。 */}
@@ -1103,7 +1154,7 @@ export function ItemDetail(props: {
                     </div>
                     {/* 设为模型本体（SALT 首次确认）：显式入口，点开才展开表单；不自动建档、不猜名称。 */}
                     <div className="hint" style={{ marginTop: "7px" }}>
-                      设为模型本体时，可先确认模型名称和别名。
+                      {td("detail.registerAvatarHint")}
                     </div>
                     <RegisterAvatarSection
                       itemId={itemId}
@@ -1111,36 +1162,36 @@ export function ItemDetail(props: {
                       onRegistered={() => { load(); props.onChanged(); props.onAvatarRegistered?.(); }}
                     />
                     <div className="row wrap" style={{ marginTop: "7px" }}>
-                      <select aria-label="选择适配模型" value={compatPick} onChange={(e) => setCompatPick(e.target.value ? Number(e.target.value) : "")} style={{ flex: 1, minWidth: "130px" }}>
-                        <option value="">选择头像…</option>
+                      <select aria-label={td("detail.selectCompatAvatar")} value={compatPick} onChange={(e) => setCompatPick(e.target.value ? Number(e.target.value) : "")} style={{ flex: 1, minWidth: "130px" }}>
+                        <option value="">{td("detail.selectAvatarOption")}</option>
                         {props.avatars.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
                       </select>
-                      <select aria-label="适配方式" value={compatMatch} onChange={(e) => setCompatMatch(e.target.value as AvatarMatch)} style={{ width: "110px" }}>
-                        <option value="any">{MATCH_LABEL.any}（适配）</option>
-                        <option value="all">{MATCH_LABEL.all}（必备）</option>
+                      <select aria-label={td("detail.compatMatchMode")} value={compatMatch} onChange={(e) => setCompatMatch(e.target.value as AvatarMatch)} style={{ width: "110px" }}>
+                        <option value="any">{MATCH_LABEL.any}{td("detail.matchAnySuffix")}</option>
+                        <option value="all">{MATCH_LABEL.all}{td("detail.matchAllSuffix")}</option>
                         <option value="exclude">{MATCH_LABEL.exclude}</option>
                       </select>
                       <button
                         className="btn"
                         disabled={busy || compatPick === ""}
-                        onClick={() => { if (compatPick !== "") guard(addItemAvatars(itemId, [compatPick], compatMatch), "已标注适配模型"); }}
-                      >添加</button>
+                        onClick={() => { if (compatPick !== "") guard(addItemAvatars(itemId, [compatPick], compatMatch), td("detail.avatarAddedToast")); }}
+                      >{td("detail.addBtn")}</button>
                     </div>
                   </Section>
                 </DetailDisclosure>
-                <DetailDisclosure label="分类与标签">
-                  <Section title="标签">
+                <DetailDisclosure label={t("detail.categoriesTags")}>
+                  <Section title={t("detail.tags")}>
                     <div className="row wrap">
                       {tags.map((t) => (
-                        <span className="tag-chip" key={t}>{t}<button onClick={() => applyTags(tags.filter((x) => x !== t), "remove")} title="移除标签">×</button></span>
+                        <span className="tag-chip" key={t}>{t}<button onClick={() => applyTags(tags.filter((x) => x !== t), "remove")} title={td("detail.removeTagTitle")}>×</button></span>
                       ))}
-                      {!tags.length && <span className="hint">无标签</span>}
+                      {!tags.length && <span className="hint">{td("detail.noTags")}</span>}
                     </div>
                     <div className="row wrap" style={{ marginTop: "6px" }}>
-                      <input type="text" placeholder="新增标签名" value={newTag} onChange={(e) => setNewTag(e.target.value)} />
-                      <button className="btn" disabled={!newTag.trim()} onClick={() => { applyTags([...tags, newTag.trim()], "add"); setNewTag(""); }}>加标签</button>
-                      <select aria-label="添加分类标签" value="" onChange={(e) => { if (e.target.value) applyTags([...tags, e.target.value], "add"); }}>
-                        <option value="">添加分类标签…</option>
+                      <input type="text" placeholder={t("detail.addTagPlaceholder")} value={newTag} onChange={(e) => setNewTag(e.target.value)} />
+                      <button className="btn" disabled={!newTag.trim()} onClick={() => { applyTags([...tags, newTag.trim()], "add"); setNewTag(""); }}>{t("detail.addTag")}</button>
+                      <select aria-label={td("detail.addCategoryTag")} value="" onChange={(e) => { if (e.target.value) applyTags([...tags, e.target.value], "add"); }}>
+                        <option value="">{td("detail.addCategoryTagOption")}</option>
                         <optgroup label={COMPOSITION}>{COMPOSITIONS.map((name) => {
                           const key = COMPOSITION + ":" + name;
                           return <option key={key} value={key} disabled={tags.includes(key)}>{name}</option>;
@@ -1149,25 +1200,25 @@ export function ItemDetail(props: {
                           const key = CONTENTS + ":" + label;
                           return <option key={id} value={key} disabled={tags.includes(key)}>{label}</option>;
                         })}</optgroup>
-                        <optgroup label={FEATURE}><option value={FEATURE + ":抚摸"} disabled={tags.includes(FEATURE + ":抚摸")}>抚摸</option></optgroup>
+                        <optgroup label={FEATURE}><option value={FEATURE + ":抚摸"} disabled={tags.includes(FEATURE + ":抚摸")}>{td("detail.featurePetting")}</option></optgroup>
                       </select>
                     </div>
-                    {localTagNote && <div className="notice" style={{ marginTop: "6px" }}>该后端未接受标签改动（POST /items/:id/tags 与 PATCH tags 均失败），改动仅本机生效。</div>}
+                    {localTagNote && <div className="notice" style={{ marginTop: "6px" }}>{td("detail.tagLocalNotice")}</div>}
                   </Section>
 
                   {/* 物品分类编辑区（docs/categories.md §7）。注意：下面「元数据」里的「分类」是 BOOTH 来源分类，两者不是一回事。 */}
                   <CategoryEditor detail={detail} onToast={props.onToast} onBusy={setBusy} onSaved={() => { load(); props.onChanged(); }} />
                 </DetailDisclosure>
-                <DetailDisclosure label="备注" meta={notesDirty ? "未保存" : undefined}>
+                <DetailDisclosure label={t("detail.notes")} meta={notesDirty ? t("detail.unsaved") : undefined}>
                   <Section
-                    title={<>备注 {notesDirty && <Badge tone="warn">未保存</Badge>}</>}
+                    title={<>{t("detail.notes")} {notesDirty && <Badge tone="warn">{t("detail.unsaved")}</Badge>}</>}
                     right={
                       <button
                         className={"btn tiny" + (notesDirty ? " primary" : "")}
                         disabled={notesSaving || !notesDirty}
-                        title="保存备注（Ctrl+S）"
+                        title={t("detail.saveNotes")}
                         onClick={saveNotes}
-                      >{notesSaving ? "保存中…" : "保存"}</button>
+                      >{notesSaving ? t("common.saving") : t("detail.saveNotes")}</button>
                     }
                   >
                     <textarea
@@ -1180,20 +1231,20 @@ export function ItemDetail(props: {
                           if (notesDirty) saveNotes();
                         }
                       }}
-                      placeholder="填写备注…（支持 Ctrl+S 保存）"
-                      aria-label="备注"
+                      placeholder={td("detail.notesPlaceholder")}
+                      aria-label={t("detail.notes")}
                     />
                   </Section>
                 </DetailDisclosure>
-                <DetailDisclosure label="套装与合并">
-                  <Section title="套装与合并">
+                <DetailDisclosure label={t("detail.collectionsMerge")}>
+                  <Section title={t("detail.collectionsMerge")}>
                     <div className="row wrap" style={{ gap: "6px", alignItems: "center" }}>
-                      {(detail.collections ?? []).length === 0 && <span className="hint">未归入任何套装</span>}
+                      {(detail.collections ?? []).length === 0 && <span className="hint">{td("detail.noCollections")}</span>}
                       {(detail.collections ?? []).map((c) => (
                         <span key={c.id} className="row" style={{ gap: "2px", alignItems: "center" }}>
                           <Badge tone="violet">{c.name}</Badge>
-                          <button className="btn tiny" disabled={busy} title="把本条移出这个套装" onClick={() => guard(removeFromCollection(c.id, itemId), "已移出套装")}>×</button>
-                          <button className="btn tiny danger" disabled={busy} title="删除整个套装（只删分组，不动条目本身）" onClick={() => { if (window.confirm("删除套装「" + c.name + "」？\n只删这个分组，条目本身不受影响。")) guard(deleteCollection(c.id), "已删除套装「" + c.name + "」"); }}>🗑</button>
+                          <button className="btn tiny" disabled={busy} title={td("detail.removeFromCollTitle")} onClick={() => guard(removeFromCollection(c.id, itemId), td("detail.removedFromCollToast"))}>×</button>
+                          <button className="btn tiny danger" disabled={busy} title={td("detail.deleteCollTitle")} onClick={() => { if (window.confirm(td("detail.confirmDeleteColl", { name: c.name }))) guard(deleteCollection(c.id), td("detail.deletedCollToast", { name: c.name })); }}>🗑</button>
                         </span>
                       ))}
                     </div>
@@ -1203,29 +1254,29 @@ export function ItemDetail(props: {
                       <button
                         className="btn tiny"
                         disabled={relatedBusy}
-                        title="按标题 / 包内文件名里的产品名找「同一商品的不同打包」（模型包 + 材质包 / DLC）"
+                        title={td("detail.findRelatedTitle")}
                         onClick={() => findRelated(relatedLoose)}
-                      >{relatedBusy ? "查找中…" : related === null ? "🔍 查找同商品" : "🔍 重新查找"}</button>
-                      <label className="row" style={{ gap: "4px", alignItems: "center", cursor: "pointer" }} title="连「只在标签里出现过」的也一起列出来——这类很容易误报（卖家常把支持的全部 base 打上标签）">
+                      >{relatedBusy ? td("detail.findingRelated") : related === null ? td("detail.findRelated") : td("detail.refindRelated")}</button>
+                      <label className="row" style={{ gap: "4px", alignItems: "center", cursor: "pointer" }} title={td("detail.relatedLooseTitle")}>
                         <input
                           type="checkbox"
                           checked={relatedLoose}
                           onChange={(e) => { const v = e.target.checked; setRelatedLoose(v); if (related !== null) findRelated(v); }}
                         />
-                        <span className="hint">更宽松（含标签命中，易误报）</span>
+                        <span className="hint">{td("detail.relatedLooseLabel")}</span>
                       </label>
                       {related !== null && !relatedBusy && (
-                        <span className="hint">{related.length ? "找到 " + related.length + " 条" : "严格模式下没找到；可勾「更宽松」再试"}</span>
+                        <span className="hint">{related.length ? td("detail.relatedFound", { count: related.length }) : td("detail.relatedNone")}</span>
                       )}
                     </div>
                     {related !== null && related.length > 0 && (
                       <div style={{ marginTop: "4px" }}>
                         {related.map((m) => (
                           <div key={m.itemId} className="row wrap" style={{ gap: "6px", alignItems: "center", marginTop: "2px" }}>
-                            {m.score < 0.75 && <span className="badge warn" title={"相似度 " + (m.score * 100).toFixed(0) + "%"}>弱</span>}
-                            <span className="hint">疑似同商品（模型包 / 材质包）：《#{m.itemId} {m.title}》 共有「{m.shared[0] ?? m.reason}」</span>
-                            <button className="btn tiny" disabled={busy} title={"把 #" + m.itemId + " 与本条归入同一个套装（保留各自条目）"} onClick={() => doRelateCollect(m)}>加入套装</button>
-                            <button className="btn tiny" disabled={busy} title={"把 #" + m.itemId + " 并进本条（对方进回收站，可恢复）"} onClick={() => doRelateMerge(m)}>并入本条</button>
+                            {m.score < 0.75 && <span className="badge warn" title={td("detail.similarityTitle", { pct: (m.score * 100).toFixed(0) })}>{td("detail.weakBadge")}</span>}
+                            <span className="hint">{td("detail.relatedRow", { id: m.itemId, title: m.title, shared: m.shared[0] ?? m.reason })}</span>
+                            <button className="btn tiny" disabled={busy} title={td("detail.addToCollTitle", { id: m.itemId })} onClick={() => doRelateCollect(m)}>{td("detail.addToCollBtn")}</button>
+                            <button className="btn tiny" disabled={busy} title={td("dup.mergeIntoThisTitle", { id: m.itemId })} onClick={() => doRelateMerge(m)}>{td("detail.mergeIntoBtn")}</button>
                           </div>
                         ))}
                       </div>
@@ -1236,31 +1287,30 @@ export function ItemDetail(props: {
                       if (!others.length) return null;
                       return (
                         <div key={"m" + c.id} className="row wrap" style={{ gap: "4px", alignItems: "center", marginTop: "4px" }}>
-                          <span className="hint">{c.name} 里还有：</span>
+                          <span className="hint">{td("detail.collOthers", { name: c.name })}</span>
                           {others.map((m) => (
                             <button
                               key={m.id}
                               className="btn tiny"
                               disabled={busy}
-                              title={"把 #" + m.id + "「" + m.title + "」合并到本条（它的压缩包/标签/模型并过来；图片保留在原条目，它进回收站、可恢复）"}
+                              title={td("detail.collMergeTitle", { id: m.id, title: m.title })}
                               onClick={() => setMergePreview({ sourceId: m.id, targetId: itemId })}
-                            >#{m.id} {m.title.slice(0, 20)} ⤵并入</button>
+                            >{td("detail.collMergeBtn", { id: m.id, title: m.title.slice(0, 20) })}</button>
                           ))}
                         </div>
                       );
                     })}
                     <div className="row" style={{ marginTop: "6px" }}>
-                      <input placeholder="套装名（如 Danzai Bunny）" value={collName} onChange={(e) => setCollName(e.target.value)} style={{ flex: 1 }} />
-                      <button className="btn tiny" disabled={!collName.trim() || busy} onClick={() => guard(createCollection(collName.trim(), [itemId]), "已加入套装「" + collName.trim() + "」")}>加入套装</button>
+                      <input placeholder={td("detail.collNamePlaceholder")} value={collName} onChange={(e) => setCollName(e.target.value)} style={{ flex: 1 }} />
+                      <button className="btn tiny" disabled={!collName.trim() || busy} onClick={() => guard(createCollection(collName.trim(), [itemId]), td("detail.addedToCollToast", { name: collName.trim() }))}>{td("detail.addToCollBtn")}</button>
                     </div>
-                    <div className="hint">套装 = 保留各自条目、只做归组（适合"模型包 + 材质包"分别售卖的情况）。</div>
+                    <div className="hint">{td("detail.collExplanation")}</div>
                     <div className="hr" />
                     <label className="hint">
-                      合并到另一条目（方向：<b>本条 → 目标</b>，单向；搜索只查其他条目、不含本条。合并后本条进回收站——
-                      「恢复」只恢复条目状态，已并过去的压缩包/标签/模型不会自动迁回；图片保留在原条目）
+                      {td("detail.mergeExplainLead")}<b>{td("detail.mergeExplainDir")}</b>{td("detail.mergeExplainTail")}
                     </label>
                     <div className="row">
-                      <input placeholder="搜索目标条目标题…" value={mergeQ} onChange={(e) => {
+                      <input placeholder={td("detail.mergeSearchPlaceholder")} value={mergeQ} onChange={(e) => {
                         const raw = e.target.value;
                         setMergeQ(raw);
                         const q = raw.trim();
@@ -1278,7 +1328,7 @@ export function ItemDetail(props: {
                       }} style={{ flex: 1 }} />
                     </div>
                     {mergeQ.trim().length >= 2 && mergeHits.length === 0 && (
-                      <div className="hint">没有匹配的条目（搜索只含其他条目，不含本条；本页没有反向搜索）</div>
+                      <div className="hint">{td("detail.mergeNoHits")}</div>
                     )}
                     {mergeHits.length > 0 && (
                       <div className="row wrap" style={{ gap: "4px", marginTop: "4px" }}>
@@ -1289,45 +1339,45 @@ export function ItemDetail(props: {
                     )}
                   </Section>
                 </DetailDisclosure>
-                <DetailDisclosure label="版本关系与历史">
+                <DetailDisclosure label={t("detail.versionsHistory")}>
                   {/* 版本关系（spec §8.2）：只对已登记资产建候选，人工确认；不自动 proven。 */}
                   <VersionLinksSection itemId={itemId} onToast={props.onToast} onChanged={() => { load(); props.onChanged(); }} />
                 </DetailDisclosure>
-                <DetailDisclosure label="挂接文件">
+                <DetailDisclosure label={t("detail.attachFiles")}>
                   <div className="col" style={{ gap: "6px" }}>
-                    <input type="text" aria-label="本地文件或目录路径" placeholder="输入或选择本地文件/目录路径" value={assetPath} onChange={(e) => setAssetPath(e.target.value)} style={{ width: "100%" }} />
+                    <input type="text" aria-label={td("detail.attachPathLabel")} placeholder={td("detail.attachPathPlaceholder")} value={assetPath} onChange={(e) => setAssetPath(e.target.value)} style={{ width: "100%" }} />
                     <div className="row wrap">
-                      {canPickLocalFiles && <button type="button" className="btn tiny" onClick={() => void chooseAssetFile()}>选择文件…</button>}
-                      {canPickLocalFolder && <button type="button" className="btn tiny" onClick={() => void chooseAssetFolder()}>选择目录…</button>}
+                      {canPickLocalFiles && <button type="button" className="btn tiny" onClick={() => void chooseAssetFile()}>{td("detail.chooseFile")}</button>}
+                      {canPickLocalFolder && <button type="button" className="btn tiny" onClick={() => void chooseAssetFolder()}>{td("detail.chooseFolder")}</button>}
                       <span className="spacer" />
-                      <button className="btn" disabled={busy || !assetPath.trim()} onClick={() => { guard(addAsset(itemId, assetPath.trim()), "已挂接资产"); setAssetPath(""); }}>挂接</button>
+                      <button className="btn" disabled={busy || !assetPath.trim()} onClick={() => { guard(addAsset(itemId, assetPath.trim()), td("detail.attachedToast")); setAssetPath(""); }}>{td("detail.attachBtn")}</button>
                     </div>
                   </div>
                 </DetailDisclosure>
-                <DetailDisclosure label="来源与条目操作">
+                <DetailDisclosure label={t("detail.sourceActions")}>
                   <div className="row wrap item-detail-actions">
-                    <button className="btn tiny" disabled={busy} onClick={() => guard(checkUpdate(itemId), "已开始检查更新")}>检查更新</button>
-                    <button className="btn tiny" disabled={busy} onClick={() => guard(matchAvatars(itemId), "已开始匹配头像")}>重跑头像匹配</button>
+                    <button className="btn tiny" disabled={busy} onClick={() => guard(checkUpdate(itemId), td("detail.checkUpdateToast"))}>{td("detail.checkUpdateBtn")}</button>
+                    <button className="btn tiny" disabled={busy} onClick={() => guard(matchAvatars(itemId), td("detail.matchAvatarsToast"))}>{t("detail.matchAvatars")}</button>
                     {detail.status === "trashed"
-                      ? <button className="btn tiny" disabled={busy} title="只恢复条目状态；合并时已迁到别处的压缩包/图片/标签/模型不会自动迁回" onClick={() => guard(restoreItem(itemId), "已从回收站恢复（资源不自动迁回）")}>恢复</button>
-                      : <ItemRecycleCheck key={itemId} itemId={itemId} disabled={busy} onConfirm={(force) => guard(deleteItem(itemId, { force }), "已移到回收站")} />}
+                      ? <button className="btn tiny" disabled={busy} title={td("detail.restoreNoMergeBackTitle")} onClick={() => guard(restoreItem(itemId), td("detail.restoredNoMergeBackToast"))}>{t("detail.restore")}</button>
+                      : <ItemRecycleCheck key={itemId} itemId={itemId} disabled={busy} onConfirm={(force) => guard(deleteItem(itemId, { force }), td("detail.movedToTrashToast"))} />}
                   </div>
-                  <Section title="元数据">
+                  <Section title={td("detail.metadataTitle")}>
                     <table className="kv">
                       <tbody>
                         <tr><td className="k">id / uid</td><td className="mono">{it.id} · {it.uid}</td></tr>
                         <tr>
-                          <td className="k">来源</td>
+                          <td className="k">{td("detail.metaSource")}</td>
                           <td>
                             {it.source_url
-                              ? <a href={it.source_url} target="_blank" rel="noreferrer" title={"在浏览器打开来源页：" + it.source_url}>{SITE_LABEL[it.source_site]} {it.source_item_id ?? ""}</a>
+                              ? <a href={it.source_url} target="_blank" rel="noreferrer" title={td("detail.openSourceTitle", { url: it.source_url })}>{SITE_LABEL[it.source_site]} {it.source_item_id ?? ""}</a>
                               : <span>{SITE_LABEL[it.source_site]}{it.source_item_id ? " " + it.source_item_id : ""}</span>}
                             {boothUrlFromItem && (
                               <>
                                 {" "}
                                 <button className="btn tiny" disabled={boothBusy}
-                                  onClick={() => runBoothLink(boothUrlFromItem, (res) => "已补全 BOOTH 元数据，新增 " + (res?.images ?? 0) + " 张图")}
-                                >补全 BOOTH</button>
+                                  onClick={() => runBoothLink(boothUrlFromItem, (res) => td("detail.enrichedBoothToast", { count: res?.images ?? 0 }))}
+                                >{td("detail.enrichBoothBtn")}</button>
                                 <BoothCorrectionSection
                                   itemId={itemId}
                                   reload={load}
@@ -1338,19 +1388,19 @@ export function ItemDetail(props: {
                             )}
                           </td>
                         </tr>
-                        <tr><td className="k">店铺/作者</td><td>{it.shop_name ?? "—"} / {it.author ?? "—"}</td></tr>
-                        <tr><td className="k">来源分类</td><td>{it.category_parent ? it.category_parent + " › " : ""}{it.category_name ?? "—"}</td></tr>
-                        <tr><td className="k">价格</td><td>{formatYen(it.price_yen, it.price_text)} {it.purchased ? "· 已购入" : ""}</td></tr>
-                        <tr><td className="k">声明适配</td><td>{it.compat_declared_count ?? "—"} 体</td></tr>
-                        <tr><td className="k">识别</td><td>{it.id_match_method ?? "—"} · conf {it.id_confidence ?? "—"}</td></tr>
-                        <tr><td className="k">发布时间</td><td>{formatDate(it.published_at)}</td></tr>
-                        <tr><td className="k">更新时间</td><td>{formatDate(it.updated_at)}</td></tr>
-                        <tr><td className="k">体积</td><td>{formatBytes(detail.totalBytes)}</td></tr>
+                        <tr><td className="k">{td("detail.metaShopAuthor")}</td><td>{it.shop_name ?? "—"} / {it.author ?? "—"}</td></tr>
+                        <tr><td className="k">{td("detail.metaSourceCategory")}</td><td>{it.category_parent ? it.category_parent + " › " : ""}{it.category_name ?? "—"}</td></tr>
+                        <tr><td className="k">{td("detail.metaPrice")}</td><td>{formatYen(it.price_yen, it.price_text)} {it.purchased ? td("detail.metaPurchased") : ""}</td></tr>
+                        <tr><td className="k">{td("detail.metaDeclaredCompat")}</td><td>{td("detail.metaBodies", { count: it.compat_declared_count ?? "—" })}</td></tr>
+                        <tr><td className="k">{td("detail.metaMatch")}</td><td>{it.id_match_method ?? "—"} · conf {it.id_confidence ?? "—"}</td></tr>
+                        <tr><td className="k">{td("detail.metaPublished")}</td><td>{formatDate(it.published_at)}</td></tr>
+                        <tr><td className="k">{td("detail.metaUpdated")}</td><td>{formatDate(it.updated_at)}</td></tr>
+                        <tr><td className="k">{td("detail.metaSize")}</td><td>{formatBytes(detail.totalBytes)}</td></tr>
                       </tbody>
                     </table>
                   </Section>
                   {!boothUrlFromItem && (
-                    <Section title="关联 BOOTH 商品">
+                    <Section title={t("detail.linkBooth")}>
                       <div className="row wrap">
                         <input
                           type="url"
@@ -1366,27 +1416,38 @@ export function ItemDetail(props: {
                             setBoothBusy(true); setBoothHint("");
                             try {
                               const p: any = await boothPeek(boothUrl.trim());
-                              setBoothHint("预览：" + String(p.title ?? "").slice(0, 40) + " · " + (p.images?.length ?? 0) + " 张图 · " + ((p.files?.length ?? 0)) + " 个文件");
-                            } catch (e) { setBoothHint("预览失败：" + describeError(e)); }
+                              setBoothHint(td("detail.boothPeekResult", {
+                                title: String(p.title ?? "").slice(0, 40),
+                                images: p.images?.length ?? 0,
+                                files: p.files?.length ?? 0,
+                              }));
+                            } catch (e) { setBoothHint(td("detail.boothPeekFailed", { err: describeError(e) })); }
                             finally { setBoothBusy(false); }
                           }}
-                        >预览</button>
+                        >{td("detail.boothPreviewBtn")}</button>
                         <button
                           className="btn"
                           disabled={!boothUrl.trim() || boothBusy}
                           onClick={() => runBoothLink(boothUrl, (r) => {
                             const s = r?.imageStats;
-                            if (!s) return "已关联 BOOTH " + (r?.meta?.itemId ?? "") + "，抓取 " + (r?.images ?? 0) + " 张图";
-                            return "已关联 BOOTH " + (r?.meta?.itemId ?? "") + "：下载成功 " + s.downloaded + " / 新增 " + s.added + " / 复用 " + s.reused + " / 内容重复 " + s.duplicates + " / 失败 " + s.failed;
+                            if (!s) return td("detail.boothLinkedSimple", { id: r?.meta?.itemId ?? "", count: r?.images ?? 0 });
+                            return td("detail.boothLinkedStats", {
+                              id: r?.meta?.itemId ?? "",
+                              downloaded: s.downloaded,
+                              added: s.added,
+                              reused: s.reused,
+                              duplicates: s.duplicates,
+                              failed: s.failed,
+                            });
                           })}
-                        >抓取</button>
+                        >{td("detail.boothFetchBtn")}</button>
                         {boothBusy && <Spinner />}
                       </div>
                       {boothHint && <div className="notice" style={{ marginTop: "6px" }}>{boothHint}</div>}
                     </Section>
                   )}
                   {detail.updates && detail.updates.length > 0 && (
-                    <Section title="更新记录">
+                    <Section title={td("detail.updateLog")}>
                       <table className="kv">
                         <tbody>
                           {detail.updates.map((u) => (
@@ -1401,32 +1462,32 @@ export function ItemDetail(props: {
             </DetailDisclosure>
           </div>
           {dups.length > 0 && (
-            <DetailDisclosure label="疑似重复" meta={dups.length + " 条"}>
+            <DetailDisclosure label={t("detail.suspectedDups")} meta={dups.length}>
               <Section
-                title={<>⚠ 疑似重复 {dups.length}</>}
-                right={<button className="btn tiny" disabled={dupBusy} onClick={loadDups}>{dupBusy ? "检测中…" : "重新检测"}</button>}
+                title={td("dup.suspectedTitle", { count: dups.length })}
+                right={<button className="btn tiny" disabled={dupBusy} onClick={loadDups}>{dupBusy ? td("dup.checking") : td("dup.recheck")}</button>}
               >
                 {dups.map((m) => {
                   const open = dupOpen.has(m.otherAssetId);
                   return (
                     <div className="dup-card" key={m.otherAssetId}>
                       <div className="row wrap" style={{ gap: "6px", alignItems: "center" }}>
-                        <span>与《{m.otherTitle}》内容重复 <b>{(m.similarity * 100).toFixed(1)}%</b></span>
-                        <Badge tone={DUP_LEVEL_TONE[m.level]}>{DUP_LEVEL_LABEL[m.level]}</Badge>
+                        <span>{td("dup.overlapWith", { title: m.otherTitle })}<b>{(m.similarity * 100).toFixed(1)}%</b></span>
+                        <Badge tone={DUP_LEVEL_TONE[m.level]}>{td(DUP_LEVEL_KEY[m.level])}</Badge>
                         <span className="spacer" />
-                        <button className="btn tiny" onClick={() => toggleDup(m.otherAssetId)}>{open ? "▾ 收起差异" : "▸ 看差异"}</button>
-                        <button className="btn tiny" disabled={busy} title={"把 #" + m.otherItemId + " 合并到本条（对方进回收站，可恢复）"} onClick={() => doMergeDuplicate(m)}>合并到本条</button>
-                        <button className="btn tiny" title={"打开 #" + m.otherItemId + " 的详情"} onClick={() => requestOpenItem(m.otherItemId)}>打开 #{m.otherItemId}</button>
+                        <button className="btn tiny" onClick={() => toggleDup(m.otherAssetId)}>{open ? td("dup.hideDiff") : td("dup.showDiff")}</button>
+                        <button className="btn tiny" disabled={busy} title={td("dup.mergeIntoThisTitle", { id: m.otherItemId })} onClick={() => doMergeDuplicate(m)}>{td("dup.mergeIntoThis")}</button>
+                        <button className="btn tiny" title={td("dup.openOtherTitle", { id: m.otherItemId })} onClick={() => requestOpenItem(m.otherItemId)}>{td("dup.openOther", { id: m.otherItemId })}</button>
                       </div>
-                      <div className="hint">{m.reason}{m.otherVersionKey ? " · 版本 " + m.otherVersionKey : ""}</div>
+                      <div className="hint">{m.reason}{m.otherVersionKey ? td("dup.versionSuffix", { key: m.otherVersionKey }) : ""}</div>
                       <div className="hint mono dup-path" title={m.otherPath}>{shortenPath(m.otherPath)}</div>
                       {open && (
                         <div className="dup-diff">
-                          <DiffGroup label="新增" items={m.diff.added} />
-                          <DiffGroup label="删除" items={m.diff.removed} />
-                          <DiffGroup label="修改" items={m.diff.changed} />
+                          <DiffGroup label={td("dup.diffAdded")} items={m.diff.added} />
+                          <DiffGroup label={td("dup.diffRemoved")} items={m.diff.removed} />
+                          <DiffGroup label={td("dup.diffChanged")} items={m.diff.changed} />
                           {!m.diff.added.length && !m.diff.removed.length && !m.diff.changed.length && (
-                            <div className="hint">没有文件级差异（签名判定为整包一致）</div>
+                            <div className="hint">{td("dup.noFileDiff")}</div>
                           )}
                         </div>
                       )}
@@ -1443,7 +1504,7 @@ export function ItemDetail(props: {
               sourceId={mergePreview.sourceId}
               targetId={mergePreview.targetId}
               onClose={() => setMergePreview(null)}
-              onConfirm={(sourceId, targetId) => { setMergePreview(null); guard(mergeItems(sourceId, targetId), "已合并 #" + sourceId + " → #" + targetId); }}
+              onConfirm={(sourceId, targetId) => { setMergePreview(null); guard(mergeItems(sourceId, targetId), tDetail("detail.mergedPairToast", { src: sourceId, dst: targetId })); }}
             />
           );
           return typeof document !== "undefined" ? createPortal(node, document.body) : node;

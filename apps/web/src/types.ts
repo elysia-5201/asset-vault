@@ -148,6 +148,7 @@ export interface SettingsResponse {
   autoCheckUpdate?: boolean;
   backupKeepCount?: number;
   themeMode?: "dark" | "light" | "system";
+  uiLocale?: "system" | "zh-CN" | "en-US" | "ja-JP";
   serverUrl?: string;
   serverPort?: number;
   logsDir?: string;
@@ -156,6 +157,7 @@ export interface SettingsResponse {
   searchSynonymsBuiltinCount?: number;
   translateEnabled?: boolean;
   translateProvider?: "google" | "openai";
+  translateTargetLang?: "auto" | "zh-CN" | "zh-TW" | "en" | "ja" | "ko";
   translateApiBase?: string;
   translateApiKeySet?: boolean;
   translateModel?: string;

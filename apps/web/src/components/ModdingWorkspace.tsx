@@ -25,6 +25,11 @@ import type { UnityLiveStatus } from "../use-unity-live-status";
 import type { LoadoutWorkbenchScope } from "../loadout-workbench";
 import type { WorkbenchFocus } from "../workbench-focus";
 import { formatBytes } from "../util";
+import {
+  getTranslateTargetLabel, matchesTranslateTargetLang,
+  shouldShowTranslatedSubtitle, useI18n,
+} from "../i18n";
+import { tWorkbench, useWorkbenchT } from "../i18n/modules/workbench";
 import { ArchiveView } from "./ArchiveView";
 import { Badge, SITE_LABEL, Spinner, type ToastAction } from "./ui";
 import { useDebounced } from "./ui";
@@ -57,14 +62,6 @@ function renderLinkedText(text: string) {
 
 const RIGHT_TAB_ORDER_KEY = "av.modding.rightTabOrder";
 const DEFAULT_RIGHT_TABS: ModdingRightTab[] = ["inspect", "agent", "workbench", "lookup", "timeline", "tools"];
-const RIGHT_TAB_LABELS: Record<ModdingRightTab, string> = {
-  inspect: "📄 速览 / 拖文件",
-  agent: "🤖 AI 助手",
-  workbench: "📦 导包工作台",
-  lookup: "🎯 选中反查",
-  timeline: "⏱ 时间机器",
-  tools: "🩺 工程与工具",
-};
 const TAB_DRAG_THRESHOLD_PX = 5;
 
 function readInitialRightTabOrder(): ModdingRightTab[] {
@@ -174,11 +171,21 @@ export function ModdingWorkspace(props: {
   agentConfigRevision?: number;
   onToast: (kind: "ok" | "bad" | "info", text: string, action?: ToastAction) => void;
 }) {
+  const { locale, translateTargetLang, t, tc } = useI18n();
+  const tw = useWorkbenchT();
+  const rightTabLabels = useMemo<Record<ModdingRightTab, string>>(() => ({
+    inspect: `📄 ${t("modding.tabInspect")}`,
+    agent: `🤖 ${t("modding.tabAgent")}`,
+    workbench: `📦 ${t("modding.tabWorkbench")}`,
+    lookup: `🎯 ${t("modding.tabLookup")}`,
+    timeline: `⏱ ${t("modding.tabTimeline")}`,
+    tools: `🩺 ${t("modding.tabTools")}`,
+  }), [t]);
   const editor = props.unity.status?.ok ? props.unity.status.editor : null;
   const editorPath = editor?.projectPath?.trim() ?? "";
   const editorName = editor?.projectName?.trim() || (editorPath ? editorPath.split(/[\\/]/u).filter(Boolean).at(-1) : "") || "";
-  const unityPhase = editor?.isCompiling ? "编译中"
-    : editor?.isPlaying ? "运行中" : null;
+  const unityPhase = editor?.isCompiling ? tw("mw.phaseCompiling")
+    : editor?.isPlaying ? tw("mw.phasePlaying") : null;
 
   // Auto-matched avatar for active Unity project (user can override manually)
   const autoAvatarId = useMemo(
@@ -295,7 +302,7 @@ export function ModdingWorkspace(props: {
   const [detailErr, setDetailErr] = useState("");
   const [descExpanded, setDescExpanded] = useState(false);
   const [localTitleZh, setLocalTitleZh] = useState<string | null>(null);
-  const [localDescZh, setLocalDescZh] = useState<string | null>(null);
+  const [descByLang, setDescByLang] = useState<Record<string, string>>({});
   const [showDescZh, setShowDescZh] = useState(false);
   const [translating, setTranslating] = useState(false);
 
@@ -503,7 +510,7 @@ export function ModdingWorkspace(props: {
     setPingingId(itemId);
     try {
       const res = await pingUnityAsset({ itemId });
-      props.onToast("ok", `已在 Unity 高亮定位：${res.pingedPath}`);
+      props.onToast("ok", tWorkbench("mw.pingedToast", { path: res.pingedPath }));
     } catch (e) {
       props.onToast("bad", describeError(e));
     } finally {
@@ -555,7 +562,7 @@ export function ModdingWorkspace(props: {
   const runExtractLoadout = async () => {
     if (extractBusy) return;
     if (!editorPath) {
-      props.onToast("info", "请先打开 Unity 工程并连接 MCP");
+      props.onToast("info", tw("mw.needUnityMcp"));
       setRightTab("tools");
       setToolsSub("mcp-install");
       return;
@@ -568,15 +575,15 @@ export function ModdingWorkspace(props: {
       const now = new Date();
       const mm = String(now.getMonth() + 1).padStart(2, "0");
       const dd = String(now.getDate()).padStart(2, "0");
-      setExtractName(`${res.avatarRootName} · 穿搭 ${mm}-${dd}`);
+      setExtractName(tWorkbench("mw.extractName", { root: res.avatarRootName, date: `${mm}-${dd}` }));
       setRightTab("inspect");
       if (!res.matchedItems.length) {
-        props.onToast("info", `已扫描「${res.avatarRootName}」的 ${res.scannedAssetsCount} 个依赖资产，但暂未匹配到库内素材`);
+        props.onToast("info", tWorkbench("mw.extractNoMatch", { root: res.avatarRootName, count: res.scannedAssetsCount }));
       } else {
-        props.onToast("ok", `已从「${res.avatarRootName}」识别出 ${res.matchedItems.length} 条库内素材`);
+        props.onToast("ok", tWorkbench("mw.extractMatched", { root: res.avatarRootName, count: res.matchedItems.length }));
       }
     } catch (e) {
-      props.onToast("bad", "提取穿搭失败：" + describeError(e));
+      props.onToast("bad", tWorkbench("mw.extractErr", { err: describeError(e) }));
     } finally {
       setExtractBusy(false);
     }
@@ -586,25 +593,25 @@ export function ModdingWorkspace(props: {
     if (extractSaving || !extractResult) return;
     const targetAvatar = activeAvatarId ?? props.avatars[0]?.id ?? null;
     if (!targetAvatar) {
-      props.onToast("bad", "请先在顶部「目标素体」选择一个模型");
+      props.onToast("bad", tw("mw.needAvatar"));
       return;
     }
     const name = extractName.trim();
     const ids = [...extractPickedIds];
     if (!name || !ids.length) {
-      props.onToast("bad", "请填写清单名称并至少勾选 1 条素材");
+      props.onToast("bad", tw("mw.needLoadoutName"));
       return;
     }
     setExtractSaving(true);
     try {
       const created = await createLoadout(targetAvatar, { name });
       await addLoadoutItems(created.loadout.id, { itemIds: ids });
-      props.onToast("ok", `已保存搭配清单「${created.loadout.name}」（共 ${ids.length} 条素材）`);
+      props.onToast("ok", tWorkbench("mw.loadoutSaved", { name: created.loadout.name, count: ids.length }));
       setExtractResult(null);
       setScope("loadouts");
       props.onLibraryChanged();
     } catch (e) {
-      props.onToast("bad", "保存搭配清单失败：" + describeError(e));
+      props.onToast("bad", tWorkbench("mw.loadoutSaveErr", { err: describeError(e) }));
     } finally {
       setExtractSaving(false);
     }
@@ -631,7 +638,7 @@ export function ModdingWorkspace(props: {
     setDetailErr("");
     setDescExpanded(false);
     setLocalTitleZh(null);
-    setLocalDescZh(null);
+    setDescByLang({});
     setShowDescZh(false);
     setTranslating(false);
     void getItem(id, ctl.signal)
@@ -664,7 +671,7 @@ export function ModdingWorkspace(props: {
     try {
       await window.assetVaultDesktop!.setAlwaysOnTop!(next);
       setPinned(next);
-      props.onToast("info", next ? "窗口已置顶" : "已取消窗口置顶");
+      props.onToast("info", next ? tWorkbench("mw.pinnedOn") : tWorkbench("mw.pinnedOff"));
     } catch (e) {
       props.onToast("bad", describeError(e));
     }
@@ -682,7 +689,7 @@ export function ModdingWorkspace(props: {
   const runQuickSnapshot = async () => {
     if (snapBusy) return;
     if (!editorPath) {
-      props.onToast("info", "请先打开目标 Unity 工程并连接 MCP");
+      props.onToast("info", tw("mw.needUnityMcp"));
       setRightTab("tools");
       setToolsSub("mcp-install");
       return;
@@ -694,25 +701,25 @@ export function ModdingWorkspace(props: {
       const now = new Date();
       const hh = String(now.getHours()).padStart(2, "0");
       const mm = String(now.getMinutes()).padStart(2, "0");
-      const label = `改前快照 · ${hh}:${mm}`;
-      const job = await startProjectTimelineJob(projectId, { type: "capture", name: label, note: editor?.scenePath ? `场景：${editor.scenePath}` : "" });
-      props.onToast("info", `正在拍摄快照「${label}」…`);
+      const label = tWorkbench("mw.snapLabel", { time: `${hh}:${mm}` });
+      const job = await startProjectTimelineJob(projectId, { type: "capture", name: label, note: editor?.scenePath ? tWorkbench("mw.snapNote", { scene: editor.scenePath }) : "" });
+      props.onToast("info", tWorkbench("mw.snapStarted", { label }));
       // Poll until complete
       for (let i = 0; i < 120; i++) {
         await new Promise((r) => setTimeout(r, 1000));
         const st = await getProjectTimelineJob(projectId, job.id);
         if (st.state === "done") {
-          props.onToast("ok", `快照已保存：${label}`);
+          props.onToast("ok", tWorkbench("mw.snapSaved", { label }));
           setTimelineRefresh((n) => n + 1);
           break;
         }
         if (st.state === "failed") {
-          props.onToast("bad", "拍快照失败：" + (st.error || "未知错误"));
+          props.onToast("bad", tWorkbench("mw.snapFailed", { err: st.error || tWorkbench("mw.unknownErr") }));
           break;
         }
       }
     } catch (e) {
-      props.onToast("bad", "拍快照失败：" + describeError(e));
+      props.onToast("bad", tWorkbench("mw.snapFailed", { err: describeError(e) }));
     } finally {
       setSnapBusy(false);
     }
@@ -729,7 +736,7 @@ export function ModdingWorkspace(props: {
     setDetailErr("");
     setDescExpanded(false);
     setLocalTitleZh(null);
-    setLocalDescZh(null);
+    setDescByLang({});
     setShowDescZh(false);
     setTranslating(false);
     setLastFollowedLabel("");
@@ -836,7 +843,7 @@ export function ModdingWorkspace(props: {
   const handleLookupChoose = (source: UnitySelectionSource) => {
     setSelectedItemId(source.itemId);
     setRightTab("inspect");
-    props.onToast("ok", `已定位素材：${source.title}`);
+    props.onToast("ok", tWorkbench("mw.locatedItem", { title: source.title }));
   };
 
   const topCategories = useMemo(
@@ -855,10 +862,10 @@ export function ModdingWorkspace(props: {
             type="button"
             className={"badge badge-btn " + (editor ? "ok" : "warn")}
             onClick={() => { setRightTab("tools"); setToolsSub("mcp-install"); }}
-            title={editor ? [editorPath, editor.unityVersion, editor.scenePath].filter(Boolean).join("\n") : "点击配置或安装 Unity MCP"}
+            title={editor ? [editorPath, editor.unityVersion, editor.scenePath].filter(Boolean).join("\n") : tw("mw.configMcpTitle")}
           >
             <span className={"mod-dot " + (editor ? "on" : "off")} />
-            {editor ? `Unity · ${editorName}${unityPhase ? " · " + unityPhase : ""}` : "Unity 未连接（点击配置）"}
+            {editor ? `${t("modding.projectConnected", { name: editorName })}${unityPhase ? " · " + unityPhase : ""}` : t("modding.projectDisconnected")}
           </button>
           {editor?.scenePath && (
             <span className="hint mono mod-scene-pill" title={editor.scenePath}>{editor.scenePath}</span>
@@ -868,16 +875,16 @@ export function ModdingWorkspace(props: {
             className="btn tiny ghost"
             disabled={props.unity.checking}
             onClick={() => { void props.unity.refresh(); setInventoryRev((n) => n + 1); }}
-            title="重新检测 Unity 连接与工程已装清单"
+            title={tw("mw.redetectTitle")}
           >
-            {props.unity.checking ? "检测中…" : "刷新连接"}
+            {props.unity.checking ? t("common.loading") : t("common.refresh")}
           </button>
         </div>
 
         <label className="mod-avatar-select">
-          <span className="hint">目标素体</span>
+          <span className="hint">{t("modding.avatarLabel")}</span>
           <select
-            aria-label="改模目标素体"
+            aria-label={t("modding.avatarLabel")}
             value={activeAvatarId === null ? "all" : String(activeAvatarId)}
             onChange={(e) => {
               const v = e.target.value;
@@ -885,10 +892,10 @@ export function ModdingWorkspace(props: {
               if (v !== "all" && scope === "all") setScope("avatar");
             }}
           >
-            <option value="all">全部素体</option>
+            <option value="all">{t("modding.avatarAuto")}</option>
             {props.avatars.map((a) => (
               <option key={a.id} value={a.id}>
-                {a.name}{a.id === autoAvatarId ? "（当前工程）" : ""}
+                {a.name}{a.id === autoAvatarId ? t("modding.currentProjectTag") : ""}
               </option>
             ))}
           </select>
@@ -902,9 +909,9 @@ export function ModdingWorkspace(props: {
             className="btn tiny primary"
             disabled={snapBusy || !editor}
             onClick={() => void runQuickSnapshot()}
-            title="一键为当前 Unity 工程拍摄改前快照，改坏可随时在时间机器恢复"
+            title={t("modding.quickSnap")}
           >
-            {snapBusy ? <><Spinner /> 拍摄中…</> : "📸 一键拍快照"}
+            {snapBusy ? <><Spinner /> {t("modding.snapping")}</> : `📸 ${t("modding.quickSnap")}`}
           </button>
           <button
             type="button"
@@ -914,9 +921,9 @@ export function ModdingWorkspace(props: {
               setRightTab("lookup");
               setLookupKey((k) => k + 1);
             }}
-            title="读取 Unity 当前选中的物体 / 贴图 / Prefab 并反查库内素材"
+            title={t("modding.lookupSelection")}
           >
-            🔍 查选中项
+            🔍 {t("modding.tabLookup")}
           </button>
           <button
             type="button"
@@ -927,20 +934,20 @@ export function ModdingWorkspace(props: {
               const next = !autoFollow;
               setAutoFollow(next);
               if (next) lastSelectionSig.current = "";
-              props.onToast("info", next ? "已开启跟随 Unity 选中：在 Unity 点击素材将自动展示说明与文件" : "已关闭跟随 Unity 选中");
+              props.onToast("info", next ? t("modding.autoFollow") + ": ON" : t("modding.autoFollow") + ": OFF");
             }}
-            title="开启后，在 Unity 中点选任意素材，右侧自动切换显示它的 BOOTH 说明与源文件"
+            title={t("modding.autoFollow")}
           >
-            {autoFollow ? "🔄 跟随中" : "🔄 跟随选中"}
+            🔄 {t("modding.autoFollow")}
           </button>
           <button
             type="button"
             className="btn tiny"
             disabled={extractBusy || !editor}
             onClick={() => void runExtractLoadout()}
-            title="扫描 Unity 当前选中 Avatar（或场景主 Avatar）用到的衣服/贴图/材质，一键保存为搭配清单"
+            title={t("modding.extractOutfit")}
           >
-            {extractBusy ? <><Spinner /> 扫描中…</> : "👗 提取当前穿搭"}
+            {extractBusy ? <><Spinner /> {t("common.loading")}</> : `👗 ${t("modding.extractOutfit")}`}
           </button>
           {canPin && (
             <button
@@ -948,9 +955,9 @@ export function ModdingWorkspace(props: {
               className={"btn tiny" + (pinned ? " primary" : "")}
               aria-pressed={pinned}
               onClick={() => void togglePin()}
-              title="将 AssetVault 窗口保持在最前，方便拖放贴图与对照说明"
+              title={pinned ? t("modding.pinned") : t("modding.pin")}
             >
-              {pinned ? "📌 已置顶" : "📌 置顶"}
+              {pinned ? `📌 ${t("modding.pinned")}` : `📌 ${t("modding.pin")}`}
             </button>
           )}
         </div>
@@ -963,9 +970,9 @@ export function ModdingWorkspace(props: {
         style={{ "--mod-left-pct": `${splitPct}%` } as CSSProperties}
       >
         {/* 左侧：快速取料区 */}
-        <section className="mod-left" aria-label="改模取料区">
+        <section className="mod-left" aria-label={tw("mw.leftAria")}>
           <div className="mod-left-head">
-            <div className="seg" role="tablist" aria-label="取料范围">
+            <div className="seg" role="tablist" aria-label={tw("mw.scopeAria")}>
               <button
                 type="button"
                 role="tab"
@@ -973,9 +980,9 @@ export function ModdingWorkspace(props: {
                 className={scope === "avatar" ? "on" : ""}
                 disabled={!activeAvatarId}
                 onClick={() => setScope("avatar")}
-                title={activeAvatar ? `查看适配 ${activeAvatar.name} 的素材` : "请先选择目标素体"}
+                title={activeAvatar ? tw("mw.avatarScopeTitle", { name: activeAvatar.name }) : tw("mw.selectAvatarFirst")}
               >
-                {activeAvatar ? `适配 ${activeAvatar.name}` : "适配素体"}
+                {activeAvatar ? `${t("modding.scopeAdapted")} · ${activeAvatar.name}` : t("modding.scopeAdapted")}
               </button>
               <button
                 type="button"
@@ -984,7 +991,7 @@ export function ModdingWorkspace(props: {
                 className={scope === "installed" ? "on" : ""}
                 onClick={() => setScope("installed")}
               >
-                本工程已装{installedIds.size > 0 ? ` (${installedIds.size})` : ""}
+                {t("modding.scopeInstalled")}{installedIds.size > 0 ? ` (${installedIds.size})` : ""}
               </button>
               <button
                 type="button"
@@ -993,7 +1000,7 @@ export function ModdingWorkspace(props: {
                 className={scope === "loadouts" ? "on" : ""}
                 onClick={() => setScope("loadouts")}
               >
-                搭配清单
+                {t("modding.scopeLoadouts")}
               </button>
               <button
                 type="button"
@@ -1002,7 +1009,7 @@ export function ModdingWorkspace(props: {
                 className={scope === "all" ? "on" : ""}
                 onClick={() => setScope("all")}
               >
-                全库
+                {t("modding.scopeAll")}
               </button>
             </div>
             {scope !== "loadouts" && (
@@ -1010,8 +1017,8 @@ export function ModdingWorkspace(props: {
                 <div className="mod-search-row">
                   <input
                     type="search"
-                    aria-label="搜索改模素材"
-                    placeholder="搜服装 / 发型 / 贴图 / 材质 / 店铺…"
+                    aria-label={t("modding.searchPlaceholder")}
+                    placeholder={t("modding.searchPlaceholder")}
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
                   />
@@ -1022,7 +1029,7 @@ export function ModdingWorkspace(props: {
                         checked={onlyNotInstalled}
                         onChange={(e) => setOnlyNotInstalled(e.target.checked)}
                       />
-                      仅看未装
+                      {t("modding.onlyNotInstalled")}
                     </label>
                   )}
                 </div>
@@ -1036,7 +1043,7 @@ export function ModdingWorkspace(props: {
                   className={"cat-chip" + (categoryId === "" ? " on" : "")}
                   onClick={() => setCategoryId("")}
                 >
-                  全部
+                  {t("common.all")}
                 </button>
                 {topCategories.map((c) => (
                   <button
@@ -1045,11 +1052,11 @@ export function ModdingWorkspace(props: {
                     className={"cat-chip" + (categoryId === c.id ? " on" : "")}
                     onClick={() => setCategoryId(categoryId === c.id ? "" : c.id)}
                   >
-                    {c.name}
+                    {tc(c.id, c.name)}
                   </button>
                 ))}
                 <span className="spacer" />
-                <span className="hint">{visibleItems.length}{scope === "all" && total > visibleItems.length ? ` / ${total}` : ""} 条</span>
+                <span className="hint">{t("search.resultSummary", { total: visibleItems.length })}{scope === "all" && total > visibleItems.length ? ` / ${total}` : ""}</span>
               </div>
             )}
           </div>
@@ -1058,7 +1065,7 @@ export function ModdingWorkspace(props: {
             {scope === "loadouts" ? (
               <div className="mod-loadouts-wrap">
                 {activeAvatarId === null ? (
-                  <div className="empty">请先在顶部「目标素体」下拉框中选择一个模型，即可查看与导入搭配清单。</div>
+                  <div className="empty">{t("modding.emptyLoadoutsHint")}</div>
                 ) : (
                   <Suspense fallback={<div className="pane-body"><Spinner /></div>}>
                     <LoadoutPanel
@@ -1082,12 +1089,12 @@ export function ModdingWorkspace(props: {
             ) : itemsErr ? (
               <div className="pane-body"><div className="err">{itemsErr}</div></div>
             ) : itemsLoading && !visibleItems.length ? (
-              <div className="empty"><Spinner /> 正在加载素材…</div>
+              <div className="empty"><Spinner /> {t("common.loading")}</div>
             ) : !visibleItems.length ? (
               <div className="empty">
                 {scope === "installed"
-                  ? "当前 Unity 工程暂无已扫描/记录的素材。可点右侧「工程与工具 → 工程清单」扫描当前工程。"
-                  : "当前筛选条件下没有素材，换个关键词或切到「全库」看看。"}
+                  ? t("modding.emptyInstalled")
+                  : t("modding.emptyFiltered")}
               </div>
             ) : (
               <div className="mod-grid">
@@ -1095,7 +1102,9 @@ export function ModdingWorkspace(props: {
                   const isSel = selectedItemId === it.id;
                   const isDragging = dragCard?.item.id === it.id;
                   const isInstalled = installedIds.has(it.id);
-                  const catLabel = it.category?.subCategoryName || it.category?.categoryName || null;
+                  const catId = it.category?.subCategoryId || it.category?.categoryId || null;
+                  const rawCatLabel = it.category?.subCategoryName || it.category?.categoryName || null;
+                  const catLabel = rawCatLabel ? tc(catId, rawCatLabel) : null;
                   return (
                     <div
                       key={it.id}
@@ -1105,37 +1114,37 @@ export function ModdingWorkspace(props: {
                         if (suppressCardClickRef.current) return;
                         openInspectItem(it.id);
                       }}
-                      title={`${it.title}\n点击或直接拖入右侧「速览 / 拖文件」或「导包工作台」`}
+                      title={it.title}
                     >
                       <div className="mod-card-thumb">
-                        {it.coverUrl ? <img src={it.coverUrl} alt="" loading="lazy" decoding="async" draggable={false} /> : <div className="empty">无图</div>}
-                        {isInstalled && <span className="mod-installed-pill">已装入</span>}
+                        {it.coverUrl ? <img src={it.coverUrl} alt="" loading="lazy" decoding="async" draggable={false} /> : <div className="empty">{t("card.noImage")}</div>}
+                        {isInstalled && <span className="mod-installed-pill">{t("modding.inProjectBadge")}</span>}
                       </div>
                       <div className="mod-card-info">
                         <div className="mod-card-title">{it.title}</div>
-                        {it.titleZh && it.titleZh.trim() && it.titleZh.trim() !== it.title.trim() && (
-                          <div className="mod-card-title-zh" title={it.titleZh}>{it.titleZh}</div>
+                        {shouldShowTranslatedSubtitle(it.titleZh, it.title, locale) && (
+                          <div className="mod-card-title-zh" title={it.titleZh ?? undefined}>{it.titleZh}</div>
                         )}
                         <div className="mod-card-meta">
                           {catLabel && <Badge tone="busy">{catLabel}</Badge>}
-                          <span className="hint">{it.assetCount} 文件 · {formatBytes(it.totalBytes)}</span>
+                          <span className="hint">{t("modding.filesCount", { count: it.assetCount })} · {formatBytes(it.totalBytes)}</span>
                         </div>
                         <div className="mod-card-actions" onClick={(e) => e.stopPropagation()}>
                           <button
                             type="button"
                             className="btn tiny primary"
                             onClick={() => openImportForItem({ id: it.id, title: it.title })}
-                            title="在右侧导包工作台打开此素材的 .unitypackage"
+                            title={t("card.importUnity")}
                           >
-                            导包
+                            {t("modding.cardImport")}
                           </button>
                           <button
                             type="button"
                             className="btn tiny"
                             onClick={() => openInspectItem(it.id)}
-                            title="在右侧速览商品说明并直接发送/拖出包内贴图与文件"
+                            title={t("modding.tabInspect")}
                           >
-                            拖文件
+                            {t("modding.cardFiles")}
                           </button>
                           {isInstalled && editor && (
                             <button
@@ -1143,18 +1152,18 @@ export function ModdingWorkspace(props: {
                               className="btn tiny ghost"
                               disabled={pingingId === it.id}
                               onClick={() => void doPingItem(it.id)}
-                              title="在 Unity Project 窗口中高亮定位此素材"
+                              title={t("inv.locateInUnity")}
                             >
-                              {pingingId === it.id ? "定位中…" : "定位"}
+                              {pingingId === it.id ? t("modding.cardLocating") : t("modding.cardLocate")}
                             </button>
                           )}
                           <button
                             type="button"
                             className="btn tiny ghost"
                             onClick={() => props.onOpenItemDetail(it.id)}
-                            title="打开完整素材详情页（编辑标签/分类/图片）"
+                            title={t("modding.openFullDetail")}
                           >
-                            详情
+                            {t("modding.cardDetail")}
                           </button>
                         </div>
                       </div>
@@ -1170,8 +1179,8 @@ export function ModdingWorkspace(props: {
           className={"mod-splitter" + (resizingSplit ? " active" : "")}
           role="separator"
           aria-orientation="vertical"
-          aria-label="拖动调整左右面板宽度"
-          title="拖动调整左右宽度，双击恢复默认"
+          aria-label={tw("mw.resizerAria")}
+          title={tw("mw.resizerTitle")}
           onPointerDown={startSplitResize}
           onDoubleClick={resetSplitPct}
         />
@@ -1180,7 +1189,7 @@ export function ModdingWorkspace(props: {
         <aside
           ref={rightPaneRef}
           className={"mod-right" + (dragCard ? " drop-ready" : "") + (dragCard?.target ? " drop-over" : "")}
-          aria-label="改模工具面板"
+          aria-label={tw("mw.rightAria")}
         >
           <div className="mod-right-tabs" role="tablist">
             {tabOrder.map((tab) => {
@@ -1213,7 +1222,7 @@ export function ModdingWorkspace(props: {
                     setRightTab(tab);
                   }}
                 >
-                  {RIGHT_TAB_LABELS[tab]}
+                  {rightTabLabels[tab]}
                 </button>
               );
             })}
@@ -1228,16 +1237,14 @@ export function ModdingWorkspace(props: {
                   </div>
                   <div className="mod-drop-overlay-title">
                     {dragCard.target === "agent"
-                      ? "🤖 松开将素材附加到 AI 助手"
+                      ? `🤖 ${t("modding.dropToAgent")}`
                       : dragCard.target === "workbench"
-                        ? "松开鼠标，载入到导包工作台"
-                        : dragCard.target === "inspect"
-                          ? "松开鼠标，在速览区打开此素材"
-                          : "拖入此处松开，即可速览、附加到 AI 或导包"}
+                        ? t("modding.dropToWorkbench")
+                        : t("modding.dropToInspect")}
                   </div>
                   <div className="mod-drop-overlay-sub">
                     {dragCard.target === "agent"
-                      ? "AI 将自动读取该素材的商品说明、文件清单与适配信息"
+                      ? t("modding.aiDropSub")
                       : dragCard.item.title}
                   </div>
                 </div>
@@ -1247,28 +1254,28 @@ export function ModdingWorkspace(props: {
               <div className="mod-inspect-scroll">
                 {autoFollow && lastFollowedLabel && (
                   <div className="notice" style={{ marginBottom: "10px", padding: "6px 10px" }}>
-                    🔄 自动跟随中 · 最近定位：<b>{lastFollowedLabel}</b>
+                    {tw("mw.followingPrefix")}<b>{lastFollowedLabel}</b>
                   </div>
                 )}
                 {extractResult && (
                   <div className="section" style={{ marginBottom: "12px", padding: "12px", border: "1px solid var(--accent)", borderRadius: "var(--radius)", background: "var(--bg-card)" }}>
                     <div className="row wrap" style={{ marginBottom: "6px" }}>
-                      <b>👗 从「{extractResult.avatarRootName}」提取的当前穿搭</b>
-                      <span className="hint">扫描 {extractResult.scannedAssetsCount} 个依赖 · 命中 {extractResult.matchedItems.length} 条素材</span>
+                      <b>{tw("mw.extractTitle", { root: extractResult.avatarRootName })}</b>
+                      <span className="hint">{tw("mw.extractStats", { scanned: extractResult.scannedAssetsCount, matched: extractResult.matchedItems.length })}</span>
                       <span className="spacer" />
-                      <button type="button" className="btn tiny ghost" onClick={() => setExtractResult(null)}>关闭</button>
+                      <button type="button" className="btn tiny ghost" onClick={() => setExtractResult(null)}>{tw("mw.close")}</button>
                     </div>
                     {!extractResult.matchedItems.length ? (
-                      <div className="hint">未匹配到库内素材（请先在 Unity Hierarchy 选中 Avatar 根节点，或确认该工程素材已在库内索引）。</div>
+                      <div className="hint">{tw("mw.extractEmptyHint")}</div>
                     ) : (
                       <>
                         <div className="row wrap" style={{ gap: "6px", marginBottom: "8px" }}>
                           <input
                             type="text"
-                            aria-label="搭配清单名称"
+                            aria-label={tw("mw.loadoutNameAria")}
                             value={extractName}
                             onChange={(e) => setExtractName(e.target.value)}
-                            placeholder="输入新搭配清单名称"
+                            placeholder={tw("mw.loadoutNamePlaceholder")}
                             style={{ flex: 1, minWidth: "160px" }}
                           />
                           <button
@@ -1277,7 +1284,7 @@ export function ModdingWorkspace(props: {
                             disabled={extractSaving || !extractName.trim() || extractPickedIds.size === 0}
                             onClick={() => void saveExtractedLoadout()}
                           >
-                            {extractSaving ? "保存中…" : `保存为搭配清单 (${extractPickedIds.size})`}
+                            {extractSaving ? tw("mw.savingLoadout") : tw("mw.saveAsLoadout", { count: extractPickedIds.size })}
                           </button>
                         </div>
                         <div style={{ display: "grid", gap: "6px", maxHeight: "260px", overflow: "auto" }}>
@@ -1300,10 +1307,10 @@ export function ModdingWorkspace(props: {
                               <div style={{ flex: 1, minWidth: 0 }}>
                                 <div style={{ fontWeight: 600, fontSize: "12px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{m.title}</div>
                                 <div className="hint mono" style={{ fontSize: "11px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={m.matchedPaths.join("\n")}>
-                                  命中 {m.matchedCount} 个资产 · {m.matchedPaths[0] ?? ""}
+                                  {tw("mw.matchMeta", { count: m.matchedCount, path: m.matchedPaths[0] ?? "" })}
                                 </div>
                               </div>
-                              <button type="button" className="btn tiny ghost" onClick={(e) => { e.preventDefault(); openInspectItem(m.itemId); }}>查看</button>
+                              <button type="button" className="btn tiny ghost" onClick={(e) => { e.preventDefault(); openInspectItem(m.itemId); }}>{tw("mw.view")}</button>
                             </label>
                           ))}
                         </div>
@@ -1313,56 +1320,64 @@ export function ModdingWorkspace(props: {
                 )}
                 {!selectedItemId ? (
                   <div className="mod-inspect-empty">
-                    <div className="mod-inspect-empty-title">双屏改模速览区</div>
-                    <p className="hint">点击或直接用鼠标将左侧任意素材卡片拖进这里，即可：</p>
+                    <div className="mod-inspect-empty-title">{t("modding.inspectEmptyTitle")}</div>
+                    <p className="hint">{t("modding.inspectEmptyHint")}</p>
                     <ul className="hint mod-tips-list">
-                      <li>直接对照作者的 <b>商品说明</b>（Shader、BlendShape、穿戴步骤），并点击外部 BOOTH 链接；</li>
-                      <li>直接展开 `.zip` / `.7z` / `.rar` 目录，<b>一键发送到 Unity 当前目录</b>或按住拖进 Unity Project 面板；</li>
-                      <li>拖到上方「<b>导包工作台</b>」标签页，可直接载入 `.unitypackage` 导入当前工程。</li>
+                      <li>{t("modding.inspectTip1")}</li>
+                      <li>{t("modding.inspectTip2")}</li>
+                      <li>{t("modding.inspectTip3")}</li>
                     </ul>
                     <div className="row wrap" style={{ marginTop: "12px", gap: "8px" }}>
-                      <button type="button" className="btn primary" onClick={() => setRightTab("workbench")}>打开导包工作台</button>
-                      <button type="button" className="btn" disabled={!editor} onClick={() => { setRightTab("lookup"); setLookupKey((k) => k + 1); }}>查 Unity 当前选中项</button>
+                      <button type="button" className="btn primary" onClick={() => setRightTab("workbench")}>{t("modding.openWorkbench")}</button>
+                      <button type="button" className="btn" disabled={!editor} onClick={() => { setRightTab("lookup"); setLookupKey((k) => k + 1); }}>{t("modding.lookupSelection")}</button>
                     </div>
                   </div>
                 ) : detailLoading && !selectedDetail ? (
                   <div className="empty">
-                    <Spinner /> 加载素材详情…
-                    <button type="button" className="btn tiny ghost" style={{ marginLeft: "8px" }} onClick={clearInspectSelection}>取消选择</button>
+                    <Spinner /> {t("common.loading")}
+                    <button type="button" className="btn tiny ghost" style={{ marginLeft: "8px" }} onClick={clearInspectSelection}>{t("modding.clearInspect")}</button>
                   </div>
                 ) : detailErr ? (
                   <div className="pane-body">
                     <div className="err">{detailErr}</div>
-                    <button type="button" className="btn tiny" style={{ marginTop: "8px" }} onClick={clearInspectSelection}>取消选择</button>
+                    <button type="button" className="btn tiny" style={{ marginTop: "8px" }} onClick={clearInspectSelection}>{t("modding.clearInspect")}</button>
                   </div>
                 ) : selectedDetail ? (() => {
                   const resolvedTitleZh = (localTitleZh ?? selectedDetail.titleZh ?? selectedDetail.item.title_zh ?? "").trim();
-                  const displayTitleZh = resolvedTitleZh && resolvedTitleZh !== selectedDetail.item.title.trim() ? resolvedTitleZh : "";
-                  const resolvedDescZh = (localDescZh ?? selectedDetail.descriptionZh ?? selectedDetail.item.description_zh ?? "").trim();
+                  const displayTitleZh = shouldShowTranslatedSubtitle(resolvedTitleZh, selectedDetail.item.title, locale) ? resolvedTitleZh : "";
+                  const storedDesc = (selectedDetail.descriptionZh ?? selectedDetail.item.description_zh ?? "").trim();
+                  const storedDescMatches = matchesTranslateTargetLang(storedDesc, translateTargetLang);
+                  const resolvedDescForLang = (descByLang[translateTargetLang] ?? (storedDescMatches ? storedDesc : "")).trim();
                   const origDesc = (selectedDetail.item.description ?? "").trim();
-                  const shownDesc = showDescZh && resolvedDescZh ? resolvedDescZh : origDesc;
+                  const shownDesc = showDescZh && resolvedDescForLang ? resolvedDescForLang : origDesc;
                   const toggleTranslateDesc = async () => {
                     if (translating) return;
                     if (showDescZh) {
                       setShowDescZh(false);
                       return;
                     }
-                    if (resolvedDescZh) {
+                    if (resolvedDescForLang) {
                       setShowDescZh(true);
                       return;
                     }
                     setTranslating(true);
                     try {
-                      const res = await translateItem(selectedDetail.item.id, { fields: ["title", "description"] });
+                      const res = await translateItem(selectedDetail.item.id, {
+                        fields: ["title", "description"],
+                        targetLang: translateTargetLang,
+                        force: true,
+                        persist: true,
+                      });
                       if (res.titleZh !== undefined) setLocalTitleZh(res.titleZh);
-                      if (res.descriptionZh !== undefined) setLocalDescZh(res.descriptionZh);
-                      if ((res.descriptionZh ?? "").trim()) {
+                      const textOut = (res.descriptionZh ?? "").trim();
+                      if (textOut) {
+                        setDescByLang((prev) => ({ ...prev, [translateTargetLang]: textOut }));
                         setShowDescZh(true);
                       } else {
-                        props.onToast("info", "未能生成中文译文，请检查翻译设置或网络代理");
+                        props.onToast("info", t("settings.translateTargetLang") + ": " + getTranslateTargetLabel(translateTargetLang));
                       }
                     } catch (e) {
-                      props.onToast("bad", "翻译失败：" + describeError(e));
+                      props.onToast("bad", describeError(e));
                     } finally {
                       setTranslating(false);
                     }
@@ -1373,7 +1388,7 @@ export function ModdingWorkspace(props: {
                       <div className="mod-inspect-cover">
                         {selectedDetail.images[0]
                           ? <img src={mediaUrl(selectedDetail.item.cover_image_id ?? selectedDetail.images[0].id, 240)} alt="" />
-                          : <div className="empty">无图</div>}
+                          : <div className="empty">{t("card.noImage")}</div>}
                       </div>
                       <div className="mod-inspect-meta">
                         <div className="mod-inspect-title-row">
@@ -1385,21 +1400,21 @@ export function ModdingWorkspace(props: {
                             type="button"
                             className="btn tiny ghost mod-inspect-clear"
                             onClick={clearInspectSelection}
-                            title="取消当前选中的素材，返回速览空白页"
+                            title={t("modding.clearInspect")}
                           >
-                            ✕ 取消选择
+                            ✕ {t("modding.clearInspect")}
                           </button>
                         </div>
                         <div className="row wrap" style={{ gap: "6px" }}>
                           {selectedDetail.item.source_url ? (
                             <a className="btn tiny" href={selectedDetail.item.source_url} target="_blank" rel="noreferrer">
-                              {SITE_LABEL[selectedDetail.item.source_site]} {selectedDetail.item.source_item_id ?? ""} ↗
+                              {selectedDetail.item.source_site === "local" ? t("card.sourceLocal") : SITE_LABEL[selectedDetail.item.source_site]} {selectedDetail.item.source_item_id ?? ""} ↗
                             </a>
                           ) : (
-                            <Badge tone="muted">{SITE_LABEL[selectedDetail.item.source_site]}</Badge>
+                            <Badge tone="muted">{selectedDetail.item.source_site === "local" ? t("card.sourceLocal") : SITE_LABEL[selectedDetail.item.source_site]}</Badge>
                           )}
                           {selectedDetail.item.shop_name && <span className="hint">{selectedDetail.item.shop_name}</span>}
-                          {installedIds.has(selectedDetail.item.id) && <Badge tone="ok">已在本工程</Badge>}
+                          {installedIds.has(selectedDetail.item.id) && <Badge tone="ok">{t("modding.inProjectBadge")}</Badge>}
                         </div>
                         <div className="row wrap" style={{ gap: "6px", marginTop: "6px" }}>
                           <button
@@ -1407,7 +1422,7 @@ export function ModdingWorkspace(props: {
                             className="btn tiny primary"
                             onClick={() => openImportForItem({ id: selectedDetail.item.id, title: selectedDetail.item.title })}
                           >
-                            导入到 Unity
+                            {t("card.importUnity")}
                           </button>
                           {editor && (
                             <button
@@ -1415,9 +1430,9 @@ export function ModdingWorkspace(props: {
                               className="btn tiny"
                               disabled={pingingId === selectedDetail.item.id}
                               onClick={() => void doPingItem(selectedDetail.item.id)}
-                              title="在 Unity Project 窗口中高亮定位此素材"
+                              title={t("inv.locateInUnity")}
                             >
-                              {pingingId === selectedDetail.item.id ? "定位中…" : "🎯 在 Unity 定位"}
+                              {pingingId === selectedDetail.item.id ? t("modding.cardLocating") : `🎯 ${t("inv.locateInUnity")}`}
                             </button>
                           )}
                           <button
@@ -1425,7 +1440,7 @@ export function ModdingWorkspace(props: {
                             className="btn tiny"
                             onClick={() => props.onOpenItemDetail(selectedDetail.item.id)}
                           >
-                            完整详情
+                            {t("modding.openFullDetail")}
                           </button>
                           {canReveal && selectedDetail.assets[0] && (
                             <button
@@ -1433,7 +1448,7 @@ export function ModdingWorkspace(props: {
                               className="btn tiny ghost"
                               onClick={() => void window.assetVaultDesktop?.revealLibraryFile?.(selectedDetail.assets[0]!.id)}
                             >
-                              打开源文件目录
+                              {t("modding.openSourceDir")}
                             </button>
                           )}
                         </div>
@@ -1443,7 +1458,7 @@ export function ModdingWorkspace(props: {
                     {origDesc && (
                       <div className={"item-detail-desc-card" + (descExpanded ? " expanded" : "")}>
                         <div className="item-detail-desc-head">
-                          <span>商品说明{showDescZh && resolvedDescZh ? "（中文译文）" : ""}</span>
+                          <span>{t("detail.description")}{showDescZh && resolvedDescForLang ? ` (${getTranslateTargetLabel(translateTargetLang)})` : ""}</span>
                           <div className="item-detail-desc-actions">
                             <button
                               type="button"
@@ -1451,11 +1466,11 @@ export function ModdingWorkspace(props: {
                               disabled={translating}
                               onClick={() => void toggleTranslateDesc()}
                             >
-                              {translating ? "翻译中…" : showDescZh ? "显示原文" : resolvedDescZh ? "查看译文" : "🌐 译成中文"}
+                              {translating ? t("modding.translating") : showDescZh ? t("modding.showOriginal") : t("modding.translateDesc")}
                             </button>
                             {shownDesc.length > 260 && (
                               <button type="button" className="btn tiny ghost" onClick={() => setDescExpanded((v) => !v)}>
-                                {descExpanded ? "收起" : "展开全部"}
+                                {descExpanded ? t("modding.collapse") : t("modding.expandAll")}
                               </button>
                             )}
                           </div>
@@ -1468,20 +1483,20 @@ export function ModdingWorkspace(props: {
 
                     <div className="mod-inspect-files">
                       <div className="row wrap" style={{ marginBottom: "6px", gap: "6px" }}>
-                        <b>本地文件（{selectedDetail.assets.length}）</b>
+                        <b>{t("modding.localFilesCount", { count: selectedDetail.assets.length })}</b>
                         {editor && (
                           <>
                             <span className="hint mono" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: "280px" }} title={unityTargetFolder || "Assets"}>
-                              发送目标：{unityTargetFolder || "Assets"}
+                              {t("modding.sendTarget")}{unityTargetFolder || "Assets"}
                             </span>
-                            <button type="button" className="btn tiny ghost" onClick={refreshTargetFolder} title="重新读取 Unity Project 面板当前选中的文件夹">
-                              刷新目录
+                            <button type="button" className="btn tiny ghost" onClick={refreshTargetFolder} title={t("modding.refreshTarget")}>
+                              {t("modding.refreshTarget")}
                             </button>
                           </>
                         )}
                       </div>
                       {!selectedDetail.assets.length ? (
-                        <div className="hint">该素材尚未关联本地文件。</div>
+                        <div className="hint">{t("modding.noLocalFiles")}</div>
                       ) : (
                         selectedDetail.assets.map((asset) => (
                           <ArchiveView key={asset.id} asset={asset} unityConnected={!!editor} onToast={props.onToast} />
@@ -1555,10 +1570,10 @@ export function ModdingWorkspace(props: {
               <div className="mod-tools-wrap">
                 <div className="mod-tools-subbar">
                   <div className="seg">
-                    <button type="button" className={toolsSub === "inventory" ? "on" : ""} onClick={() => setToolsSub("inventory")}>工程素材清单</button>
-                    <button type="button" className={toolsSub === "avatar-health" ? "on" : ""} onClick={() => setToolsSub("avatar-health")}>Avatar 诊断</button>
-                    <button type="button" className={toolsSub === "history" ? "on" : ""} onClick={() => setToolsSub("history")}>导入历史</button>
-                    <button type="button" className={toolsSub === "mcp-install" ? "on" : ""} onClick={() => setToolsSub("mcp-install")}>MCP 安装与连接</button>
+                    <button type="button" className={toolsSub === "inventory" ? "on" : ""} onClick={() => setToolsSub("inventory")}>{t("modding.toolsInventory")}</button>
+                    <button type="button" className={toolsSub === "avatar-health" ? "on" : ""} onClick={() => setToolsSub("avatar-health")}>{t("modding.toolsHealth")}</button>
+                    <button type="button" className={toolsSub === "history" ? "on" : ""} onClick={() => setToolsSub("history")}>{t("modding.toolsHistory")}</button>
+                    <button type="button" className={toolsSub === "mcp-install" ? "on" : ""} onClick={() => setToolsSub("mcp-install")}>{t("modding.toolsMcp")}</button>
                   </div>
                 </div>
                 <div className="mod-tools-pane hub-pane">
@@ -1606,18 +1621,16 @@ export function ModdingWorkspace(props: {
           <div className="mod-drag-ghost-thumb">
             {dragCard.item.coverUrl
               ? <img src={dragCard.item.coverUrl} alt="" draggable={false} />
-              : <span>素材</span>}
+              : <span>{tw("mw.assetFallback")}</span>}
           </div>
           <div className="mod-drag-ghost-body">
             <div className="mod-drag-ghost-title">{dragCard.item.title}</div>
             <div className="mod-drag-ghost-hint">
               {dragCard.target === "agent"
-                ? "🤖 松开 → 附加到 AI 助手"
+                ? `🤖 ${t("modding.dropToAgent")}`
                 : dragCard.target === "workbench"
-                  ? "📦 松开 → 导包工作台"
-                  : dragCard.target === "inspect"
-                    ? "📄 松开 → 速览 / 拖文件"
-                    : "拖入右侧速览、AI 助手或导包工作台"}
+                  ? `📦 ${t("modding.dropToWorkbench")}`
+                  : `📄 ${t("modding.dropToInspect")}`}
             </div>
           </div>
         </div>

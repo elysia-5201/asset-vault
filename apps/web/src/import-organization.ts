@@ -1,3 +1,5 @@
+import { tHelper } from "./i18n/modules/helpers";
+
 export const IMPORT_ORGANIZATION_KEY = "av.importOrganization.v1";
 
 export interface ImportOrganization {
@@ -29,7 +31,7 @@ export function validateImportRules(raw: string): { rules: { match: string; fold
     const reservedWindowsName = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i.test(folder);
     if (parts.length !== 2 || !match || !folder || folder === "." || folder === ".."
       || /[\\/:*?"<>|\u0000-\u001f]/.test(folder) || /[. ]$/.test(folder) || reservedWindowsName || folder.length > 64) {
-      return { rules: [], error: `第 ${index + 1} 行格式错误：请使用“匹配文字 => 单个安全文件夹名”` };
+      return { rules: [], error: tHelper("importOrg.invalidRuleLine", { line: index + 1 }) };
     }
     rules.push({ match: match.toLocaleLowerCase(), folder });
   }
