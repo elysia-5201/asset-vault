@@ -15,6 +15,14 @@ export const { messages: coreMessages, tm: tCore, useModuleT: useCoreT } = creat
     "ja-JP": "ブラウザではローカルの絶対パスを取得できないため、{count} 個のファイルを無視しました（パスを貼り付けてください）",
   },
   "drop.releaseToImport": { "zh-CN": "松开导入", "en-US": "Drop to import", "ja-JP": "ドロップしてインポート" },
+  "settings.watchActiveCount": { "zh-CN": "运行中 {count}", "en-US": "{count} active", "ja-JP": "監視中 {count}" },
+  "settings.watchPathUnavailable": { "zh-CN": "路径不可用", "en-US": "Path unavailable", "ja-JP": "パス無効" },
+  "app.watchQueuedToast": {
+    "zh-CN": "监听目录发现新素材并已自动入队：{name}",
+    "en-US": "Watched folder queued new asset: {name}",
+    "ja-JP": "監視フォルダで新しい素材を検出しキューに追加しました: {name}",
+  },
+  "app.viewJobs": { "zh-CN": "查看作业", "en-US": "View Jobs", "ja-JP": "ジョブを見る" },
 
   // SearchBar.tsx
   "search.suggestionsAria": { "zh-CN": "搜索补全", "en-US": "Search suggestions", "ja-JP": "検索候補" },

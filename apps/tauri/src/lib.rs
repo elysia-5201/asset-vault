@@ -28,6 +28,7 @@ struct DesktopState {
     native_drag_active: Arc<AtomicBool>,
     quitting: Arc<AtomicBool>,
     tray_handles: Arc<Mutex<Option<TrayHandles>>>,
+    current_locale: Arc<Mutex<&'static str>>,
 }
 
 fn normalize_tray_locale(raw: &str) -> &'static str {
@@ -107,9 +108,55 @@ fn tray_strings(
     }
 }
 
+fn desktop_dialog_text(locale: &str, key: &str) -> &'static str {
+    match (normalize_tray_locale(locale), key) {
+        ("en-US", "choose_import_folder") => "Choose Import Folder",
+        ("ja-JP", "choose_import_folder") => "インポート先フォルダを選択",
+        (_, "choose_import_folder") => "选择导入位置",
+
+        ("en-US", "choose_missing_asset_file") => "Locate Missing Asset File",
+        ("ja-JP", "choose_missing_asset_file") => "見つからないファイルの場所を選択",
+        (_, "choose_missing_asset_file") => "选择丢失文件的新位置",
+
+        ("en-US", "choose_local_images") => "Choose Local Images",
+        ("ja-JP", "choose_local_images") => "ローカル画像を選択",
+        (_, "choose_local_images") => "选择本地图片",
+
+        ("en-US", "choose_local_files") => "Choose Local Files",
+        ("ja-JP", "choose_local_files") => "ローカルファイルを選択",
+        (_, "choose_local_files") => "选择本地文件",
+
+        ("en-US", "filter_images") => "Image Files",
+        ("ja-JP", "filter_images") => "画像ファイル",
+        (_, "filter_images") => "图片文件",
+
+        ("en-US", "filter_all") => "All Files",
+        ("ja-JP", "filter_all") => "すべてのファイル",
+        (_, "filter_all") => "所有文件",
+
+        ("en-US", "export_catalog") => "Export Asset Catalog",
+        ("ja-JP", "export_catalog") => "アセットカタログをエクスポート",
+        (_, "export_catalog") => "导出素材目录",
+
+        _ => "",
+    }
+}
+
+fn current_ui_locale(state: &DesktopState) -> &'static str {
+    state
+        .current_locale
+        .lock()
+        .map(|g| *g)
+        .unwrap_or("zh-CN")
+}
+
 #[tauri::command]
 fn set_tray_locale(state: State<DesktopState>, locale: String) -> Result<bool, String> {
-    let (show_lbl, browser_lbl, data_lbl, quit_lbl, tooltip) = tray_strings(&locale);
+    let norm = normalize_tray_locale(&locale);
+    if let Ok(mut loc) = state.current_locale.lock() {
+        *loc = norm;
+    }
+    let (show_lbl, browser_lbl, data_lbl, quit_lbl, tooltip) = tray_strings(norm);
     let guard = state
         .tray_handles
         .lock()
@@ -558,9 +605,19 @@ fn open_directory(state: State<'_, DesktopState>, path: String) -> Result<Value,
     Ok(json!({ "ok": true }))
 }
 
+fn current_ui_locale_from_app(app: &AppHandle) -> &'static str {
+    app.try_state::<DesktopState>()
+        .map(|s| current_ui_locale(&s))
+        .unwrap_or("zh-CN")
+}
+
 #[tauri::command]
 async fn choose_import_folder(app: AppHandle, default_path: Option<String>) -> Option<String> {
-    let mut dialog = app.dialog().file().set_title("选择导入位置");
+    let loc = current_ui_locale_from_app(&app);
+    let mut dialog = app
+        .dialog()
+        .file()
+        .set_title(desktop_dialog_text(loc, "choose_import_folder"));
     if let Some(p) = default_path {
         let pb = PathBuf::from(&p);
         if pb.is_absolute() && pb.exists() {
@@ -575,9 +632,10 @@ async fn choose_import_folder(app: AppHandle, default_path: Option<String>) -> O
 
 #[tauri::command]
 async fn choose_missing_asset_file(app: AppHandle) -> Option<String> {
+    let loc = current_ui_locale_from_app(&app);
     app.dialog()
         .file()
-        .set_title("选择丢失文件的新位置")
+        .set_title(desktop_dialog_text(loc, "choose_missing_asset_file"))
         .blocking_pick_file()
         .and_then(|p| p.into_path().ok())
         .map(|p| p.to_string_lossy().to_string())
@@ -590,15 +648,19 @@ struct LocalFilesOpts {
 
 #[tauri::command]
 async fn choose_local_files(app: AppHandle, options: Option<LocalFilesOpts>) -> Vec<String> {
+    let loc = current_ui_locale_from_app(&app);
     let is_images = options.and_then(|o| o.kind).as_deref() == Some("images");
-    let mut dialog = app
-        .dialog()
-        .file()
-        .set_title(if is_images { "选择本地图片" } else { "选择本地文件" });
+    let mut dialog = app.dialog().file().set_title(desktop_dialog_text(
+        loc,
+        if is_images { "choose_local_images" } else { "choose_local_files" },
+    ));
     if is_images {
         dialog = dialog
-            .add_filter("图片文件", &["png", "jpg", "jpeg", "webp", "gif", "bmp", "avif"])
-            .add_filter("所有文件", &["*"]);
+            .add_filter(
+                desktop_dialog_text(loc, "filter_images"),
+                &["png", "jpg", "jpeg", "webp", "gif", "bmp", "avif"],
+            )
+            .add_filter(desktop_dialog_text(loc, "filter_all"), &["*"]);
         dialog
             .blocking_pick_files()
             .unwrap_or_default()
@@ -658,10 +720,11 @@ async fn export_catalog(
     }
     let date = chrono::Utc::now().format("%Y-%m-%d").to_string();
     let default_name = format!("assetvault-catalog-{date}.{format}");
+    let loc = current_ui_locale(&state);
     let mut dialog = app
         .dialog()
         .file()
-        .set_title("导出素材目录")
+        .set_title(desktop_dialog_text(loc, "export_catalog"))
         .set_file_name(&default_name)
         .add_filter(format.to_uppercase(), &[format.as_str()]);
     if let Some(dl) = dirs::download_dir() {
@@ -1033,6 +1096,7 @@ pub fn run() {
         native_drag_active: Arc::new(AtomicBool::new(false)),
         quitting,
         tray_handles,
+        current_locale: Arc::new(Mutex::new(initial_tray_locale)),
     };
 
     let url_for_single = server_url.clone();

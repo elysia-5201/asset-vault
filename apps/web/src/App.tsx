@@ -583,15 +583,45 @@ export default function App() {
   const refreshCategoryResults = useRef({ loadItems, loadCounts });
   useEffect(() => { refreshCategoryResults.current = { loadItems, loadCounts }; }, [loadItems, loadCounts]);
 
+  const seenWatchJobs = useRef<Set<number> | null>(null);
   const jobsPollPending = useRef(false);
   const pollJobs = useCallback(() => {
     if (jobsPollPending.current) return;
     jobsPollPending.current = true;
     listJobs(undefined, 50).then(({ jobs: next }) => {
+      const watchJobs = next.filter((j) => {
+        if (j.kind !== "import_file") return false;
+        try {
+          const p = typeof j.payload === "string" ? JSON.parse(j.payload) : j.payload;
+          return p && (p as { source?: string }).source === "watch";
+        } catch {
+          return false;
+        }
+      });
+      if (seenWatchJobs.current === null) {
+        seenWatchJobs.current = new Set(watchJobs.map((j) => j.id));
+      } else {
+        for (const wj of watchJobs) {
+          if (!seenWatchJobs.current.has(wj.id)) {
+            seenWatchJobs.current.add(wj.id);
+            let name = `#${wj.id}`;
+            try {
+              const p = typeof wj.payload === "string" ? JSON.parse(wj.payload) : wj.payload;
+              const rawPath = String((p as { path?: string })?.path ?? "");
+              const base = rawPath.split(/[\\/]/).filter(Boolean).pop();
+              if (base) name = base;
+            } catch { /* ignore */ }
+            toast("info", tCore("app.watchQueuedToast", { name }), {
+              label: tCore("app.viewJobs"),
+              onClick: () => { setSideOpen(true); setSideTab("jobs"); },
+            });
+          }
+        }
+      }
       setJobs((current) => JSON.stringify(current) === JSON.stringify(next) ? current : next);
     }).catch(() => { /* Preserve the current list during a transient polling failure. */ })
       .finally(() => { jobsPollPending.current = false; });
-  }, []);
+  }, [toast]);
   useEffect(() => {
     if (!jobsAuto || avatarHealthOpen) return;
     const t = setInterval(() => {

@@ -71,6 +71,7 @@ export function SettingsPanel(props: {
   const content = useRef<HTMLDivElement>(null);
   const [roots, setRoots] = useState<LibraryRootRow[]>([]);
   const [watches, setWatches] = useState<WatchEntry[]>([]);
+  const [activeWatchPaths, setActiveWatchPaths] = useState<string[] | null>(null);
   const [settings, setSettings] = useState<SettingsResponse | null>(null);
   const [desktopPrefs, setDesktopPrefs] = useState<DesktopPrefs | null>(null);
   const [loading, setLoading] = useState(true);
@@ -158,7 +159,9 @@ export function SettingsPanel(props: {
 
   const reload = () => Promise.all([listRoots(), listWatches(), getSettings(), loadDesktopPrefs()])
     .then(([r, w, s]) => {
-      setRoots(r.roots); setWatches(w.watches); setSettings(s);
+      setRoots(r.roots); setWatches(w.watches);
+      setActiveWatchPaths(Array.isArray(w.activePaths) ? w.activePaths : null);
+      setSettings(s);
       setDraft({
         downloadRoot: s.downloadRoot ?? "",
         unityMcpUrl: s.unityMcpUrl ?? "",
@@ -403,18 +406,29 @@ export function SettingsPanel(props: {
     await reload(); props.onChanged();
   });
 
+  const refreshWatchStatus = async () => {
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    const latest = await listWatches().catch(() => null);
+    if (latest) {
+      setWatches(latest.watches);
+      setActiveWatchPaths(Array.isArray(latest.activePaths) ? latest.activePaths : null);
+    }
+  };
+
   const doAddWatch = () => run(t("settings.addWatchBtn"), async () => {
     const p = newWatch.trim();
     if (!p) { props.onToast("bad", tc2("settings.watchPathRequired")); return; }
     const r = await addWatch(p);
     props.onToast("ok", tc2("settings.watchAdded", { path: p }));
     setNewWatch(""); setWatches(r.watches);
+    await refreshWatchStatus();
   });
 
   const doDelWatch = (p: string) => run(t("common.remove"), async () => {
     const r = await removeWatch(p);
     props.onToast("info", tc2("settings.watchRemoved", { path: p }));
     setWatches(r.watches);
+    await refreshWatchStatus();
   });
 
   const doToggleAutostart = (enabled: boolean) => run(t("settings.autostart"), async () => {
@@ -1139,17 +1153,36 @@ export function SettingsPanel(props: {
           </div>
 
           <div className="section">
-            <h4>{t("settings.watchSection")}</h4>
+            <div className="row" style={{ gap: "8px", alignItems: "center", marginBottom: "4px" }}>
+              <h4 style={{ margin: 0 }}>{t("settings.watchSection")}</h4>
+              {activeWatchPaths !== null && watches.length > 0 && (
+                <Badge tone={activeWatchPaths.length > 0 ? "ok" : "muted"}>
+                  {tc2("settings.watchActiveCount", { count: activeWatchPaths.length })}
+                </Badge>
+              )}
+            </div>
             <div className="hint" style={{ marginBottom: "6px" }}>
               {t("settings.watchHint")}
             </div>
-            {watches.map((w) => (
-              <div className="row" key={w.path} style={{ gap: "8px", padding: "4px 0", alignItems: "center" }}>
-                <span className="mono p" title={w.path} style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{shortenPath(w.path, 72)}</span>
-                <Badge tone={w.enabled ? "ok" : "muted"}>{w.enabled ? t("settings.watching") : t("settings.disabled")}</Badge>
-                <button className="btn tiny" disabled={!!busy} onClick={() => doDelWatch(w.path)}>{t("common.remove")}</button>
-              </div>
-            ))}
+            {watches.map((w) => {
+              const normW = w.path.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+              const isActive = activeWatchPaths === null
+                ? w.enabled
+                : activeWatchPaths.some((ap) => ap.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase() === normW);
+              const badgeTone = !w.enabled ? "muted" : isActive ? "ok" : "warn";
+              const badgeText = !w.enabled
+                ? t("settings.disabled")
+                : isActive
+                  ? t("settings.watching")
+                  : tc2("settings.watchPathUnavailable");
+              return (
+                <div className="row" key={w.path} style={{ gap: "8px", padding: "4px 0", alignItems: "center" }}>
+                  <span className="mono p" title={w.path} style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{shortenPath(w.path, 72)}</span>
+                  <Badge tone={badgeTone}>{badgeText}</Badge>
+                  <button className="btn tiny" disabled={!!busy} onClick={() => doDelWatch(w.path)}>{t("common.remove")}</button>
+                </div>
+              );
+            })}
             {!watches.length && !loading && <div className="hint">{t("settings.noWatches")}</div>}
             <div className="row" style={{ gap: "6px", marginTop: "8px" }}>
               <input type="text" aria-label={t("settings.watchSection")} style={{ flex: 1, minWidth: 0 }} value={newWatch} onChange={(e) => setNewWatch(e.target.value)} placeholder={t("settings.watchPlaceholder")} />

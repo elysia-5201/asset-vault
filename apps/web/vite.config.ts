@@ -40,9 +40,34 @@ export default defineConfig({
               priority: 25,
             },
             {
-              name: "i18n-modules",
-              test: /[\\/]apps[\\/]web[\\/]src[\\/]i18n[\\/]modules[\\/]/,
-              priority: 20,
+              name: "i18n-mod-detail",
+              test: /[\\/]apps[\\/]web[\\/]src[\\/]i18n[\\/]modules[\\/]detail\.ts$/,
+              priority: 22,
+            },
+            {
+              name: "i18n-mod-workbench",
+              test: /[\\/]apps[\\/]web[\\/]src[\\/]i18n[\\/]modules[\\/]workbench\.ts$/,
+              priority: 22,
+            },
+            {
+              name: "i18n-mod-tools",
+              test: /[\\/]apps[\\/]web[\\/]src[\\/]i18n[\\/]modules[\\/]tools\.ts$/,
+              priority: 22,
+            },
+            {
+              name: "i18n-mod-import",
+              test: /[\\/]apps[\\/]web[\\/]src[\\/]i18n[\\/]modules[\\/]import_scan\.ts$/,
+              priority: 22,
+            },
+            {
+              name: "i18n-mod-core",
+              test: /[\\/]apps[\\/]web[\\/]src[\\/]i18n[\\/]modules[\\/]categories_core\.ts$/,
+              priority: 22,
+            },
+            {
+              name: "i18n-mod-helpers",
+              test: /[\\/]apps[\\/]web[\\/]src[\\/]i18n[\\/]modules[\\/]helpers\.ts$/,
+              priority: 22,
             },
             {
               name: "core-pkg",

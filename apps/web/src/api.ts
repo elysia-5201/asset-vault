@@ -1543,7 +1543,9 @@ export async function updateSettings(patch: Partial<{
 }>) {
   return request<Partial<SettingsResponse>>("PUT", "/settings", patch, { timeoutMs: 30000 });
 }
-export async function listWatches(): Promise<{ watches: WatchEntry[] }> { return request<{ watches: WatchEntry[] }>("GET", "/watch"); }
+export async function listWatches(): Promise<{ watches: WatchEntry[]; activeCount?: number; activePaths?: string[] }> {
+  return request<{ watches: WatchEntry[]; activeCount?: number; activePaths?: string[] }>("GET", "/watch");
+}
 export async function addWatch(path: string) { return request<{ watches: WatchEntry[] }>("POST", "/watch", { path }); }
 export async function removeWatch(path: string) { return request<{ watches: WatchEntry[] }>("DELETE", "/watch?path=" + encodeURIComponent(path)); }
 

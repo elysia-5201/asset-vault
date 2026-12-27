@@ -1,13 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  AVATAR_BUNDLE_LIMITS_MB, AVATAR_EXPRESSION_LIMITS, evaluateAvatarMetric, summarizeAvatarHealth,
+  AVATAR_BUNDLE_LIMITS_MB, AVATAR_EXPRESSION_LIMITS, AVATAR_OFFICIAL_TEXTURE_LIMITS, AVATAR_PRACTICAL_PC_LIMITS,
+  evaluateAvatarMetric, summarizeAvatarHealth,
   type AvatarHealthFinding, type AvatarHealthMetric, type AvatarHealthPreset,
-  type AvatarHealthReport, type AvatarMetric, type AvatarPlatform, type AvatarRank,
+  type AvatarHealthReport, type AvatarHealthSummary, type AvatarHealthTip,
+  type AvatarMetric, type AvatarPlatform, type AvatarRank,
 } from "@core/avatar-health";
 import { describeError } from "../api";
 import { checkAvatarHealth, getAvatarLocalBuild, locateAvatarHealthFinding, startAvatarLocalBuild } from "../avatar-health-api";
 import { useI18n } from "../i18n";
-import { tWorkbench, useWorkbenchT } from "../i18n/modules/workbench";
+import { tWorkbench, useWorkbenchT, workbenchMessages } from "../i18n/modules/workbench";
 import { formatBytes } from "../util";
 import { Badge, Spinner } from "./ui";
 import "./avatar-health.css";
@@ -28,7 +30,165 @@ const rankKeys = {
   excellent: "ah.rank.excellent", good: "ah.rank.good", medium: "ah.rank.medium", poor: "ah.rank.poor", veryPoor: "ah.rank.veryPoor",
 } as const satisfies Record<AvatarRank, string>;
 const areaKeys = { assets: "ah.area.assets", rig: "ah.area.rig", animation: "ah.area.animation", expressions: "ah.area.expressions", modular: "ah.area.modular" } as const;
+const practicalLabelKeys = {
+  light: "ah.eval.light", normal: "ah.eval.normal", heavy: "ah.eval.heavy", extreme: "ah.eval.extreme",
+} as const;
+const officialGrades: AvatarRank[] = ["excellent", "good", "medium", "poor", "veryPoor"];
+const bytesPerMB = 1024 ** 2;
 type Filter = "all" | "error" | "warning" | "info";
+type WorkbenchKey = keyof typeof workbenchMessages;
+
+function formatLimitVal(key: AvatarMetric, val: number, locale: string, tw: ReturnType<typeof useWorkbenchT>): string {
+  if (key === "textureBytes") return `${Math.round(val / bytesPerMB)} MB`;
+  if (val >= 10000 && val % 1000 === 0) {
+    if (locale === "en-US") return `${Math.round(val / 1000)}k`;
+    return `${(val / 10000).toFixed(val % 10000 === 0 ? 0 : 1)}${tw("ah.eval.tenThousand")}`;
+  }
+  return val.toLocaleString();
+}
+
+function localizedMetricEval(
+  metric: AvatarHealthMetric,
+  platform: AvatarPlatform,
+  preset: AvatarHealthPreset,
+  locale: string,
+  tw: ReturnType<typeof useWorkbenchT>,
+) {
+  const ev = evaluateAvatarMetric(metric, platform, preset);
+  if (locale === "zh-CN") return ev;
+  const usePractical = platform === "pc" && preset === "practical";
+  if (usePractical) {
+    const thresholds = AVATAR_PRACTICAL_PC_LIMITS[metric.key];
+    if (!thresholds || !ev.practicalLevel) {
+      return { ...ev, label: tw("ah.eval.ref"), hint: "" };
+    }
+    const [, normal, heavy] = thresholds;
+    return {
+      ...ev,
+      label: tw(practicalLabelKeys[ev.practicalLevel]),
+      hint: tw("ah.eval.practicalHint", {
+        normal: formatLimitVal(metric.key, normal, locale, tw),
+        heavy: formatLimitVal(metric.key, heavy, locale, tw),
+      }),
+    };
+  }
+  let rank = metric.rank;
+  let refLimit = metric.referenceLimit;
+  if (!rank && metric.key === "textureBytes") {
+    const t = AVATAR_OFFICIAL_TEXTURE_LIMITS[platform];
+    const idx = t.findIndex((lim) => metric.value <= lim);
+    rank = idx >= 0 ? officialGrades[idx]! : "veryPoor";
+    refLimit = t[3];
+  }
+  if (!rank) return { ...ev, label: "", hint: "" };
+  return {
+    ...ev,
+    label: tw(rankKeys[rank]),
+    hint: refLimit ? tw("ah.eval.officialHint", { limit: formatLimitVal(metric.key, refLimit, locale, tw) }) : "",
+  };
+}
+
+function localizeTip(
+  tip: AvatarHealthTip,
+  report: AvatarHealthReport,
+  effectivePreset: AvatarHealthPreset,
+  blockers: number,
+  tw: ReturnType<typeof useWorkbenchT>,
+): AvatarHealthTip {
+  const metricMap = new Map(report.metrics.map((m) => [m.key, m.value]));
+  switch (tip.id) {
+    case "blockers":
+      return { ...tip, title: tw("ah.sum.tipBlockersTitle", { count: blockers }), detail: tw("ah.sum.tipBlockersDetail") };
+    case "vram": {
+      const mb = Math.round((metricMap.get("textureBytes") ?? 0) / bytesPerMB);
+      return {
+        ...tip,
+        title: tw(tip.tone === "bad" ? "ah.sum.tipVramTitleBad" : "ah.sum.tipVramTitleWarn", { mb }),
+        detail: tw("ah.sum.tipVramDetail"),
+      };
+    }
+    case "tris": {
+      const count = (metricMap.get("triangles") ?? 0).toLocaleString();
+      return {
+        ...tip,
+        title: tw(tip.tone === "bad" ? "ah.sum.tipTrisTitleBad" : "ah.sum.tipTrisTitleWarn", { count }),
+        detail: tw("ah.sum.tipTrisDetail"),
+      };
+    }
+    case "slots": {
+      const count = metricMap.get("materialSlots") ?? 0;
+      return {
+        ...tip,
+        title: tw(tip.tone === "bad" ? "ah.sum.tipSlotsTitleBad" : "ah.sum.tipSlotsTitleWarn", { count }),
+        detail: tw("ah.sum.tipSlotsDetail"),
+      };
+    }
+    case "physbones": {
+      const count = metricMap.get("physBones") ?? 0;
+      return {
+        ...tip,
+        title: tw(tip.tone === "bad" ? "ah.sum.tipPhysbonesTitleBad" : "ah.sum.tipPhysbonesTitleWarn", { count }),
+        detail: tw("ah.sum.tipPhysbonesDetail"),
+      };
+    }
+    case "healthy":
+      return {
+        ...tip,
+        title: tw(effectivePreset === "practical" ? "ah.sum.tipHealthyTitlePractical" : "ah.sum.tipHealthyTitleOfficial"),
+        detail: tw(effectivePreset === "practical" ? "ah.sum.tipHealthyDetailPractical" : "ah.sum.tipHealthyDetailOfficial"),
+      };
+    default:
+      return tip;
+  }
+}
+
+function localizeSummary(
+  summary: AvatarHealthSummary,
+  report: AvatarHealthReport,
+  effectivePreset: AvatarHealthPreset,
+  locale: string,
+  tw: ReturnType<typeof useWorkbenchT>,
+): AvatarHealthSummary {
+  if (locale === "zh-CN") return summary;
+  const tips = summary.tips.map((tip) => localizeTip(tip, report, effectivePreset, summary.blockers, tw));
+  if (summary.blockers > 0) {
+    return {
+      ...summary,
+      headline: tw("ah.sum.headBlockers", { count: summary.blockers }),
+      subtext: tw("ah.sum.subBlockers"),
+      tips,
+    };
+  }
+  if (summary.extremeCount > 0) {
+    return {
+      ...summary,
+      headline: tw(effectivePreset === "practical" ? "ah.sum.headExtremePractical" : "ah.sum.headExtremeOfficial", { count: summary.extremeCount }),
+      subtext: tw(effectivePreset === "practical" ? "ah.sum.subExtremePractical" : "ah.sum.subExtremeOfficial"),
+      tips,
+    };
+  }
+  if (summary.heavyCount > 0) {
+    return {
+      ...summary,
+      headline: tw(effectivePreset === "practical" ? "ah.sum.headHeavyPractical" : "ah.sum.headHeavyOfficial", { count: summary.heavyCount }),
+      subtext: tw(effectivePreset === "practical" ? "ah.sum.subHeavyPractical" : "ah.sum.subHeavyOfficial"),
+      tips,
+    };
+  }
+  return {
+    ...summary,
+    headline: tw(effectivePreset === "practical" ? "ah.sum.headOkPractical" : "ah.sum.headOkOfficial"),
+    subtext: tw("ah.sum.subOk"),
+    tips,
+  };
+}
+
+function findingText(finding: AvatarHealthFinding, field: "title" | "advice", locale: string, tw: ReturnType<typeof useWorkbenchT>): string {
+  if (locale === "zh-CN") return finding[field];
+  const key = `ah.find.${finding.key}.${field}`;
+  if (key in workbenchMessages) return tw(key as WorkbenchKey);
+  return finding[field];
+}
 
 function rankTone(rank?: AvatarRank): "ok" | "warn" | "bad" | "muted" {
   if (!rank) return "muted";
@@ -38,9 +198,10 @@ function rankTone(rank?: AvatarRank): "ok" | "warn" | "bad" | "muted" {
 }
 
 function Metric({ metric, platform, preset }: { metric: AvatarHealthMetric; platform: AvatarPlatform; preset: AvatarHealthPreset }) {
+  const { locale } = useI18n();
   const tw = useWorkbenchT();
   const value = metric.key === "textureBytes" ? formatBytes(metric.value) : metric.value.toLocaleString();
-  const ev = evaluateAvatarMetric(metric, platform, preset);
+  const ev = localizedMetricEval(metric, platform, preset, locale, tw);
   const badgeTone = ev.tone === "info" ? "violet" : ev.tone;
   return <div className="ah-metric">
     <div className="ah-metric-top">
@@ -77,7 +238,6 @@ function UploadLimit({ name, limit, unit, value, pending, format = (number) => n
   </div>;
 }
 
-const bytesPerMB = 1024 ** 2;
 const formatMB = (bytes: number) => (bytes / bytesPerMB).toLocaleString(undefined, { maximumFractionDigits: 2 });
 
 function UploadLimits({ report, disabled, onBuild }: { report: AvatarHealthReport; disabled: boolean; onBuild: () => void }) {
@@ -110,12 +270,12 @@ function UploadLimits({ report, disabled, onBuild }: { report: AvatarHealthRepor
     {report.canBuildLocally ? <p>{tw("ah.localBuildHint")}</p>
       : <p>{tw("ah.switchPlatformHint")}</p>}
     {result && <p role="status">{tw("ah.builtAt", { time: new Date(result.builtAt).toLocaleString() })}</p>}
-    {build?.status === "failed" && <p className="err ah-feedback" role="alert">{build.message}</p>}
+    {build?.status === "failed" && <p className="err ah-feedback" role="alert">{describeError(new Error(build.message))}</p>}
   </section>;
 }
 
 export function AvatarHealthPanel({ onClose }: { onClose: () => void }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const tw = useWorkbenchT();
   const [platform, setPlatform] = useState<AvatarPlatform>("pc");
   const [preset, setPreset] = useState<AvatarHealthPreset>(readPreset);
@@ -225,10 +385,11 @@ export function AvatarHealthPanel({ onClose }: { onClose: () => void }) {
   for (const finding of report?.findings ?? []) counts[finding.severity] += finding.count;
   const visible = report?.findings.filter((finding) => filter === "all" || filter === finding.severity) ?? [];
   const effectivePreset: AvatarHealthPreset = (report?.platform ?? platform) === "pc" ? preset : "official";
-  const summary = useMemo(
+  const rawSummary = useMemo(
     () => (report ? summarizeAvatarHealth(report, effectivePreset) : null),
     [report, effectivePreset],
   );
+  const summary = rawSummary && report ? localizeSummary(rawSummary, report, effectivePreset, locale, tw) : null;
 
   return <div className="backdrop" onClick={onClose}>
     <section className="drawer avatar-health" role="dialog" aria-labelledby="avatar-health-title" onClick={(event) => event.stopPropagation()}>
@@ -347,7 +508,7 @@ export function AvatarHealthPanel({ onClose }: { onClose: () => void }) {
 }
 
 function Finding({ finding, locating, onLocate }: { finding: AvatarHealthFinding; locating: string; onLocate: (id: string) => void }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const tw = useWorkbenchT();
   const tone = finding.severity === "error" ? "bad" : finding.severity === "warning" ? "warn" : "muted";
   const sevLabel = finding.severity === "error" ? t("ah.sevError") : finding.severity === "warning" ? t("ah.sevWarning") : t("ah.sevInfo");
@@ -355,10 +516,10 @@ function Finding({ finding, locating, onLocate }: { finding: AvatarHealthFinding
   return <details className="ah-finding" open={finding.severity === "error" || undefined}>
     <summary>
       <Badge tone={tone}>{label}</Badge>
-      <strong>{finding.title}</strong>
+      <strong>{findingText(finding, "title", locale, tw)}</strong>
       <span className="hint">{tw("ah.findingCount", { area: tw(areaKeys[finding.area]), count: finding.count })}</span>
     </summary>
-    <p>{finding.advice}</p>
+    <p>{findingText(finding, "advice", locale, tw)}</p>
     {finding.examples.map((sample, index) => <div className="ah-example row wrap" key={sample.locator ?? index}>
       <div>
         {sample.path && <code>{sample.path}</code>}
