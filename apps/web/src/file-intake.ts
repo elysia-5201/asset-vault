@@ -70,6 +70,7 @@ declare global {
       openDirectory?(path: string): Promise<boolean>;
       setAlwaysOnTop?(enabled: boolean): Promise<boolean>;
       setTrayLocale?(locale: string): Promise<boolean>;
+      installAppUpdate?(downloadUrl: string, assetName?: string | null): Promise<{ ok: boolean; restarting?: boolean }>;
     };
   }
 }

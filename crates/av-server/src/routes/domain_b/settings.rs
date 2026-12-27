@@ -1082,8 +1082,19 @@ async fn update_check(
             .find(|a| {
                 a.get("name")
                     .and_then(|v| v.as_str())
-                    .map(|n| n.to_ascii_lowercase().contains("portable"))
+                    .map(|n| {
+                        let low = n.to_ascii_lowercase();
+                        low.ends_with(".zip") && (low.contains("portable") || low.contains("win-x64"))
+                    })
                     .unwrap_or(false)
+            })
+            .or_else(|| {
+                arr.iter().find(|a| {
+                    a.get("name")
+                        .and_then(|v| v.as_str())
+                        .map(|n| n.to_ascii_lowercase().ends_with(".zip"))
+                        .unwrap_or(false)
+                })
             })
             .or_else(|| arr.first())
     });
@@ -1100,6 +1111,10 @@ async fn update_check(
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
         .unwrap_or_else(|| format!("https://github.com/{slug}/releases/tag/{tag}"));
+    let download_url = asset
+        .and_then(|a| a.get("browser_download_url"))
+        .and_then(|v| v.as_str())
+        .filter(|s| s.starts_with("https://"));
     let payload = json!({
         "ok": true,
         "current": current,
@@ -1107,6 +1122,7 @@ async fn update_check(
         "hasUpdate": compare_versions(&latest, &current) > 0,
         "publishedAt": rel.get("published_at").and_then(|v| v.as_str()),
         "url": html_url,
+        "downloadUrl": download_url,
         "notes": notes,
         "assetName": asset.and_then(|a| a.get("name")).and_then(|v| v.as_str()),
         "assetSize": asset.and_then(|a| a.get("size")).and_then(|v| v.as_i64()),

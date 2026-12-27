@@ -59,6 +59,11 @@ export function installTauriDesktopBridge(): void {
     openDirectory: (path: string) => invoke<boolean>("open_directory", { path }),
     setAlwaysOnTop: (enabled: boolean) => invoke<boolean>("set_always_on_top", { enabled }),
     setTrayLocale: (locale: string) => invoke<boolean>("set_tray_locale", { locale }),
+    installAppUpdate: (downloadUrl: string, assetName?: string | null) =>
+      invoke<{ ok: boolean; restarting?: boolean }>("install_app_update", {
+        downloadUrl,
+        assetName: assetName ?? null,
+      }),
   };
 
   // Intercept external http(s) link clicks (e.g., BOOTH links, Release links, description links)
@@ -119,5 +124,26 @@ export function subscribeTauriFileDrop(opts: {
     for (const u of unsubs) {
       try { u(); } catch { /* ignore */ }
     }
+  };
+}
+
+export function subscribeTauriTrayAction(
+  onAction: (action: "modding" | "scan") => void,
+): () => void {
+  const tauri = getTauri();
+  if (!tauri?.event?.listen) return () => {};
+  let disposed = false;
+  let unsub: (() => void) | null = null;
+  void tauri.event.listen<string>("av:tray-action", (ev) => {
+    if (ev.payload === "modding" || ev.payload === "scan") {
+      onAction(ev.payload);
+    }
+  }).then((u) => {
+    if (disposed) u();
+    else unsub = u;
+  });
+  return () => {
+    disposed = true;
+    try { unsub?.(); } catch { /* ignore */ }
   };
 }

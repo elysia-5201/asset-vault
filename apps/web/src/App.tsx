@@ -26,6 +26,7 @@ import type { LightboxSlide } from "./components/ImageLightbox";
 import { Spinner, ToastHost, useDebounced, type Toast, type ToastAction } from "./components/ui";
 import { useDialogKeyboard } from "./use-dialog-keyboard";
 import { useUnityLiveStatus } from "./use-unity-live-status";
+import { subscribeTauriTrayAction } from "./desktop-bridge";
 import { normalizeTranslateTargetPref, useI18n } from "./i18n";
 import { tCore, useCoreT } from "./i18n/modules/categories_core";
 
@@ -33,6 +34,7 @@ const IMPORTED_KEY = "av.importedItems";
 const ItemDetail = lazy(() => import("./components/ItemDetail").then((module) => ({ default: module.ItemDetail })));
 const AvatarWorkbench = lazy(() => import("./components/AvatarWorkbench").then((module) => ({ default: module.AvatarWorkbench })));
 const SettingsPanel = lazy(() => import("./components/SettingsPanel").then((module) => ({ default: module.SettingsPanel })));
+const ShortcutsModal = lazy(() => import("./components/ShortcutsModal").then((module) => ({ default: module.ShortcutsModal })));
 const SafeCleanupPanel = lazy(() => import("./components/SafeCleanupPanel").then((module) => ({ default: module.SafeCleanupPanel })));
 const CategoryManager = lazy(() => import("./components/CategoryManager").then((module) => ({ default: module.CategoryManager })));
 const ScanPreviewPanel = lazy(() => import("./components/ScanPreviewPanel").then((module) => ({ default: module.ScanPreviewPanel })));
@@ -280,8 +282,10 @@ export default function App() {
   const [sideTop, setSideTop] = useState(47);
   /** 检查更新：正在请求 / 有更新时的面板数据（无更新只 toast，不弹面板）。 */
   const [updateBusy, setUpdateBusy] = useState(false);
+  const [updateInstalling, setUpdateInstalling] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResponse | null>(null);
   const [updateBadge, setUpdateBadge] = useState<UpdateCheckResponse | null>(null);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const autoUpdateCheckedRef = useRef(false);
 
   useEffect(() => {
@@ -389,6 +393,64 @@ export default function App() {
       .catch((e) => toast("bad", tCore("app.updateCheckFail", { err: describeError(e) })))
       .finally(() => setUpdateBusy(false));
   }, [updateBusy, toast]);
+
+  const doInstallUpdate = useCallback(() => {
+    const fn = window.assetVaultDesktop?.installAppUpdate;
+    const dlUrl = updateInfo?.downloadUrl;
+    if (!fn || !dlUrl || updateInstalling) return;
+    setUpdateInstalling(true);
+    fn(dlUrl, updateInfo?.assetName ?? null)
+      .then(() => {
+        toast("ok", tCore("app.updateRestarting"));
+      })
+      .catch((e) => {
+        toast("bad", tCore("app.updateInstallFail", { err: describeError(e) }));
+        setUpdateInstalling(false);
+      });
+  }, [updateInfo, updateInstalling, toast]);
+
+  // Global keyboard shortcut for Keyboard Shortcuts Cheat-Sheet (? or Ctrl+/)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "/") {
+        e.preventDefault();
+        setShortcutsOpen((v) => !v);
+        return;
+      }
+      if (e.key === "?" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        const target = e.target as HTMLElement | null;
+        const tag = target?.tagName?.toLowerCase();
+        if (tag === "input" || tag === "textarea" || tag === "select" || target?.isContentEditable) return;
+        e.preventDefault();
+        setShortcutsOpen((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  // Tray quick actions (both live event and cold-start ?trayAction=... query param)
+  useEffect(() => {
+    const applyTrayAction = (action: "modding" | "scan") => {
+      if (action === "modding") {
+        enterModdingMode();
+      } else if (action === "scan") {
+        setWorkspaceMode("library");
+        setScanRootId(undefined);
+        setPreviewPanel(true);
+      }
+    };
+    try {
+      const url = new URL(window.location.href);
+      const qAct = url.searchParams.get("trayAction");
+      if (qAct === "modding" || qAct === "scan") {
+        applyTrayAction(qAct);
+        url.searchParams.delete("trayAction");
+        window.history.replaceState(window.history.state, "", url.pathname + url.search + url.hash);
+      }
+    } catch { /* ignore */ }
+    return subscribeTauriTrayAction(applyTrayAction);
+  }, [enterModdingMode]);
 
   /** 卡片标签的颜色点：GET /api/tags 的 color 按名字索引（颜色不是身份，改名后自动跟随） */
   const tagColors = useMemo(() => {
@@ -873,7 +935,7 @@ export default function App() {
    * （关掉详情后按 Esc 仍会关侧栏/分类弹层并把焦点还给对应入口）。
    */
   const modalOpen = selectedItemId !== null || workbenchOpen || managerOpen || maintenanceTab !== null || unityTab !== null
-    || previewPanel || settingsPanel || loadoutOpen || !!updateInfo;
+    || previewPanel || settingsPanel || loadoutOpen || !!updateInfo || shortcutsOpen;
   useEffect(() => {
     if (!modalOpen) return;
     pushEscLayer("foreground-modal");
@@ -1072,6 +1134,7 @@ export default function App() {
                 <div role="group" aria-label={t("nav.appGroup")}>
                   <div className="more-menu-label" aria-hidden="true">{t("nav.appGroup")}</div>
                   <button role="menuitem" onClick={() => { closeMoreTools(); setSettingsPanel(true); }}>{t("nav.settings")}</button>
+                  <button role="menuitem" onClick={() => { closeMoreTools(); setShortcutsOpen(true); }}>{tc2("nav.shortcuts")}</button>
                   <button role="menuitem" onClick={() => { closeMoreTools(); refreshLibrary(); }}>{t("nav.refreshAll")}</button>
                   {mode === "mock" && (
                     <button role="menuitem" onClick={() => { closeMoreTools(); void retryConnect().then((m) => { if (m === "mock") toast("bad", tCore("app.stillUnreachable")); }); }}>{t("nav.reconnect")}</button>
@@ -1323,16 +1386,32 @@ export default function App() {
               ) : (
                 <div className="hint">{tc2("app.updateNoNotes")}</div>
               )}
-              <div className="row">
+              <div className="row wrap" style={{ gap: "6px" }}>
+                {window.assetVaultDesktop?.installAppUpdate && updateInfo.downloadUrl && (
+                  <button
+                    type="button"
+                    className="btn tiny primary"
+                    disabled={updateInstalling}
+                    onClick={doInstallUpdate}
+                  >
+                    {updateInstalling ? <><Spinner /> {tc2("app.installingUpdate")}</> : tc2("app.installUpdateBtn")}
+                  </button>
+                )}
                 {updateInfo.url && (
                   <a className="btn tiny" href={updateInfo.url} target="_blank" rel="noreferrer">{tc2("app.openRelease")}</a>
                 )}
                 <span className="spacer" />
-                <button className="btn tiny" disabled={updateBusy} onClick={doCheckUpdate}>{updateBusy ? tc2("app.checking") : tc2("app.checkAgain")}</button>
+                <button className="btn tiny" disabled={updateBusy || updateInstalling} onClick={doCheckUpdate}>{updateBusy ? tc2("app.checking") : tc2("app.checkAgain")}</button>
               </div>
             </div>
           </div>
         </div>
+      )}
+
+      {shortcutsOpen && (
+        <Suspense fallback={<div className="pane-body"><Spinner /></div>}>
+          <ShortcutsModal onClose={() => setShortcutsOpen(false)} />
+        </Suspense>
       )}
 
       {managerOpen && (

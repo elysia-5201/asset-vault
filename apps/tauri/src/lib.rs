@@ -9,13 +9,15 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
 struct TrayHandles {
     tray: tauri::tray::TrayIcon,
     show_item: MenuItem<tauri::Wry>,
+    modding_item: MenuItem<tauri::Wry>,
+    scan_item: MenuItem<tauri::Wry>,
     browser_item: MenuItem<tauri::Wry>,
     data_item: MenuItem<tauri::Wry>,
     quit_item: MenuItem<tauri::Wry>,
@@ -74,38 +76,104 @@ fn resolve_initial_tray_locale(db: &av_db::pool::DbPool) -> &'static str {
     }
 }
 
-fn tray_strings(
-    locale: &str,
-) -> (
-    &'static str,
-    &'static str,
-    &'static str,
-    &'static str,
-    &'static str,
-) {
+struct TrayStrings {
+    show: &'static str,
+    modding: &'static str,
+    scan: &'static str,
+    browser: &'static str,
+    data: &'static str,
+    quit: &'static str,
+    tooltip: &'static str,
+}
+
+fn tray_strings(locale: &str) -> TrayStrings {
     match normalize_tray_locale(locale) {
+        "en-US" => TrayStrings {
+            show: "Open AssetVault Window",
+            modding: "Open Modding Mode",
+            scan: "Scan Library Now",
+            browser: "Open in Browser (Low Memory)",
+            data: "Open Data Folder",
+            quit: "Quit AssetVault",
+            tooltip: "AssetVault Library (Rust Core)",
+        },
+        "ja-JP" => TrayStrings {
+            show: "AssetVault ウィンドウを開く",
+            modding: "改変モードを開く",
+            scan: "ライブラリを今すぐスキャン",
+            browser: "ブラウザで開く（省メモリ）",
+            data: "データフォルダを開く",
+            quit: "AssetVault を完全に終了",
+            tooltip: "AssetVault ライブラリ（Rust 軽量コア）",
+        },
+        _ => TrayStrings {
+            show: "打开 AssetVault 窗口",
+            modding: "打开改模模式",
+            scan: "立即扫描素材库",
+            browser: "在浏览器中打开（超低内存）",
+            data: "打开数据目录",
+            quit: "彻底退出 AssetVault",
+            tooltip: "AssetVault 资源库（Rust 轻量内核）",
+        },
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn show_native_error_dialog(title: &str, body: &str) {
+    use std::os::windows::ffi::OsStrExt;
+    extern "system" {
+        fn MessageBoxW(
+            hwnd: *mut core::ffi::c_void,
+            lp_text: *const u16,
+            lp_caption: *const u16,
+            u_type: u32,
+        ) -> i32;
+    }
+    let to_wide = |s: &str| -> Vec<u16> {
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    let title_w = to_wide(title);
+    let body_w = to_wide(body);
+    const MB_OK_ICONERROR: u32 = 0x0000_0000 | 0x0000_0010;
+    unsafe {
+        MessageBoxW(std::ptr::null_mut(), body_w.as_ptr(), title_w.as_ptr(), MB_OK_ICONERROR);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn show_native_error_dialog(title: &str, body: &str) {
+    eprintln!("[{title}] {body}");
+}
+
+fn show_startup_failure(locale: &str, stage: &str, err: &str, logs_dir: &Path) {
+    tracing::error!("Fatal startup error ({stage}): {err}");
+    let (title, body) = match normalize_tray_locale(locale) {
         "en-US" => (
-            "Open AssetVault Window",
-            "Open in Browser (Low Memory)",
-            "Open Data Folder",
-            "Quit AssetVault",
-            "AssetVault Library (Rust Core)",
+            "AssetVault Failed to Start",
+            format!(
+                "AssetVault could not start ({stage}).\n\nDetails:\n{err}\n\nLogs folder:\n{}",
+                logs_dir.display()
+            ),
         ),
         "ja-JP" => (
-            "AssetVault ウィンドウを開く",
-            "ブラウザで開く（省メモリ）",
-            "データフォルダを開く",
-            "AssetVault を完全に終了",
-            "AssetVault ライブラリ（Rust 軽量コア）",
+            "AssetVault を起動できませんでした",
+            format!(
+                "AssetVault の起動中にエラーが発生しました（{stage}）。\n\n詳細：\n{err}\n\nログフォルダ：\n{}",
+                logs_dir.display()
+            ),
         ),
         _ => (
-            "打开 AssetVault 窗口",
-            "在浏览器中打开（超低内存）",
-            "打开数据目录",
-            "彻底退出 AssetVault",
-            "AssetVault 资源库（Rust 轻量内核）",
+            "AssetVault 启动失败",
+            format!(
+                "AssetVault 无法启动（{stage}）。\n\n错误详情：\n{err}\n\n日志目录：\n{}",
+                logs_dir.display()
+            ),
         ),
-    }
+    };
+    show_native_error_dialog(title, &body);
 }
 
 fn desktop_dialog_text(locale: &str, key: &str) -> &'static str {
@@ -156,17 +224,19 @@ fn set_tray_locale(state: State<DesktopState>, locale: String) -> Result<bool, S
     if let Ok(mut loc) = state.current_locale.lock() {
         *loc = norm;
     }
-    let (show_lbl, browser_lbl, data_lbl, quit_lbl, tooltip) = tray_strings(norm);
+    let ts = tray_strings(norm);
     let guard = state
         .tray_handles
         .lock()
         .map_err(|_| "tray state lock poisoned".to_string())?;
     if let Some(handles) = guard.as_ref() {
-        let _ = handles.show_item.set_text(show_lbl);
-        let _ = handles.browser_item.set_text(browser_lbl);
-        let _ = handles.data_item.set_text(data_lbl);
-        let _ = handles.quit_item.set_text(quit_lbl);
-        let _ = handles.tray.set_tooltip(Some(tooltip));
+        let _ = handles.show_item.set_text(ts.show);
+        let _ = handles.modding_item.set_text(ts.modding);
+        let _ = handles.scan_item.set_text(ts.scan);
+        let _ = handles.browser_item.set_text(ts.browser);
+        let _ = handles.data_item.set_text(ts.data);
+        let _ = handles.quit_item.set_text(ts.quit);
+        let _ = handles.tray.set_tooltip(Some(ts.tooltip));
         return Ok(true);
     }
     Ok(false)
@@ -353,6 +423,182 @@ fn open_external_url(app: AppHandle, url: String) -> Result<bool, String> {
     open_http_url_in_browser(&app, &url)
 }
 
+fn is_allowed_update_url(raw: &str) -> Result<url::Url, String> {
+    let parsed = url::Url::parse(raw.trim()).map_err(|e| format!("Invalid update URL: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err("Update URL must use HTTPS".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let host_ok = host == "github.com"
+        || host == "api.github.com"
+        || host == "githubusercontent.com"
+        || host.ends_with(".githubusercontent.com");
+    if !host_ok {
+        return Err(format!("Disallowed update host: {host}"));
+    }
+    Ok(parsed)
+}
+
+#[tauri::command]
+async fn install_app_update(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    download_url: String,
+    asset_name: Option<String>,
+) -> Result<Value, String> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, state, download_url, asset_name);
+        return Err("In-app auto-update is currently supported on Windows only".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let url = is_allowed_update_url(&download_url)?;
+        if let Some(ref name) = asset_name {
+            if !name.to_ascii_lowercase().ends_with(".zip") {
+                return Err("Only portable .zip release packages support automatic installation".to_string());
+            }
+        } else if !url.path().to_ascii_lowercase().ends_with(".zip") {
+            return Err("Only portable .zip release packages support automatic installation".to_string());
+        }
+
+        let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let exe_dir = current_exe
+            .parent()
+            .ok_or_else(|| "Cannot resolve application directory".to_string())?
+            .to_path_buf();
+
+        let update_root = std::env::temp_dir().join(format!("assetvault-update-{}", uuid::Uuid::new_v4()));
+        let staged_dir = update_root.join("staged");
+        std::fs::create_dir_all(&staged_dir).map_err(|e| e.to_string())?;
+        let zip_path = update_root.join("update.zip");
+
+        let mut client_builder = reqwest::Client::builder()
+            .timeout(Duration::from_secs(300))
+            .user_agent(format!("AssetVault/{}", env!("CARGO_PKG_VERSION")));
+        if let Some(proxy_str) = state.server_state.booth.effective_proxy() {
+            if proxy_str.starts_with("http://")
+                || proxy_str.starts_with("https://")
+                || proxy_str.starts_with("socks5")
+            {
+                if let Ok(proxy) = reqwest::Proxy::all(&proxy_str) {
+                    client_builder = client_builder.proxy(proxy);
+                }
+            }
+        }
+        let client = client_builder.build().map_err(|e| e.to_string())?;
+
+        let resp = client
+            .get(url.as_str())
+            .send()
+            .await
+            .map_err(|e| format!("Failed to download update: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("Update download failed (HTTP {})", resp.status().as_u16()));
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("Failed to read update payload: {e}"))?;
+        if bytes.len() < 1024 * 100 {
+            return Err("Downloaded update archive is unexpectedly small".to_string());
+        }
+        tokio::fs::write(&zip_path, &bytes)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        // Extract and verify portable archive contents safely on a blocking thread.
+        let zip_for_extract = zip_path.clone();
+        let staged_for_extract = staged_dir.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let file = std::fs::File::open(&zip_for_extract).map_err(|e| e.to_string())?;
+            let mut archive = zip::ZipArchive::new(file)
+                .map_err(|e| format!("Invalid update zip archive: {e}"))?;
+            for i in 0..archive.len() {
+                let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+                let Some(rel_path) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+                    continue;
+                };
+                let out_path = staged_for_extract.join(rel_path);
+                if entry.is_dir() {
+                    std::fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
+                } else {
+                    if let Some(parent) = out_path.parent() {
+                        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    }
+                    let mut out_file = std::fs::File::create(&out_path).map_err(|e| e.to_string())?;
+                    std::io::copy(&mut entry, &mut out_file).map_err(|e| e.to_string())?;
+                }
+            }
+            if !staged_for_extract.join("AssetVault.exe").is_file()
+                || !staged_for_extract.join("web-dist").join("index.html").is_file()
+            {
+                return Err("Update archive is missing AssetVault.exe or web-dist/index.html".to_string());
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+
+        let pid = std::process::id();
+        let ps_escape = |p: &Path| p.to_string_lossy().replace('\'', "''");
+        let script_path = update_root.join("apply-update.ps1");
+        let script_body = format!(
+            "$ErrorActionPreference = 'Stop'\n\
+             $targetPid = {pid}\n\
+             for ($i = 0; $i -lt 60; $i++) {{\n\
+               if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) {{ break }}\n\
+               Start-Sleep -Milliseconds 250\n\
+             }}\n\
+             Start-Sleep -Milliseconds 300\n\
+             $staged = '{staged}'\n\
+             $exeDir = '{exe_dir}'\n\
+             $exePath = '{exe_path}'\n\
+             Copy-Item -Path (Join-Path $staged 'AssetVault.exe') -Destination $exePath -Force\n\
+             robocopy (Join-Path $staged 'web-dist') (Join-Path $exeDir 'web-dist') /MIR /NFL /NDL /NJH /NJS /NC /NS | Out-Null\n\
+             $extSrc = Join-Path $staged 'AssetVault-BOOTH-Chrome-Edge'\n\
+             $extDst = Join-Path (Split-Path $exeDir -Parent) 'AssetVault-BOOTH-Chrome-Edge'\n\
+             if ((Test-Path $extSrc) -and (Test-Path $extDst)) {{\n\
+               robocopy $extSrc $extDst /MIR /NFL /NDL /NJH /NJS /NC /NS | Out-Null\n\
+             }}\n\
+             Start-Process -FilePath $exePath -WorkingDirectory $exeDir\n\
+             Start-Sleep -Seconds 1\n\
+             Remove-Item -Recurse -Force '{root}' -ErrorAction SilentlyContinue\n",
+            staged = ps_escape(&staged_dir),
+            exe_dir = ps_escape(&exe_dir),
+            exe_path = ps_escape(&current_exe),
+            root = ps_escape(&update_root),
+        );
+        tokio::fs::write(&script_path, script_body)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-WindowStyle",
+                "Hidden",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                &script_path.to_string_lossy(),
+            ])
+            .spawn()
+            .map_err(|e| format!("Failed to launch updater script: {e}"))?;
+
+        state.quitting.store(true, Ordering::SeqCst);
+        let app_for_exit = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            app_for_exit.exit(0);
+        });
+        Ok(json!({ "ok": true, "restarting": true }))
+    }
+}
+
 #[tauri::command]
 fn set_always_on_top(window: WebviewWindow, enabled: bool) -> Result<bool, String> {
     window
@@ -362,13 +608,24 @@ fn set_always_on_top(window: WebviewWindow, enabled: bool) -> Result<bool, Strin
 }
 
 fn open_or_focus_main_window(app: &AppHandle, server_url: &str) {
+    open_or_focus_main_window_with_action(app, server_url, None);
+}
+
+fn open_or_focus_main_window_with_action(app: &AppHandle, server_url: &str, action: Option<&str>) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
+        if let Some(act) = action {
+            let _ = app.emit("av:tray-action", act);
+        }
         return;
     }
-    let Ok(parsed) = url::Url::parse(server_url) else {
+    let target_url = match action {
+        Some(act) => format!("{}/?trayAction={}", server_url.trim_end_matches('/'), act),
+        None => server_url.to_string(),
+    };
+    let Ok(parsed) = url::Url::parse(&target_url) else {
         return;
     };
     let saved = app
@@ -1063,20 +1320,31 @@ pub fn run() {
         web_dist_dir.display()
     );
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
+    let boot_locale = detect_os_locale();
+    let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .expect("build tokio runtime");
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            show_startup_failure(boot_locale, "Tokio runtime", &e.to_string(), &logs_dir);
+            return;
+        }
+    };
 
-    let handle = rt
-        .block_on(start_server(StartOptions {
-            data_dir: data_dir.clone(),
-            logs_dir,
-            web_dist_dir,
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            ports: vec![7317, 7318, 7319, 7320, 7321],
-        }))
-        .expect("start embedded AssetVault Rust server");
+    let handle = match rt.block_on(start_server(StartOptions {
+        data_dir: data_dir.clone(),
+        logs_dir: logs_dir.clone(),
+        web_dist_dir,
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        ports: vec![7317, 7318, 7319, 7320, 7321],
+    })) {
+        Ok(h) => h,
+        Err(e) => {
+            show_startup_failure(boot_locale, "Embedded HTTP Server / SQLite", &e.to_string(), &logs_dir);
+            return;
+        }
+    };
 
     let server_url = handle.url.clone();
     let server_state = handle.state.clone();
@@ -1126,16 +1394,31 @@ pub fn run() {
             open_external_url,
             set_always_on_top,
             set_tray_locale,
+            install_app_update,
         ])
         .setup(move |app| {
-            let (show_lbl, browser_lbl, data_lbl, quit_lbl, tooltip) =
-                tray_strings(initial_tray_locale);
-            let show_item = MenuItem::with_id(app, "show", show_lbl, true, None::<&str>)?;
-            let browser_item = MenuItem::with_id(app, "open_browser", browser_lbl, true, None::<&str>)?;
-            let data_item = MenuItem::with_id(app, "open_data", data_lbl, true, None::<&str>)?;
-            let sep = PredefinedMenuItem::separator(app)?;
-            let quit_item = MenuItem::with_id(app, "quit", quit_lbl, true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_item, &browser_item, &data_item, &sep, &quit_item])?;
+            let ts = tray_strings(initial_tray_locale);
+            let show_item = MenuItem::with_id(app, "show", ts.show, true, None::<&str>)?;
+            let modding_item = MenuItem::with_id(app, "open_modding", ts.modding, true, None::<&str>)?;
+            let scan_item = MenuItem::with_id(app, "scan_library", ts.scan, true, None::<&str>)?;
+            let sep1 = PredefinedMenuItem::separator(app)?;
+            let browser_item = MenuItem::with_id(app, "open_browser", ts.browser, true, None::<&str>)?;
+            let data_item = MenuItem::with_id(app, "open_data", ts.data, true, None::<&str>)?;
+            let sep2 = PredefinedMenuItem::separator(app)?;
+            let quit_item = MenuItem::with_id(app, "quit", ts.quit, true, None::<&str>)?;
+            let menu = Menu::with_items(
+                app,
+                &[
+                    &show_item,
+                    &modding_item,
+                    &scan_item,
+                    &sep1,
+                    &browser_item,
+                    &data_item,
+                    &sep2,
+                    &quit_item,
+                ],
+            )?;
 
             let url_click = url_for_setup.clone();
             let url_menu = url_for_setup.clone();
@@ -1145,7 +1428,7 @@ pub fn run() {
 
             let tray = TrayIconBuilder::new()
                 .icon(app.default_window_icon().cloned().expect("default icon"))
-                .tooltip(tooltip)
+                .tooltip(ts.tooltip)
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_tray_icon_event(move |tray, event| {
@@ -1160,6 +1443,12 @@ pub fn run() {
                 })
                 .on_menu_event(move |app_handle, event| match event.id().as_ref() {
                     "show" => open_or_focus_main_window(app_handle, &url_menu),
+                    "open_modding" => {
+                        open_or_focus_main_window_with_action(app_handle, &url_menu, Some("modding"))
+                    }
+                    "scan_library" => {
+                        open_or_focus_main_window_with_action(app_handle, &url_menu, Some("scan"))
+                    }
                     "open_browser" => {
                         #[cfg(target_os = "windows")]
                         {
@@ -1188,6 +1477,8 @@ pub fn run() {
                 *guard = Some(TrayHandles {
                     tray,
                     show_item,
+                    modding_item,
+                    scan_item,
                     browser_item,
                     data_item,
                     quit_item,
@@ -1208,8 +1499,20 @@ pub fn run() {
             forward_protocol_urls(&url_for_setup, args);
             Ok(())
         })
-        .build(tauri::generate_context!())
-        .expect("error building AssetVault Tauri application");
+        .build(tauri::generate_context!());
+
+    let app = match app {
+        Ok(a) => a,
+        Err(e) => {
+            show_startup_failure(initial_tray_locale, "Tauri Window Shell", &e.to_string(), &logs_dir);
+            if let Ok(mut guard) = handle_for_exit.lock() {
+                if let Some(h) = guard.take() {
+                    rt.block_on(h.shutdown());
+                }
+            }
+            return;
+        }
+    };
 
     app.run(move |_app_handle, event| {
         if let tauri::RunEvent::ExitRequested { api, code, .. } = event {

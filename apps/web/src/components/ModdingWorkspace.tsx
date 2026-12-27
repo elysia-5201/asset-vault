@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import type { CategoryNode, UnitySelectionSource } from "@core/contracts";
 import {
   addLoadoutItems,
@@ -48,6 +48,117 @@ const ModdingAgentPanel = lazy(() => import("./ModdingAgentPanel").then((m) => (
 export type ModdingRightTab = "inspect" | "agent" | "workbench" | "lookup" | "timeline" | "tools";
 export type ModdingToolsSubTab = "inventory" | "avatar-health" | "history" | "mcp-install";
 type LeftScope = "avatar" | "installed" | "loadouts" | "all";
+
+const VIRTUAL_MOD_GRID_THRESHOLD = 60;
+const MOD_GRID_MIN_COL = 230;
+const MOD_GRID_GAP = 10;
+const MOD_GRID_DEFAULT_ROW_HEIGHT = 136;
+const MOD_GRID_OVERSCAN_ROWS = 3;
+
+function VirtualModGrid({ items, render }: {
+  items: ItemCardWeb[];
+  render: (item: ItemCardWeb) => ReactNode;
+}) {
+  const rootRef = useRef<HTMLDivElement>(null);
+  const gridRef = useRef<HTMLDivElement>(null);
+  const [win, setWin] = useState({
+    columns: 1,
+    rowHeight: MOD_GRID_DEFAULT_ROW_HEIGHT,
+    start: 0,
+    end: 12,
+  });
+
+  useLayoutEffect(() => {
+    const root = rootRef.current;
+    const scroller = root?.closest(".mod-left-body");
+    if (!root || !scroller) return;
+
+    let frame = 0;
+    const update = () => {
+      frame = 0;
+      const width = Math.max(0, root.clientWidth);
+      const columns = Math.max(1, Math.floor((width + MOD_GRID_GAP) / (MOD_GRID_MIN_COL + MOD_GRID_GAP)));
+
+      let rowHeight = MOD_GRID_DEFAULT_ROW_HEIGHT;
+      const gridEl = gridRef.current;
+      if (gridEl && gridEl.children.length > 0) {
+        let maxCardH = 0;
+        const count = Math.min(gridEl.children.length, columns * 6);
+        for (let i = 0; i < count; i++) {
+          const h = (gridEl.children[i] as HTMLElement).getBoundingClientRect().height;
+          if (h > maxCardH) maxCardH = h;
+        }
+        if (maxCardH > 0) {
+          rowHeight = Math.max(112, Math.ceil(maxCardH));
+        }
+      }
+
+      const stride = rowHeight + MOD_GRID_GAP;
+      const rows = Math.max(1, Math.ceil(items.length / columns));
+      const above = Math.max(0, scroller.getBoundingClientRect().top - root.getBoundingClientRect().top);
+      const firstVisibleRow = Math.floor(above / stride);
+      const visibleRowCount = Math.max(1, Math.ceil(scroller.clientHeight / stride));
+      const start = Math.max(0, firstVisibleRow - MOD_GRID_OVERSCAN_ROWS);
+      const end = Math.min(rows, firstVisibleRow + visibleRowCount + MOD_GRID_OVERSCAN_ROWS);
+
+      setWin((prev) => {
+        const nextRowHeight = prev.columns === columns && Math.abs(rowHeight - prev.rowHeight) <= 2
+          ? prev.rowHeight
+          : rowHeight;
+        if (
+          prev.columns === columns
+          && prev.rowHeight === nextRowHeight
+          && prev.start === start
+          && prev.end === end
+        ) {
+          return prev;
+        }
+        return { columns, rowHeight: nextRowHeight, start, end };
+      });
+    };
+
+    const schedule = () => {
+      if (!frame) frame = requestAnimationFrame(update);
+    };
+
+    const observer = new ResizeObserver(schedule);
+    observer.observe(root);
+    observer.observe(scroller);
+    scroller.addEventListener("scroll", schedule, { passive: true });
+    update();
+
+    return () => {
+      cancelAnimationFrame(frame);
+      observer.disconnect();
+      scroller.removeEventListener("scroll", schedule);
+    };
+  }, [items.length]);
+
+  const stride = win.rowHeight + MOD_GRID_GAP;
+  const rows = Math.max(1, Math.ceil(items.length / win.columns));
+  const start = Math.min(win.start, Math.max(0, rows - 1));
+  const end = Math.max(start + 1, Math.min(rows, win.end));
+  const slice = items.slice(start * win.columns, end * win.columns);
+  const totalHeight = items.length ? rows * stride - MOD_GRID_GAP : 0;
+
+  return (
+    <div ref={rootRef} style={{ position: "relative", width: "100%", height: totalHeight }}>
+      <div
+        ref={gridRef}
+        className="mod-grid"
+        style={{
+          position: "absolute",
+          left: 0,
+          right: 0,
+          top: start * stride,
+          gridTemplateColumns: `repeat(${win.columns}, minmax(0, 1fr))`,
+        }}
+      >
+        {slice.map(render)}
+      </div>
+    </div>
+  );
+}
 
 const URL_RE = /(https?:\/\/[^\s<>"'）)\]]+)/gu;
 
@@ -1097,8 +1208,8 @@ export function ModdingWorkspace(props: {
                   : t("modding.emptyFiltered")}
               </div>
             ) : (
-              <div className="mod-grid">
-                {visibleItems.map((it) => {
+              (() => {
+                const renderModCard = (it: ItemCardWeb) => {
                   const isSel = selectedItemId === it.id;
                   const isDragging = dragCard?.item.id === it.id;
                   const isInstalled = installedIds.has(it.id);
@@ -1169,8 +1280,12 @@ export function ModdingWorkspace(props: {
                       </div>
                     </div>
                   );
-                })}
-              </div>
+                };
+                if (visibleItems.length > VIRTUAL_MOD_GRID_THRESHOLD) {
+                  return <VirtualModGrid items={visibleItems} render={renderModCard} />;
+                }
+                return <div className="mod-grid">{visibleItems.map(renderModCard)}</div>;
+              })()
             )}
           </div>
         </section>

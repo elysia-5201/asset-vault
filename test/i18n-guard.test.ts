@@ -13,6 +13,7 @@ import { toolsMessages } from "../apps/web/src/i18n/modules/tools";
 import { importScanMessages } from "../apps/web/src/i18n/modules/import_scan";
 import { coreMessages } from "../apps/web/src/i18n/modules/categories_core";
 import { helpersMessages } from "../apps/web/src/i18n/modules/helpers";
+import { shortcutsMessages } from "../apps/web/src/i18n/modules/shortcuts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -38,6 +39,7 @@ test("all 6 modular i18n catalogs provide non-empty zh-CN, en-US, ja-JP entries"
     import_scan: importScanMessages,
     categories_core: coreMessages,
     helpers: helpersMessages,
+    shortcuts: shortcutsMessages,
   };
   for (const [modName, dict] of Object.entries(modules)) {
     const keys = Object.keys(dict);

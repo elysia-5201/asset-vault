@@ -589,6 +589,8 @@ export interface UpdateCheckResponse {
   publishedAt?: string | null;
   /** Release 页面链接 */
   url?: string;
+  /** 便携包直链（GitHub Release asset browser_download_url） */
+  downloadUrl?: string | null;
   /** Release body 前 2000 字 */
   notes?: string;
   /** 便携包文件名（挑不到就是 null） */

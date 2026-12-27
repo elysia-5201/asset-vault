@@ -25,6 +25,7 @@ reqwest.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 dirs.workspace = true
+zip.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"

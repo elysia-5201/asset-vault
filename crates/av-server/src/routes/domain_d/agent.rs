@@ -88,6 +88,37 @@ fn load_setting(conn: &Connection, key: &str) -> String {
     .to_string()
 }
 
+fn normalize_agent_locale(raw: &str) -> &'static str {
+    let low = raw.trim().to_ascii_lowercase();
+    if low.starts_with("en") {
+        "en-US"
+    } else if low.starts_with("ja") {
+        "ja-JP"
+    } else {
+        "zh-CN"
+    }
+}
+
+fn resolve_agent_locale(conn: &Connection, req_locale: Option<&str>) -> &'static str {
+    if let Some(raw) = req_locale.map(str::trim).filter(|s| !s.is_empty()) {
+        return normalize_agent_locale(raw);
+    }
+    let db_val = load_setting(conn, "ui_locale");
+    normalize_agent_locale(&db_val)
+}
+
+fn locale_prompt_rule(locale: &str) -> Option<&'static str> {
+    match locale {
+        "en-US" => Some(
+            "Language requirement: Respond, reason, and summarize all steps clearly and concisely in English (preserving Unity/VRChat/BOOTH proper names and asset paths verbatim).",
+        ),
+        "ja-JP" => Some(
+            "言語要件：Unity / VRChat / BOOTH の固有名詞やアセットパスはそのまま保持し、自然で簡潔な日本語で回答・説明してください。",
+        ),
+        _ => None,
+    }
+}
+
 fn load_agent_config(conn: &Connection) -> AgentConfig {
     let provider = {
         let p = load_setting(conn, "agent_provider").to_ascii_lowercase();
@@ -725,63 +756,101 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn tool_display_label(name: &str, args: &Value) -> String {
-    match name {
-        "get_unity_context" => "读取 Unity 编辑器与当前选中上下文".to_string(),
-        "check_unity_console" => "检查 Unity 控制台报错".to_string(),
-        "inspect_unity_avatar" => {
+fn tool_display_label(name: &str, args: &Value, locale: &str) -> String {
+    match (locale, name) {
+        ("en-US", "get_unity_context") => {
+            "Read Unity editor and selection context".to_string()
+        }
+        ("ja-JP", "get_unity_context") => {
+            "Unity エディタと選択コンテキストを取得".to_string()
+        }
+        (_, "get_unity_context") => "读取 Unity 编辑器与当前选中上下文".to_string(),
+
+        ("en-US", "check_unity_console") => "Check Unity console errors".to_string(),
+        ("ja-JP", "check_unity_console") => "Unity コンソールエラーを確認".to_string(),
+        (_, "check_unity_console") => "检查 Unity 控制台报错".to_string(),
+
+        (loc, "inspect_unity_avatar") => {
             let root = args
                 .get("rootName")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .trim();
-            if root.is_empty() {
-                "诊断当前场景 Avatar 结构与材质".to_string()
-            } else {
-                format!("诊断 Avatar「{}」结构与材质", truncate_str(root, 24))
+            match (loc, root.is_empty()) {
+                ("en-US", true) => "Inspect current scene Avatar structure & materials".to_string(),
+                ("en-US", false) => {
+                    format!("Inspect Avatar \"{}\" structure & materials", truncate_str(root, 24))
+                }
+                ("ja-JP", true) => "現在のシーンの Avatar 構造とマテリアルを診断".to_string(),
+                ("ja-JP", false) => {
+                    format!("Avatar「{}」の構造とマテリアルを診断", truncate_str(root, 24))
+                }
+                (_, true) => "诊断当前场景 Avatar 结构与材质".to_string(),
+                (_, false) => format!("诊断 Avatar「{}」结构与材质", truncate_str(root, 24)),
             }
         }
-        "search_vault_items" => {
+        (loc, "search_vault_items") => {
             let q = args
                 .get("query")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .trim();
-            format!("搜索素材库「{}」", truncate_str(q, 24))
+            match loc {
+                "en-US" => format!("Search library for \"{}\"", truncate_str(q, 24)),
+                "ja-JP" => format!("ライブラリ検索「{}」", truncate_str(q, 24)),
+                _ => format!("搜索素材库「{}」", truncate_str(q, 24)),
+            }
         }
-        "get_item_details" => {
+        (loc, "get_item_details") => {
             let id = args.get("itemId").and_then(|v| v.as_i64()).unwrap_or(0);
-            format!("读取素材 #{id} 说明与文件清单")
+            match loc {
+                "en-US" => format!("Read item #{id} notes & file list"),
+                "ja-JP" => format!("アイテム #{id} の説明とファイル一覧を取得"),
+                _ => format!("读取素材 #{id} 说明与文件清单"),
+            }
         }
-        "ping_unity_asset" => {
+        (loc, "ping_unity_asset") => {
             let p = args
                 .get("assetPath")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .trim();
-            format!("在 Unity 高亮定位「{}」", truncate_str(p, 36))
+            match loc {
+                "en-US" => format!("Locate \"{}\" in Unity", truncate_str(p, 36)),
+                "ja-JP" => format!("Unity で「{}」をハイライト表示", truncate_str(p, 36)),
+                _ => format!("在 Unity 高亮定位「{}」", truncate_str(p, 36)),
+            }
         }
-        "read_skill" => {
+        (loc, "read_skill") => {
             let sid = args
                 .get("id")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .trim();
-            format!("加载改模技能「{}」", truncate_str(sid, 32))
+            match loc {
+                "en-US" => format!("Load modding skill \"{}\"", truncate_str(sid, 32)),
+                "ja-JP" => format!("改変スキル「{}」を読み込み", truncate_str(sid, 32)),
+                _ => format!("加载改模技能「{}」", truncate_str(sid, 32)),
+            }
         }
-        "execute_unity_csharp" => {
+        (loc, "execute_unity_csharp") => {
             let r = args
                 .get("reason")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .trim();
-            if r.is_empty() {
-                "执行 Unity 编辑器修复脚本".to_string()
-            } else {
-                format!("执行 Unity 操作：{}", truncate_str(r, 36))
+            match (loc, r.is_empty()) {
+                ("en-US", true) => "Run Unity editor fix script".to_string(),
+                ("en-US", false) => format!("Run Unity action: {}", truncate_str(r, 36)),
+                ("ja-JP", true) => "Unity エディタ修正スクリプトを実行".to_string(),
+                ("ja-JP", false) => format!("Unity 操作を実行: {}", truncate_str(r, 36)),
+                (_, true) => "执行 Unity 编辑器修复脚本".to_string(),
+                (_, false) => format!("执行 Unity 操作：{}", truncate_str(r, 36)),
             }
         }
-        other => format!("调用工具 {other}"),
+        ("en-US", other) => format!("Call tool {other}"),
+        ("ja-JP", other) => format!("ツール {other} を呼び出し"),
+        (_, other) => format!("调用工具 {other}"),
     }
 }
 
@@ -1267,7 +1336,13 @@ async fn execute_agent_tool(
     tool_name: &str,
     args: &Value,
     ctx_project_path: Option<&str>,
+    locale: &str,
 ) -> (bool, String, Value) {
+    let mcp_err_msg = |msg: &str| match locale {
+        "en-US" => format!("Unity MCP disconnected: {msg}"),
+        "ja-JP" => format!("Unity MCP 未接続: {msg}"),
+        _ => format!("Unity MCP 未连接：{msg}"),
+    };
     match tool_name {
         "get_unity_context" => {
             let mut mcp = match connect_mcp(state).await {
@@ -1275,7 +1350,7 @@ async fn execute_agent_tool(
                 Err(e) => {
                     return (
                         false,
-                        format!("Unity MCP 未连接：{}", e.message),
+                        mcp_err_msg(&e.message),
                         json!({ "connected": false, "error": e.message }),
                     );
                 }
@@ -1283,9 +1358,14 @@ async fn execute_agent_tool(
             let info = match mcp.editor_info().await {
                 Ok(i) => i,
                 Err(e) => {
+                    let msg = match locale {
+                        "en-US" => format!("Failed to read Unity status: {}", e.message),
+                        "ja-JP" => format!("Unity 状態の取得に失敗: {}", e.message),
+                        _ => format!("读取 Unity 状态失败：{}", e.message),
+                    };
                     return (
                         false,
-                        format!("读取 Unity 状态失败：{}", e.message),
+                        msg,
                         json!({ "connected": false, "error": e.message }),
                     );
                 }
@@ -1306,16 +1386,29 @@ foreach (var root in scene.GetRootGameObjects()) {
 return sb.ToString();
 "#;
             let sel_raw = mcp.csharp(sel_code).await.unwrap_or_default();
-            let summary = format!(
-                "已连接 Unity {}（工程：{}，场景：{}）",
-                info.unity_version,
-                info.project_name,
-                if info.scene_path.is_empty() {
-                    "未保存场景"
-                } else {
-                    &info.scene_path
+            let scene_label = if info.scene_path.is_empty() {
+                match locale {
+                    "en-US" => "unsaved scene",
+                    "ja-JP" => "未保存シーン",
+                    _ => "未保存场景",
                 }
-            );
+            } else {
+                &info.scene_path
+            };
+            let summary = match locale {
+                "en-US" => format!(
+                    "Connected to Unity {} (project: {}, scene: {})",
+                    info.unity_version, info.project_name, scene_label
+                ),
+                "ja-JP" => format!(
+                    "Unity {} に接続中（プロジェクト: {}、シーン: {}）",
+                    info.unity_version, info.project_name, scene_label
+                ),
+                _ => format!(
+                    "已连接 Unity {}（工程：{}，场景：{}）",
+                    info.unity_version, info.project_name, scene_label
+                ),
+            };
             (
                 true,
                 summary,
@@ -1343,16 +1436,24 @@ return sb.ToString();
                 Err(e) => {
                     return (
                         false,
-                        format!("Unity MCP 未连接：{}", e.message),
+                        mcp_err_msg(&e.message),
                         json!({ "error": e.message }),
                     );
                 }
             };
             let errors = mcp.read_console_errors(count).await;
             let summary = if errors.is_empty() {
-                "Unity 控制台当前无 Error 报错".to_string()
+                match locale {
+                    "en-US" => "No Error logs in Unity Console".to_string(),
+                    "ja-JP" => "Unity コンソールに Error はありません".to_string(),
+                    _ => "Unity 控制台当前无 Error 报错".to_string(),
+                }
             } else {
-                format!("读取到 {} 条 Unity 控制台 Error 报错", errors.len())
+                match locale {
+                    "en-US" => format!("Found {} Unity Console error(s)", errors.len()),
+                    "ja-JP" => format!("Unity コンソールで {} 件の Error を検出", errors.len()),
+                    _ => format!("读取到 {} 条 Unity 控制台 Error 报错", errors.len()),
+                }
             };
             (
                 true,
@@ -1504,18 +1605,31 @@ return sb.ToString();
             );
             match mcp.csharp(&diag_code).await {
                 Ok(report) => {
-                    let first = report.lines().next().unwrap_or("完成 Avatar 结构诊断");
+                    let fallback = match locale {
+                        "en-US" => "Avatar diagnostics complete",
+                        "ja-JP" => "Avatar 診断完了",
+                        _ => "完成 Avatar 结构诊断",
+                    };
+                    let first = report.lines().next().unwrap_or(fallback);
+                    let msg = match locale {
+                        "en-US" => format!("Avatar diagnostics complete ({})", truncate_str(first, 60)),
+                        "ja-JP" => format!("Avatar 診断完了（{}）", truncate_str(first, 60)),
+                        _ => format!("已完成 Avatar 诊断（{}）", truncate_str(first, 60)),
+                    };
                     (
                         true,
-                        format!("已完成 Avatar 诊断（{}）", truncate_str(first, 60)),
+                        msg,
                         json!({ "report": truncate_str(&report, 5500) }),
                     )
                 }
-                Err(e) => (
-                    false,
-                    format!("Avatar 诊断失败：{}", e.message),
-                    json!({ "error": e.message }),
-                ),
+                Err(e) => {
+                    let msg = match locale {
+                        "en-US" => format!("Avatar diagnostics failed: {}", e.message),
+                        "ja-JP" => format!("Avatar 診断に失敗: {}", e.message),
+                        _ => format!("Avatar 诊断失败：{}", e.message),
+                    };
+                    (false, msg, json!({ "error": e.message }))
+                }
             }
         }
 
@@ -1561,27 +1675,46 @@ return sb.ToString();
                                 .collect()
                         })
                         .unwrap_or_default();
+                    let msg = match locale {
+                        "en-US" => format!(
+                            "Search \"{query}\" matched {total} item(s) (returned {})",
+                            compact.len()
+                        ),
+                        "ja-JP" => format!(
+                            "検索「{query}」で {total} 件ヒット（{} 件取得）",
+                            compact.len()
+                        ),
+                        _ => format!("搜索「{query}」命中 {total} 条（返回 {} 条）", compact.len()),
+                    };
                     (
                         true,
-                        format!("搜索「{query}」命中 {total} 条（返回 {} 条）", compact.len()),
+                        msg,
                         json!({ "total": total, "items": compact }),
                     )
                 }
-                Err(e) => (
-                    false,
-                    format!("搜索素材库失败：{}", e.message),
-                    json!({ "error": e.message }),
-                ),
+                Err(e) => {
+                    let msg = match locale {
+                        "en-US" => format!("Library search failed: {}", e.message),
+                        "ja-JP" => format!("ライブラリ検索に失敗: {}", e.message),
+                        _ => format!("搜索素材库失败：{}", e.message),
+                    };
+                    (false, msg, json!({ "error": e.message }))
+                }
             }
         }
 
         "get_item_details" => {
             let item_id = args.get("itemId").and_then(|v| v.as_i64()).unwrap_or(0);
             if item_id <= 0 {
+                let msg = match locale {
+                    "en-US" => "Invalid itemId",
+                    "ja-JP" => "itemId が無効です",
+                    _ => "itemId 无效",
+                };
                 return (
                     false,
-                    "itemId 无效".to_string(),
-                    json!({ "error": "itemId 必须是正整数" }),
+                    msg.to_string(),
+                    json!({ "error": "itemId must be a positive integer" }),
                 );
             }
             let detail_res = state.db.conn().map_err(AppError::from).and_then(|conn| {
@@ -1640,9 +1773,20 @@ return sb.ToString();
                                 .collect()
                         })
                         .unwrap_or_default();
+                    let msg = match locale {
+                        "en-US" => format!(
+                            "Loaded item #{item_id} \"{}\" details & files",
+                            truncate_str(title, 32)
+                        ),
+                        "ja-JP" => format!(
+                            "アイテム #{item_id}「{}」の詳細とファイル一覧を取得",
+                            truncate_str(title, 32)
+                        ),
+                        _ => format!("已读取素材 #{item_id}「{}」详情与文件列表", truncate_str(title, 32)),
+                    };
                     (
                         true,
-                        format!("已读取素材 #{item_id}「{}」详情与文件列表", truncate_str(title, 32)),
+                        msg,
                         json!({
                             "id": item_id,
                             "title": title,
@@ -1659,16 +1803,22 @@ return sb.ToString();
                         }),
                     )
                 }
-                Ok((None, _, _)) => (
-                    false,
-                    format!("未找到素材 #{item_id}"),
-                    json!({ "error": "素材不存在" }),
-                ),
-                Err(e) => (
-                    false,
-                    format!("读取素材详情失败：{}", e.message),
-                    json!({ "error": e.message }),
-                ),
+                Ok((None, _, _)) => {
+                    let msg = match locale {
+                        "en-US" => format!("Item #{item_id} not found"),
+                        "ja-JP" => format!("アイテム #{item_id} が見つかりません"),
+                        _ => format!("未找到素材 #{item_id}"),
+                    };
+                    (false, msg, json!({ "error": "item not found" }))
+                }
+                Err(e) => {
+                    let msg = match locale {
+                        "en-US" => format!("Failed to read item details: {}", e.message),
+                        "ja-JP" => format!("アイテム詳細の取得に失敗: {}", e.message),
+                        _ => format!("读取素材详情失败：{}", e.message),
+                    };
+                    (false, msg, json!({ "error": e.message }))
+                }
             }
         }
 
@@ -1679,10 +1829,15 @@ return sb.ToString();
                 .unwrap_or("")
                 .trim();
             if asset_path.is_empty() {
+                let msg = match locale {
+                    "en-US" => "assetPath is required",
+                    "ja-JP" => "assetPath が空です",
+                    _ => "assetPath 不能为空",
+                };
                 return (
                     false,
-                    "assetPath 不能为空".to_string(),
-                    json!({ "error": "assetPath 必填" }),
+                    msg.to_string(),
+                    json!({ "error": "assetPath required" }),
                 );
             }
             let mut mcp = match connect_mcp(state).await {
@@ -1690,7 +1845,7 @@ return sb.ToString();
                 Err(e) => {
                     return (
                         false,
-                        format!("Unity MCP 未连接：{}", e.message),
+                        mcp_err_msg(&e.message),
                         json!({ "error": e.message }),
                     );
                 }
@@ -1705,44 +1860,75 @@ return sb.ToString();
                  return \"OK:\" + p;"
             );
             match mcp.csharp(&code).await {
-                Ok(r) if r.starts_with("OK:") => (
-                    true,
-                    format!("已在 Unity Project 窗口定位：{asset_path}"),
-                    json!({ "ok": true, "path": asset_path }),
-                ),
-                Ok(r) => (
-                    false,
-                    format!("Unity 工程中未找到资源：{asset_path}"),
-                    json!({ "ok": false, "detail": r }),
-                ),
-                Err(e) => (
-                    false,
-                    format!("定位失败：{}", e.message),
-                    json!({ "error": e.message }),
-                ),
+                Ok(r) if r.starts_with("OK:") => {
+                    let msg = match locale {
+                        "en-US" => format!("Located in Unity Project window: {asset_path}"),
+                        "ja-JP" => format!("Unity Project ウィンドウで選択: {asset_path}"),
+                        _ => format!("已在 Unity Project 窗口定位：{asset_path}"),
+                    };
+                    (true, msg, json!({ "ok": true, "path": asset_path }))
+                }
+                Ok(r) => {
+                    let msg = match locale {
+                        "en-US" => format!("Asset not found in Unity project: {asset_path}"),
+                        "ja-JP" => format!("Unity プロジェクト内にアセットが見つかりません: {asset_path}"),
+                        _ => format!("Unity 工程中未找到资源：{asset_path}"),
+                    };
+                    (false, msg, json!({ "ok": false, "detail": r }))
+                }
+                Err(e) => {
+                    let msg = match locale {
+                        "en-US" => format!("Failed to locate asset: {}", e.message),
+                        "ja-JP" => format!("アセットの選択に失敗: {}", e.message),
+                        _ => format!("定位失败：{}", e.message),
+                    };
+                    (false, msg, json!({ "error": e.message }))
+                }
             }
         }
 
         "execute_unity_csharp" => {
             if !cfg.allow_unity_write {
+                let (summary, err) = match locale {
+                    "en-US" => (
+                        "Blocked write: \"Allow Unity Writes\" is currently disabled",
+                        "Read-only safety mode: \"Allow Unity Writes\" is disabled. Provide manual steps or ask the user to enable it in the header.",
+                    ),
+                    "ja-JP" => (
+                        "書き込みをブロック：「Unity 変更を許可」が無効です",
+                        "読み取り専用モードです。「Unity 変更を許可」が無効なため、手動手順を案内するかヘッダーで有効にするよう伝えてください。",
+                    ),
+                    _ => (
+                        "已拦截修改：当前未开启「允许修改 Unity」",
+                        "只读安全模式：用户未开启「允许修改 Unity」。请给出清晰的手动操作步骤或提醒用户在助手顶部开启该开关。",
+                    ),
+                };
                 return (
                     false,
-                    "已拦截修改：当前未开启「允许修改 Unity」".to_string(),
-                    json!({
-                        "error": "只读安全模式：用户未开启「允许修改 Unity」。请给出清晰的手动操作步骤或提醒用户在助手顶部开启该开关。"
-                    }),
+                    summary.to_string(),
+                    json!({ "error": err }),
                 );
             }
             let code = args.get("code").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let default_reason = match locale {
+                "en-US" => "Run Unity fix script",
+                "ja-JP" => "Unity 修正スクリプトを実行",
+                _ => "执行 Unity 修复脚本",
+            };
             let reason = args
                 .get("reason")
                 .and_then(|v| v.as_str())
-                .unwrap_or("执行 Unity 修复脚本");
+                .unwrap_or(default_reason);
             if code.is_empty() {
+                let msg = match locale {
+                    "en-US" => "code is required",
+                    "ja-JP" => "code が空です",
+                    _ => "code 不能为空",
+                };
                 return (
                     false,
-                    "code 不能为空".to_string(),
-                    json!({ "error": "code 必填" }),
+                    msg.to_string(),
+                    json!({ "error": "code required" }),
                 );
             }
             let mut mcp = match connect_mcp(state).await {
@@ -1750,7 +1936,7 @@ return sb.ToString();
                 Err(e) => {
                     return (
                         false,
-                        format!("Unity MCP 未连接：{}", e.message),
+                        mcp_err_msg(&e.message),
                         json!({ "error": e.message }),
                     );
                 }
@@ -1761,21 +1947,30 @@ return sb.ToString();
                 code.to_string()
             };
             match mcp.csharp(&guarded).await {
-                Ok(out) if out.trim() == "PROJECT_MISMATCH" => (
-                    false,
-                    "已拦截执行：当前打开的 Unity 工程与对话绑定的工程不一致".to_string(),
-                    json!({ "error": "PROJECT_MISMATCH" }),
-                ),
-                Ok(out) => (
-                    true,
-                    format!("已在 Unity 执行：{reason}"),
-                    json!({ "ok": true, "result": truncate_str(&out, 4000) }),
-                ),
-                Err(e) => (
-                    false,
-                    format!("Unity C# 执行失败：{}", e.message),
-                    json!({ "error": e.message }),
-                ),
+                Ok(out) if out.trim() == "PROJECT_MISMATCH" => {
+                    let msg = match locale {
+                        "en-US" => "Blocked execution: open Unity project does not match this thread's bound project",
+                        "ja-JP" => "実行をブロック：現在開いている Unity プロジェクトがこのスレッドの紐付け先と一致しません",
+                        _ => "已拦截执行：当前打开的 Unity 工程与对话绑定的工程不一致",
+                    };
+                    (false, msg.to_string(), json!({ "error": "PROJECT_MISMATCH" }))
+                }
+                Ok(out) => {
+                    let msg = match locale {
+                        "en-US" => format!("Executed in Unity: {reason}"),
+                        "ja-JP" => format!("Unity で実行しました: {reason}"),
+                        _ => format!("已在 Unity 执行：{reason}"),
+                    };
+                    (true, msg, json!({ "ok": true, "result": truncate_str(&out, 4000) }))
+                }
+                Err(e) => {
+                    let msg = match locale {
+                        "en-US" => format!("Unity C# execution failed: {}", e.message),
+                        "ja-JP" => format!("Unity C# の実行に失敗: {}", e.message),
+                        _ => format!("Unity C# 执行失败：{}", e.message),
+                    };
+                    (false, msg, json!({ "error": e.message }))
+                }
             }
         }
 
@@ -1786,43 +1981,67 @@ return sb.ToString();
                 .unwrap_or("")
                 .trim();
             if sid.is_empty() {
+                let msg = match locale {
+                    "en-US" => "Missing skill id",
+                    "ja-JP" => "skill id が指定されていません",
+                    _ => "缺少 skill id",
+                };
                 return (
                     false,
-                    "缺少 skill id".to_string(),
+                    msg.to_string(),
                     json!({ "error": "id is required" }),
                 );
             }
             match agent_skills::get_skill(&state.data_dir, sid) {
-                Some(sk) => (
-                    true,
-                    format!("已加载技能「{}」", sk.name),
-                    json!({
-                        "id": sk.id,
-                        "name": sk.name,
-                        "category": sk.category,
-                        "summary": sk.summary,
-                        "content": sk.content,
-                    }),
-                ),
+                Some(sk) => {
+                    let msg = match locale {
+                        "en-US" => format!("Loaded skill \"{}\"", sk.name),
+                        "ja-JP" => format!("スキル「{}」を読み込みました", sk.name),
+                        _ => format!("已加载技能「{}」", sk.name),
+                    };
+                    (
+                        true,
+                        msg,
+                        json!({
+                            "id": sk.id,
+                            "name": sk.name,
+                            "category": sk.category,
+                            "summary": sk.summary,
+                            "content": sk.content,
+                        }),
+                    )
+                }
                 None => {
                     let avail: Vec<String> = agent_skills::list_skills(&state.data_dir)
                         .into_iter()
                         .map(|s| s.id)
                         .collect();
+                    let msg = match locale {
+                        "en-US" => format!("Skill not found: {sid}"),
+                        "ja-JP" => format!("スキル {sid} が見つかりません"),
+                        _ => format!("未找到技能 {sid}"),
+                    };
                     (
                         false,
-                        format!("未找到技能 {sid}"),
+                        msg,
                         json!({ "error": "skill not found", "availableIds": avail }),
                     )
                 }
             }
         }
 
-        other => (
-            false,
-            format!("未知工具：{other}"),
-            json!({ "error": format!("unknown tool: {other}") }),
-        ),
+        other => {
+            let msg = match locale {
+                "en-US" => format!("Unknown tool: {other}"),
+                "ja-JP" => format!("不明なツール: {other}"),
+                _ => format!("未知工具：{other}"),
+            };
+            (
+                false,
+                msg,
+                json!({ "error": format!("unknown tool: {other}") }),
+            )
+        }
     }
 }
 
@@ -2367,15 +2586,40 @@ async fn generate_short_title(
     cfg: &AgentConfig,
     user_text: &str,
     assistant_reply: &str,
+    locale: &str,
 ) -> Option<String> {
-    let prompt = format!(
-        "请根据下面这轮 Unity/VRChat 改模对话，提炼一个简洁的中文主题标题（6~14字，不要引号、不要句号、不要编号、直接输出标题本身）：\n\n用户：{}\n\n助手摘要：{}",
-        truncate_str(user_text, 240),
-        truncate_str(assistant_reply, 360)
-    );
+    let (sys_prompt, user_prompt, max_len) = match locale {
+        "en-US" => (
+            "You generate short conversation titles. Output only the concise English title itself.",
+            format!(
+                "Based on this Unity/VRChat modding exchange, write a concise English title (3-7 words, no quotes, no trailing punctuation, no numbering, output only the title):\n\nUser: {}\n\nAssistant summary: {}",
+                truncate_str(user_text, 240),
+                truncate_str(assistant_reply, 360)
+            ),
+            48,
+        ),
+        "ja-JP" => (
+            "会話タイトル生成アシスタントです。短い日本語タイトルのみを出力してください。",
+            format!(
+                "以下の Unity/VRChat 改変の会話から、簡潔な日本語タイトル（6〜16文字、引用符・句点・番号なし、タイトル本文のみ）を作成してください：\n\nユーザー：{}\n\nアシスタント要約：{}",
+                truncate_str(user_text, 240),
+                truncate_str(assistant_reply, 360)
+            ),
+            24,
+        ),
+        _ => (
+            "你是对话标题生成助手，只输出简短中文标题本身。",
+            format!(
+                "请根据下面这轮 Unity/VRChat 改模对话，提炼一个简洁的中文主题标题（6~14字，不要引号、不要句号、不要编号、直接输出标题本身）：\n\n用户：{}\n\n助手摘要：{}",
+                truncate_str(user_text, 240),
+                truncate_str(assistant_reply, 360)
+            ),
+            24,
+        ),
+    };
     let msgs = vec![
-        json!({ "role": "system", "content": "你是对话标题生成助手，只输出简短中文标题本身。" }),
-        json!({ "role": "user", "content": prompt }),
+        json!({ "role": "system", "content": sys_prompt }),
+        json!({ "role": "user", "content": user_prompt }),
     ];
     let (raw, _) = call_llm_simple(client, cfg, &msgs, 48, 12).await.ok()?;
     let first_line = raw
@@ -2394,7 +2638,7 @@ async fn generate_short_title(
     if cleaned.chars().count() < 2 {
         return None;
     }
-    Some(truncate_str(cleaned, 24))
+    Some(truncate_str(cleaned, max_len))
 }
 
 async fn compact_thread_handler(
@@ -2407,10 +2651,15 @@ async fn compact_thread_handler(
         .and_then(|b| b.get("compactAll"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let req_locale = body
+        .as_ref()
+        .and_then(|b| b.get("locale"))
+        .and_then(|v| v.as_str());
 
-    let (cfg, prev_summary, prev_compacted_id, uncompacted) = {
+    let (cfg, locale, prev_summary, prev_compacted_id, uncompacted) = {
         let conn = state.db.conn()?;
         let cfg = load_agent_config(&conn);
+        let locale = resolve_agent_locale(&conn, req_locale);
         if !cfg.is_ready() {
             return Err(ApiError(AppError::invalid("尚未配置 AI 模型 API，无法执行上下文压缩")));
         }
@@ -2433,7 +2682,7 @@ async fn compact_thread_handler(
             })?
             .filter_map(|r| r.ok())
             .collect();
-        (cfg, prev_sum.unwrap_or_default(), prev_cid, rows)
+        (cfg, locale, prev_sum.unwrap_or_default(), prev_cid, rows)
     };
 
     if uncompacted.len() < 2 {
@@ -2455,21 +2704,44 @@ async fn compact_thread_handler(
         .unwrap_or(prev_compacted_id);
 
     let mut transcript = String::new();
+    let (prev_hdr, turn_hdr, user_lbl, asst_lbl, compact_sys) = match locale {
+        "en-US" => (
+            "[Previously compacted context summary]\n",
+            "[Conversation turns to merge and compact]\n",
+            "User",
+            "Assistant",
+            "You are the context compaction engine for the VRChat/Unity modding AI assistant. Distill the conversation history into a concise, structured English working-memory summary (under 700 words) preserving:\n1. Current Unity project, scene, Avatar base, and key configuration state\n2. Identified issues (pink materials, PhysBone limits, Missing Script, Shader/MA components, etc.) with exact object/asset paths\n3. Changes already executed and decisions made by the user\n4. Referenced AssetVault item IDs/names and remaining TODOs\nOutput only the summary body with no preamble.",
+        ),
+        "ja-JP" => (
+            "【これまでの圧縮済みコンテキスト要約】\n",
+            "【今回統合・圧縮する会話ログ】\n",
+            "ユーザー",
+            "AIアシスタント",
+            "あなたは VRChat/Unity 改変 AI アシスタントのコンテキスト圧縮エンジンです。会話履歴を簡潔で構造化された日本語の作業メモリ要約（900文字以内）に整理し、以下を必ず残してください：\n1. 現在の Unity プロジェクト／シーン／Avatar 素体と主要設定状態\n2. 発見された問題（ピンクマテリアル、PhysBone 超過、Missing Script、Shader/MA コンポーネント等）と具体的なオブジェクト／パス名\n3. 実行済みの変更とユーザーの決定事項\n4. 参照された AssetVault アイテム ID・名称と残りの TODO\n挨拶なしで要約本文のみを出力してください。",
+        ),
+        _ => (
+            "【此前已压缩的上下文摘要】\n",
+            "【本次需要合并压缩的对话记录】\n",
+            "用户",
+            "AI助手",
+            "你是 VRChat/Unity 改模 AI 助手的上下文压缩引擎。请将历史对话提炼成精炼、结构化的简体中文工作记忆摘要（不超过 900 字），必须保留：\n1. 当前 Unity 工程/场景/Avatar 素体与核心配置状态\n2. 已发现的问题（如粉红材质、PhysBone 超限、Missing Script、Shader/MA 组件等）及具体物体/路径名\n3. 已经执行过的修改或用户做出的决定\n4. 引用过的 AssetVault 素材 ID/名称与待办事项\n直接输出摘要正文，不要寒暄。",
+        ),
+    };
     if !prev_summary.trim().is_empty() {
-        transcript.push_str("【此前已压缩的上下文摘要】\n");
+        transcript.push_str(prev_hdr);
         transcript.push_str(prev_summary.trim());
         transcript.push_str("\n\n");
     }
-    transcript.push_str("【本次需要合并压缩的对话记录】\n");
+    transcript.push_str(turn_hdr);
     for (_, role, content) in to_compact {
-        let who = if role == "user" { "用户" } else { "AI助手" };
-        transcript.push_str(&format!("{who}：{}\n\n", truncate_str(content, 1600)));
+        let who = if role == "user" { user_lbl } else { asst_lbl };
+        transcript.push_str(&format!("{who}: {}\n\n", truncate_str(content, 1600)));
     }
 
     let msgs = vec![
         json!({
             "role": "system",
-            "content": "你是 VRChat/Unity 改模 AI 助手的上下文压缩引擎。请将历史对话提炼成精炼、结构化的简体中文工作记忆摘要（不超过 900 字），必须保留：\n1. 当前 Unity 工程/场景/Avatar 素体与核心配置状态\n2. 已发现的问题（如粉红材质、PhysBone 超限、Missing Script、Shader/MA 组件等）及具体物体/路径名\n3. 已经执行过的修改或用户做出的决定\n4. 引用过的 AssetVault 素材 ID/名称与待办事项\n直接输出摘要正文，不要寒暄。"
+            "content": compact_sys
         }),
         json!({
             "role": "user",
@@ -2595,6 +2867,7 @@ async fn chat_in_thread(
         .ok_or_else(|| AppError::invalid("message 必填"))?;
 
     let ctx = body.get("context");
+    let req_locale = body.get("locale").and_then(|v| v.as_str());
     let ctx_item_id = ctx.and_then(|c| c.get("selectedItemId")).and_then(|v| v.as_i64());
     let ctx_avatar = ctx.and_then(|c| c.get("avatarName")).and_then(|v| v.as_str()).map(|s| s.to_string());
     let ctx_project_path = ctx
@@ -2603,9 +2876,10 @@ async fn chat_in_thread(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let (cfg, thread_proj_name, history_msgs, user_msg_id, user_msg_at, selected_item_hint) = {
+    let (cfg, locale, thread_proj_name, history_msgs, user_msg_id, user_msg_at, selected_item_hint) = {
         let conn = state.db.conn()?;
         let cfg = load_agent_config(&conn);
+        let locale = resolve_agent_locale(&conn, req_locale);
         if !cfg.is_ready() {
             return Err(ApiError(AppError::invalid(
                 "尚未配置 AI 模型接口：请点击右上角「⚙ 配置模型」填写 OpenAI 兼容 API 地址（如 DeepSeek / 硅基流动 / 本地 Ollama）与模型名称。",
@@ -2667,7 +2941,7 @@ async fn chat_in_thread(
             })
         });
 
-        (cfg, proj_name, hist, uid, now, item_hint)
+        (cfg, locale, proj_name, hist, uid, now, item_hint)
     };
 
     let mut sys_lines = vec![
@@ -2700,6 +2974,9 @@ async fn chat_in_thread(
         sys_lines.push(format!(
             "用户在 AssetVault 右侧速览区当前选中的素材：{ih}（可用 get_item_details 查看其完整说明与文件）"
         ));
+    }
+    if let Some(rule) = locale_prompt_rule(locale) {
+        sys_lines.push(rule.to_string());
     }
 
     let mut llm_messages: Vec<Value> = Vec::with_capacity(history_msgs.len() + 2);
@@ -2790,7 +3067,7 @@ async fn chat_in_thread(
                     .unwrap_or("{}");
                 let parsed_args =
                     serde_json::from_str::<Value>(raw_args).unwrap_or_else(|_| json!({}));
-                let label = tool_display_label(&fn_name, &parsed_args);
+                let label = tool_display_label(&fn_name, &parsed_args, locale);
                 let t0 = Instant::now();
                 let (ok, summary, result_json) = execute_agent_tool(
                     &state,
@@ -2798,6 +3075,7 @@ async fn chat_in_thread(
                     &fn_name,
                     &parsed_args,
                     ctx_project_path.as_deref(),
+                    locale,
                 )
                 .await;
                 let duration_ms = t0.elapsed().as_millis() as u64;
@@ -3006,6 +3284,7 @@ async fn chat_in_thread_stream(
     let has_images = !turn_image_data_urls.is_empty();
 
     let ctx = body.get("context");
+    let req_locale = body.get("locale").and_then(|v| v.as_str());
     let ctx_item_id = ctx.and_then(|c| c.get("selectedItemId")).and_then(|v| v.as_i64());
     let ctx_avatar = ctx
         .and_then(|c| c.get("avatarName"))
@@ -3019,6 +3298,7 @@ async fn chat_in_thread_stream(
 
     let (
         cfg,
+        locale,
         thread_proj_name,
         title_locked,
         prior_assistant_count,
@@ -3032,6 +3312,7 @@ async fn chat_in_thread_stream(
     ) = {
         let conn = state.db.conn()?;
         let cfg = load_agent_config(&conn);
+        let locale = resolve_agent_locale(&conn, req_locale);
         if !cfg.is_ready() {
             return Err(ApiError(AppError::invalid(
                 "尚未配置 AI 模型 API：请前往「设置 → AI 模型与多厂商 API」选择厂商并填写 API Key。",
@@ -3118,6 +3399,7 @@ async fn chat_in_thread_stream(
 
         (
             cfg,
+            locale,
             proj_name,
             t_locked != 0,
             prior_asst_cnt,
@@ -3186,6 +3468,9 @@ async fn chat_in_thread_stream(
                 "用户在 AssetVault 右侧速览区当前选中的素材：{ih}（可用 get_item_details 查看其完整说明与文件）"
             ));
         }
+        if let Some(rule) = locale_prompt_rule(locale) {
+            sys_lines.push(rule.to_string());
+        }
 
         let skills_section = agent_skills::skills_prompt_section(&state.data_dir, &skill_ids);
         if !skills_section.trim().is_empty() {
@@ -3195,7 +3480,12 @@ async fn chat_in_thread_stream(
 
         if !context_summary.trim().is_empty() {
             sys_lines.push(String::new());
-            sys_lines.push("【此前对话的压缩记忆摘要（请延续其中上下文）】".to_string());
+            let sum_hdr = match locale {
+                "en-US" => "[Compressed memory summary from earlier in this conversation — continue with this context]",
+                "ja-JP" => "【これまでの会話の圧縮メモリ要約（文脈を引き継いでください）】",
+                _ => "【此前对话的压缩记忆摘要（请延续其中上下文）】",
+            };
+            sys_lines.push(sum_hdr.to_string());
             sys_lines.push(context_summary.trim().to_string());
         }
 
@@ -3465,7 +3755,7 @@ async fn chat_in_thread_stream(
                         .unwrap_or("{}");
                     let parsed_args =
                         serde_json::from_str::<Value>(raw_args).unwrap_or_else(|_| json!({}));
-                    let label = tool_display_label(&fn_name, &parsed_args);
+                    let label = tool_display_label(&fn_name, &parsed_args, locale);
 
                     let _ = tx
                         .send(sse_json(
@@ -3488,6 +3778,7 @@ async fn chat_in_thread_stream(
                         &fn_name,
                         &parsed_args,
                         ctx_project_path.as_deref(),
+                        locale,
                     )
                     .await;
                     let duration_ms = t0.elapsed().as_millis() as u64;
@@ -3746,7 +4037,7 @@ async fn chat_in_thread_stream(
                 // Auto-name the thread after the first assistant reply if user hasn't manually renamed it.
                 if !title_locked && prior_assistant_count == 0 && !tx.is_closed() {
                     if let Some(auto_title) =
-                        generate_short_title(&client, &cfg, &user_text, &final_reply).await
+                        generate_short_title(&client, &cfg, &user_text, &final_reply, locale).await
                     {
                         if let Ok(conn) = state.db.conn() {
                             let still_unlocked: bool = conn
@@ -3784,4 +4075,48 @@ async fn chat_in_thread_stream(
         rx.recv().await.map(|ev| (ev, rx))
     });
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_normalize_agent_locale() {
+        assert_eq!(normalize_agent_locale("en"), "en-US");
+        assert_eq!(normalize_agent_locale("en-GB"), "en-US");
+        assert_eq!(normalize_agent_locale("ja"), "ja-JP");
+        assert_eq!(normalize_agent_locale("JA-jp"), "ja-JP");
+        assert_eq!(normalize_agent_locale("zh-CN"), "zh-CN");
+        assert_eq!(normalize_agent_locale(""), "zh-CN");
+    }
+
+    #[test]
+    fn test_locale_prompt_rule() {
+        assert!(locale_prompt_rule("zh-CN").is_none());
+        let en = locale_prompt_rule("en-US").unwrap();
+        assert!(en.contains("in English"));
+        let ja = locale_prompt_rule("ja-JP").unwrap();
+        assert!(ja.contains("日本語"));
+    }
+
+    #[test]
+    fn test_tool_display_label_localized() {
+        let empty = json!({});
+        assert!(tool_display_label("get_unity_context", &empty, "zh-CN").contains("读取 Unity"));
+        assert!(tool_display_label("get_unity_context", &empty, "en-US").contains("Read Unity"));
+        assert!(tool_display_label("get_unity_context", &empty, "ja-JP").contains("Unity エディタ"));
+
+        let avatar = json!({ "rootName": "Manuka" });
+        assert!(tool_display_label("inspect_unity_avatar", &avatar, "en-US").contains("Manuka"));
+        assert!(tool_display_label("inspect_unity_avatar", &avatar, "ja-JP").contains("診断"));
+
+        let search = json!({ "query": "hair" });
+        assert!(tool_display_label("search_vault_items", &search, "en-US").contains("Search library"));
+        assert!(tool_display_label("search_vault_items", &search, "ja-JP").contains("ライブラリ検索"));
+
+        let skill = json!({ "id": "ma-fix" });
+        assert!(tool_display_label("read_skill", &skill, "en-US").contains("Load modding skill"));
+        assert!(tool_display_label("read_skill", &skill, "ja-JP").contains("改変スキル"));
+    }
 }

@@ -23,6 +23,11 @@ export const { messages: coreMessages, tm: tCore, useModuleT: useCoreT } = creat
     "ja-JP": "監視フォルダで新しい素材を検出しキューに追加しました: {name}",
   },
   "app.viewJobs": { "zh-CN": "查看作业", "en-US": "View Jobs", "ja-JP": "ジョブを見る" },
+  "app.installUpdateBtn": { "zh-CN": "一键下载并更新", "en-US": "Download & Install Update", "ja-JP": "今すぐダウンロードして更新" },
+  "app.installingUpdate": { "zh-CN": "正在下载并校验更新包…", "en-US": "Downloading & verifying update…", "ja-JP": "更新パッケージをダウンロード・検証中…" },
+  "app.updateRestarting": { "zh-CN": "更新包已就绪，正在重启应用完成更新…", "en-US": "Update ready. Restarting AssetVault to apply…", "ja-JP": "更新の準備が完了しました。再起動して適用します…" },
+  "app.updateInstallFail": { "zh-CN": "自动更新失败：{err}", "en-US": "Auto-update failed: {err}", "ja-JP": "自動更新に失敗しました: {err}" },
+  "nav.shortcuts": { "zh-CN": "快捷键一览 (?)", "en-US": "Keyboard Shortcuts (?)", "ja-JP": "ショートカット一覧 (?)" },
 
   // SearchBar.tsx
   "search.suggestionsAria": { "zh-CN": "搜索补全", "en-US": "Search suggestions", "ja-JP": "検索候補" },
