@@ -147,6 +147,9 @@ export interface SettingsResponse {
   liteUi?: boolean;
   autoCheckUpdate?: boolean;
   backupKeepCount?: number;
+  autoBackupIntervalDays?: number;
+  dbHealth?: { ok: boolean; result: string; checkedAt: string } | null;
+  secretsEncrypted?: boolean;
   themeMode?: "dark" | "light" | "system";
   uiLocale?: "system" | "zh-CN" | "en-US" | "ja-JP";
   serverUrl?: string;

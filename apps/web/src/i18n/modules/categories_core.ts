@@ -28,6 +28,21 @@ export const { messages: coreMessages, tm: tCore, useModuleT: useCoreT } = creat
   "app.updateRestarting": { "zh-CN": "更新包已就绪，正在重启应用完成更新…", "en-US": "Update ready. Restarting AssetVault to apply…", "ja-JP": "更新の準備が完了しました。再起動して適用します…" },
   "app.updateInstallFail": { "zh-CN": "自动更新失败：{err}", "en-US": "Auto-update failed: {err}", "ja-JP": "自動更新に失敗しました: {err}" },
   "nav.shortcuts": { "zh-CN": "快捷键一览 (?)", "en-US": "Keyboard Shortcuts (?)", "ja-JP": "ショートカット一覧 (?)" },
+  "settings.autoBackupLabel": { "zh-CN": "定时自动备份", "en-US": "Scheduled Auto-Backup", "ja-JP": "定期自動バックアップ" },
+  "settings.autoBackupOff": { "zh-CN": "关闭（仅手动备份）", "en-US": "Off (Manual only)", "ja-JP": "オフ（手動のみ）" },
+  "settings.autoBackup1d": { "zh-CN": "每天一次", "en-US": "Every day", "ja-JP": "毎日" },
+  "settings.autoBackup3d": { "zh-CN": "每 3 天一次", "en-US": "Every 3 days", "ja-JP": "3日ごと" },
+  "settings.autoBackup7d": { "zh-CN": "每周一次（推荐）", "en-US": "Weekly (Recommended)", "ja-JP": "毎週（推奨）" },
+  "settings.autoBackup14d": { "zh-CN": "每 14 天一次", "en-US": "Every 14 days", "ja-JP": "14日ごと" },
+  "settings.autoBackup30d": { "zh-CN": "每 30 天一次", "en-US": "Every 30 days", "ja-JP": "30日ごと" },
+  "settings.autoBackupHint": {
+    "zh-CN": "开启后，后台会在到期时自动创建一致性备份并按保留份数裁剪旧备份。",
+    "en-US": "When enabled, AssetVault creates verified backups automatically when due and prunes older copies.",
+    "ja-JP": "有効にすると、期限到来時に自動で整合性バックアップを作成し、保持件数を超えた古いバックアップを整理します。",
+  },
+  "settings.dbHealthOk": { "zh-CN": "数据库自检正常", "en-US": "SQLite Quick Check: OK", "ja-JP": "DB 自動点検: 正常" },
+  "settings.dbHealthWarn": { "zh-CN": "数据库自检异常：{msg}", "en-US": "SQLite Check Issue: {msg}", "ja-JP": "DB 点検異常: {msg}" },
+  "settings.dpapiEnabled": { "zh-CN": "密钥已启用 Windows DPAPI 本地加密", "en-US": "Secrets protected by Windows DPAPI", "ja-JP": "認証情報は Windows DPAPI で暗号化保護" },
 
   // SearchBar.tsx
   "search.suggestionsAria": { "zh-CN": "搜索补全", "en-US": "Search suggestions", "ja-JP": "検索候補" },

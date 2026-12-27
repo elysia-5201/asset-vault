@@ -252,19 +252,20 @@ pub fn parse_iso_ms(s: &str) -> Option<i64> {
 
 pub fn get_setting(db: &DbPool, key: &str) -> ApiResult<Option<String>> {
     let conn = db.conn()?;
-    let val = conn
+    let val: Option<String> = conn
         .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0))
         .optional()?;
-    Ok(val)
+    Ok(val.map(|v| av_core::secret::unprotect_setting_value(key, &v)))
 }
 
 pub fn set_setting(db: &DbPool, key: &str, value: Option<&str>) -> ApiResult<()> {
     let conn = db.conn()?;
     match value {
         Some(v) => {
+            let stored = av_core::secret::protect_setting_value(key, v);
             conn.execute(
                 "INSERT INTO settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![key, v],
+                params![key, stored],
             )?;
         }
         None => {

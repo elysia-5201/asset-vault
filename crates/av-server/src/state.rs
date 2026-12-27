@@ -38,6 +38,8 @@ pub struct AppState {
     pub search_paused: Arc<std::sync::atomic::AtomicBool>,
     pub watch_reload: Arc<tokio::sync::Notify>,
     pub active_watches: Arc<Mutex<Vec<String>>>,
+    pub db_health: Arc<Mutex<Option<Value>>>,
+    pub maintenance_wakeup: Arc<tokio::sync::Notify>,
 }
 
 impl AppState {
@@ -81,6 +83,8 @@ impl AppState {
             search_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             watch_reload: Arc::new(tokio::sync::Notify::new()),
             active_watches: Arc::new(Mutex::new(Vec::new())),
+            db_health: Arc::new(Mutex::new(None)),
+            maintenance_wakeup: Arc::new(tokio::sync::Notify::new()),
         }
     }
 

@@ -37,11 +37,18 @@ async fn api_health(State(state): State<AppState>) -> Result<Json<serde_json::Va
         Some(u) if !u.trim().is_empty() => vec![u],
         _ => vec!["http://127.0.0.1:8080/mcp".to_string()],
     };
+    let db_health = state
+        .db_health
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
     Ok(Json(json!({
         "ok": true,
         "engine": "rust",
         "version": state.version,
         "dbPath": state.db.path().to_string_lossy(),
+        "dbHealth": db_health,
+        "secretsEncrypted": av_core::secret::dpapi_supported(),
         "roots": roots,
         "counts": counts,
         "unity_mcp": {

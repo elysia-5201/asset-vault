@@ -1525,6 +1525,7 @@ export async function updateSettings(patch: Partial<{
   liteUi: boolean;
   autoCheckUpdate: boolean;
   backupKeepCount: number;
+  autoBackupIntervalDays: number;
   themeMode: "dark" | "light" | "system";
   uiLocale: "system" | "zh-CN" | "en-US" | "ja-JP";
   searchSynonymsCustom: string;

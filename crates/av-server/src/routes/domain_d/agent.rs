@@ -83,6 +83,7 @@ fn load_setting(conn: &Connection, key: &str) -> String {
         r.get::<_, String>(0)
     })
     .ok()
+    .map(|v| av_core::secret::unprotect_setting_value(key, &v))
     .unwrap_or_default()
     .trim()
     .to_string()

@@ -7,3 +7,4 @@ pub mod booth;
 pub mod archive;
 pub mod synonyms;
 pub mod translate;
+pub mod secret;

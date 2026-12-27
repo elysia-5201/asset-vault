@@ -34,19 +34,22 @@ pub struct AssetPathRow {
 
 pub fn get_setting(db: &DbPool, key: &str) -> AppResult<Option<String>> {
     let conn = db.conn()?;
-    conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0))
+    let raw: Option<String> = conn
+        .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0))
         .optional()
-        .map_err(|e| AppError::internal(format!("get_setting({key}): {e}")))
+        .map_err(|e| AppError::internal(format!("get_setting({key}): {e}")))?;
+    Ok(raw.map(|v| av_core::secret::unprotect_setting_value(key, &v)))
 }
 
 pub fn set_setting(db: &DbPool, key: &str, value: Option<&str>) -> AppResult<()> {
     let conn = db.conn()?;
     match value {
         Some(v) => {
+            let stored = av_core::secret::protect_setting_value(key, v);
             conn.execute(
                 "INSERT INTO settings(key, value) VALUES (?1, ?2) \
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![key, v],
+                params![key, stored],
             )
             .map_err(|e| AppError::internal(format!("set_setting({key}): {e}")))?;
         }

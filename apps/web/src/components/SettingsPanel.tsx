@@ -92,6 +92,7 @@ export function SettingsPanel(props: {
     liteUi: false,
     autoCheckUpdate: false,
     backupKeepCount: 10,
+    autoBackupIntervalDays: 0,
     themeMode: "dark" as "dark" | "light" | "system",
     uiLocale: preference as LocalePreference,
     searchSynonymsCustom: "",
@@ -177,6 +178,9 @@ export function SettingsPanel(props: {
         backupKeepCount: typeof s.backupKeepCount === "number" && Number.isFinite(s.backupKeepCount)
           ? Math.max(1, Math.min(100, Math.round(s.backupKeepCount)))
           : 10,
+        autoBackupIntervalDays: typeof s.autoBackupIntervalDays === "number" && Number.isFinite(s.autoBackupIntervalDays)
+          ? Math.max(0, Math.min(90, Math.round(s.autoBackupIntervalDays)))
+          : 0,
         themeMode: s.themeMode === "light" || s.themeMode === "system" ? s.themeMode : "dark",
         uiLocale: normalizeLocalePreference(s.uiLocale),
         searchSynonymsCustom: s.searchSynonymsCustom ?? "",
@@ -525,6 +529,11 @@ export function SettingsPanel(props: {
       ? Math.max(1, Math.min(100, Math.round(settings.backupKeepCount)))
       : 10;
     if (keepCount !== baseKeep) patch.backupKeepCount = keepCount;
+    const autoBackupDays = Math.max(0, Math.min(90, Math.round(Number(draft.autoBackupIntervalDays) || 0)));
+    const baseAutoBackup = typeof settings?.autoBackupIntervalDays === "number" && Number.isFinite(settings.autoBackupIntervalDays)
+      ? Math.max(0, Math.min(90, Math.round(settings.autoBackupIntervalDays)))
+      : 0;
+    if (autoBackupDays !== baseAutoBackup) patch.autoBackupIntervalDays = autoBackupDays;
     const baseTheme = settings?.themeMode === "light" || settings?.themeMode === "system" ? settings.themeMode : "dark";
     if (draft.themeMode !== baseTheme) patch.themeMode = draft.themeMode;
     const baseLocale = normalizeLocalePreference(settings?.uiLocale);
@@ -1084,8 +1093,38 @@ export function SettingsPanel(props: {
                       backupKeepCount: Math.max(1, Math.min(100, Number(e.target.value) || 1)),
                     }))}
                   />
+                  <label className="hint" htmlFor="settings-auto-backup" style={{ marginLeft: "8px" }}>{tc2("settings.autoBackupLabel")}</label>
+                  <select
+                    id="settings-auto-backup"
+                    value={draft.autoBackupIntervalDays}
+                    disabled={!!busy}
+                    onChange={(e) => setDraft((d) => ({
+                      ...d,
+                      autoBackupIntervalDays: Math.max(0, Math.min(90, Number(e.target.value) || 0)),
+                    }))}
+                  >
+                    <option value={0}>{tc2("settings.autoBackupOff")}</option>
+                    <option value={1}>{tc2("settings.autoBackup1d")}</option>
+                    <option value={3}>{tc2("settings.autoBackup3d")}</option>
+                    <option value={7}>{tc2("settings.autoBackup7d")}</option>
+                    <option value={14}>{tc2("settings.autoBackup14d")}</option>
+                    <option value={30}>{tc2("settings.autoBackup30d")}</option>
+                  </select>
                   <span className="spacer" />
                   <button type="button" className="btn primary" disabled={!!busy} onClick={doSave}>{t("settings.saveBtn")}</button>
+                </div>
+                <div className="hint" style={{ marginTop: "6px" }}>{tc2("settings.autoBackupHint")}</div>
+                <div className="row wrap" style={{ gap: "6px", marginTop: "8px", alignItems: "center" }}>
+                  {settings?.dbHealth && (
+                    <Badge tone={settings.dbHealth.ok ? "ok" : "bad"}>
+                      {settings.dbHealth.ok
+                        ? tc2("settings.dbHealthOk")
+                        : tc2("settings.dbHealthWarn", { msg: settings.dbHealth.result })}
+                    </Badge>
+                  )}
+                  {settings?.secretsEncrypted && (
+                    <Badge tone="ok">{tc2("settings.dpapiEnabled")}</Badge>
+                  )}
                 </div>
               </div>
             </section>

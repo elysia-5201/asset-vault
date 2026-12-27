@@ -424,6 +424,11 @@ fn settings_payload(state: &AppState) -> ApiResult<Value> {
         .and_then(|s| s.trim().parse::<i64>().ok())
         .map(|n| n.clamp(1, 100))
         .unwrap_or(10);
+    let auto_backup_interval_days = get_setting_val(&state.db, "auto_backup_interval_days")?
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .map(|n| n.clamp(0, 90))
+        .unwrap_or(0);
+    let db_health = state.db_health.lock().ok().and_then(|g| g.clone());
     let theme_mode = match get_setting_val(&state.db, "theme_mode")?
         .unwrap_or_default()
         .trim()
@@ -559,6 +564,9 @@ fn settings_payload(state: &AppState) -> ApiResult<Value> {
         "liteUi": lite_ui,
         "autoCheckUpdate": auto_check_update,
         "backupKeepCount": backup_keep_count,
+        "autoBackupIntervalDays": auto_backup_interval_days,
+        "dbHealth": db_health,
+        "secretsEncrypted": av_core::secret::dpapi_supported(),
         "themeMode": theme_mode,
         "uiLocale": ui_locale,
         "searchSynonymsCustom": search_synonyms_custom,
@@ -686,6 +694,10 @@ async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>) ->
     let next_start_minimized = body.get("startMinimized").and_then(|v| v.as_bool());
     let next_lite_ui = body.get("liteUi").and_then(|v| v.as_bool());
     let next_auto_check_update = body.get("autoCheckUpdate").and_then(|v| v.as_bool());
+    let next_auto_backup_interval_days: Option<i64> = body
+        .get("autoBackupIntervalDays")
+        .and_then(|v| v.as_i64())
+        .map(|n| n.clamp(0, 90));
     let next_search_synonyms_custom: Option<String> = match body.get("searchSynonymsCustom") {
         Some(Value::Null) => Some(String::new()),
         Some(Value::String(s)) => Some(s.replace("\r\n", "\n").trim().to_string()),
@@ -840,6 +852,12 @@ async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>) ->
     }
     if let Some(n) = next_backup_keep_count {
         set_setting_val(&state.db, "backup_keep_count", Some(&n.to_string()))?;
+    }
+    if let Some(days) = next_auto_backup_interval_days {
+        set_setting_val(&state.db, "auto_backup_interval_days", Some(&days.to_string()))?;
+        if days > 0 {
+            state.maintenance_wakeup.notify_one();
+        }
     }
     if let Some(ref tm) = next_theme_mode {
         set_setting_val(&state.db, "theme_mode", Some(tm))?;

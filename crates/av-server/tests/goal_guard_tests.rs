@@ -1,4 +1,8 @@
+use av_core::secret::{is_protected_secret, DPAPI_PREFIX};
 use av_db::pool::DbPool;
+use av_server::maintenance_daemon::{
+    maybe_run_scheduled_backup, migrate_plaintext_secrets_to_dpapi, run_db_quick_check,
+};
 use av_server::routes::domain_d::avatar_health::{parse_avatar_health, parse_build_state};
 use av_server::routes::domain_d::common::base64_encode;
 use av_server::state::AppState;
@@ -254,4 +258,76 @@ async fn avatar_health_build_endpoints_enforce_origin_and_report_lookup() {
     assert_eq!(r_status_missing.status().as_u16(), 404);
 
     handle.shutdown().await;
+}
+
+#[test]
+fn dpapi_secret_storage_migration_and_db_maintenance() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let db = DbPool::open(&data_dir.join("vault.db")).unwrap();
+
+    // 1. Simulate legacy plaintext secret written directly into SQLite.
+    {
+        let conn = db.conn().unwrap();
+        conn.execute(
+            "INSERT INTO settings(key, value) VALUES ('agent_api_key', 'sk-legacy-plain-123')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO settings(key, value) VALUES ('ui_locale', 'en-US')",
+            [],
+        )
+        .unwrap();
+    }
+
+    // Legacy plaintext reads seamlessly before migration.
+    assert_eq!(
+        av_db::repo::get_setting(&db, "agent_api_key").unwrap().as_deref(),
+        Some("sk-legacy-plain-123")
+    );
+
+    // 2. Startup migration encrypts sensitive rows with DPAPI while leaving non-sensitive intact.
+    let migrated = migrate_plaintext_secrets_to_dpapi(&db);
+    #[cfg(target_os = "windows")]
+    {
+        assert_eq!(migrated, 1);
+        let raw_in_db: String = db
+            .conn()
+            .unwrap()
+            .query_row("SELECT value FROM settings WHERE key = 'agent_api_key'", [], |r| r.get(0))
+            .unwrap();
+        assert!(is_protected_secret(&raw_in_db), "expected DPAPI prefix, got: {raw_in_db}");
+        assert!(raw_in_db.starts_with(DPAPI_PREFIX));
+        // Transparent read returns original plaintext.
+        assert_eq!(
+            av_db::repo::get_setting(&db, "agent_api_key").unwrap().as_deref(),
+            Some("sk-legacy-plain-123")
+        );
+        // Non-sensitive setting remains plaintext.
+        let raw_locale: String = db
+            .conn()
+            .unwrap()
+            .query_row("SELECT value FROM settings WHERE key = 'ui_locale'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(raw_locale, "en-US");
+        // Re-running migration is idempotent.
+        assert_eq!(migrate_plaintext_secrets_to_dpapi(&db), 0);
+    }
+
+    // 3. DB quick_check + optimize returns ok.
+    let health = run_db_quick_check(&db);
+    assert_eq!(health["ok"], true);
+    assert_eq!(health["result"], "ok");
+
+    // 4. Scheduled auto-backup: off by default (0 days), creates backup when enabled (7 days), skips immediate re-run.
+    assert!(maybe_run_scheduled_backup(&db, &data_dir).is_none());
+    av_db::repo::set_setting(&db, "auto_backup_interval_days", Some("7")).unwrap();
+    let created = maybe_run_scheduled_backup(&db, &data_dir);
+    assert!(created.is_some(), "expected scheduled backup to be created when none exist");
+    assert!(
+        maybe_run_scheduled_backup(&db, &data_dir).is_none(),
+        "expected scheduled backup to skip when fresh backup already exists"
+    );
 }

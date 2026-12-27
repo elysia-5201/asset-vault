@@ -377,11 +377,169 @@ async fn get_restore_status(State(state): State<AppState>) -> Json<Value> {
     Json(restore_status_val(&state.data_dir))
 }
 
+pub fn newest_backup_timestamp(data_dir: &Path) -> Option<chrono::DateTime<chrono::Utc>> {
+    let root = data_dir.join(BACKUP_DIR);
+    let entries = std::fs::read_dir(&root).ok()?;
+    let mut newest: Option<chrono::DateTime<chrono::Utc>> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let dir = entry.path();
+        if !UUID_RE.is_match(&name) || is_symlink(&dir) || !dir.is_dir() {
+            continue;
+        }
+        let Some(raw) = std::fs::read_to_string(dir.join(SUMMARY_NAME)).ok() else {
+            continue;
+        };
+        let Some(v) = serde_json::from_str::<Value>(&raw).ok() else {
+            continue;
+        };
+        let Some(created_at) = v.get("createdAt").and_then(|s| s.as_str()) else {
+            continue;
+        };
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(created_at) {
+            let utc = dt.with_timezone(&chrono::Utc);
+            if newest.map(|cur| utc > cur).unwrap_or(true) {
+                newest = Some(utc);
+            }
+        }
+    }
+    newest
+}
+
+pub fn create_backup_blocking(db: &av_db::pool::DbPool, data_dir: &Path) -> Result<Value, AppError> {
+    if restore_status_val(data_dir)
+        .get("queued")
+        .and_then(|v| v.as_bool())
+        == Some(true)
+    {
+        return Err(AppError::new(
+            "RESTORE_QUEUED",
+            "Cancel or apply the queued restore before creating another backup",
+            409,
+        ));
+    }
+    let id = Uuid::new_v4().to_string();
+    let root = data_dir.join(BACKUP_DIR);
+    std::fs::create_dir_all(&root)?;
+    let dest = root.join(&id);
+    let temp = root.join(format!("{id}.tmp-{}", Uuid::new_v4()));
+    std::fs::create_dir(&temp)?;
+    let work = (|| -> Result<BackupSummary, AppError> {
+        let db_dest = temp.join("vault.db");
+        {
+            let src_conn = db.conn()?;
+            let mut dst_conn =
+                Connection::open(&db_dest).map_err(|e| AppError::internal(e.to_string()))?;
+            let backup = rusqlite::backup::Backup::new(&src_conn, &mut dst_conn)
+                .map_err(|e| AppError::internal(e.to_string()))?;
+            backup
+                .run_to_completion(64, Duration::from_millis(10), None)
+                .map_err(|e| AppError::internal(e.to_string()))?;
+        }
+        normalize_snapshot(&db_dest)?;
+        let live_media = data_dir.join("media");
+        let temp_media = temp.join("media");
+        {
+            let _media_guard = super::media::media_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if live_media.exists() {
+                let _ = media_inventory(&live_media)?;
+                copy_dir_recursive(&live_media, &temp_media)?;
+            } else {
+                std::fs::create_dir_all(&temp_media)?;
+            }
+        }
+        check_db(&db_dest)?;
+        let media = media_inventory(&temp_media)?;
+        let media_bytes: u64 = media.iter().map(|x| x.bytes).sum();
+        let db_bytes = std::fs::metadata(&db_dest)?.len();
+        let db_sha = sha256_file(&db_dest)?;
+        let manifest = BackupManifest {
+            format: 1,
+            id: id.clone(),
+            created_at: now_iso(),
+            database: "vault.db".to_string(),
+            database_bytes: db_bytes,
+            database_sha256: db_sha,
+            media_files: media.len(),
+            media_bytes,
+            media,
+        };
+        let summary = BackupSummary::from(&manifest);
+        std::fs::write(
+            temp.join(MANIFEST_NAME),
+            serde_json::to_vec_pretty(&manifest).map_err(|e| AppError::internal(e.to_string()))?,
+        )?;
+        std::fs::write(
+            temp.join(SUMMARY_NAME),
+            serde_json::to_vec(&summary).map_err(|e| AppError::internal(e.to_string()))?,
+        )?;
+        std::fs::rename(&temp, &dest)?;
+        let keep_count = av_db::repo::get_setting(db, "backup_keep_count")
+            .ok()
+            .flatten()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .map(|n| n.clamp(1, 100) as usize)
+            .unwrap_or(10);
+        let queued_id = restore_status_val(data_dir)
+            .get("backupId")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        if let Ok(entries) = std::fs::read_dir(&root) {
+            let mut candidates: Vec<(String, String, PathBuf)> = Vec::new();
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let dir = entry.path();
+                if !UUID_RE.is_match(&name) || is_symlink(&dir) || !dir.is_dir() {
+                    continue;
+                }
+                let created_at = std::fs::read_to_string(dir.join(SUMMARY_NAME))
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .and_then(|v| v.get("createdAt").and_then(|s| s.as_str()).map(|s| s.to_string()))
+                    .unwrap_or_default();
+                candidates.push((created_at, name, dir));
+            }
+            if candidates.len() > keep_count {
+                candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                let to_remove = candidates.len() - keep_count;
+                let mut removed = 0usize;
+                for (_, name, dir) in candidates {
+                    if removed >= to_remove {
+                        break;
+                    }
+                    if name == id || queued_id.as_deref() == Some(name.as_str()) {
+                        continue;
+                    }
+                    if let Err(e) = std::fs::remove_dir_all(&dir) {
+                        tracing::warn!("Failed to prune old backup {name}: {e}");
+                    } else {
+                        removed += 1;
+                    }
+                }
+            }
+        }
+        Ok(summary)
+    })();
+    match work {
+        Ok(summary) => Ok(json!({ "backup": summary })),
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&temp);
+            Err(e)
+        }
+    }
+}
+
 async fn create_backup(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(e) = guard_origin(&headers, &Method::POST) {
         return e.into_response();
     }
-    if restore_status_val(&state.data_dir).get("queued").and_then(|v| v.as_bool()) == Some(true) {
+    if restore_status_val(&state.data_dir)
+        .get("queued")
+        .and_then(|v| v.as_bool())
+        == Some(true)
+    {
         return ApiError(AppError::new(
             "RESTORE_QUEUED",
             "Cancel or apply the queued restore before creating another backup",
@@ -391,120 +549,7 @@ async fn create_backup(State(state): State<AppState>, headers: HeaderMap) -> Res
     }
     let db = state.db.clone();
     let data_dir = state.data_dir.clone();
-    let res = tokio::task::spawn_blocking(move || -> Result<Value, AppError> {
-        let id = Uuid::new_v4().to_string();
-        let root = data_dir.join(BACKUP_DIR);
-        std::fs::create_dir_all(&root)?;
-        let dest = root.join(&id);
-        let temp = root.join(format!("{id}.tmp-{}", Uuid::new_v4()));
-        std::fs::create_dir(&temp)?;
-        let work = (|| -> Result<BackupSummary, AppError> {
-            let db_dest = temp.join("vault.db");
-            {
-                let src_conn = db.conn()?;
-                let mut dst_conn = Connection::open(&db_dest).map_err(|e| AppError::internal(e.to_string()))?;
-                let backup = rusqlite::backup::Backup::new(&src_conn, &mut dst_conn)
-                    .map_err(|e| AppError::internal(e.to_string()))?;
-                backup
-                    .run_to_completion(64, Duration::from_millis(10), None)
-                    .map_err(|e| AppError::internal(e.to_string()))?;
-            }
-            normalize_snapshot(&db_dest)?;
-            let live_media = data_dir.join("media");
-            let temp_media = temp.join("media");
-            {
-                let _media_guard = super::media::media_lock()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if live_media.exists() {
-                    let _ = media_inventory(&live_media)?;
-                    copy_dir_recursive(&live_media, &temp_media)?;
-                } else {
-                    std::fs::create_dir_all(&temp_media)?;
-                }
-            }
-            check_db(&db_dest)?;
-            let media = media_inventory(&temp_media)?;
-            let media_bytes: u64 = media.iter().map(|x| x.bytes).sum();
-            let db_bytes = std::fs::metadata(&db_dest)?.len();
-            let db_sha = sha256_file(&db_dest)?;
-            let manifest = BackupManifest {
-                format: 1,
-                id: id.clone(),
-                created_at: now_iso(),
-                database: "vault.db".to_string(),
-                database_bytes: db_bytes,
-                database_sha256: db_sha,
-                media_files: media.len(),
-                media_bytes,
-                media,
-            };
-            let summary = BackupSummary::from(&manifest);
-            std::fs::write(
-                temp.join(MANIFEST_NAME),
-                serde_json::to_vec_pretty(&manifest).map_err(|e| AppError::internal(e.to_string()))?,
-            )?;
-            std::fs::write(
-                temp.join(SUMMARY_NAME),
-                serde_json::to_vec(&summary).map_err(|e| AppError::internal(e.to_string()))?,
-            )?;
-            std::fs::rename(&temp, &dest)?;
-            // Prune oldest backups beyond configured retention count.
-            let keep_count = av_db::repo::get_setting(&db, "backup_keep_count")
-                .ok()
-                .flatten()
-                .and_then(|s| s.trim().parse::<i64>().ok())
-                .map(|n| n.clamp(1, 100) as usize)
-                .unwrap_or(10);
-            let queued_id = restore_status_val(&data_dir)
-                .get("backupId")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            if let Ok(entries) = std::fs::read_dir(&root) {
-                let mut candidates: Vec<(String, String, PathBuf)> = Vec::new();
-                for entry in entries.flatten() {
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    let dir = entry.path();
-                    if !UUID_RE.is_match(&name) || is_symlink(&dir) || !dir.is_dir() {
-                        continue;
-                    }
-                    let created_at = std::fs::read_to_string(dir.join(SUMMARY_NAME))
-                        .ok()
-                        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                        .and_then(|v| v.get("createdAt").and_then(|s| s.as_str()).map(|s| s.to_string()))
-                        .unwrap_or_default();
-                    candidates.push((created_at, name, dir));
-                }
-                if candidates.len() > keep_count {
-                    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-                    let to_remove = candidates.len() - keep_count;
-                    let mut removed = 0usize;
-                    for (_, name, dir) in candidates {
-                        if removed >= to_remove {
-                            break;
-                        }
-                        if name == id || queued_id.as_deref() == Some(name.as_str()) {
-                            continue;
-                        }
-                        if let Err(e) = std::fs::remove_dir_all(&dir) {
-                            tracing::warn!("Failed to prune old backup {name}: {e}");
-                        } else {
-                            removed += 1;
-                        }
-                    }
-                }
-            }
-            Ok(summary)
-        })();
-        match work {
-            Ok(summary) => Ok(json!({ "backup": summary })),
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(&temp);
-                Err(e)
-            }
-        }
-    })
-    .await;
+    let res = tokio::task::spawn_blocking(move || create_backup_blocking(&db, &data_dir)).await;
 
     match res {
         Ok(Ok(val)) => (StatusCode::OK, Json(val)).into_response(),

@@ -121,16 +121,18 @@ pub fn col_names_of(stmt: &rusqlite::Statement<'_>) -> Vec<String> {
 }
 
 pub fn get_setting(conn: &Connection, key: &str) -> Option<String> {
-    conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0))
+    conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get::<_, String>(0))
         .optional()
         .ok()
         .flatten()
+        .map(|v| av_core::secret::unprotect_setting_value(key, &v))
 }
 
 pub fn set_setting(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
+    let stored = av_core::secret::protect_setting_value(key, value);
     conn.execute(
         "INSERT INTO settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        params![key, value],
+        params![key, stored],
     )?;
     Ok(())
 }
@@ -720,11 +722,7 @@ pub fn load_custom_synonyms(conn: &Connection) -> Vec<Vec<String>> {
 
 pub fn load_translate_config(conn: &Connection) -> av_core::translate::TranslateConfig {
     let get_s = |k: &str| -> String {
-        conn.query_row("SELECT value FROM settings WHERE key = ?1", [k], |r| r.get::<_, String>(0))
-            .ok()
-            .unwrap_or_default()
-            .trim()
-            .to_string()
+        get_setting(conn, k).unwrap_or_default().trim().to_string()
     };
     let provider = match get_s("translate_provider").to_ascii_lowercase().as_str() {
         "openai" => "openai".to_string(),
