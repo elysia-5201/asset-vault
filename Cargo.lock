@@ -82,7 +82,7 @@ dependencies = [
 
 [[package]]
 name = "asset-vault-desktop"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "av-core",
  "av-db",
@@ -287,7 +287,7 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "av-core"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -312,7 +312,7 @@ dependencies = [
 
 [[package]]
 name = "av-db"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "av-core",
@@ -328,7 +328,7 @@ dependencies = [
 
 [[package]]
 name = "av-server"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "av-core",

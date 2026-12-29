@@ -331,3 +331,166 @@ fn dpapi_secret_storage_migration_and_db_maintenance() {
         "expected scheduled backup to skip when fresh backup already exists"
     );
 }
+
+#[tokio::test]
+async fn mcp_server_endpoint_and_agent_preferences_contract() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    let logs_dir = tmp.path().join("logs");
+    let web_dir = tmp.path().join("web-dist");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&web_dir).unwrap();
+    let handle = start_server(StartOptions {
+        data_dir,
+        logs_dir,
+        web_dist_dir: web_dir,
+        version: "0.8.0-test".to_string(),
+        ports: (18460..18480).collect(),
+    })
+    .await
+    .unwrap();
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Settings round-trip for agentAutoSnapshot, agentCustomInstructions, and mcpEndpointUrl
+    let s0: Value = client
+        .get(format!("{}/api/settings", handle.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(s0["agentAutoSnapshot"], true);
+    assert!(s0["mcpEndpointUrl"].as_str().unwrap_or("").ends_with("/api/mcp"));
+
+    let s1: Value = client
+        .put(format!("{}/api/settings", handle.url))
+        .json(&json!({
+            "agentAutoSnapshot": false,
+            "agentCustomInstructions": "常用素体 Manuka，优先 Modular Avatar"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(s1["agentAutoSnapshot"], false);
+    assert_eq!(s1["agentCustomInstructions"], "常用素体 Manuka，优先 Modular Avatar");
+
+    // 2. GET /api/mcp discovery
+    let info: Value = client
+        .get(format!("{}/api/mcp", handle.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(info["name"], "asset-vault-mcp");
+    assert!(info["toolCount"].as_u64().unwrap_or(0) >= 14);
+
+    // 3. POST /api/mcp initialize + tools/list + tools/call (read_skill)
+    let init_res: Value = client
+        .post(format!("{}/api/mcp", handle.url))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {}
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(init_res["result"]["serverInfo"]["name"], "asset-vault-mcp");
+
+    let list_res: Value = client
+        .post(format!("{}/api/mcp", handle.url))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tools = list_res["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|t| t["name"] == "inspect_unity_physbones"));
+    assert!(tools.iter().any(|t| t["name"] == "inspect_unity_hierarchy"));
+    assert!(tools.iter().any(|t| t["name"] == "audit_avatar_setup"));
+    assert!(tools.iter().any(|t| t["name"] == "read_item_readme"));
+
+    let call_res: Value = client
+        .post(format!("{}/api/mcp", handle.url))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "read_skill",
+                "arguments": { "id": "modular-avatar" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(call_res["result"]["isError"], false);
+    let txt = call_res["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(txt.contains("ModularAvatarMergeArmature"));
+
+    // 4. JSON-RPC 2.0 notification (no `id`) -> 202 Accepted with empty body
+    let notif_resp = client
+        .post(format!("{}/api/mcp", handle.url))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(notif_resp.status().as_u16(), 202);
+    assert!(notif_resp.text().await.unwrap().is_empty());
+
+    // 5. Switching to an unconfigured provider clears stale flat agent_* keys
+    let s_set_ds: Value = client
+        .put(format!("{}/api/settings", handle.url))
+        .json(&json!({
+            "agentProvider": "deepseek",
+            "aiProviderUpdates": {
+                "deepseek": { "apiBase": "https://api.deepseek.com/v1", "apiKey": "sk-ds-123", "model": "deepseek-chat" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(s_set_ds["agentApiKeySet"], true);
+
+    let s_switch_oa: Value = client
+        .put(format!("{}/api/settings", handle.url))
+        .json(&json!({ "agentProvider": "openai" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(s_switch_oa["agentProvider"], "openai");
+    assert_eq!(s_switch_oa["agentApiBase"], "");
+    assert_eq!(s_switch_oa["agentApiKeySet"], false);
+
+    handle.shutdown().await;
+}

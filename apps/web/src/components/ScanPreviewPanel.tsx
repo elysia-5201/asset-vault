@@ -77,20 +77,24 @@ export function ScanPreviewPanel(props: {
   const [includeDuplicates, setIncludeDuplicates] = useState(false);
   const [includeMissing, setIncludeMissing] = useState(false);
   const previewRequest = useRef(0);
+  const openSeq = useRef(0);
   const listRequest = useRef(0);
+  const filterRef = useRef(filter);
+  filterRef.current = filter;
 
   const openPreview = useCallback((id: number) => {
     const requestId = ++previewRequest.current;
+    openSeq.current++;
     setOpeningId(id);
     setErr("");
-    return Promise.all([getScanPreview(id), listScanPreviewItems(id, { limit: 100, change: filter || undefined })])
+    return Promise.all([getScanPreview(id), listScanPreviewItems(id, { limit: 100, change: filterRef.current || undefined })])
       .then(([d, page]) => {
         if (requestId !== previewRequest.current) return;
         setSel(d.preview); setItems(page.items); setCursor(page.nextCursor);
       })
       .catch((e) => { if (requestId === previewRequest.current) setErr(describeError(e)); })
       .finally(() => { if (requestId === previewRequest.current) setOpeningId(null); });
-  }, [filter]);
+  }, []);
 
   const loadList = useCallback((selectId?: number) => {
     const requestId = ++listRequest.current;
@@ -116,14 +120,14 @@ export function ScanPreviewPanel(props: {
   const { onChanged } = props;
   useEffect(() => {
     if (selectedId === undefined || (selectedState !== "scanning" && selectedState !== "applying") || openingId !== null) return;
-    const selectedRequest = previewRequest.current;
+    const selectedOpenSeq = openSeq.current;
     let active = true;
     let pending = false;
     const t = setInterval(() => {
       if (pending) return;
       pending = true;
       getScanPreview(selectedId).then((d) => {
-        if (!active || previewRequest.current !== selectedRequest || d.preview.id !== selectedId) return;
+        if (!active || openSeq.current !== selectedOpenSeq || d.preview.id !== selectedId) return;
         setSel(d.preview);
         if (!["scanning", "applying"].includes(d.preview.state)) {
           void loadList(d.preview.id);
@@ -209,17 +213,18 @@ export function ScanPreviewPanel(props: {
 
   const changeFilter = (c: string) => run(ti("scan.op.filter"), async () => {
     if (!sel) return;
-    const requestId = previewRequest.current;
-    setFilter(c);
+    const requestId = ++previewRequest.current;
     const page = await listScanPreviewItems(sel.id, { limit: 100, change: c || undefined });
     if (requestId !== previewRequest.current) return;
+    filterRef.current = c;
+    setFilter(c);
     setItems(page.items); setCursor(page.nextCursor);
   });
 
   const loadMore = () => run(ti("scan.op.loadMore"), async () => {
     if (!sel || cursor === null) return;
     const requestId = previewRequest.current;
-    const page = await listScanPreviewItems(sel.id, { limit: 100, cursor, change: filter || undefined });
+    const page = await listScanPreviewItems(sel.id, { limit: 100, cursor, change: filterRef.current || undefined });
     if (requestId !== previewRequest.current) return;
     setItems((xs) => {
       const seen = new Set(xs.map((x) => x.id));
@@ -329,9 +334,13 @@ export function ScanPreviewPanel(props: {
                   <button className={"cat-chip" + (filter === "" ? " on" : "")} onClick={() => void changeFilter("")}>{ti("common.all")} {counts?.total ?? 0}</button>
                   {!!sel.itemCounts.ownershipTotal && <button className={"cat-chip" + (filter === "ownership" ? " on" : "")} onClick={() => void changeFilter("ownership")}>{ti("scan.filterOwnership")} {sel.itemCounts.ownershipTotal}</button>}
                   {!!sel.itemCounts.ownershipReview && <button className={"cat-chip" + (filter === "ownership_review" ? " on" : "")} onClick={() => void changeFilter("ownership_review")}>{ti("scan.filterOwnershipReview")} {sel.itemCounts.ownershipReview}</button>}
-                  {(Object.keys(CHANGE_LABEL_KEYS) as string[]).map((c) => (
-                    <button key={c} className={"cat-chip" + (filter === c ? " on" : "")} onClick={() => void changeFilter(c)}>{changeLabel(c, ti)} {counts ? (counts as any)[c] ?? 0 : 0}</button>
-                  ))}
+                  {(Object.keys(CHANGE_LABEL_KEYS) as string[]).map((c) => {
+                    const n = counts ? (counts as any)[c] ?? 0 : 0;
+                    if (n === 0 && filter !== c) return null;
+                    return (
+                      <button key={c} className={"cat-chip" + (filter === c ? " on" : "")} onClick={() => void changeFilter(c)}>{changeLabel(c, ti)} {n}</button>
+                    );
+                  })}
                 </div>
 
                 <div className="row wrap" style={{ gap: "6px" }}>

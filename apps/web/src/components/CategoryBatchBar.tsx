@@ -11,6 +11,7 @@ import { UndoBar } from "./UndoBar";
 import { useCoreT } from "../i18n/modules/categories_core";
 
 const NEW_LOADOUT_VALUE = "__new__";
+type BatchPanel = "category" | "tags" | "loadout" | null;
 
 export function CategoryBatchBar(props: {
   /** 当前选中的条目 id（选择模式） */
@@ -54,6 +55,11 @@ export function CategoryBatchBar(props: {
   const [loadoutBusy, setLoadoutBusy] = useState(false);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [historyVersion, setHistoryVersion] = useState(0);
+  const [activePanel, setActivePanel] = useState<BatchPanel>(null);
+
+  const togglePanel = (panel: Exclude<BatchPanel, null>) => {
+    setActivePanel((prev) => (prev === panel ? null : panel));
+  };
 
   useEffect(() => { let active = true; listTags().then((r) => { if (active) setTags(r.tags); }).catch(() => { if (active) setTags([]); }); return () => { active = false; }; }, []);
 
@@ -271,142 +277,218 @@ export function CategoryBatchBar(props: {
     }
   };
 
+  const hasAvatars = Boolean(props.avatars && props.avatars.length > 0);
+
   return (
     <div className="batch-bar">
-      <UndoBar onToast={props.onToast} onUndone={props.onUndone} refreshKey={historyVersion} />
-      <div className="row wrap" style={{ gap: "6px", alignItems: "center" }}>
-        <b>{tc2("batch.title")}</b>
-        <span className="hint">{tc2("batch.selectedCount", { count: props.selectedIds.length })}{props.uncategorizedIds.length ? tc2("batch.selectedUncat", { count: props.uncategorizedIds.length }) : ""}</span>
-        <span className="spacer" />
-        <button className="btn tiny" onClick={props.onClearSelection} disabled={anyBusy || !props.selectedIds.length}>{tc2("batch.clearSelection")}</button>
-        <button className="btn tiny" onClick={props.onExitSelectMode} disabled={anyBusy}>{tc2("batch.exit")}</button>
-      </div>
+      <div className="batch-bar-compact">
+        <div className="batch-bar-group">
+          <b className="batch-bar-title">{tc2("batch.title")}</b>
+          <span className="batch-count-badge">
+            {tc2("batch.selectedCount", { count: props.selectedIds.length })}
+            {props.uncategorizedIds.length ? tc2("batch.selectedUncat", { count: props.uncategorizedIds.length }) : ""}
+          </span>
+        </div>
 
-      {props.catErr && <div className="err" style={{ marginTop: "5px" }}>{props.catErr}</div>}
+        <span className="batch-bar-divider" aria-hidden="true" />
 
-      <div className="row wrap" style={{ gap: "6px", alignItems: "flex-end", marginTop: "6px" }}>
-        <label className="cat-field">{tc2("batch.mainCat")}
-          <select value={catId} disabled={anyBusy} onChange={(e) => { setCatId(e.target.value); setSubId(""); }}>
-            <option value="">{tc2("batch.pickMainCat")}</option>
-            {tops.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
-          </select>
-        </label>
-        <label className="cat-field">{tc2("batch.subCat")}
-          <select value={subId} onChange={(e) => setSubId(e.target.value)} disabled={anyBusy || !category}>
-            <option value="">{tc2("batch.unspecified")}</option>
-            {subs.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
-          </select>
-        </label>
-        <label className="row" style={{ gap: "4px", alignItems: "center", cursor: "pointer" }} title={tc2("batch.onlyUncatTitle")}>
-          <input type="checkbox" checked={onlyUncat} disabled={anyBusy} onChange={(e) => setOnlyUncat(e.target.checked)} />
-          <span className="hint">{tc2("batch.onlyUncat", { count: props.uncategorizedIds.length })}</span>
-        </label>
-      </div>
-
-      <div className="row wrap" style={{ gap: "5px", alignItems: "center", marginTop: "6px" }}>
-        <span className="hint">{tc2("batch.willAffectPrefix")}<b style={{ color: "var(--fg)" }}>{targets.length}</b>{tc2("batch.willAffectSuffix")}</span>
-        <button className="btn tiny primary" disabled={anyBusy || !targets.length || !category || (!!subId && !subCategory)} onClick={() => run("set")}>{tc2("batch.setCat")}</button>
-        <details className="batch-secondary">
-          <summary>{tc2("batch.otherCatActions")}</summary>
-          <div className="row wrap">
-            <button className="btn tiny" disabled={anyBusy || !targets.length} onClick={() => run("resuggest")}>{tc2("batch.resuggest")}</button>
-            <button className="btn tiny" disabled={anyBusy || !targets.length} onClick={() => run("clear_sub")}>{tc2("batch.clearSub")}</button>
-            <button className="btn tiny danger" disabled={anyBusy || !targets.length} onClick={() => run("clear_category")}>{tc2("batch.clearCat")}</button>
-          </div>
-        </details>
-        {busy && <span className="spin" />}
-      </div>
-
-      <div className="row wrap" style={{ gap: "6px", alignItems: "center", marginTop: "8px" }}>
-        <b>{tc2("batch.tagsTitle")}</b>
-        <select aria-label={tc2("batch.pickTagAria")} value={tagId} disabled={anyBusy || !tags.length} onChange={(e) => setTagId(e.target.value)}>
-          <option value="">{tc2("batch.pickExistingTag")}</option>
-          {tags.map((t) => <option key={t.id} value={t.id}>{t.namespace ? t.namespace + ":" : ""}{t.name}</option>)}
-        </select>
-        <button className="btn tiny primary" disabled={anyBusy || !targets.length || !tagId} onClick={() => void runTag("add")}>{tc2("batch.add")}</button>
-        <button className="btn tiny" disabled={anyBusy || !targets.length || !tagId} onClick={() => void runTag("remove")}>{tc2("batch.remove")}</button>
-        {tagBusy && <span className="spin" />}
-      </div>
-
-      {props.avatars && props.avatars.length > 0 && (
-        <div className="row wrap batch-loadout" style={{ gap: "6px", alignItems: "center", marginTop: "8px" }}>
-          <b>{tc2("batch.loadoutTitle")}</b>
-          <select
-            aria-label={tc2("batch.pickAvatarAria")}
-            value={loadoutAvatarId}
-            disabled={anyBusy}
-            onChange={(e) => { setAvatarTouched(true); setLoadoutAvatarId(e.target.value); }}
-          >
-            <option value="">{tc2("batch.pickAvatar")}</option>
-            {props.avatars.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
-          </select>
-          <select
-            aria-label={tc2("batch.pickLoadoutAria")}
-            value={loadoutId}
-            disabled={anyBusy || !loadoutAvatarId || loadoutsLoading}
-            onChange={(e) => setLoadoutId(e.target.value)}
-          >
-            {!loadoutAvatarId && <option value="">{tc2("batch.pickAvatarFirst")}</option>}
-            {loadoutAvatarId && loadoutsLoading && <option value="">{tc2("batch.loadingLoadouts")}</option>}
-            {loadoutAvatarId && !loadoutsLoading && (
-              <>
-                {loadouts.map((l) => (
-                  <option key={l.id} value={l.id}>{tc2("batch.loadoutOption", { name: l.name, count: l.itemCount })}</option>
-                ))}
-                <option value={NEW_LOADOUT_VALUE}>{tc2("batch.newLoadoutOption")}</option>
-              </>
-            )}
-          </select>
-          {loadoutAvatarId && loadoutId === NEW_LOADOUT_VALUE && (
-            <input
-              className="batch-loadout-input"
-              aria-label={tc2("batch.newLoadoutAria")}
-              placeholder={tc2("batch.newLoadoutPlaceholder")}
-              value={newLoadoutName}
-              disabled={anyBusy}
-              onChange={(e) => setNewLoadoutName(e.target.value)}
-              onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); void runLoadout(); } }}
-            />
-          )}
+        <div className="batch-pills" role="toolbar" aria-label={tc2("batch.title")}>
           <button
             type="button"
-            className="btn tiny primary"
-            disabled={
-              anyBusy
-              || !targets.length
-              || !loadoutAvatarId
-              || loadoutsLoading
-              || (loadoutId === NEW_LOADOUT_VALUE ? !newLoadoutName.trim() : !loadoutId)
-            }
-            onClick={() => void runLoadout()}
+            className={"batch-pill" + (activePanel === "category" ? " on" : "")}
+            aria-expanded={activePanel === "category"}
+            disabled={anyBusy}
+            onClick={() => togglePanel("category")}
           >
-            {tc2("batch.addToLoadout")}
+            {tc2("batch.mainCat")}
           </button>
-          {loadoutBusy && <span className="spin" />}
+          <button
+            type="button"
+            className={"batch-pill" + (activePanel === "tags" ? " on" : "")}
+            aria-expanded={activePanel === "tags"}
+            disabled={anyBusy}
+            onClick={() => togglePanel("tags")}
+          >
+            {tc2("batch.tagsTitle")}
+          </button>
+          {hasAvatars && (
+            <button
+              type="button"
+              className={"batch-pill" + (activePanel === "loadout" ? " on" : "")}
+              aria-expanded={activePanel === "loadout"}
+              disabled={anyBusy}
+              onClick={() => togglePanel("loadout")}
+            >
+              {tc2("batch.loadoutTitle")}
+            </button>
+          )}
+        </div>
+
+        <span className="batch-bar-divider" aria-hidden="true" />
+
+        <div className="batch-bar-group">
+          {props.isTrashView ? (
+            <>
+              <button
+                type="button"
+                className="btn tiny primary"
+                disabled={anyBusy || !props.selectedIds.length}
+                onClick={() => void runBatchRestore()}
+              >
+                {tc2("batch.restoreSelected", { count: props.selectedIds.length })}
+              </button>
+              <button
+                type="button"
+                className="btn tiny danger"
+                disabled={anyBusy || !props.selectedIds.length}
+                title={tc2("batch.recordsOnlyHint")}
+                onClick={() => void runBatchDelete(true)}
+              >
+                {tc2("batch.permanentDelete", { count: props.selectedIds.length })}
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="btn tiny danger"
+              disabled={anyBusy || !props.selectedIds.length}
+              title={tc2("batch.recordsOnlyHint")}
+              onClick={() => void runBatchDelete(false)}
+            >
+              {tc2("batch.moveToTrash", { count: props.selectedIds.length })}
+            </button>
+          )}
+          {deleteBusy && <span className="spin" />}
+        </div>
+
+        <div className="batch-undo-inline">
+          <UndoBar onToast={props.onToast} onUndone={props.onUndone} refreshKey={historyVersion} />
+        </div>
+
+        <span className="spacer" />
+
+        <div className="batch-bar-group">
+          <button type="button" className="btn tiny" onClick={props.onClearSelection} disabled={anyBusy || !props.selectedIds.length}>
+            {tc2("batch.clearSelection")}
+          </button>
+          <button type="button" className="btn tiny" onClick={props.onExitSelectMode} disabled={anyBusy}>
+            {tc2("batch.exit")}
+          </button>
+        </div>
+      </div>
+
+      {props.catErr && <div className="err batch-bar-feedback">{props.catErr}</div>}
+
+      {activePanel === "category" && (
+        <div className="batch-bar-subpanel">
+          <div className="row wrap" style={{ gap: "6px", alignItems: "flex-end" }}>
+            <label className="cat-field">{tc2("batch.mainCat")}
+              <select value={catId} disabled={anyBusy} onChange={(e) => { setCatId(e.target.value); setSubId(""); }}>
+                <option value="">{tc2("batch.pickMainCat")}</option>
+                {tops.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+              </select>
+            </label>
+            <label className="cat-field">{tc2("batch.subCat")}
+              <select value={subId} onChange={(e) => setSubId(e.target.value)} disabled={anyBusy || !category}>
+                <option value="">{tc2("batch.unspecified")}</option>
+                {subs.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+              </select>
+            </label>
+            <label className="row" style={{ gap: "4px", alignItems: "center", cursor: "pointer" }} title={tc2("batch.onlyUncatTitle")}>
+              <input type="checkbox" checked={onlyUncat} disabled={anyBusy} onChange={(e) => setOnlyUncat(e.target.checked)} />
+              <span className="hint">{tc2("batch.onlyUncat", { count: props.uncategorizedIds.length })}</span>
+            </label>
+            <span className="hint">{tc2("batch.willAffectPrefix")}<b style={{ color: "var(--fg)" }}>{targets.length}</b>{tc2("batch.willAffectSuffix")}</span>
+            <button type="button" className="btn tiny primary" disabled={anyBusy || !targets.length || !category || (!!subId && !subCategory)} onClick={() => run("set")}>{tc2("batch.setCat")}</button>
+            <details className="batch-secondary">
+              <summary>{tc2("batch.otherCatActions")}</summary>
+              <div className="row wrap">
+                <button type="button" className="btn tiny" disabled={anyBusy || !targets.length} onClick={() => run("resuggest")}>{tc2("batch.resuggest")}</button>
+                <button type="button" className="btn tiny" disabled={anyBusy || !targets.length} onClick={() => run("clear_sub")}>{tc2("batch.clearSub")}</button>
+                <button type="button" className="btn tiny danger" disabled={anyBusy || !targets.length} onClick={() => run("clear_category")}>{tc2("batch.clearCat")}</button>
+              </div>
+            </details>
+            {busy && <span className="spin" />}
+          </div>
         </div>
       )}
 
-      <div className="row wrap" style={{ gap: "6px", alignItems: "center", marginTop: "8px" }}>
-        <b>{props.isTrashView ? tc2("batch.trashTitle") : tc2("batch.deleteTitle")}</b>
-        {props.isTrashView ? (
-          <>
-            <button type="button" className="btn tiny primary" disabled={anyBusy || !props.selectedIds.length} onClick={() => void runBatchRestore()}>
-              {tc2("batch.restoreSelected", { count: props.selectedIds.length })}
-            </button>
-            <button type="button" className="btn tiny danger" disabled={anyBusy || !props.selectedIds.length} onClick={() => void runBatchDelete(true)}>
-              {tc2("batch.permanentDelete", { count: props.selectedIds.length })}
-            </button>
-          </>
-        ) : (
-          <button type="button" className="btn tiny danger" disabled={anyBusy || !props.selectedIds.length} onClick={() => void runBatchDelete(false)}>
-            {tc2("batch.moveToTrash", { count: props.selectedIds.length })}
-          </button>
-        )}
-        <span className="hint">{tc2("batch.recordsOnlyHint")}</span>
-        {deleteBusy && <span className="spin" />}
-      </div>
+      {activePanel === "tags" && (
+        <div className="batch-bar-subpanel">
+          <div className="row wrap" style={{ gap: "6px", alignItems: "center" }}>
+            <b>{tc2("batch.tagsTitle")}</b>
+            <select aria-label={tc2("batch.pickTagAria")} value={tagId} disabled={anyBusy || !tags.length} onChange={(e) => setTagId(e.target.value)}>
+              <option value="">{tc2("batch.pickExistingTag")}</option>
+              {tags.map((t) => <option key={t.id} value={t.id}>{t.namespace ? t.namespace + ":" : ""}{t.name}</option>)}
+            </select>
+            <button type="button" className="btn tiny primary" disabled={anyBusy || !targets.length || !tagId} onClick={() => void runTag("add")}>{tc2("batch.add")}</button>
+            <button type="button" className="btn tiny" disabled={anyBusy || !targets.length || !tagId} onClick={() => void runTag("remove")}>{tc2("batch.remove")}</button>
+            {tagBusy && <span className="spin" />}
+          </div>
+        </div>
+      )}
 
-      {note && <div className="hint" style={{ marginTop: "5px" }}>{note}</div>}
+      {activePanel === "loadout" && hasAvatars && props.avatars && (
+        <div className="batch-bar-subpanel">
+          <div className="row wrap batch-loadout" style={{ gap: "6px", alignItems: "center" }}>
+            <b>{tc2("batch.loadoutTitle")}</b>
+            <select
+              aria-label={tc2("batch.pickAvatarAria")}
+              value={loadoutAvatarId}
+              disabled={anyBusy}
+              onChange={(e) => { setAvatarTouched(true); setLoadoutAvatarId(e.target.value); }}
+            >
+              <option value="">{tc2("batch.pickAvatar")}</option>
+              {props.avatars.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+            </select>
+            <select
+              aria-label={tc2("batch.pickLoadoutAria")}
+              value={loadoutId}
+              disabled={anyBusy || !loadoutAvatarId || loadoutsLoading}
+              onChange={(e) => setLoadoutId(e.target.value)}
+            >
+              {!loadoutAvatarId && <option value="">{tc2("batch.pickAvatarFirst")}</option>}
+              {loadoutAvatarId && loadoutsLoading && <option value="">{tc2("batch.loadingLoadouts")}</option>}
+              {loadoutAvatarId && !loadoutsLoading && (
+                <>
+                  {loadouts.map((l) => (
+                    <option key={l.id} value={l.id}>{tc2("batch.loadoutOption", { name: l.name, count: l.itemCount })}</option>
+                  ))}
+                  <option value={NEW_LOADOUT_VALUE}>{tc2("batch.newLoadoutOption")}</option>
+                </>
+              )}
+            </select>
+            {loadoutAvatarId && loadoutId === NEW_LOADOUT_VALUE && (
+              <input
+                className="batch-loadout-input"
+                aria-label={tc2("batch.newLoadoutAria")}
+                placeholder={tc2("batch.newLoadoutPlaceholder")}
+                value={newLoadoutName}
+                disabled={anyBusy}
+                onChange={(e) => setNewLoadoutName(e.target.value)}
+                onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); void runLoadout(); } }}
+              />
+            )}
+            <button
+              type="button"
+              className="btn tiny primary"
+              disabled={
+                anyBusy
+                || !targets.length
+                || !loadoutAvatarId
+                || loadoutsLoading
+                || (loadoutId === NEW_LOADOUT_VALUE ? !newLoadoutName.trim() : !loadoutId)
+              }
+              onClick={() => void runLoadout()}
+            >
+              {tc2("batch.addToLoadout")}
+            </button>
+            {loadoutBusy && <span className="spin" />}
+          </div>
+        </div>
+      )}
+
+      {note && <div className="hint batch-bar-feedback">{note}</div>}
       {failed && failed.length > 0 && (
         <div className="cat-failed">
           <div className="hint">{tc2("batch.failedListTitle")}</div>

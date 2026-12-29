@@ -5,7 +5,7 @@
 > **BOOTH / Unity / VRChat** クリエイター向けのローカル優先・オフライン対応アセット管理ライブラリ、デュアルスクリーン改変ワークスペース＆AI 改変アシスタント。  
 > **Tauri 2 + Rust (axum 0.8) + React 19** で構築され、超軽量・単一実行ファイルでポータブル動作。デフォルトでは元のアセットファイルを移動・改変せず、そのまま安全にインデックス化します。
 
-![Version](https://img.shields.io/badge/version-0.8.0-5e9eff?style=flat-square)
+![Version](https://img.shields.io/badge/version-0.9.0-5e9eff?style=flat-square)
 ![Rust](https://img.shields.io/badge/Rust-1.85%2B-f74c00?style=flat-square)
 ![Tauri](https://img.shields.io/badge/Tauri-2-24c8db?style=flat-square)
 ![React](https://img.shields.io/badge/React-19-61dafb?style=flat-square)
@@ -25,11 +25,11 @@
 
 ### 🛠️ デュアルスクリーン改変モード＆内蔵 AI 改変アシスタント
 - **改変ワークスペース（Modding Mode）**：左右の分割幅をドラッグ調整可能、右側タブもドラッグで自由に並び替え可能。左ペインのアセットカードを「クイックプレビュー」「導入ワークベンチ」「AI アシスタント」へ直接ドラッグできます。
-- **内蔵 AI 改変アシスタント（Modding AI Agent）**：
-  - **Unity プロジェクトごとの会話履歴管理**：接続中の Unity プロジェクトに応じて履歴を自動切り替え、AI 自動タイトル命名・手動リネームに対応。
-  - **マルチプロバイダー API 設定**：DeepSeek / OpenAI / Anthropic / Gemini / Qwen / 智譜 GLM / Kimi / Doubao / OpenRouter およびカスタム OpenAI 互換 API に対応。
-  - **Unity / VRChat / Modular Avatar スキル集**：Modular Avatar、PhysBone 最適化、lilToon、Expressions/FX、VRCFury、Unity MCP C# 自動化スキルを標準内蔵し、`data/agent-skills/*.md` で独自スキルも追加可能。
-  - **マルチモーダル＆コンテキスト管理**：アセットカードのドラッグ添付やスクリーンショットの貼り付け／ドロップに対応。思考プロセス（Token 数）、残高・利用額、コンテキスト使用率バーを表示し、ワンクリックまたは `/compact` でコンテキスト圧縮が可能。
+- **内蔵 AI 改変アシスタント（Modding AI Agent）＆標準 MCP サーバー（`/api/mcp`）**：
+  - **プロジェクト別会話管理＆クイック切替**：接続中の Unity プロジェクトに応じて履歴を自動切替。AI 自動命名、回答コピー、安全な再生成、ヘッダーからのプロバイダー／モデル即時切替、および常時反映される「自分の改変プリファレンス」設定に対応。
+  - **18 種の VRChat 改変専用ツール＆8 種の自動起動スキル**：`read_item_readme`（アーカイブ内 `Readme.txt`/`説明書` の直接読込）、`inspect_unity_blendshapes`、`inspect_unity_materials`、`inspect_unity_physbones`、`inspect_unity_hierarchy`、`audit_avatar_setup`（FX Write Defaults・256-bit パラメータ・リンク切れアニメーション監査）、`capture_unity_viewport`（Unity 視口撮影による視覚チェック）や安全な Modular Avatar 設定ツールを搭載。さらに標準 JSON-RPC 2.0 `POST /api/mcp` として Claude Code / Cursor / Codex からも利用可能。
+  - **AI 書き込み前の自動タイムマシンスナップショット**：AI が Unity を変更する前に自動で差分スナップショットを保存し、タイムマシン上で「すべて / 手動スナップショット / AI スナップショット」として分離管理。
+  - **マルチプロバイダー API・マルチモーダル＆コンテキスト管理**：DeepSeek / OpenAI / Anthropic / Gemini / Qwen / 智譜 GLM / Kimi / Doubao / OpenRouter 等に対応（Windows DPAPI で暗号化保存）。アセットカード添付・スクリーンショット貼付・使用率 80% 以上の圧縮通知に対応。
 - **統合 Unity コンパニオンツール**：
   - **導入ワークベンチ**：アバター対応根拠とパッケージ方針を確認し、`.unitypackage` 導入プランを作成して Unity MCP 経由で安全にインポート・検証。
   - **コーデリスト（Loadouts）**：アバターごとの着せ替えセット管理、バージョン固定、プロジェクト導入状況チェック、および Unity シーン上のアバターからの逆抽出に対応。

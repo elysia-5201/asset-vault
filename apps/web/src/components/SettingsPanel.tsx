@@ -21,13 +21,16 @@ import {
   useI18n, type LocalePreference, type TranslateTargetPref,
 } from "../i18n";
 import { formatBytes, shortenPath } from "../util";
+import { dropEscLayer, isTopEscLayer, pushEscLayer } from "../ui-state";
 import { Badge, Spinner } from "./ui";
 import { BackupPanel } from "./BackupPanel";
 import { DesktopVersion } from "./DesktopVersion";
 import { useCoreT } from "../i18n/modules/categories_core";
 
 const SETTINGS_SECTIONS = [
-  ["general", "settings.secGeneral"],
+  ["general", "settings.tabGeneral"],
+  ["ai", "settings.tabAi"],
+  ["translate", "settings.tabTranslate"],
   ["library", "settings.secLibrary"],
   ["import", "settings.secImport"],
   ["backup", "settings.secBackup"],
@@ -91,7 +94,7 @@ export function SettingsPanel(props: {
     proxyUrl: "",
     liteUi: false,
     autoCheckUpdate: false,
-    backupKeepCount: 10,
+    backupKeepCount: "10",
     autoBackupIntervalDays: 0,
     themeMode: "dark" as "dark" | "light" | "system",
     uiLocale: preference as LocalePreference,
@@ -124,13 +127,14 @@ export function SettingsPanel(props: {
   const [uiReplace, setUiReplace] = useState(false);
   const [uiBusy, setUiBusy] = useState("");
   const [maintenanceScope, setMaintenanceScope] = useState<"all" | "uncategorized">("all");
-  const [maintenanceLimit, setMaintenanceLimit] = useState(500);
-  const [maintenanceOffset, setMaintenanceOffset] = useState(0);
+  const [maintenanceLimit, setMaintenanceLimit] = useState("500");
   const [maintenanceResult, setMaintenanceResult] = useState<LibraryMaintenanceResult | null>(null);
   // 多厂商 AI API 设置
   const [selectedVendor, setSelectedVendor] = useState<string>("deepseek");
   const [aiDrafts, setAiDrafts] = useState<Record<string, { apiBase: string; model: string; apiKey: string }>>({});
   const [aiAllowUnityWrite, setAiAllowUnityWrite] = useState(false);
+  const [aiAutoSnapshot, setAiAutoSnapshot] = useState(true);
+  const [aiCustomInstructions, setAiCustomInstructions] = useState("");
   const [aiTesting, setAiTesting] = useState(false);
   const [aiTestResult, setAiTestResult] = useState<{ ok: boolean; text: string } | null>(null);
 
@@ -158,11 +162,16 @@ export function SettingsPanel(props: {
       .catch(() => { /* 非桌面端或旧版忽略 */ });
   };
 
-  const reload = () => Promise.all([listRoots(), listWatches(), getSettings(), loadDesktopPrefs()])
+  const mergeServerSettings = (next: Partial<SettingsResponse>) => {
+    setSettings((cur) => (cur ? { ...cur, ...next } : cur));
+  };
+
+  const reload = (opts?: { preserveDrafts?: boolean }) => Promise.all([listRoots(), listWatches(), getSettings(), loadDesktopPrefs()])
     .then(([r, w, s]) => {
       setRoots(r.roots); setWatches(w.watches);
       setActiveWatchPaths(Array.isArray(w.activePaths) ? w.activePaths : null);
       setSettings(s);
+      if (opts?.preserveDrafts) return;
       setDraft({
         downloadRoot: s.downloadRoot ?? "",
         unityMcpUrl: s.unityMcpUrl ?? "",
@@ -175,9 +184,9 @@ export function SettingsPanel(props: {
         proxyUrl: s.proxyUrl ?? "",
         liteUi: s.liteUi === true,
         autoCheckUpdate: s.autoCheckUpdate === true,
-        backupKeepCount: typeof s.backupKeepCount === "number" && Number.isFinite(s.backupKeepCount)
+        backupKeepCount: String(typeof s.backupKeepCount === "number" && Number.isFinite(s.backupKeepCount)
           ? Math.max(1, Math.min(100, Math.round(s.backupKeepCount)))
-          : 10,
+          : 10),
         autoBackupIntervalDays: typeof s.autoBackupIntervalDays === "number" && Number.isFinite(s.autoBackupIntervalDays)
           ? Math.max(0, Math.min(90, Math.round(s.autoBackupIntervalDays)))
           : 0,
@@ -193,14 +202,32 @@ export function SettingsPanel(props: {
       });
       setSelectedVendor(s.agentProvider?.trim() || "deepseek");
       setAiAllowUnityWrite(s.agentAllowUnityWrite === true);
+      setAiAutoSnapshot(s.agentAutoSnapshot !== false);
+      setAiCustomInstructions(s.agentCustomInstructions ?? "");
     })
     .catch((e) => setErr(describeError(e)));
 
   useEffect(() => { setLoading(true); void reload().finally(() => setLoading(false)); }, []);
 
+  const { hidden, onClose } = props;
+  useEffect(() => {
+    if (hidden) return;
+    pushEscLayer("settings-panel");
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || !isTopEscLayer("settings-panel")) return;
+      event.stopImmediatePropagation();
+      onClose();
+    };
+    document.addEventListener("keydown", onEscape);
+    return () => {
+      dropEscLayer("settings-panel");
+      document.removeEventListener("keydown", onEscape);
+    };
+  }, [hidden, onClose]);
+
   useEffect(() => {
     if (props.focusSection === "ai-providers" && !props.hidden) {
-      setSection("general");
+      setSection("ai");
       const timer = window.setTimeout(() => {
         document.getElementById("settings-ai-providers")?.scrollIntoView({ behavior: "smooth", block: "start" });
       }, 60);
@@ -250,6 +277,8 @@ export function SettingsPanel(props: {
       agentProvider: vendor,
       aiProviderUpdates: { [vendor]: update },
       agentAllowUnityWrite: aiAllowUnityWrite,
+      agentAutoSnapshot: aiAutoSnapshot,
+      agentCustomInstructions: aiCustomInstructions,
     });
     setAiDrafts((prev) => {
       const cur = prev[vendor];
@@ -257,7 +286,30 @@ export function SettingsPanel(props: {
       return { ...prev, [vendor]: { ...cur, apiKey: "" } };
     });
     props.onToast("ok", tc2("settings.aiSaved", { name: getAiProviderPreset(vendor).name }) + (update.apiKey ? tc2("settings.aiKeyWritten") : ""));
-    await reload();
+    await reload({ preserveDrafts: true });
+    props.onChanged();
+  });
+
+  const doToggleAiAllowUnityWrite = (next: boolean) => run(t("settings.aiAllowWrite"), async () => {
+    await updateSettings({ agentAllowUnityWrite: next });
+    setAiAllowUnityWrite(next);
+    mergeServerSettings({ agentAllowUnityWrite: next });
+    props.onToast("ok", t("agent.prefsSaved"));
+    props.onChanged();
+  });
+
+  const doToggleAiAutoSnapshot = (next: boolean) => run(t("settings.aiAutoSnapshot"), async () => {
+    await updateSettings({ agentAutoSnapshot: next });
+    setAiAutoSnapshot(next);
+    mergeServerSettings({ agentAutoSnapshot: next });
+    props.onToast("ok", t("agent.prefsSaved"));
+    props.onChanged();
+  });
+
+  const doSaveAiCustomInstructions = () => run(t("agent.prefsSave"), async () => {
+    await updateSettings({ agentCustomInstructions: aiCustomInstructions });
+    mergeServerSettings({ agentCustomInstructions: aiCustomInstructions });
+    props.onToast("ok", t("agent.prefsSaved"));
     props.onChanged();
   });
 
@@ -274,7 +326,7 @@ export function SettingsPanel(props: {
     });
     setAiTestResult(null);
     props.onToast("info", tc2("settings.aiKeyCleared", { name: getAiProviderPreset(vendor).name }));
-    await reload();
+    await reload({ preserveDrafts: true });
     props.onChanged();
   });
 
@@ -365,9 +417,12 @@ export function SettingsPanel(props: {
 
   const doMaintenance = (offset = 0) => run(t("settings.libMaintSection"), async () => {
     if (!window.confirm(tc2("settings.maintConfirm"))) return;
-    const r = await maintainLibrary({ scope: maintenanceScope, limit: maintenanceLimit, offset });
+    const rawLimit = maintenanceLimit.trim();
+    const parsedLimit = rawLimit === "" ? 500 : Number(rawLimit);
+    const limit = Number.isFinite(parsedLimit) ? Math.max(1, Math.min(5000, Math.round(parsedLimit))) : 500;
+    setMaintenanceLimit(String(limit));
+    const r = await maintainLibrary({ scope: maintenanceScope, limit, offset });
     setMaintenanceResult(r);
-    setMaintenanceOffset(offset);
     props.onToast("ok", tc2("settings.maintDoneToast", {
       scanned: r.scanned, avatars: r.avatarLinksAdded, applied: r.categoryApplied, suggested: r.categorySuggested, protected: r.protected,
     }));
@@ -400,14 +455,14 @@ export function SettingsPanel(props: {
     if (!p) { props.onToast("bad", tc2("settings.rootPathRequired")); return; }
     const r = await addRoot(p, "index_in_place");
     props.onToast("ok", tc2("settings.rootAdded", { id: r.id }));
-    setNewRoot(""); await reload(); props.onChanged();
+    setNewRoot(""); await reload({ preserveDrafts: true }); props.onChanged();
   });
 
   const doDelRoot = (r: LibraryRootRow) => run(t("common.remove"), async () => {
     if (!window.confirm(tc2("settings.rootRemoveConfirm", { path: r.path }))) return;
     await removeRoot(r.id);
     props.onToast("info", tc2("settings.rootRemoved"));
-    await reload(); props.onChanged();
+    await reload({ preserveDrafts: true }); props.onChanged();
   });
 
   const refreshWatchStatus = async () => {
@@ -444,45 +499,57 @@ export function SettingsPanel(props: {
   });
 
   const doToggleStartMinimized = (enabled: boolean) => run(t("settings.startMinimized"), async () => {
-    setDraft((d) => ({ ...d, startMinimized: enabled }));
     await updateSettings({ startMinimized: enabled });
+    setDraft((d) => ({ ...d, startMinimized: enabled }));
+    mergeServerSettings({ startMinimized: enabled });
     if (desktopPrefs?.autostart && window.assetVaultDesktop?.setAutostart) {
       await window.assetVaultDesktop.setAutostart(true, enabled);
     }
     props.onToast("ok", enabled ? tc2("settings.startMinOn") : tc2("settings.startMinOff"));
-    await reload();
   });
 
   const doToggleLiteUi = (enabled: boolean) => run(t("settings.liteUiLabel"), async () => {
+    await updateSettings({ liteUi: enabled });
     setDraft((d) => ({ ...d, liteUi: enabled }));
+    mergeServerSettings({ liteUi: enabled });
     if (typeof document !== "undefined") document.documentElement.dataset.lite = enabled ? "1" : "0";
     try { localStorage.setItem("av.liteUi", enabled ? "1" : "0"); } catch { /* 忽略 */ }
     props.onLiteUiChange?.(enabled);
-    await updateSettings({ liteUi: enabled });
     props.onToast("ok", enabled ? tc2("settings.liteUiOn") : tc2("settings.liteUiOff"));
-    await reload(); props.onChanged();
+    props.onChanged();
   });
 
   const doChangeThemeMode = (next: "dark" | "light" | "system") => run(t("settings.themeLabel"), async () => {
+    await updateSettings({ themeMode: next });
     setDraft((d) => ({ ...d, themeMode: next }));
+    mergeServerSettings({ themeMode: next });
     props.onThemeModeChange?.(next);
     try { localStorage.setItem("av.theme", next); } catch { /* 忽略 */ }
-    await updateSettings({ themeMode: next });
     props.onToast("ok", tc2("settings.themeUpdated"));
-    await reload(); props.onChanged();
+    props.onChanged();
   });
 
   const doChangeLocale = (next: LocalePreference) => run(t("settings.languageLabel"), async () => {
-    setDraft((d) => ({ ...d, uiLocale: next }));
-    setLocalePreference(next);
     await updateSettings({ uiLocale: next });
+    setDraft((d) => ({ ...d, uiLocale: next }));
+    mergeServerSettings({ uiLocale: next });
+    setLocalePreference(next);
     const langLabel =
       next === "system" ? t("settings.languageSystem")
         : next === "ja-JP" ? t("settings.languageJa")
           : next === "en-US" ? t("settings.languageEn")
             : t("settings.languageZh");
     props.onToast("ok", t("settings.languageSaved", { lang: langLabel }));
-    await reload(); props.onChanged();
+    props.onChanged();
+  });
+
+  const doChangeTranslateTarget = (next: TranslateTargetPref) => run(t("settings.translateTargetLang"), async () => {
+    await updateSettings({ translateTargetLang: next });
+    setDraft((d) => ({ ...d, translateTargetLang: next }));
+    mergeServerSettings({ translateTargetLang: next });
+    setTranslateTargetPref(next);
+    props.onToast("ok", t("settings.saved"));
+    props.onChanged();
   });
 
   const doRegisterProtocol = () => run(t("settings.protocolRegisterBtn"), async () => {
@@ -512,7 +579,9 @@ export function SettingsPanel(props: {
 
   const doSave = () => run(t("settings.saveBtn"), async () => {
     const patch: Parameters<typeof updateSettings>[0] = {};
-    const keepCount = Math.max(1, Math.min(100, Math.round(Number(draft.backupKeepCount) || 10)));
+    const rawKeep = draft.backupKeepCount.trim();
+    const parsedKeep = rawKeep === "" ? 10 : Number(rawKeep);
+    const keepCount = Number.isFinite(parsedKeep) ? Math.max(1, Math.min(100, Math.round(parsedKeep))) : 10;
     if (draft.downloadRoot.trim() !== (settings?.downloadRoot ?? "")) patch.downloadRoot = draft.downloadRoot.trim();
     if (draft.unityMcpUrl.trim() !== (settings?.unityMcpUrl ?? "")) patch.unityMcpUrl = draft.unityMcpUrl.trim();
     if (draft.unityMcpAllowRemote !== (settings?.unityMcpAllowRemote === true)) patch.unityMcpAllowRemote = draft.unityMcpAllowRemote;
@@ -552,8 +621,14 @@ export function SettingsPanel(props: {
     if (draft.translateApiKey.trim()) patch.translateApiKey = draft.translateApiKey.trim();
     if (Object.keys(patch).length === 0) { props.onToast("info", tc2("settings.noChanges")); return; }
     await updateSettings(patch);
+    setDraft((d) => ({
+      ...d,
+      backupKeepCount: String(keepCount),
+      updateToken: patch.updateToken ? "" : d.updateToken,
+      translateApiKey: patch.translateApiKey ? "" : d.translateApiKey,
+    }));
     props.onToast("ok", patch.updateToken || patch.translateApiKey ? tc2("settings.savedWithSecret") : t("settings.saved"));
-    await reload(); props.onChanged();
+    await reload({ preserveDrafts: true }); props.onChanged();
   });
 
   const doSaveTranslateAndSynonyms = () => run(t("settings.saveTranslateBtn"), async () => {
@@ -568,8 +643,9 @@ export function SettingsPanel(props: {
     if (draft.translateApiKey.trim()) patch.translateApiKey = draft.translateApiKey.trim();
     setTranslateTargetPref(draft.translateTargetLang);
     await updateSettings(patch);
+    setDraft((d) => ({ ...d, translateApiKey: "" }));
     props.onToast("ok", t("settings.saved"));
-    await reload(); props.onChanged();
+    await reload({ preserveDrafts: true }); props.onChanged();
   });
 
   const doTranslateLibrary = (force: boolean) => run(force ? t("settings.retranslateAllBtn") : t("settings.translateAllBtn"), async () => {
@@ -582,7 +658,7 @@ export function SettingsPanel(props: {
       targetLang: draft.translateTargetLang === "auto" ? undefined : draft.translateTargetLang,
     });
     props.onToast("ok", `${t("settings.translateAllBtn")} (${r.pendingCount})`);
-    await reload();
+    await reload({ preserveDrafts: true });
     props.onChanged();
   });
 
@@ -597,6 +673,17 @@ export function SettingsPanel(props: {
   const backupsDir = settings?.backupsDir || joinSubDir(baseDataDir, "backups");
   const downloadsDir = settings?.downloadRoot || draft.downloadRoot.trim() || joinSubDir(baseDataDir, "downloads");
   const serverUrl = desktopPrefs?.serverUrl || settings?.serverUrl || (typeof location !== "undefined" ? location.origin : "");
+  const mcpUrl = settings?.mcpEndpointUrl
+    || (settings?.serverUrl ? settings.serverUrl.replace(/\/$/, "") + "/api/mcp" : "http://127.0.0.1:7317/api/mcp");
+
+  const doCopyMcpText = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      props.onToast("ok", t("settings.mcpCopied"));
+    } catch (e) {
+      props.onToast("bad", describeError(e));
+    }
+  };
 
   const saveImportOrganization = () => {
     const parsed = validateImportRules(importOrg.rules);
@@ -627,7 +714,7 @@ export function SettingsPanel(props: {
           </nav>
           <div className="settings-body settings-content" ref={content}>
             {err && <div className="notice bad">{tc2("settings.apiUnavailable", { err })}</div>}
-            <section className="settings-group" id="settings-general" hidden={section !== "general"} aria-label={t("settings.secGeneral")}>
+            <section className="settings-group" id="settings-general" hidden={section !== "general"} aria-label={t("settings.tabGeneral")}>
               <div className="section">
                 <h4>{t("settings.desktopSection")}</h4>
                 <div className="settings-check-stack">
@@ -647,7 +734,7 @@ export function SettingsPanel(props: {
                       disabled={!!busy}
                       onChange={(e) => doToggleStartMinimized(e.target.checked)}
                     />
-                    {t("settings.startMinimized")}（<span className="mono">--tray</span>）
+                    {t("settings.startMinimized")} (<span className="mono">--tray</span>)
                   </label>
                 </div>
                 <label className="hint" htmlFor="settings-close-action" style={{ display: "block", marginTop: "8px" }}>
@@ -770,7 +857,9 @@ export function SettingsPanel(props: {
                   {t("settings.liteUiLabel")}
                 </label>
               </div>
+            </section>
 
+            <section className="settings-group" id="settings-ai" hidden={section !== "ai"} aria-label={t("settings.tabAi")}>
               <div className="section" id="settings-ai-providers">
                 <div className="row wrap" style={{ gap: "6px", alignItems: "center", marginBottom: "6px" }}>
                   <h4 style={{ margin: 0 }}>{t("settings.aiSection")}</h4>
@@ -783,29 +872,31 @@ export function SettingsPanel(props: {
                 <div className="hint">
                   {t("settings.aiHint")}
                 </div>
-                <div className="ai-vendor-grid" role="tablist" aria-label={t("settings.aiSection")}>
-                  {AI_PROVIDER_PRESETS.map((p) => {
-                    const active = selectedVendor === p.id;
-                    const configured = isVendorConfigured(p.id);
-                    const loc = localizeAiProvider(p, locale);
-                    return (
-                      <button
-                        key={p.id}
-                        type="button"
-                        role="tab"
-                        aria-selected={active}
-                        className={"ai-vendor-pill" + (active ? " active" : "")}
-                        onClick={() => {
-                          setSelectedVendor(p.id);
-                          setAiTestResult(null);
-                        }}
-                        title={loc.hint + (configured ? ` (${t("common.configured")})` : "")}
-                      >
-                        <span>{loc.name}</span>
-                        {configured && <span className="ai-vendor-dot" aria-label={t("common.configured")} title={t("common.configured")} />}
-                      </button>
-                    );
-                  })}
+                <div className="row" style={{ gap: "8px", alignItems: "center", marginTop: "8px" }}>
+                  <select
+                    id="settings-ai-vendor"
+                    aria-label={t("settings.aiSection")}
+                    style={{ flex: 1, minWidth: "220px" }}
+                    value={selectedVendor}
+                    disabled={!!busy}
+                    onChange={(e) => {
+                      setSelectedVendor(e.target.value);
+                      setAiTestResult(null);
+                    }}
+                  >
+                    {AI_PROVIDER_PRESETS.map((p) => {
+                      const configured = isVendorConfigured(p.id);
+                      const loc = localizeAiProvider(p, locale);
+                      return (
+                        <option key={p.id} value={p.id}>
+                          {loc.name}{configured ? ` · ✓ ${t("common.configured")}` : ""}
+                        </option>
+                      );
+                    })}
+                  </select>
+                  {isVendorConfigured(selectedVendor) && (
+                    <Badge tone="ok">{t("common.configured")}</Badge>
+                  )}
                 </div>
                 <div className="hint" style={{ marginTop: "6px" }}>
                   {localizeAiProvider(activeVendorPreset, locale).name}: {localizeAiProvider(activeVendorPreset, locale).hint}
@@ -852,7 +943,7 @@ export function SettingsPanel(props: {
                   <div>
                     <div className="row" style={{ gap: "6px", alignItems: "center" }}>
                       <label className="hint" htmlFor="settings-ai-api-key">
-                        {t("settings.aiApiKey")}{activeVendorSaved?.apiKeySet ? `（${t("common.configured")}）` : ""}
+                        {t("settings.aiApiKey")}{activeVendorSaved?.apiKeySet ? ` (${t("common.configured")})` : ""}
                       </label>
                       <span className="spacer" />
                       {activeVendorSaved?.apiKeySet && (
@@ -888,10 +979,46 @@ export function SettingsPanel(props: {
                     type="checkbox"
                     checked={aiAllowUnityWrite}
                     disabled={!!busy}
-                    onChange={(e) => setAiAllowUnityWrite(e.target.checked)}
+                    onChange={(e) => doToggleAiAllowUnityWrite(e.target.checked)}
                   />
                   {t("settings.aiAllowWrite")}
                 </label>
+                <label className="chk" style={{ marginTop: "6px" }}>
+                  <input
+                    type="checkbox"
+                    checked={aiAutoSnapshot}
+                    disabled={!!busy}
+                    onChange={(e) => doToggleAiAutoSnapshot(e.target.checked)}
+                  />
+                  {t("settings.aiAutoSnapshot")}
+                </label>
+                <div style={{ marginTop: "8px" }}>
+                  <label className="hint" htmlFor="settings-ai-custom-instructions">
+                    {t("settings.aiCustomInstructions")}
+                  </label>
+                  <textarea
+                    id="settings-ai-custom-instructions"
+                    rows={3}
+                    style={{ width: "100%", marginTop: "2px", resize: "vertical" }}
+                    value={aiCustomInstructions}
+                    disabled={!!busy}
+                    onChange={(e) => setAiCustomInstructions(e.target.value)}
+                    placeholder={t("settings.aiCustomInstructionsPlaceholder")}
+                  />
+                  <div className="row wrap" style={{ gap: "8px", alignItems: "center", marginTop: "4px" }}>
+                    <span className="hint" style={{ flex: 1, minWidth: 0 }}>
+                      {t("settings.aiCustomInstructionsHint")}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn tiny"
+                      disabled={!!busy || aiCustomInstructions === (settings?.agentCustomInstructions ?? "")}
+                      onClick={doSaveAiCustomInstructions}
+                    >
+                      {t("agent.prefsSave")}
+                    </button>
+                  </div>
+                </div>
                 {aiTestResult && (
                   <div className={"notice " + (aiTestResult.ok ? "ok" : "bad")} style={{ marginTop: "8px" }}>
                     {aiTestResult.text}
@@ -905,9 +1032,50 @@ export function SettingsPanel(props: {
                     {aiTesting ? t("settings.aiTesting") : `🔌 ${t("settings.aiTest")}`}
                   </button>
                 </div>
+                <div
+                  style={{
+                    marginTop: "12px",
+                    paddingTop: "10px",
+                    borderTop: "1px solid var(--line)",
+                    display: "grid",
+                    gap: "6px",
+                  }}
+                >
+                  <div style={{ fontWeight: 600, fontSize: "13px" }}>{t("settings.mcpServerTitle")}</div>
+                  <div className="hint">{t("settings.mcpServerHint")}</div>
+                  <div className="row wrap" style={{ gap: "6px", alignItems: "center" }}>
+                    <input
+                      type="text"
+                      readOnly
+                      className="mono"
+                      aria-label={t("settings.mcpServerTitle")}
+                      style={{ flex: 1, minWidth: "220px" }}
+                      value={mcpUrl}
+                      onFocus={(e) => e.currentTarget.select()}
+                    />
+                    <button
+                      type="button"
+                      className="btn tiny"
+                      onClick={() => void doCopyMcpText(mcpUrl)}
+                    >
+                      {t("settings.mcpCopyUrl")}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn tiny"
+                      onClick={() => void doCopyMcpText(
+                        JSON.stringify({ mcpServers: { "asset-vault": { type: "http", url: mcpUrl } } }, null, 2),
+                      )}
+                    >
+                      {t("settings.mcpCopyConfig")}
+                    </button>
+                  </div>
+                </div>
               </div>
+            </section>
 
-              <div className="section">
+            <section className="settings-group" id="settings-translate" hidden={section !== "translate"} aria-label={t("settings.tabTranslate")}>
+              <div className="section" id="settings-synonyms">
                 <div className="row wrap" style={{ gap: "6px", alignItems: "center", marginBottom: "6px" }}>
                   <h4 style={{ margin: 0 }}>{t("settings.translateSection")}</h4>
                   {settings?.translateStats && (
@@ -952,11 +1120,7 @@ export function SettingsPanel(props: {
                   id="settings-translate-target"
                   value={draft.translateTargetLang}
                   disabled={!!busy}
-                  onChange={(e) => {
-                    const next = normalizeTranslateTargetPref(e.target.value);
-                    setDraft((d) => ({ ...d, translateTargetLang: next }));
-                    setTranslateTargetPref(next);
-                  }}
+                  onChange={(e) => doChangeTranslateTarget(normalizeTranslateTargetPref(e.target.value))}
                 >
                   <option value="auto">{t("settings.translateTargetAuto")}</option>
                   {TRANSLATE_TARGET_OPTIONS.map((opt) => (
@@ -1036,43 +1200,13 @@ export function SettingsPanel(props: {
                   value={draft.searchSynonymsCustom}
                   disabled={!!busy}
                   onChange={(e) => setDraft((d) => ({ ...d, searchSynonymsCustom: e.target.value }))}
-                  placeholder={locale === "zh-CN"
-                    ? "每行一组同义词，用逗号分隔，例如：\n盐, 索尔特, ソルト, salt\n黑丝, 黒タイツ, black tights"
-                    : locale === "ja-JP"
-                      ? "1行に1グループ、カンマ区切り（例）：\nソルト, salt, 索尔特\n黒タイツ, black tights, 黑丝"
-                      : "One synonym group per line, comma-separated, e.g.:\nsalt, ソルト, 索尔特\nblack tights, 黒タイツ, 黑丝"}
+                  placeholder={"salt, solt\nblack tights, pantyhose"}
                 />
                 <div className="row settings-form-actions">
                   <button type="button" className="btn primary" disabled={!!busy} onClick={doSaveTranslateAndSynonyms}>
                     {t("settings.saveTranslateBtn")}
                   </button>
                 </div>
-              </div>
-
-              <div className="section">
-                <h4>{t("settings.localDirsSection")}</h4>
-                <div className="settings-kv">
-                  <span className="hint">{t("settings.listenAddr")}</span>
-                  <span className="mono">{serverUrl || "—"}</span>
-                  <button type="button" className="btn tiny" disabled={!serverUrl} onClick={() => void doCopyServerUrl(serverUrl)}>
-                    {t("settings.copyAddr")}
-                  </button>
-                </div>
-                <div className="row wrap" style={{ gap: "6px", marginTop: "8px" }}>
-                  <button type="button" className="btn tiny" disabled={!!busy || !canOpenDir || !baseDataDir} onClick={() => doOpenDirectory(t("settings.openDataDir"), baseDataDir)}>
-                    {t("settings.openDataDir")}
-                  </button>
-                  <button type="button" className="btn tiny" disabled={!!busy || !canOpenDir || !logsDir} onClick={() => doOpenDirectory(t("settings.openLogsDir"), logsDir)}>
-                    {t("settings.openLogsDir")}
-                  </button>
-                  <button type="button" className="btn tiny" disabled={!!busy || !canOpenDir || !backupsDir} onClick={() => doOpenDirectory(t("settings.openBackupsDir"), backupsDir)}>
-                    {t("settings.openBackupsDir")}
-                  </button>
-                  <button type="button" className="btn tiny" disabled={!!busy || !canOpenDir || !downloadsDir} onClick={() => doOpenDirectory(t("settings.openDownloadsDir"), downloadsDir)}>
-                    {t("settings.openDownloadsDir")}
-                  </button>
-                </div>
-                {!canOpenDir && <div className="hint" style={{ marginTop: "4px" }}>{t("settings.desktopOpenDirOnly")}</div>}
               </div>
             </section>
             <section className="settings-group" id="settings-backup" hidden={section !== "backup"} aria-label={t("settings.secBackup")}>
@@ -1088,10 +1222,13 @@ export function SettingsPanel(props: {
                     max={100}
                     style={{ width: "80px" }}
                     value={draft.backupKeepCount}
-                    onChange={(e) => setDraft((d) => ({
-                      ...d,
-                      backupKeepCount: Math.max(1, Math.min(100, Number(e.target.value) || 1)),
-                    }))}
+                    onChange={(e) => setDraft((d) => ({ ...d, backupKeepCount: e.target.value }))}
+                    onBlur={() => setDraft((d) => {
+                      const raw = d.backupKeepCount.trim();
+                      const parsed = raw === "" ? 10 : Number(raw);
+                      const clamped = Number.isFinite(parsed) ? Math.max(1, Math.min(100, Math.round(parsed))) : 10;
+                      return { ...d, backupKeepCount: String(clamped) };
+                    })}
                   />
                   <label className="hint" htmlFor="settings-auto-backup" style={{ marginLeft: "8px" }}>{tc2("settings.autoBackupLabel")}</label>
                   <select
@@ -1277,12 +1414,25 @@ export function SettingsPanel(props: {
             <h4>{t("settings.libMaintSection")}</h4>
             <div className="hint">{t("settings.libMaintHint")}</div>
             <div className="row wrap" style={{ gap: "6px", marginTop: "7px" }}>
-              <select aria-label={t("settings.libMaintSection")} value={maintenanceScope} onChange={(e) => { setMaintenanceScope(e.target.value as "all" | "uncategorized"); setMaintenanceOffset(0); setMaintenanceResult(null); }}>
+              <select aria-label={t("settings.libMaintSection")} value={maintenanceScope} onChange={(e) => { setMaintenanceScope(e.target.value as "all" | "uncategorized"); setMaintenanceResult(null); }}>
                 <option value="all">{t("settings.libMaintAll")}</option>
                 <option value="uncategorized">{t("settings.libMaintUncat")}</option>
               </select>
               <label className="hint">{t("settings.libMaintBatch")}
-                <input type="number" min={1} max={5000} value={maintenanceLimit} onChange={(e) => setMaintenanceLimit(Math.max(1, Math.min(5000, Number(e.target.value) || 1)))} style={{ width: "74px", marginLeft: "5px" }} />
+                <input
+                  type="number"
+                  min={1}
+                  max={5000}
+                  value={maintenanceLimit}
+                  onChange={(e) => setMaintenanceLimit(e.target.value)}
+                  onBlur={() => {
+                    const raw = maintenanceLimit.trim();
+                    const parsed = raw === "" ? 500 : Number(raw);
+                    const clamped = Number.isFinite(parsed) ? Math.max(1, Math.min(5000, Math.round(parsed))) : 500;
+                    setMaintenanceLimit(String(clamped));
+                  }}
+                  style={{ width: "74px", marginLeft: "5px" }}
+                />
               </label>
               <button className="btn" disabled={!!busy} onClick={() => doMaintenance(0)}>{t("settings.libMaintStart")}</button>
             </div>
@@ -1377,7 +1527,7 @@ export function SettingsPanel(props: {
             {uiPreview && (
               <div style={{ marginTop: "8px" }}>
                 <div className="hint">
-                  {tc2("settings.uiPrevProject")}<span className="mono">{uiPreview.project.path}</span>（{uiPreview.project.name} · Unity {uiPreview.project.unityVersion}）
+                  {tc2("settings.uiPrevProject")}<span className="mono">{uiPreview.project.path}</span> ({uiPreview.project.name} · Unity {uiPreview.project.unityVersion})
                   <br />{tc2("settings.uiPrevTarget")}{uiPreview.package.id}@{uiPreview.package.targetVersion} · {tc2("settings.uiPrevChange")}{installChangeLabel(uiPreview.package.change)}
                   <br />manifest: <span className="mono">{uiPreview.project.manifestPath}</span> (before {uiPreview.project.manifestHash.slice(0, 12)})
                   <br />{tc2("settings.uiPrevBackup")}<span className="mono">{uiPreview.backup.dir}</span> · {tc2("settings.uiPrevExpires")}{uiPreview.expiresAt}
@@ -1445,6 +1595,31 @@ export function SettingsPanel(props: {
 
             <section className="settings-group" id="settings-app" hidden={section !== "app"} aria-label={t("settings.secApp")}>
               {!props.hidden && <DesktopVersion />}
+              <div className="section">
+                <h4>{t("settings.localDirsSection")}</h4>
+                <div className="settings-kv">
+                  <span className="hint">{t("settings.listenAddr")}</span>
+                  <span className="mono">{serverUrl || "—"}</span>
+                  <button type="button" className="btn tiny" disabled={!serverUrl} onClick={() => void doCopyServerUrl(serverUrl)}>
+                    {t("settings.copyAddr")}
+                  </button>
+                </div>
+                <div className="row wrap" style={{ gap: "6px", marginTop: "8px" }}>
+                  <button type="button" className="btn tiny" disabled={!!busy || !canOpenDir || !baseDataDir} onClick={() => doOpenDirectory(t("settings.openDataDir"), baseDataDir)}>
+                    {t("settings.openDataDir")}
+                  </button>
+                  <button type="button" className="btn tiny" disabled={!!busy || !canOpenDir || !logsDir} onClick={() => doOpenDirectory(t("settings.openLogsDir"), logsDir)}>
+                    {t("settings.openLogsDir")}
+                  </button>
+                  <button type="button" className="btn tiny" disabled={!!busy || !canOpenDir || !backupsDir} onClick={() => doOpenDirectory(t("settings.openBackupsDir"), backupsDir)}>
+                    {t("settings.openBackupsDir")}
+                  </button>
+                  <button type="button" className="btn tiny" disabled={!!busy || !canOpenDir || !downloadsDir} onClick={() => doOpenDirectory(t("settings.openDownloadsDir"), downloadsDir)}>
+                    {t("settings.openDownloadsDir")}
+                  </button>
+                </div>
+                {!canOpenDir && <div className="hint" style={{ marginTop: "4px" }}>{t("settings.desktopOpenDirOnly")}</div>}
+              </div>
               <div className="section">
                 <h4>{t("settings.updateSection")}</h4>
                 <div className="hint">{t("settings.dataDirLabel")} <span className="mono">{settings?.dataDir ?? "—"}</span></div>

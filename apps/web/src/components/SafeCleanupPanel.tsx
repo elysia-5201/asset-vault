@@ -71,7 +71,14 @@ export function SafeCleanupPanel({ roots, onClose, onChanged, onOpenItem }: {
   const [error, setError] = useState("");
   const [result, setResult] = useState<CleanupResult>();
   const pending = useRef<AbortController | null>(null);
+  const enabledRoots = roots.filter((root) => root.enabled);
+  const soleEnabledRootId = enabledRoots.length === 1 ? String(enabledRoots[0].id) : "";
   useEffect(() => () => pending.current?.abort(), []);
+  useEffect(() => {
+    if (view === "orphans" && !rootId && soleEnabledRootId) {
+      setRootId(soleEnabledRootId);
+    }
+  }, [view, rootId, soleEnabledRootId]);
 
   function resetScan() {
     pending.current?.abort();

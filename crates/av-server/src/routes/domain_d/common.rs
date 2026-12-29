@@ -867,12 +867,25 @@ impl UnityMcpClient {
     }
 
     pub async fn read_console_errors(&mut self, count: usize) -> Vec<String> {
+        self.read_console_logs(count, false).await
+    }
+
+    pub async fn read_console_logs(
+        &mut self,
+        count: usize,
+        include_warnings: bool,
+    ) -> Vec<String> {
+        let types = if include_warnings {
+            json!(["error", "warning"])
+        } else {
+            json!(["error"])
+        };
         let Ok((_, text, structured)) = self
             .call_tool(
                 "read_console",
                 json!({
                     "action": "get",
-                    "types": ["error"],
+                    "types": types,
                     "count": count.to_string(),
                     "format": "plain"
                 }),

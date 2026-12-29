@@ -328,7 +328,7 @@ export function CleanupPanel(props: CleanupPanelProps) {
           title={tt("cleanup.applyFilterTitle")}
         >
           <option value="">{tt("cleanup.selectSavedFilter")}</option>
-          {filters.map((f) => <option key={f.id} value={f.id}>{f.name}（v{f.version}）</option>)}
+          {filters.map((f) => <option key={f.id} value={f.id}>{f.name} (v{f.version})</option>)}
         </select>
         <input value={filterName} placeholder={tt("cleanup.newFilterPlaceholder")} onChange={(e) => setFilterName(e.target.value)} />
         <button className="btn tiny" disabled={busy !== ""} onClick={saveFilter}>{busy === "save-filter" ? <Spinner /> : tt("cleanup.saveFilter")}</button>

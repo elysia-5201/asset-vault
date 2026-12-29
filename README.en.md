@@ -5,7 +5,7 @@
 > A local-first, offline-ready asset library, dual-screen avatar modding workspace, and AI modding assistant built for **BOOTH / Unity / VRChat** creators.  
 > Powered by **Tauri 2 + Rust (axum 0.8) + React 19** — lightweight, single-binary portable, indexing in-place by default **without ever moving or modifying your original asset files**.
 
-![Version](https://img.shields.io/badge/version-0.8.0-5e9eff?style=flat-square)
+![Version](https://img.shields.io/badge/version-0.9.0-5e9eff?style=flat-square)
 ![Rust](https://img.shields.io/badge/Rust-1.85%2B-f74c00?style=flat-square)
 ![Tauri](https://img.shields.io/badge/Tauri-2-24c8db?style=flat-square)
 ![React](https://img.shields.io/badge/React-19-61dafb?style=flat-square)
@@ -25,11 +25,11 @@
 
 ### 🛠️ Dual-Screen Modding Mode & Built-In AI Modding Agent
 - **Modding Workspace**: Resizable split-pane layout with drag-reorderable right-hand tabs; drag asset cards directly from the left library pane into **Quick Inspect**, **Import Workbench**, or **AI Assistant**.
-- **Built-In AI Modding Agent**:
-  - **Per-Project Conversation History**: Automatically switches to the matching chat threads for your active Unity project, with AI auto-naming and inline rename.
-  - **Multi-Provider API Settings**: Supports DeepSeek, OpenAI, Anthropic, Gemini, Qwen, Zhipu GLM, Kimi, Doubao, OpenRouter, and custom OpenAI-compatible endpoints.
-  - **Unity / VRChat / Modular Avatar Skills**: Built-in skills for Modular Avatar, PhysBone optimization, lilToon shaders, Expressions/FX, VRCFury, and Unity MCP C# automation — extensible via `data/agent-skills/*.md`.
-  - **Multimodal & Long-Context Controls**: Drag asset cards or paste/drop screenshots into chat; live reasoning token counters, provider quota/balance & context occupancy bars, and one-click or `/compact` context compaction.
+- **Built-In AI Modding Agent & Standard MCP Server (`/api/mcp`)**:
+  - **Per-Project History & Quick Switching**: Automatically tracks chat threads per Unity project with AI auto-naming, inline rename, full-reply copy, non-destructive regenerate, top-bar quick provider/model switching, and persistent "My Modding Preferences" global instructions.
+  - **18 Specialized VRChat Modding Tools & 8 Auto-Triggered Skills**: Includes `read_item_readme` (reads archive `Readme.txt`/`説明書`), `inspect_unity_blendshapes`, `inspect_unity_materials`, `inspect_unity_physbones`, `inspect_unity_hierarchy`, `audit_avatar_setup` (FX Write Defaults, 256-bit parameters & broken animation path static checker), `capture_unity_viewport` (live Unity viewport visual inspection), and safe Modular Avatar write tools — also exposed via standard JSON-RPC 2.0 `POST /api/mcp` for Claude Code / Cursor / Codex.
+  - **Pre-Write Time Machine Auto-Snapshots**: Automatically takes a deduplicated snapshot before AI modifies Unity, cleanly separated into `All / My Snapshots / AI Snapshots` in Time Machine.
+  - **Multi-Provider API, Multimodal & Context Controls**: Supports DeepSeek, OpenAI, Anthropic, Gemini, Qwen, Zhipu GLM, Kimi, Doubao, OpenRouter, and custom OpenAI-compatible endpoints (transparently encrypted via Windows DPAPI); drag asset cards or paste screenshots, with ≥80% context warnings and one-click compaction.
 - **Unified Unity Companion Tools**:
   - **Import Workbench**: Inspect avatar compatibility evidence and package policies, build `.unitypackage` import plans, and execute/verify imports via Unity MCP.
   - **Avatar Loadouts**: Manage multiple outfit loadouts per avatar with package version pinning, project readiness checks, and one-click outfit extraction from the active Unity Avatar.

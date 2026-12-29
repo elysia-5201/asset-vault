@@ -11,6 +11,7 @@ import { checkAvatarHealth, getAvatarLocalBuild, locateAvatarHealthFinding, star
 import { useI18n } from "../i18n";
 import { tWorkbench, useWorkbenchT, workbenchMessages } from "../i18n/modules/workbench";
 import { formatBytes } from "../util";
+import type { UnityLiveStatus } from "../use-unity-live-status";
 import { Badge, Spinner } from "./ui";
 import "./avatar-health.css";
 
@@ -274,9 +275,10 @@ function UploadLimits({ report, disabled, onBuild }: { report: AvatarHealthRepor
   </section>;
 }
 
-export function AvatarHealthPanel({ onClose }: { onClose: () => void }) {
+export function AvatarHealthPanel({ onClose, unity, embedded }: { onClose: () => void; unity?: UnityLiveStatus; embedded?: boolean }) {
   const { t, locale } = useI18n();
   const tw = useWorkbenchT();
+  const unityDisconnected = !!unity && !(unity.status?.ok && unity.status.editor);
   const [platform, setPlatform] = useState<AvatarPlatform>("pc");
   const [preset, setPreset] = useState<AvatarHealthPreset>(readPreset);
   const [report, setReport] = useState<AvatarHealthReport | null>(null);
@@ -391,13 +393,8 @@ export function AvatarHealthPanel({ onClose }: { onClose: () => void }) {
   );
   const summary = rawSummary && report ? localizeSummary(rawSummary, report, effectivePreset, locale, tw) : null;
 
-  return <div className="backdrop" onClick={onClose}>
-    <section className="drawer avatar-health" role="dialog" aria-labelledby="avatar-health-title" onClick={(event) => event.stopPropagation()}>
-      <header className="drawer-head">
-        <h3 id="avatar-health-title">{t("ah.title")}</h3>
-        <button className="btn" data-dialog-close onClick={onClose}>{t("common.close")}</button>
-      </header>
-      <div className="ah-content">
+  const content = (
+    <div className="ah-content">
         <section className="ah-toolbar">
           <div>
             <strong>{t("ah.toolbarTitle")}</strong>
@@ -420,11 +417,12 @@ export function AvatarHealthPanel({ onClose }: { onClose: () => void }) {
                 <button type="button" className={preset === "official" ? "on" : ""} onClick={() => setPreset("official")}>{t("ah.presetOfficial")}</button>
               </div>
             )}
-            <button className="btn primary" disabled={busy || !!locating || startingBuild || buildRunning} onClick={() => void run()}>
+            <button className="btn primary" disabled={busy || !!locating || startingBuild || buildRunning || unityDisconnected} onClick={() => void run()}>
               {busy ? <><Spinner /> {t("ah.checking")}</> : report ? t("ah.recheck") : t("ah.startCheck")}
             </button>
           </div>
         </section>
+        {unityDisconnected && <div className="hint ah-feedback" role="status">{tw("inv.notConnected")}</div>}
         {error && <div className="err ah-feedback" role="alert">{error}</div>}
         {notice && <div className="hint" role="status">{notice}</div>}
         {report && summary && <>
@@ -502,7 +500,20 @@ export function AvatarHealthPanel({ onClose }: { onClose: () => void }) {
             {visible.map((finding) => <Finding key={finding.key} finding={finding} locating={locating} onLocate={(key) => void locate(key)} />)}
           </section>
         </>}
-      </div>
+    </div>
+  );
+
+  if (embedded) {
+    return <section className="embedded-panel avatar-health" aria-label={t("ah.title")}>{content}</section>;
+  }
+
+  return <div className="backdrop" onClick={onClose}>
+    <section className="drawer avatar-health" role="dialog" aria-labelledby="avatar-health-title" onClick={(event) => event.stopPropagation()}>
+      <header className="drawer-head">
+        <h3 id="avatar-health-title">{t("ah.title")}</h3>
+        <button className="btn" data-dialog-close onClick={onClose}>{t("common.close")}</button>
+      </header>
+      {content}
     </section>
   </div>;
 }

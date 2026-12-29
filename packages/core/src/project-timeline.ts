@@ -6,7 +6,7 @@ export interface ProjectSnapshot {
   files: number;
   bytes: number;
   storedBytes: number;
-  kind: "manual" | "before_restore";
+  kind: "manual" | "before_restore" | "ai_auto";
 }
 
 export interface ProjectTimelineDiff {

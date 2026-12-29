@@ -1,11 +1,36 @@
 import { useEffect } from "react";
 
 const DIALOG_SELECTOR = ".backdrop > .drawer";
+const OVERLAY_SELECTOR = '.lightbox-backdrop, [role="alertdialog"], [role="dialog"][aria-modal="true"]';
 const FOCUSABLE = 'button, input, select, textarea, a[href], summary, [tabindex]';
 
 function visible(element: HTMLElement): boolean {
   return element.isConnected && element.getClientRects().length > 0 &&
     getComputedStyle(element).visibility === "visible";
+}
+
+function stackingZ(element: HTMLElement): number {
+  let node: HTMLElement | null = element;
+  while (node && node !== document.body && node !== document.documentElement) {
+    const z = Number(getComputedStyle(node).zIndex);
+    if (Number.isFinite(z)) return z;
+    node = node.parentElement;
+  }
+  return 0;
+}
+
+function hasOverlayAbove(dialog: HTMLElement): boolean {
+  const dialogZ = stackingZ(dialog);
+  for (const overlay of Array.from(document.querySelectorAll<HTMLElement>(OVERLAY_SELECTOR))) {
+    if (overlay === dialog || overlay.contains(dialog) || !visible(overlay)) continue;
+    if (overlay.classList.contains("lightbox-backdrop")) return true;
+    const overlayZ = stackingZ(overlay);
+    if (overlayZ > dialogZ) return true;
+    if (overlayZ === dialogZ && Boolean(dialog.compareDocumentPosition(overlay) & Node.DOCUMENT_POSITION_FOLLOWING)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function topDialog(): HTMLElement | null {
@@ -88,6 +113,7 @@ export function useDialogKeyboard(): void {
         sync();
       }
       if (event.key === "Escape" && !event.isComposing) {
+        if (hasOverlayAbove(dialog)) return;
         const active = document.activeElement;
         if (dialog.contains(active) && isEditableElement(active)) {
           event.preventDefault();

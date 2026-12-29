@@ -5,6 +5,7 @@ import { tTools, useToolsT } from "../i18n/modules/tools";
 import { dropEscLayer, isTopEscLayer, pushEscLayer } from "../ui-state";
 import { formatBytes } from "../util";
 import { AssetOwnershipPanel } from "./AssetOwnershipPanel";
+import { useToolHubContext } from "./ToolHub";
 
 const VIEW_KEYS: { id: LibraryHealthView; key: "health.view.missing" | "health.view.duplicates" | "health.view.unlinked" }[] = [
   { id: "missing", key: "health.view.missing" },
@@ -12,21 +13,33 @@ const VIEW_KEYS: { id: LibraryHealthView; key: "health.view.missing" | "health.v
   { id: "unlinked", key: "health.view.unlinked" },
 ];
 
-export function LibraryHealthPanel({ onClose, onChanged, onOpenItem, onOpenScan }: {
-  onClose: () => void; onChanged: () => void; onOpenItem: (id: number) => void; onOpenScan?: () => void;
+export function LibraryHealthPanel({ onClose, onChanged, onOpenItem, onOpenScan, onJumpMaintenance, embedded, hidden }: {
+  onClose: () => void;
+  onChanged: () => void;
+  onOpenItem: (id: number) => void;
+  onOpenScan?: () => void;
+  onJumpMaintenance?: (tab: "safe-cleanup" | "duplicates" | "migration") => void;
+  embedded?: boolean;
+  hidden?: boolean;
 }) {
   const tt = useToolsT();
+  const toolHub = useToolHubContext();
+  const skipEsc = Boolean(embedded || hidden || toolHub?.embedded);
   const [view, setView] = useState<LibraryHealthView | "ownership">("missing");
   const [offset, setOffset] = useState(0);
   const [reload, setReload] = useState(0);
   const [report, setReport] = useState<LibraryHealthReport>();
+  const [reportView, setReportView] = useState<LibraryHealthView | null>(null);
+  const [loadingReport, setLoadingReport] = useState(false);
   const [reportError, setReportError] = useState("");
   const [recovering, setRecovering] = useState(false);
   const [applying, setApplying] = useState(false);
   const close = useRef<HTMLButtonElement>(null);
   const busy = useRef(false);
+  const pageSize = Math.max(1, (report as (LibraryHealthReport & { limit?: number }) | undefined)?.limit ?? 24);
 
   useEffect(() => {
+    if (skipEsc) return;
     close.current?.focus();
     pushEscLayer("library-health");
     const onKey = (e: KeyboardEvent) => {
@@ -36,17 +49,22 @@ export function LibraryHealthPanel({ onClose, onChanged, onOpenItem, onOpenScan 
     };
     document.addEventListener("keydown", onKey);
     return () => { dropEscLayer("library-health"); document.removeEventListener("keydown", onKey); };
-  }, [onClose]);
+  }, [onClose, skipEsc]);
 
   useEffect(() => {
     if (recovering || view === "ownership") return;
     const abort = new AbortController();
-    setReport(undefined);
+    setLoadingReport(true);
     setReportError("");
     void getLibraryHealth(view, offset, abort.signal).then((value) => {
-      if (!abort.signal.aborted) setReport(value);
+      if (!abort.signal.aborted) {
+        setReport(value);
+        setReportView(view);
+      }
     }).catch((err) => {
       if (!abort.signal.aborted) setReportError(describeError(err));
+    }).finally(() => {
+      if (!abort.signal.aborted) setLoadingReport(false);
     });
     return () => abort.abort();
   }, [view, offset, reload, recovering]);
@@ -81,13 +99,33 @@ export function LibraryHealthPanel({ onClose, onChanged, onOpenItem, onOpenScan 
           <p className="hint">{view === "missing" ? tt("health.hint.missing")
             : view === "duplicates" ? tt("health.hint.duplicates")
               : tt("health.hint.unlinked")}</p>
+          {onJumpMaintenance && view === "duplicates" && (
+            <div className="row wrap library-health-toolbar">
+              <button type="button" className="btn" disabled={applying} onClick={() => onJumpMaintenance("safe-cleanup")}>
+                {tt("lh.openSafeCleanup")}
+              </button>
+              <button type="button" className="btn" disabled={applying} onClick={() => onJumpMaintenance("duplicates")}>
+                {tt("lh.openDuplicates")}
+              </button>
+            </div>
+          )}
+          {onJumpMaintenance && view === "missing" && (
+            <div className="row wrap library-health-toolbar">
+              <button type="button" className="btn" disabled={applying} onClick={() => onJumpMaintenance("migration")}>
+                {tt("lh.openMigration")}
+              </button>
+            </div>
+          )}
           {reportError ? <p className="err" role="alert">{reportError}</p>
-            : !report ? <p className="hint" role="status">{tt("health.loading")}</p>
-              : <HealthResults report={report} view={view} onOpenItem={onOpenItem} />}
-          {report && (offset > 0 || report.nextOffset !== null) && <div className="row">
-            <button type="button" className="btn" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - 24))}>{tt("common.prevPage")}</button>
-            <span className="hint">{tt("health.pageNum", { page: Math.floor(offset / 24) + 1 })}</span>
-            <button type="button" className="btn" disabled={report.nextOffset === null} onClick={() => setOffset(report.nextOffset ?? offset)}>{tt("common.nextPage")}</button>
+            : !report || (loadingReport && reportView !== view) ? <p className="hint" role="status">{tt("health.loading")}</p>
+              : <>
+                {loadingReport && <p className="hint" role="status">{tt("health.loading")}</p>}
+                <HealthResults report={report} view={view} onOpenItem={onOpenItem} />
+              </>}
+          {report && reportView === view && (offset > 0 || report.nextOffset !== null) && <div className="row">
+            <button type="button" className="btn" disabled={loadingReport || offset === 0} onClick={() => setOffset(Math.max(0, offset - pageSize))}>{tt("common.prevPage")}</button>
+            <span className="hint">{tt("health.pageNum", { page: Math.floor(offset / pageSize) + 1 })}</span>
+            <button type="button" className="btn" disabled={loadingReport || report.nextOffset === null} onClick={() => setOffset(report.nextOffset ?? offset)}>{tt("common.nextPage")}</button>
           </div>}
           </>}
         </>}

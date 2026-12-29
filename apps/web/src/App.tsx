@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
-import type { AvatarMatch, CategoryNode, JobRow, LibraryRootRow, TagRow, UnitySelectionSource } from "@core/contracts";
+import type { AvatarMatch, CategoryNode, JobRow, LibraryRootRow, TagRow } from "@core/contracts";
 import {
   acceptCategorySuggestion, apiMode, categoryApiMessage, checkAppUpdate, describeError, getCategories, getCategoryCounts, getHealth,
   getItem, getSettings, listAvatars, listItems, listJobs, listProjects, listRoots, listTags, listUndoOperations, locateItemInUnity, mediaUrl,
@@ -41,18 +41,12 @@ const ScanPreviewPanel = lazy(() => import("./components/ScanPreviewPanel").then
 const DuplicatesPanel = lazy(() => import("./components/DuplicatesPanel").then((module) => ({ default: module.DuplicatesPanel })));
 const CleanupPanel = lazy(() => import("./components/CleanupPanel").then((module) => ({ default: module.CleanupPanel })));
 const LoadoutPanel = lazy(() => import("./components/LoadoutPanel").then((module) => ({ default: module.LoadoutPanel })));
-const UnitySelectionLookup = lazy(() => import("./components/UnitySelectionLookup").then((module) => ({ default: module.UnitySelectionLookup })));
-const ProjectInventoryPanel = lazy(() => import("./components/ProjectInventoryPanel").then((module) => ({ default: module.ProjectInventoryPanel })));
-const ProjectTimeline = lazy(() => import("./components/ProjectTimeline").then((module) => ({ default: module.ProjectTimeline })));
-const AvatarHealthPanel = lazy(() => import("./components/AvatarHealthPanel").then((module) => ({ default: module.AvatarHealthPanel })));
 const LibraryHealthPanel = lazy(() => import("./components/LibraryHealthPanel").then((module) => ({ default: module.LibraryHealthPanel })));
 const LibraryMigrationPanel = lazy(() => import("./components/LibraryMigrationPanel").then((module) => ({ default: module.LibraryMigrationPanel })));
 const BoothUpdateCenter = lazy(() => import("./components/BoothUpdateCenter").then((module) => ({ default: module.BoothUpdateCenter })));
 const UndoHistoryPanel = lazy(() => import("./components/UndoHistoryPanel").then((module) => ({ default: module.UndoHistoryPanel })));
-const ImportHistoryPanel = lazy(() => import("./components/ImportHistoryPanel").then((module) => ({ default: module.ImportHistoryPanel })));
 const SearchIndexPanel = lazy(() => import("./components/SearchIndexPanel").then((module) => ({ default: module.SearchIndexPanel })));
 const ImageLightbox = lazy(() => import("./components/ImageLightbox").then((module) => ({ default: module.ImageLightbox })));
-const UnityMcpPanel = lazy(() => import("./components/UnityMcpPanel").then((module) => ({ default: module.UnityMcpPanel })));
 const ModdingWorkspace = lazy(() => import("./components/ModdingWorkspace").then((module) => ({ default: module.ModdingWorkspace })));
 import type { ModdingRightTab, ModdingToolsSubTab } from "./components/ModdingWorkspace";
 const HOME_SEARCH_KEY = "av.homeSearch";
@@ -62,7 +56,6 @@ type ThemeMode = "dark" | "light" | "system";
 type ResolvedTheme = "dark" | "light";
 type HomeSearch = { text: string; filters: FilterState; selectedAvatarIds: number[]; avatarMatch: AvatarMatch; ownedOnly: boolean };
 type MaintenanceTab = "health" | "cleanup" | "safe-cleanup" | "duplicates" | "booth-updates" | "search-index" | "undo" | "migration";
-type UnityTab = "mcp-install" | "lookup" | "inventory" | "timeline" | "avatar-health" | "history";
 
 function readThemeMode(): ThemeMode {
   try {
@@ -142,11 +135,20 @@ export default function App() {
   const unityPhase = currentEditor?.isCompiling ? tc2("app.unityCompiling") : currentEditor?.isPlaying ? tc2("app.unityPlaying") : "";
   const [toasts, setToasts] = useState<Toast[]>([]);
   const toastSeq = useRef(1);
+  const toastTimers = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
+  useEffect(() => () => {
+    for (const timer of toastTimers.current) clearTimeout(timer);
+    toastTimers.current.clear();
+  }, []);
   const toast = useCallback((kind: "ok" | "bad" | "info", text: string, action?: ToastAction) => {
     const id = toastSeq.current++;
     setToasts((t) => [...t.slice(-4), { id, kind, text, action }]);
     const ttl = kind === "bad" ? 9000 : action ? 7500 : 4500;
-    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), ttl);
+    const timer = setTimeout(() => {
+      toastTimers.current.delete(timer);
+      setToasts((t) => t.filter((x) => x.id !== id));
+    }, ttl);
+    toastTimers.current.add(timer);
   }, []);
 
   // 全局拖入/粘贴批次（N2）：带单调 id 的队列。ImportPanel 按 id 消费，App 按 id CAS 移除，
@@ -191,7 +193,6 @@ export default function App() {
   const [workspaceMode, setWorkspaceMode] = useState<"library" | "modding">("library");
   const [moddingInit, setModdingInit] = useState<{ tab?: ModdingRightTab; toolsSub?: ModdingToolsSubTab; itemId?: number | null; seq: number }>({ seq: 0 });
   const enterModdingMode = useCallback((tab?: ModdingRightTab, toolsSub?: ModdingToolsSubTab, itemId?: number | null) => {
-    setUnityTab(null);
     setMaintenanceTab(null);
     setWorkbenchOpen(false);
     setSideOpen(false);
@@ -199,17 +200,7 @@ export default function App() {
     setWorkspaceMode("modding");
   }, []);
   const [maintenanceTab, setMaintenanceTab] = useState<MaintenanceTab | null>(null);
-  const [unityTab, setUnityTab] = useState<UnityTab | null>(null);
   const closeMaintenanceHub = useCallback(() => setMaintenanceTab(null), []);
-  const closeUnityHub = useCallback(() => {
-    setUnityTab(null);
-    moreToolsRef.current?.querySelector("summary")?.focus();
-  }, []);
-  const avatarHealthOpen = unityTab === "avatar-health";
-  const [unitySource, setUnitySource] = useState<UnitySelectionSource | null>(null);
-  const openUnitySource = useCallback((source: UnitySelectionSource) => {
-    setUnitySource(source); setSelectedItemId(source.itemId);
-  }, []);
 
   useEffect(() => {
     const url = new URL(window.location.href);
@@ -239,7 +230,6 @@ export default function App() {
   const [cleanupRefreshKey, setCleanupRefreshKey] = useState(0);
   const closeItemDetail = () => {
     setSelectedItemId(null);
-    setUnitySource(null);
     if (maintenanceTab === "cleanup") {
       setCleanupRefreshKey((key) => key + 1);
     }
@@ -498,7 +488,7 @@ export default function App() {
   }), [commonQuery, catQuery, filters.pendingCategory]);
   const searchGlobally = useCallback(() => {
     setSelectedAvatarIds([]);
-    setFilters((current) => ({ ...current, catTop: "", catSub: "" }));
+    setFilters((current) => clearFilters(current));
   }, []);
 
   const [loadedCounts, setLoadedCounts] = useState<{ query: typeof commonQuery; mode: typeof mode; counts: CategoryCounts } | null>(null);
@@ -685,12 +675,12 @@ export default function App() {
       .finally(() => { jobsPollPending.current = false; });
   }, [toast]);
   useEffect(() => {
-    if (!jobsAuto || avatarHealthOpen) return;
+    if (!jobsAuto) return;
     const t = setInterval(() => {
       if (document.visibilityState === "visible") pollJobs();
     }, 3000);
     return () => clearInterval(t);
-  }, [jobsAuto, avatarHealthOpen, mode, pollJobs]);
+  }, [jobsAuto, mode, pollJobs]);
 
   // 作业结束与窗口重新可见时同步已加载的卡片。
   const busyJobs = useMemo(() => jobs.filter((j) => !["done", "failed", "cancelled", "abandoned"].includes(j.state)).length, [jobs]);
@@ -723,24 +713,17 @@ export default function App() {
     prevBusy.current = busyJobs;
   }, [jobs, busyJobs, completedGalleryJobs, refreshLoadedItems, loadMeta, loadCategories, loadAvatars]);
 
-  const refreshOnLibraryFocus = useRef(false);
   useEffect(() => {
     const refresh = () => {
       if (document.visibilityState !== "visible") return;
-      if (avatarHealthOpen) {
-        refreshOnLibraryFocus.current = true;
-        return;
-      }
-      refreshOnLibraryFocus.current = false;
       void refreshLoadedItems();
       pollJobs();
     };
-    if (!avatarHealthOpen && refreshOnLibraryFocus.current) refresh();
     const onVisible = () => { if (document.visibilityState === "visible") refresh(); };
     window.addEventListener("focus", refresh);
     document.addEventListener("visibilitychange", onVisible);
     return () => { window.removeEventListener("focus", refresh); document.removeEventListener("visibilitychange", onVisible); };
-  }, [refreshLoadedItems, mode, pollJobs, avatarHealthOpen]);
+  }, [refreshLoadedItems, mode, pollJobs]);
 
   // 「已导入」由服务端按 project_imports 过滤（GET /items?imported=1|0）；
   // 本地登记只用于卡片徽标（ItemCard 无 imported 字段）。
@@ -934,8 +917,8 @@ export default function App() {
    * 因此登记后按 Esc 等价于无操作；模态关闭即出栈，原来的 Esc 层级照常工作
    * （关掉详情后按 Esc 仍会关侧栏/分类弹层并把焦点还给对应入口）。
    */
-  const modalOpen = selectedItemId !== null || workbenchOpen || managerOpen || maintenanceTab !== null || unityTab !== null
-    || previewPanel || settingsPanel || loadoutOpen || !!updateInfo || shortcutsOpen;
+  const modalOpen = selectedItemId !== null || workbenchOpen || managerOpen || maintenanceTab !== null
+    || previewPanel || settingsPanel || loadoutOpen || !!updateInfo || shortcutsOpen || cardLightbox !== null;
   useEffect(() => {
     if (!modalOpen) return;
     pushEscLayer("foreground-modal");
@@ -943,10 +926,12 @@ export default function App() {
   }, [modalOpen]);
   // 「清空全部」：搜索词 + 头像选择 + 全部筛选条件一起清；与只清筛选的按钮语义分开。
   const clearAll = useCallback(() => {
-    setFilters(clearFilters(filters));
+    setFilters((current) => clearFilters(current));
     setText("");
     setSelectedAvatarIds([]);
-  }, [filters]);
+    setOwnedOnly(false);
+    setAvatarMatch("any");
+  }, []);
 
   const saveHomeSearch = () => {
     const value: HomeSearch = { text, filters: { ...filters }, selectedAvatarIds: [...selectedAvatarIds], avatarMatch, ownedOnly };
@@ -1000,14 +985,6 @@ export default function App() {
     { id: "undo", label: t("maintenance.tabUndo"), hint: tc2("app.hintUndo") },
     { id: "migration", label: t("maintenance.tabMigration"), hint: tc2("app.hintMigration") },
   ], [mode, t, tc2]);
-  const unityTabs: ToolHubTab<UnityTab>[] = useMemo(() => [
-    { id: "mcp-install", label: t("modding.toolsMcp") },
-    { id: "lookup", label: t("modding.tabLookup") },
-    { id: "inventory", label: t("modding.toolsInventory") },
-    { id: "timeline", label: t("modding.tabTimeline") },
-    { id: "avatar-health", label: t("modding.toolsHealth") },
-    { id: "history", label: t("modding.toolsHistory") },
-  ], [t]);
 
   const selectedItemIdx = useMemo(
     () => (selectedItemId === null ? -1 : items.findIndex((item) => item.id === selectedItemId)),
@@ -1023,7 +1000,7 @@ export default function App() {
   return (
     <div className={"app" + (workspaceMode === "modding" ? " modding-mode" : "")}>
       {workspaceMode === "library" && (
-        <div className="col rail" inert={avatarHealthOpen}>
+        <div className="col rail">
           <div className="brand">
             <span className="logo" aria-hidden="true">
               <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
@@ -1054,7 +1031,7 @@ export default function App() {
         </div>
       )}
 
-      <div className="col" inert={avatarHealthOpen}>
+      <div className="col">
         <div className="main-head" ref={mainHeadRef}>
           <div className="seg mode-switch" role="tablist" aria-label={tc2("app.workModeAria")}>
             <button
@@ -1126,7 +1103,6 @@ export default function App() {
               <div className="more-menu" role="menu">
                 <div role="group" aria-label={t("nav.toolsGroup")}>
                   <div className="more-menu-label" aria-hidden="true">{t("nav.toolsGroup")}</div>
-                  <button role="menuitem" onClick={() => { closeMoreTools(); enterModdingMode(); }}>{t("nav.enterModding")}</button>
                   <button role="menuitem" onClick={() => { closeMoreTools(); setMaintenanceTab("health"); }}>{t("nav.maintenanceHub")}</button>
                   <button role="menuitem" onClick={() => { closeMoreTools(); clearBatchSelection(); setSelectMode(true); }}>{t("nav.batchOrganize")}</button>
                   <button role="menuitem" onClick={() => { closeMoreTools(); setManagerOpen(true); }}>{t("nav.categoryManager")}</button>
@@ -1189,7 +1165,7 @@ export default function App() {
               initialTab={moddingInit.tab}
               initialToolsSub={moddingInit.toolsSub}
               initialItemId={moddingInit.itemId}
-              onOpenItemDetail={(id) => { setUnitySource(null); setSelectedItemId(id); }}
+              onOpenItemDetail={(id) => setSelectedItemId(id)}
               onRegisterCurrentProject={registerCurrentProject}
               onProjectsChanged={loadProjects}
               onLibraryChanged={refreshAfterItemChange}
@@ -1330,7 +1306,6 @@ export default function App() {
 
       <aside
         id="side-panel"
-        inert={avatarHealthOpen}
         className={"side-panel" + (sideOpen ? " open" : "")}
         aria-hidden={!sideOpen}
         aria-label={tc2("app.sidePanelAria")}
@@ -1463,14 +1438,15 @@ export default function App() {
                 onClose={closeMaintenanceHub}
                 onChanged={refreshAfterOwnership}
                 onOpenScan={() => { closeMaintenanceHub(); openScanPanel(); }}
-                onOpenItem={(id) => { setUnitySource(null); setSelectedItemId(id); }}
+                onOpenItem={(id) => setSelectedItemId(id)}
+                onJumpMaintenance={(tab) => setMaintenanceTab(tab)}
               />
             )}
             {maintenanceTab === "cleanup" && (
               <div className="hub-raw-scroll">
                 <CleanupPanel
                   refreshKey={cleanupRefreshKey}
-                  onOpenItem={(id) => { setUnitySource(null); setSelectedItemId(id); }}
+                  onOpenItem={(id) => setSelectedItemId(id)}
                   onToast={toast}
                 />
               </div>
@@ -1483,20 +1459,20 @@ export default function App() {
                   refreshAfterScan();
                   toast("ok", tCore("app.cleanupRecorded"), { label: tCore("batch.undo"), onClick: undoLatest });
                 }}
-                onOpenItem={(id) => { setUnitySource(null); setSelectedItemId(id); }}
+                onOpenItem={(id) => setSelectedItemId(id)}
               />
             )}
             {maintenanceTab === "duplicates" && (
               <DuplicatesPanel
                 onClose={closeMaintenanceHub}
-                onOpenItem={(id) => { setUnitySource(null); setSelectedItemId(id); }}
+                onOpenItem={(id) => setSelectedItemId(id)}
                 onToast={toast}
               />
             )}
             {maintenanceTab === "booth-updates" && (
               <BoothUpdateCenter
                 onClose={closeMaintenanceHub}
-                onOpenItem={(id) => { setUnitySource(null); setSelectedItemId(id); }}
+                onOpenItem={(id) => setSelectedItemId(id)}
               />
             )}
             {maintenanceTab === "search-index" && (
@@ -1507,54 +1483,6 @@ export default function App() {
             )}
             {maintenanceTab === "migration" && (
               <LibraryMigrationPanel onClose={closeMaintenanceHub} onChanged={refreshAfterScan} />
-            )}
-          </Suspense>
-        </ToolHub>
-      )}
-      {unityTab !== null && (
-        <ToolHub
-          id="unity"
-          title={tc2("app.unityToolbox")}
-          tabs={unityTabs}
-          activeTab={unityTab}
-          onSelectTab={setUnityTab}
-          onClose={closeUnityHub}
-          hidden={selectedItemId !== null || workbenchOpen}
-        >
-          <Suspense fallback={<div className="pane-body"><Spinner /></div>}>
-            {unityTab === "mcp-install" && (
-              <UnityMcpPanel
-                projects={projects}
-                unity={unity}
-                onClose={closeUnityHub}
-                onToast={toast}
-              />
-            )}
-            {unityTab === "lookup" && (
-              <UnitySelectionLookup onClose={closeUnityHub} onChoose={openUnitySource} />
-            )}
-            {unityTab === "inventory" && (
-              <ProjectInventoryPanel
-                unity={unity}
-                onClose={closeUnityHub}
-                hidden={false}
-                onRecover={(focus) => { setWorkbenchFocus(focus); setWorkbenchOpen(true); }}
-                onOpenItem={(id) => { setUnitySource(null); setSelectedItemId(id); }}
-              />
-            )}
-            {unityTab === "timeline" && (
-              <ProjectTimeline
-                projects={projects}
-                onClose={closeUnityHub}
-                onRegisterCurrentProject={registerCurrentProject}
-                onProjectsChanged={loadProjects}
-              />
-            )}
-            {unityTab === "avatar-health" && (
-              <AvatarHealthPanel onClose={closeUnityHub} />
-            )}
-            {unityTab === "history" && (
-              <ImportHistoryPanel embedded onClose={closeUnityHub} />
             )}
           </Suspense>
         </ToolHub>
@@ -1589,7 +1517,7 @@ export default function App() {
                       onRegisterCurrentProject={registerCurrentProject}
                       onToast={toast}
                       onChanged={() => { loadAvatars(); loadItems(); }}
-                      onOpenItem={(id) => { setLoadoutOpen(false); setUnitySource(null); setSelectedItemId(id); }}
+                      onOpenItem={(id) => { setLoadoutOpen(false); setSelectedItemId(id); }}
                       onOpenWorkbench={(scope) => { setWorkbenchLoadout(scope); setWorkbenchOpen(true); }}
                     />
                   </Suspense>
@@ -1616,7 +1544,6 @@ export default function App() {
             onOpenWorkbench={(focus) => { setWorkbenchFocus(focus); setWorkbenchOpen(true); }}
             selectedAvatarId={effAvatarIds.length === 1 ? effAvatarIds[0] : null}
             onAvatarRegistered={() => { loadAvatars(); }}
-            unitySource={unitySource?.itemId === selectedItemId ? unitySource : null}
           />
         </Suspense>
       )}

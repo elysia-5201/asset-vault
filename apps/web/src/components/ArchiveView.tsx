@@ -10,6 +10,7 @@ import { AssetIndexProgress } from "./AssetIndexProgress";
 
 const INITIAL_CHILDREN = 200;
 const ROOT_ENTRIES = "";
+const UP_ENTRIES = "__unitypackage__";
 const UNKNOWN_TYPE_KEY = "(未知)";
 
 /** 压缩包里解析出来的 .unitypackage 资产多带一个"来自哪个包"。 */
@@ -239,7 +240,7 @@ export function ArchiveView(props: {
     nestedInFlight.current.clear();
     setErr(""); setPreview(null); setPreviewShowZh(false); setPreviewTranslating(false); setEntries([]);
     setNested({}); setNestedOpen(new Set()); setNestedBusy(null); setNeedle(""); setTypeFilter(null);
-    setExpanded(new Set()); setVisibleCounts(new Map());
+    setExpanded(new Set()); setVisibleCounts(new Map()); setUnitySelected(new Set());
     setTab(isUp ? "unitypackage" : "tree");
     getAsset(asset.id).then((d) => { if (alive) setAssetAvatars(d.avatars ?? []); }).catch(() => { /* 证据可缺省 */ });
     if (asset.container === "file") {
@@ -318,6 +319,7 @@ export function ArchiveView(props: {
   const archiveTree = useMemo(() => buildTree(entries), [entries]);
   const tree = useMemo(() => filterTree(archiveTree, needle), [archiveTree, needle]);
   const visibleRoots = visibleCounts.get(ROOT_ENTRIES) ?? INITIAL_CHILDREN;
+  const visibleUp = visibleCounts.get(UP_ENTRIES) ?? INITIAL_CHILDREN;
   const typeStats = useMemo<[string, number][]>(() => {
     if (upByType && Object.keys(upByType).length) return Object.entries(upByType).sort((a, b) => b[1] - a[1]);
     const m = new Map<string, number>();
@@ -611,7 +613,7 @@ export function ArchiveView(props: {
             </div>
           )}
           <div className="tree">
-            {upFiltered.map((a) => (
+            {upFiltered.slice(0, visibleUp).map((a) => (
               <div
                 className="tree-node file" key={(a.package ?? "") + a.guid}
                 title={td("archive.upEntryTitle", { guid: a.guid })}
@@ -622,6 +624,11 @@ export function ArchiveView(props: {
                 <span className="sz">{multiPkg && a.package ? a.package + " · " : ""}{a.type ?? "?"} · {formatBytes(a.size)} · {a.guid.slice(0, 8)}</span>
               </div>
             ))}
+            {upFiltered.length > visibleUp && (
+              <button className="btn tiny" onClick={() => showMore(UP_ENTRIES)}>
+                {td("archive.showMore", { count: Math.min(INITIAL_CHILDREN, upFiltered.length - visibleUp) })}
+              </button>
+            )}
             {!upFiltered.length && <div className="hint">{upAssets.length ? td("archive.upNoMatch", { filter: (typeFilter ? td("archive.upFilterType", { type: typeFilter === UNKNOWN_TYPE_KEY ? td("archive.unknownType") : typeFilter }) : "") + (needle ? td("archive.upFilterPath", { needle }) : "") }) : td("archive.upEmpty")}</div>}
           </div>
         </>

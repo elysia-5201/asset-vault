@@ -64,6 +64,12 @@ export const {
   "detail.nextItemTitle": { "zh-CN": "下一条（→）", "en-US": "Next item (→)", "ja-JP": "次の項目（→）" },
   "detail.nextItem": { "zh-CN": "下一条", "en-US": "Next item", "ja-JP": "次の項目" },
   "detail.navPosTitle": { "zh-CN": "使用键盘 ← / → 快速切换，Esc 关闭", "en-US": "Use ← / → to switch items, Esc to close", "ja-JP": "← / → キーで切り替え、Esc で閉じる" },
+  "detail.tabMeta": { "zh-CN": "分类与备注", "en-US": "Category & Notes", "ja-JP": "分類・メモ" },
+  "detail.tabUnity": { "zh-CN": "工程与依赖", "en-US": "Unity & Deps", "ja-JP": "Unity・依存" },
+  "detail.tabMedia": { "zh-CN": "图片与版本", "en-US": "Images & Files", "ja-JP": "画像・バージョン" },
+  "detail.tabSource": { "zh-CN": "来源与元数据", "en-US": "Source & Meta", "ja-JP": "取得元・詳細" },
+  "detail.tabOrganize": { "zh-CN": "套装与重复", "en-US": "Sets & Dups", "ja-JP": "セット・重複" },
+  "detail.tabsAria": { "zh-CN": "素材详情分区", "en-US": "Item detail sections", "ja-JP": "素材詳細タブ" },
   "detail.refreshFailed": { "zh-CN": "刷新失败：{err}", "en-US": "Refresh failed: {err}", "ja-JP": "更新に失敗しました: {err}" },
   "detail.slideLabel": { "zh-CN": "{title} · 第 {index} 张", "en-US": "{title} · Image {index}", "ja-JP": "{title} · {index} 枚目" },
 

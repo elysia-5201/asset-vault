@@ -171,6 +171,9 @@ export interface SettingsResponse {
   agentApiKeySet?: boolean;
   agentModel?: string;
   agentAllowUnityWrite?: boolean;
+  agentAutoSnapshot?: boolean;
+  agentCustomInstructions?: string;
+  mcpEndpointUrl?: string;
 }
 export interface TagsResponse {
   tags: TagRow[];
@@ -1315,6 +1318,7 @@ export interface AgentToolCallRecord {
   summary: string;
   durationMs?: number;
   preview?: string;
+  screenshotUrl?: string;
 }
 export interface AgentThread {
   id: number;

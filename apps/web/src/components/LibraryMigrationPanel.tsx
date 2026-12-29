@@ -64,31 +64,39 @@ export function LibraryMigrationPanel(props: { onClose: () => void; onChanged: (
   const chooseFolder = typeof window === "undefined" ? undefined : window.assetVaultDesktop?.chooseImportFolder;
   const isTaskRunning = task?.state === "running";
   const formBusy = planning || starting || isTaskRunning;
-  const dialogBusy = planning || starting || legacyBusy;
+  const dialogBusy = planning || starting || legacyBusy || isTaskRunning;
+  const mountedRef = useRef(true);
+  useEffect(() => () => { mountedRef.current = false; }, []);
 
   const reloadRoots = () =>
     listMigrationRoots()
       .then(({ roots: rows }) => {
+        if (!mountedRef.current) return;
         setRoots(rows);
         setSourceRootId((current) => {
           if (current && rows.some((r) => r.id === current)) return current;
           return rows.find((root) => root.enabled === 1)?.id ?? rows[0]?.id ?? 0;
         });
       })
-      .catch((e) => setError(describeError(e)));
+      .catch((e) => {
+        if (mountedRef.current) setError(describeError(e));
+      });
 
   useEffect(() => {
+    let active = true;
     void reloadRoots();
     void getActiveFullMigration()
-      .then(({ task: active }) => {
-        if (active) {
-          prevTaskStateRef.current = active.state;
-          setTask(active);
+      .then(({ task: activeTask }) => {
+        if (!active) return;
+        if (activeTask) {
+          prevTaskStateRef.current = activeTask.state;
+          setTask(activeTask);
         }
       })
       .catch(() => {
         /* ignore initial active task lookup failure */
       });
+    return () => { active = false; };
   }, []);
 
   useEffect(() => {
@@ -276,7 +284,7 @@ export function LibraryMigrationPanel(props: { onClose: () => void; onChanged: (
     <div
       className="backdrop"
       onClick={() => {
-        if (!dialogBusy && !isTaskRunning) props.onClose();
+        if (!dialogBusy) props.onClose();
       }}
     >
       <div

@@ -1,4 +1,5 @@
 mod agent;
+mod agent_modding_tools;
 mod agent_skills;
 pub mod avatar_health;
 mod avatar_health_code;

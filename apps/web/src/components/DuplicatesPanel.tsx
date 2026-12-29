@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { describeError, getDuplicateGroups, getSimilarImageGroups, recomputeSignatures } from "../api";
 import { useToolsT } from "../i18n/modules/tools";
 import type { DuplicateGroup } from "../types";
@@ -34,6 +34,8 @@ export function DuplicatesPanel(props: {
   const [imageScanned, setImageScanned] = useState(0);
   const [imageLoading, setImageLoading] = useState(false);
   const [imageErr, setImageErr] = useState("");
+  const mountedRef = useRef(true);
+  useEffect(() => () => { mountedRef.current = false; }, []);
 
   const load = useCallback(() => {
     let alive = true;
@@ -74,11 +76,12 @@ export function DuplicatesPanel(props: {
     setImageLoading(true); setImageErr("");
     getSimilarImageGroups({ min, limit: 400, offset: 0 })
       .then((r) => {
+        if (!mountedRef.current) return;
         setImageGroups(r.groups);
         setImageCandidates(r.candidates); setImageScanned(r.scanned);
       })
-      .catch((e) => setImageErr(describeError(e)))
-      .finally(() => setImageLoading(false));
+      .catch((e) => { if (mountedRef.current) setImageErr(describeError(e)); })
+      .finally(() => { if (mountedRef.current) setImageLoading(false); });
   };
 
   return (
@@ -100,7 +103,7 @@ export function DuplicatesPanel(props: {
             <span className="hint">{tt("dup.minSimilarity")}</span>
             <div className="seg">
               {MIN_OPTIONS.map((v) => (
-                <button key={v} className={min === v ? "on" : ""} disabled={imageLoading} onClick={() => changeThreshold(v)}>{Math.round(v * 100)}%</button>
+                <button key={v} className={min === v ? "on" : ""} disabled={loading || recomputing} onClick={() => changeThreshold(v)}>{Math.round(v * 100)}%</button>
               ))}
             </div>
             <span className="spacer" />

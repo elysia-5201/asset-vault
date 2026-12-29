@@ -54,22 +54,22 @@ pub fn builtin_skills() -> Vec<AgentSkill> {
             content: r#"## Modular Avatar 核心组件（`nadena.dev.modular_avatar.core`）
 
 1. **`ModularAvatarMergeArmature`**：将衣服 `Armature` 非破坏性合并到素体骨骼。
-   - 检查 `mergeTarget` 是否指向素体根 `Armature`（通常为 `Reference -> Armature`）。
-   - 若衣服骨骼带额外前缀/后缀，正确填写 `prefix` / `suffix`，并勾选按需锁定位置 (`Lock mode`)。
-   - 若合并后位置/缩放异常，先核对衣服根对象与 `Armature` 的 `Transform` 缩放是否与素体一致（多为 1 或统一 0.01/100 换算）。
-2. **`ModularAvatarMenuInstaller` + `ModularAvatarMenuItem`**：自动将换装/表情菜单挂入根 Expression Menu，避免手动编辑原始 Menu 资产。
+   - 核对 `mergeTarget` 是否指向素体根 `Armature`（通常为 `Reference -> Armature`）。
+   - 若衣服骨骼带额外前缀/后缀，正确填写 `prefix` / `suffix`，并按需设置 `locked`（锁定位置模式）。
+   - 合并后位置/缩放异常：先核对衣服根对象与 `Armature` 的 `Transform.localScale` 是否与素体一致（多为 `(1,1,1)` 或统一 `0.01/100` 换算）。
+2. **`ModularAvatarMenuInstaller` + `ModularAvatarMenuItem`**：自动将换装/表情菜单挂入根 Expression Menu，避免破坏原始 Menu 资产。
 3. **`ModularAvatarMergeAnimator`**：合并衣服/插件的 `FX` / `Gesture` / `Action` 控制器。
-   - 务必注意 **`matchAvatarWriteDefaults`**：自动匹配素体主 FX 的 Write Defaults 设置，防止混用导致表情卡死或开关失灵。
-   - `Layer Type` 与 `Path Mode`（`Relative` / `Absolute`）要与动画曲线路径一致。
-4. **`ModularAvatarParameters`**：自动声明同步参数并检测重名与 256-bit 同步预算溢出。
-5. **`ModularAvatarObjectToggle`**：一键配置衣服/饰品显隐开关（配合 `ModularAvatarMenuItem`），无需手写 Animator 层与 1 帧动画。
-6. **`ModularAvatarMeshCutter` + `ModularAvatarShapeChanger`**：非破坏性防穿模。
-   - `MeshCutter`：用遮罩或区域在构建时切掉被衣料完全遮挡的素体面片，既防穿模又减面。
-   - `ShapeChanger`：穿某件衣服时自动将素体对应 Shrink / 压胸 / 收腰 BlendShape 设为 `100`（`Set` / `Delete` 模式）。
-7. **`ModularAvatarBlendshapeSync`**：把衣服上的体型/胸部 BlendShape 与素体 `Body` 同步，改素体体型时衣服自动跟随。
-8. **`ModularAvatarBoneProxy`**：将耳环、发饰、尾巴、道具挂到 `Head`、`Hand` 等单骨骼节点，无需整套 `Armature`。
+   - 务必勾选 **`matchAvatarWriteDefaults`**，自动对齐素体主 FX 的 Write Defaults，避免表情卡死或开关失效。
+   - `layerType` 与 `pathMode`（`Relative` / `Absolute`）要与动画曲线路径一致。
+4. **`ModularAvatarParameters`**：声明同步参数并检查重名与 256-bit 同步预算溢出。
+5. **`ModularAvatarObjectToggle`**：配合 `ModularAvatarMenuItem` 一键控制衣服/配饰显隐，无需手写 Animator 层与 1 帧动画。
+6. **`ModularAvatarMeshCutter` + `ModularAvatarShapeChanger`**：非破坏性防穿模双件套。
+   - `ShapeChanger`：穿衣时自动拉高素体 `Shrink` / 压胸 / 收腰 BlendShape 至 `100`（`Set` 或 `Delete` 模式，比直接改 Body BlendShape 更干净，脱衣自动复原）。
+   - `MeshCutter`：用遮罩或区域在构建时裁切被衣料完全覆盖的素体面片，既防穿模又减面。
+7. **`ModularAvatarBlendshapeSync`**：把衣服上的体型/胸部 BlendShape 同步到素体 `Body`，调素体体型时衣服自动跟随。
+8. **`ModularAvatarBoneProxy`**：将耳环、发饰、尾巴、道具挂到 `Head`、`Chest`、`Hand` 等单骨骼节点，无需整套 `Armature`。
 9. **`ModularAvatarVisibleHeadAccessory`**：标记头饰/刘海配件在第一人称视角可见。
-10. **`ModularAvatarMeshSettings`**：统一 `Probe Anchor`（Anchor Override，建议指向 `Chest` 或 `Hips`）和 `Root Bone` / `Bounds`，解决头身/衣服光照色差及视角边缘闪烁消失。
+10. **`ModularAvatarMeshSettings`**：在 Avatar 根部或衣服上统一 `Probe Anchor`（`Anchor Override`，推荐 `Chest` 或 `Hips`）和 `Root Bone` / `Bounds`，彻底消除头身/衣服明暗色差与视角边缘闪烁消失。
 11. **`ModularAvatarScaleAdjuster`**：安全微调单骨骼比例而不污染子骨骼非均匀缩放。
 
 ## 常见穿衣故障排查清单
@@ -77,8 +77,8 @@ pub fn builtin_skills() -> Vec<AgentSkill> {
 - **衣服悬浮 / 不跟动**：`MergeArmature` 缺失、`mergeTarget` 为空，或衣服骨骼命名与素体不匹配且未配 `prefix`/`suffix`。
 - **缩放翻倍 / 衣服巨大或极小**：衣服根或 `Armature` 与素体 `localScale` 不一致，或父子层级多了一层非 1 缩放节点。
 - **穿模**：未挂 `ShapeChanger` 拉高素体 Shrink，或未用 `MeshCutter` 裁切遮挡面片；动骨穿模则检查衣服/素体 `PhysBone Collider` 半径与挂载。
-- **头身 / 衣服明暗色差**：各 `SkinnedMeshRenderer` 的 `Anchor Override` 不一致；在根部或各件衣服上加 `ModularAvatarMeshSettings` 统一 Anchor Override 与 Bounds。
-- **多套衣服 PhysBone 叠加超限**：同时挂载过多未穿戴衣服，每套衣服自带的 `PhysBone` 会累加；用 `Object Toggle` 按套装关闭未穿衣服物体，或合并冗余动骨链。"#.to_string(),
+- **头身 / 衣服明暗色差**：各 `SkinnedMeshRenderer` 的 `Anchor Override` 不一致；优先用 `unity_fix_materials(unify_anchor_override)` 或 `unity_setup_modular_avatar(mesh_settings)` 统一。
+- **多套衣服 PhysBone 叠加超限**：同时激活多套未穿戴衣服会叠加 PhysBone；用 `Object Toggle` 按套装关闭未穿衣服物体。"#.to_string(),
         },
         AgentSkill {
             id: "vrc-physbone-optimize".to_string(),
@@ -319,22 +319,24 @@ pub fn builtin_skills() -> Vec<AgentSkill> {
 脚本会在 **方法体内部** 直接编译执行，因此必须遵守：
 - **禁止** `using ...;` 指令。
 - **禁止** 顶级 `class` / `struct` / `enum` 声明。
-- **禁止** 使用 `out` / `ref` / `in` / `params` 等 C# 关键字作为变量名。
+- **禁止** 使用 `out` / `ref` / `in` / `params` 作为变量名。
 - 除 `UnityEngine`、`UnityEditor` 外，所有 BCL 类型一律使用 **完整命名空间**：
   - `System.Collections.Generic.List<string>`
   - `System.Text.StringBuilder`
   - `System.Linq.Enumerable`
   - `System.AppDomain.CurrentDomain`
+- **能用专用工具就不要手写 C#**：改 BlendShape 用 `unity_modify_blendshapes`，修材质/色差用 `unity_fix_materials`，配 MA 组件用 `unity_setup_modular_avatar`，体检用 `inspect_unity_avatar` / `inspect_unity_blendshapes` / `inspect_unity_materials` / `audit_avatar_setup`。
 
 ## 第三方组件安全访问（零编译失败）
 
 不要直接引用 `nadena.dev.modular_avatar.core`、`VRC.SDK3.Dynamics.PhysBone` 等第三方命名空间，避免目标工程未安装某插件导致编译报错：
-- **按类型名过滤**：
+- **按类型名过滤 + SerializedObject**：
   ```csharp
   var comps = root.GetComponentsInChildren<Component>(true);
   foreach (var c in comps) {
       if (c != null && c.GetType().Name == "VRCPhysBone") {
-          // 通过 SerializedObject 安全读写字段
+          var so = new SerializedObject(c);
+          // 通过 so.FindProperty("...") 读取/修改并 so.ApplyModifiedProperties()
       }
   }
   ```
@@ -351,9 +353,105 @@ pub fn builtin_skills() -> Vec<AgentSkill> {
 
 1. **修改前记录 Undo**：`Undo.RecordObject(obj, "descriptive action");`
 2. **新增对象登记 Undo**：`Undo.RegisterCreatedObjectUndo(go, "create object");`
-3. **删除对象用安全 API**：`Undo.DestroyObjectImmediate(go);`（不要用 `DestroyImmediate` 直接硬删）。
+3. **删除对象用安全 API**：`Undo.DestroyObjectImmediate(go);`（禁止 `DestroyImmediate` 硬删）。
 4. **标记资产脏状态**：修改材质、ScriptableObject 或 Prefab 后调用 `EditorUtility.SetDirty(obj);`。
-5. **返回清晰摘要**：末尾显式 `return "已处理 N 项: ...";`，便于确认变更范围与结果。"#.to_string(),
+5. **返回清晰摘要**：末尾显式 `return "已处理 N 项: ...";`，随后执行只读核对或控制台检查确认无报错。"#.to_string(),
+        },
+        AgentSkill {
+            id: "vrc-outfit-fitting-clipping".to_string(),
+            name: "非破坏性穿衣、防穿模与换装菜单 SOP".to_string(),
+            category: "穿衣与合并".to_string(),
+            summary: "标准穿衣作业流程：读素材 Readme、检查素体 Shrink BlendShape、挂 MA 组件、做菜单与跨素体适配边界判断。".to_string(),
+            triggers: vec![
+                "穿衣",
+                "换装",
+                "衣服",
+                "穿模",
+                "缩肉",
+                "shrink",
+                "outfit",
+                "clipping",
+                "blendshape",
+                "胸",
+                "体型",
+                "跨素体",
+                "kisetter",
+                "脱衣",
+                "开关菜单",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+            builtin: true,
+            content: r#"## 标准非破坏性穿衣 SOP（Modular Avatar 流程）
+
+1. **先读素材说明与包内 Readme**：
+   - 若用户选中/附带了衣服素材，优先调用 `get_item_details` 与 `read_item_readme`，核对作者指定的：**适配素体、推荐 Prefab（优先选带 `MA` / `ModularAvatar` 后缀的 Prefab）、需拉高的素体 Shrink BlendShape、所需 lilToon/MA 版本**。
+2. **检查工程环境与骨骼层级**：
+   - 调用 `get_unity_context` 确认已安装 `Modular Avatar`、`NDMF`、`lilToon`。
+   - 将衣服 Prefab 放到 Avatar 根节点下（与素体 `Armature`、`Body` 同级），核对衣服 `Transform` 归零（`Position=(0,0,0), Rotation=(0,0,0), Scale=(1,1,1)`）。
+   - 若衣服未自带 `ModularAvatarMergeArmature`，使用 `unity_setup_modular_avatar(action="merge_armature")` 自动绑定到素体 `Armature`。
+3. **精准防穿模（零猜名）**：
+   - 调用 `inspect_unity_blendshapes` 查看素体 `Body`（及衣服网格）上真实的 `Shrink` / `Hide` / `Breast` / `Chest` 等 BlendShape 名称。
+   - **优先非破坏性方案**：用 `unity_modify_blendshapes(mode="ma_shape_changer")` 在衣服对象上挂载 `ModularAvatarShapeChanger`，将遮挡部位 Shrink 设为 `100`；脱掉该衣服时素体自动恢复原状。
+   - 若胸型/体型有差异且衣服自带对应 BlendShape，挂载 `ModularAvatarBlendshapeSync` 同步素体 `Body` 体型参数。
+   - 若局部仍穿模且无 Shrink 形态键：推荐用 `ModularAvatarMeshCutter`（涂遮罩在构建时裁面），或微调外层衣服轻微膨胀。
+4. **配置换装开关菜单**：
+   - 使用 `unity_setup_modular_avatar(action="object_toggle")` 为衣服创建 `ModularAvatarMenuItem` + `ModularAvatarObjectToggle`，避免手写 1 帧动画与 FX 层。
+5. **收尾统一光照与验证**：
+   - 用 `unity_fix_materials(action="unify_anchor_override")` 统一头/身/衣服的 `Probe Anchor` 到 `Chest` 或 `Hips`，防止换装后衣服发暗或头身色差。
+   - 若模型支持视觉，调用 `capture_unity_viewport(angle="front")` 与 `back`/`side` 复查穿模与材质；并提醒用户用 **Gesture Manager** 进 Play 模式实测开关与动画。
+
+## 能力边界提醒（跨素体改衣）
+
+- **同素体专用衣 / 仅轻微体型差**：Unity + Modular Avatar (`ShapeChanger` / `MeshCutter` / `ScaleAdjuster`) 即可完美解决。
+- **跨素体穿衣（衣服并非为当前素体制作）**：C# 脚本无法重算 3D 网格拓扑与蒙皮权重，务必明确建议用户使用专用工具：
+  - Unity 内无损跨素体工具：**Kisetter（原 Auto Morpher）**、**Auto Fit & Shrink**；
+  - 精细版型/硬表面修形：**Blender**（权重传递 + 形态键/雕刻修形后导出 FBX）。"#.to_string(),
+        },
+        AgentSkill {
+            id: "vrc-preupload-audit".to_string(),
+            name: "上传前全量静态审计与 Quest 适配规范".to_string(),
+            category: "体检与发布".to_string(),
+            summary: "上传前必查：FX 断链动画路径、Write Defaults 一致性、256-bit 参数额度、Anchor Override、性能评级与 Quest 限制。".to_string(),
+            triggers: vec![
+                "上传",
+                "upload",
+                "体检",
+                "审计",
+                "audit",
+                "quest",
+                "安卓",
+                "android",
+                "断链",
+                "missing",
+                "打包",
+                "build",
+                "报错",
+                "检查",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+            builtin: true,
+            content: r#"## 上传前全量审计清单（先跑工具，再逐项给结论）
+
+1. **先执行静态深度审计**：
+   - 调用 `audit_avatar_setup` + `inspect_unity_avatar` + `check_unity_console(includeWarnings=true)`。
+   - 如需核查材质细节与色差，再补跑 `inspect_unity_materials`。
+2. **阻断上传的高危项（必须先修）**：
+   - **Console 编译 Error**：任何 `CSxxxx` 报错都会阻止 VRCSDK 构建。
+   - **Missing Scripts**：含空脚本的物体可能导致 SDK 构建失败或异常，需定位后清理。
+   - **粉红 / Missing Shader 材质**：`Hidden/InternalErrorShader` 或 null 材质。
+   - **Expression Parameters 超 256-bit**：Synced 参数总 bit > 256 会直接无法上传；取消本地参数 `Synced` 或合并互斥 `Bool` 为 `Int`。
+3. **隐性功能故障项（高发坑）**：
+   - **FX Write Defaults 混用**：同一个 FX Controller 同时存在 WD ON 与 WD OFF 状态会导致表情卡脸、脱衣反弹；检查 MA `MergeAnimator` 的 `matchAvatarWriteDefaults` 并统一主 FX。
+   - **断链动画路径（Broken Animation Paths）**：重命名或移动层级后，AnimationClip 里的路径找不到对应物体/网格，导致开关或表情静默失效。
+   - **Anchor Override / Bounds 不统一**：导致进暗图时头亮身黑，或拉近镜头衣服突然闪烁消失。
+4. **Quest / Android 跨平台硬限制**：
+   - **Shader**：仅支持 VRChat Mobile 系列（如 `VRChat/Mobile/Toon Lit`），不支持 `lilToon` / `Poiyomi`（需切材质或用 VRCQuestTools 转换）。
+   - **组件限制**：禁止常规 `Light`、`Camera`、`Cloth`、`Constraints`（仅支持 VRC Constraints）；PhysBone / Collider 数量有严格上限。
+   - **包体与面数**：Android 压缩后上传大小建议 ≤ 10 MB，三角面尽量 ≤ 20,000（Poor 上限，推荐用 AAO 合并网格与减面）。"#.to_string(),
         },
     ]
 }
@@ -610,7 +708,87 @@ pub fn delete_custom_skill(data_dir: &Path, id: &str) -> AppResult<()> {
     Ok(())
 }
 
-pub fn skills_prompt_section(data_dir: &Path, pinned_ids: &[String]) -> String {
+pub fn match_triggered_skills(
+    data_dir: &Path,
+    query_text: &str,
+    pinned_ids: &[String],
+    allow_unity_write: bool,
+    max_auto: usize,
+) -> Vec<String> {
+    let all = list_skills(data_dir);
+    let q_lower = query_text.to_ascii_lowercase();
+    let pinned_lower: Vec<String> = pinned_ids
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut scored: Vec<(usize, usize, String)> = Vec::new();
+    for (idx, skill) in all.iter().enumerate() {
+        let id_low = skill.id.to_ascii_lowercase();
+        if pinned_lower.contains(&id_low) {
+            continue;
+        }
+        let mut score = 0usize;
+        for trig in &skill.triggers {
+            let t = trig.trim().to_ascii_lowercase();
+            if t.is_empty() {
+                continue;
+            }
+            if t.len() <= 2 {
+                // Short ASCII triggers like "ma", "fx", "wd", "c#" require token boundary checks
+                // so words like "material" don't falsely match "ma".
+                let is_boundary = |b: Option<u8>| -> bool {
+                    match b {
+                        None => true,
+                        Some(ch) => !ch.is_ascii_alphanumeric() && ch != b'_',
+                    }
+                };
+                let bytes = q_lower.as_bytes();
+                let mut pos = 0;
+                while let Some(rel) = q_lower[pos..].find(&t) {
+                    let abs = pos + rel;
+                    let before = if abs == 0 { None } else { Some(bytes[abs - 1]) };
+                    let after = bytes.get(abs + t.len()).copied();
+                    if is_boundary(before) && is_boundary(after) {
+                        score += 2;
+                        break;
+                    }
+                    pos = abs + t.len();
+                }
+            } else if q_lower.contains(&t) {
+                score += if t.chars().count() >= 4 { 3 } else { 2 };
+            }
+        }
+        if score > 0 {
+            scored.push((score, idx, skill.id.clone()));
+        }
+    }
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut chosen: Vec<String> = scored
+        .into_iter()
+        .take(max_auto)
+        .map(|(_, _, id)| id)
+        .collect();
+
+    // Always inject unity-mcp-csharp safety rules when Unity write mode is enabled
+    // so the model avoids syntax/reflection/Undo mistakes on round 1.
+    if allow_unity_write
+        && !pinned_lower.iter().any(|p| p == "unity-mcp-csharp")
+        && !chosen.iter().any(|c| c.eq_ignore_ascii_case("unity-mcp-csharp"))
+    {
+        chosen.push("unity-mcp-csharp".to_string());
+    }
+
+    chosen
+}
+
+pub fn skills_prompt_section(
+    data_dir: &Path,
+    pinned_ids: &[String],
+    auto_ids: &[String],
+) -> String {
     let all = list_skills(data_dir);
     let mut out = String::new();
     out.push_str("## 可用改模技能库（按需调用 `read_skill(id)` 获取完整指南）\n\n");
@@ -634,7 +812,25 @@ pub fn skills_prompt_section(data_dir: &Path, pinned_ids: &[String]) -> String {
         if let Some(skill) = all.iter().find(|s| s.id.eq_ignore_ascii_case(needle)) {
             seen.push(lower);
             out.push_str(&format!(
-                "\n### 已激活改模技能：{} ({})\n{}\n",
+                "\n### 已置顶改模技能：{} ({})\n{}\n",
+                skill.name, skill.id, skill.content
+            ));
+        }
+    }
+
+    for raw_id in auto_ids {
+        let needle = raw_id.trim();
+        if needle.is_empty() {
+            continue;
+        }
+        let lower = needle.to_ascii_lowercase();
+        if seen.contains(&lower) {
+            continue;
+        }
+        if let Some(skill) = all.iter().find(|s| s.id.eq_ignore_ascii_case(needle)) {
+            seen.push(lower);
+            out.push_str(&format!(
+                "\n### 自动匹配激活技能：{} ({})\n{}\n",
                 skill.name, skill.id, skill.content
             ));
         }
@@ -661,27 +857,52 @@ mod tests {
     #[test]
     fn builtin_skills_count_and_lookup() {
         let builtins = builtin_skills();
-        assert_eq!(builtins.len(), 6);
+        assert_eq!(builtins.len(), 8);
 
         let temp = make_temp_dir("lookup");
         let ma = get_skill(&temp, "MODULAR-AVATAR").expect("should find builtin case-insensitively");
         assert_eq!(ma.id, "modular-avatar");
         assert!(ma.builtin);
         assert!(ma.content.contains("ModularAvatarMergeArmature"));
+        assert!(get_skill(&temp, "vrc-outfit-fitting-clipping").is_some());
+        assert!(get_skill(&temp, "vrc-preupload-audit").is_some());
         assert!(get_skill(&temp, "nonexistent-skill").is_none());
 
         let _ = std::fs::remove_dir_all(&temp);
     }
 
     #[test]
-    fn prompt_section_lists_all_and_expands_pinned() {
+    fn prompt_section_lists_all_and_expands_pinned_and_auto() {
         let temp = make_temp_dir("prompt");
-        let section = skills_prompt_section(&temp, &["liltoon-shader-setup".to_string()]);
+        let section = skills_prompt_section(
+            &temp,
+            &["liltoon-shader-setup".to_string()],
+            &["vrc-outfit-fitting-clipping".to_string(), "liltoon-shader-setup".to_string()],
+        );
         assert!(section.contains("read_skill(id)"));
         assert!(section.contains("- modular-avatar（"));
-        assert!(section.contains("- unity-mcp-csharp（"));
-        assert!(section.contains("### 已激活改模技能：lilToon 着色器与材质排查指南 (liltoon-shader-setup)"));
-        assert!(section.contains("_RenderQueue"));
+        assert!(section.contains("- vrc-outfit-fitting-clipping（"));
+        assert!(section.contains("### 已置顶改模技能：lilToon 着色器与材质排查指南 (liltoon-shader-setup)"));
+        assert!(section.contains("### 自动匹配激活技能：非破坏性穿衣、防穿模与换装菜单 SOP (vrc-outfit-fitting-clipping)"));
+        // Deduplicated: liltoon should not appear twice
+        assert_eq!(section.matches("(liltoon-shader-setup)").count(), 1);
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn auto_trigger_matching_respects_boundaries_and_write_mode() {
+        let temp = make_temp_dir("trigger");
+        // "material" should NOT falsely match short trigger "ma"
+        let m1 = match_triggered_skills(&temp, "check pink liltoon material", &[], false, 2);
+        assert!(m1.contains(&"liltoon-shader-setup".to_string()));
+        assert!(!m1.contains(&"modular-avatar".to_string()));
+        assert!(!m1.contains(&"unity-mcp-csharp".to_string()));
+
+        // Write mode auto-adds unity-mcp-csharp
+        let m2 = match_triggered_skills(&temp, "帮我穿衣服防穿模做换装菜单", &[], true, 2);
+        assert!(m2.contains(&"vrc-outfit-fitting-clipping".to_string()));
+        assert!(m2.contains(&"unity-mcp-csharp".to_string()));
 
         let _ = std::fs::remove_dir_all(&temp);
     }
@@ -717,7 +938,7 @@ mod tests {
         assert!(!saved.builtin);
 
         let all = list_skills(&temp);
-        assert_eq!(all.len(), 7);
+        assert_eq!(all.len(), 9);
         let reloaded = get_skill(&temp, "my_customskill").expect("should reload custom skill");
         assert_eq!(reloaded.name, "我的自定义技能");
         assert_eq!(reloaded.category, "实验");
@@ -725,7 +946,7 @@ mod tests {
         assert!(reloaded.content.contains("检查对象名称"));
 
         delete_custom_skill(&temp, "my_customskill").expect("delete should succeed");
-        assert_eq!(list_skills(&temp).len(), 6);
+        assert_eq!(list_skills(&temp).len(), 8);
         assert!(delete_custom_skill(&temp, "my_customskill").is_err());
 
         let _ = std::fs::remove_dir_all(&temp);

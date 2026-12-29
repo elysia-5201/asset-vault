@@ -513,6 +513,10 @@ fn settings_payload(state: &AppState) -> ApiResult<Value> {
         .to_string();
     let agent_allow_unity_write =
         get_setting_val(&state.db, "agent_allow_unity_write")?.unwrap_or_default() == "1";
+    let agent_auto_snapshot =
+        get_setting_val(&state.db, "agent_auto_snapshot")?.unwrap_or_default() != "0";
+    let agent_custom_instructions =
+        get_setting_val(&state.db, "agent_custom_instructions")?.unwrap_or_default();
 
     // Backfill active provider entry into aiProviders view if only legacy flat keys exist.
     if !agent_api_base.is_empty() && !raw_providers.contains_key(&agent_provider) {
@@ -546,7 +550,7 @@ fn settings_payload(state: &AppState) -> ApiResult<Value> {
         .map(|c| crate::routes::domain_a::common::translate_stats(&c))
         .unwrap_or_else(|_| json!({ "total": 0, "translatedTitles": 0, "untranslatedTitles": 0 }));
 
-    Ok(json!({
+    let mut payload = json!({
         "downloadRoot": download_root_of(&state.db, &state.data_dir),
         "dataDir": state.data_dir.to_string_lossy(),
         "dbPath": state.db.path().to_string_lossy(),
@@ -571,24 +575,30 @@ fn settings_payload(state: &AppState) -> ApiResult<Value> {
         "uiLocale": ui_locale,
         "searchSynonymsCustom": search_synonyms_custom,
         "searchSynonymsBuiltinCount": av_core::synonyms::builtin_group_count(),
-        "translateEnabled": translate_enabled,
-        "translateProvider": translate_provider,
-        "translateTargetLang": translate_target_lang,
-        "translateApiBase": translate_api_base,
-        "translateApiKeySet": translate_api_key_set,
-        "translateModel": translate_model,
-        "translateStats": translate_stats,
-        "agentProvider": agent_provider,
-        "aiProviders": Value::Object(public_providers),
-        "agentApiBase": agent_api_base,
-        "agentApiKeySet": agent_api_key_set,
-        "agentModel": agent_model,
-        "agentAllowUnityWrite": agent_allow_unity_write,
-        "serverUrl": state.url,
-        "serverPort": state.port,
-        "logsDir": state.logs_dir.to_string_lossy(),
-        "backupsDir": state.backups_dir().to_string_lossy(),
-    }))
+    });
+    if let Some(m) = payload.as_object_mut() {
+        m.insert("translateEnabled".into(), json!(translate_enabled));
+        m.insert("translateProvider".into(), json!(translate_provider));
+        m.insert("translateTargetLang".into(), json!(translate_target_lang));
+        m.insert("translateApiBase".into(), json!(translate_api_base));
+        m.insert("translateApiKeySet".into(), json!(translate_api_key_set));
+        m.insert("translateModel".into(), json!(translate_model));
+        m.insert("translateStats".into(), translate_stats);
+        m.insert("agentProvider".into(), json!(agent_provider));
+        m.insert("aiProviders".into(), Value::Object(public_providers));
+        m.insert("agentApiBase".into(), json!(agent_api_base));
+        m.insert("agentApiKeySet".into(), json!(agent_api_key_set));
+        m.insert("agentModel".into(), json!(agent_model));
+        m.insert("agentAllowUnityWrite".into(), json!(agent_allow_unity_write));
+        m.insert("agentAutoSnapshot".into(), json!(agent_auto_snapshot));
+        m.insert("agentCustomInstructions".into(), json!(agent_custom_instructions));
+        m.insert("mcpEndpointUrl".into(), json!(format!("{}/api/mcp", state.url.trim_end_matches('/'))));
+        m.insert("serverUrl".into(), json!(state.url));
+        m.insert("serverPort".into(), json!(state.port));
+        m.insert("logsDir".into(), json!(state.logs_dir.to_string_lossy()));
+        m.insert("backupsDir".into(), json!(state.backups_dir().to_string_lossy()));
+    }
+    Ok(payload)
 }
 
 async fn get_settings(State(state): State<AppState>) -> ApiResult<Json<Value>> {
@@ -785,6 +795,16 @@ async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>) ->
         None => None,
     };
     let next_agent_allow_unity_write = body.get("agentAllowUnityWrite").and_then(|v| v.as_bool());
+    let next_agent_auto_snapshot = body.get("agentAutoSnapshot").and_then(|v| v.as_bool());
+    let next_agent_custom_instructions: Option<String> = match body.get("agentCustomInstructions") {
+        Some(Value::Null) => Some(String::new()),
+        Some(Value::String(s)) => {
+            let trimmed: String = s.trim().chars().take(4000).collect();
+            Some(trimmed)
+        }
+        Some(_) => return Err(ApiError(AppError::invalid("agentCustomInstructions 必须是字符串"))),
+        None => None,
+    };
     let next_backup_keep_count = match body.get("backupKeepCount") {
         Some(v) => {
             let n = v
@@ -886,6 +906,13 @@ async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>) ->
     if let Some(ref m) = next_translate_model {
         set_setting_val(&state.db, "translate_model", Some(m))?;
     }
+    let prev_agent_provider = {
+        let cur = get_setting_val(&state.db, "agent_provider")?
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if cur.is_empty() { "deepseek".to_string() } else { cur }
+    };
     if let Some(ref p) = next_agent_provider {
         set_setting_val(&state.db, "agent_provider", Some(p))?;
     }
@@ -895,20 +922,29 @@ async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>) ->
         || next_agent_api_key.is_some()
         || next_agent_model.is_some()
     {
-        let active_pid = next_agent_provider.clone().unwrap_or_else(|| {
-            let cur = get_setting_val(&state.db, "agent_provider")
-                .ok()
-                .flatten()
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
-            if cur.is_empty() { "deepseek".to_string() } else { cur }
-        });
+        let active_pid = next_agent_provider.clone().unwrap_or_else(|| prev_agent_provider.clone());
         let mut map: serde_json::Map<String, Value> = get_setting_val(&state.db, "ai_providers_json")?
             .as_deref()
             .and_then(|s| serde_json::from_str::<Value>(s).ok())
             .and_then(|v| v.as_object().cloned())
             .unwrap_or_default();
+
+        // Preserve legacy flat agent_* credentials under the previous provider before switching away.
+        if !map.contains_key(&prev_agent_provider) {
+            let legacy_base = get_setting_val(&state.db, "agent_api_base")?.unwrap_or_default();
+            let legacy_key = get_setting_val(&state.db, "agent_api_key")?.unwrap_or_default();
+            let legacy_model = get_setting_val(&state.db, "agent_model")?.unwrap_or_default();
+            if !legacy_base.trim().is_empty() || !legacy_key.trim().is_empty() || !legacy_model.trim().is_empty() {
+                map.insert(
+                    prev_agent_provider.clone(),
+                    json!({
+                        "apiBase": legacy_base.trim(),
+                        "apiKey": legacy_key.trim(),
+                        "model": legacy_model.trim(),
+                    }),
+                );
+            }
+        }
 
         if let Some(ref updates) = next_ai_provider_updates {
             for (pid, uv) in updates {
@@ -976,19 +1012,24 @@ async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>) ->
             set_setting_val(&state.db, "agent_api_key", Some(ak))?;
             set_setting_val(&state.db, "agent_model", Some(am))?;
         } else {
-            if let Some(ref b) = next_agent_api_base {
-                set_setting_val(&state.db, "agent_api_base", Some(b))?;
-            }
-            if let Some(ref k) = next_agent_api_key {
-                set_setting_val(&state.db, "agent_api_key", Some(k))?;
-            }
-            if let Some(ref m) = next_agent_model {
-                set_setting_val(&state.db, "agent_model", Some(m))?;
-            }
+            // Switching to an unconfigured provider must clear stale flat keys from the previous provider
+            // unless explicit flat overrides were provided in the same request.
+            let ab = next_agent_api_base.as_deref().unwrap_or("");
+            let ak = next_agent_api_key.as_deref().unwrap_or("");
+            let am = next_agent_model.as_deref().unwrap_or("");
+            set_setting_val(&state.db, "agent_api_base", Some(ab))?;
+            set_setting_val(&state.db, "agent_api_key", Some(ak))?;
+            set_setting_val(&state.db, "agent_model", Some(am))?;
         }
     }
     if let Some(v) = next_agent_allow_unity_write {
         set_setting_val(&state.db, "agent_allow_unity_write", Some(if v { "1" } else { "0" }))?;
+    }
+    if let Some(v) = next_agent_auto_snapshot {
+        set_setting_val(&state.db, "agent_auto_snapshot", Some(if v { "1" } else { "0" }))?;
+    }
+    if let Some(ref ci) = next_agent_custom_instructions {
+        set_setting_val(&state.db, "agent_custom_instructions", Some(ci))?;
     }
 
     Ok(Json(settings_payload(&state)?))

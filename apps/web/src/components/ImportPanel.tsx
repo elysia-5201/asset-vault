@@ -114,7 +114,6 @@ export function ImportPanel(props: {
   const updatePaths = (fn: (prev: string) => string) => {
     setPaths((prev) => { const next = fn(prev); pathsRef.current = next; return next; });
   };
-  const [hot, setHot] = useState(false);
   const [busy, setBusy] = useState("");
   // 预检卡：逐行选择（默认勾选有 expected 且无路径冲突的行），跳过只影响本次提交。
   const [precheck, setPrecheck] = useState<PrecheckResponse | null>(null);
@@ -142,6 +141,7 @@ export function ImportPanel(props: {
     key: string; q: string; hits: { id: number; title: string }[]; itemId: number | null;
     busy: boolean; err: string; done: { itemId: number; assetIds: number[] } | null;
   } | null>(null);
+  const assocSeq = useRef(0);
 
   const fileRef = useRef<HTMLInputElement | null>(null);
 
@@ -174,6 +174,7 @@ export function ImportPanel(props: {
     gateRef.current = life.gate;
     return () => { life.dispose(); };
   }, []);
+  useEffect(() => () => { dlCtl.current?.abort(); }, []);
 
   /**
    * 预检（H1）：草稿原样保留，但**只把严格绝对路径**送 API。
@@ -190,20 +191,18 @@ export function ImportPanel(props: {
     }
     if (gateRef.current.isBusy()) { props.onToast("info", ti("import.precheckBusy")); return; }
     const skippedNote = invalid.length ? ti("import.skippedInvalidNote", { count: invalid.length }) : "";
-    setPrechecking(true); setPrecheck(null); setSelected({}); setSkipped({});
+    setPrechecking(true); setPrecheck(null); setSelected({}); setSkipped({}); setAssoc(null); assocSeq.current++;
     setDropDialog(fromDrop);
-    if (fromDrop) {
-      dropRequest.current++;
-      const organization = readImportOrganization();
-      const rememberedDir = lastDestination();
-      const previous = rememberedDir || organization.destination || "";
-      const rememberedMode = lastDestinationMode();
-      const nextMode = rememberedMode ?? (rememberedDir ? "copy" : organization.mode === "copy" ? "copy" : "in-place");
-      setDestination(previous);
-      setDestinationMode(nextMode);
-      setBoothLink("");
-      setDropError("");
-    }
+    dropRequest.current++;
+    const organization = readImportOrganization();
+    const rememberedDir = lastDestination();
+    const previous = rememberedDir || organization.destination || "";
+    const rememberedMode = lastDestinationMode();
+    const nextMode = rememberedMode ?? (rememberedDir ? "copy" : organization.mode === "copy" ? "copy" : "in-place");
+    setDestination(previous);
+    setDestinationMode(nextMode);
+    setBoothLink("");
+    setDropError("");
     const gen = runGuarded(gateRef.current, () => precheckPaths({ paths: valid }), {
       onValue: (r) => {
         setPrecheck(r);
@@ -231,39 +230,50 @@ export function ImportPanel(props: {
     setPrecheck(null);
     setSelected({});
     setSkipped({});
+    setAssoc(null);
+    assocSeq.current++;
     props.onToast("info", ti("import.precheckCancelled"));
   };
 
   const toggleRow = (key: string) => setSelected((s) => ({ ...s, [key]: !s[key] }));
 
-  const skipRow = (row: PrecheckResult) => {
-    setSelected((s) => ({ ...s, [row.pathNorm]: false }));
-    setSkipped((s) => ({ ...s, [row.pathNorm]: true }));
-    props.onToast("info", ti("import.rowSkippedToast", { path: row.path }));
+  const toggleSkipRow = (row: PrecheckResult) => {
+    const key = row.pathNorm;
+    const nextSkipped = skipped[key] !== true;
+    setSkipped((s) => ({ ...s, [key]: nextSkipped }));
+    if (nextSkipped) {
+      setSelected((s) => ({ ...s, [key]: false }));
+      props.onToast("info", ti("import.rowSkippedToast", { path: row.path }));
+    }
   };
 
   /** 只提交当前勾选的文件（每项带 expected）；缺 expected 的行不伪造字段、不提交。 */
   const doImportSelected = () => {
     if (!precheck || importing) return;
     const files = precheck.results
-      .filter((r) => selected[r.pathNorm])
+      .filter((r) => selected[r.pathNorm] && !skipped[r.pathNorm])
       .map((r) => acceptedFileOf(r))
       .filter((x): x is NonNullable<typeof x> => x !== null);
     if (!files.length) { props.onToast("bad", ti("import.noImportableFiles")); return; }
     const baseDestination = destination.trim();
-    let target = dropDialog && destinationMode === "copy" ? baseDestination : "";
-    if (dropDialog && destinationMode === "copy" && !target) return;
-    if (dropDialog && destinationMode === "copy") {
+    let target = destinationMode === "copy" ? baseDestination : "";
+    if (destinationMode === "copy" && !target) return;
+    if (destinationMode === "copy") {
       const organization = readImportOrganization();
       const parsedRules = validateImportRules(organization.rules);
-      if (parsedRules.error) { setDropError(parsedRules.error); return; }
-      const chosen = precheck.results.filter((row) => selected[row.pathNorm]).map((row) => row.path);
+      if (parsedRules.error) {
+        if (dropDialog) setDropError(parsedRules.error); else props.onToast("bad", parsedRules.error);
+        return;
+      }
+      const chosen = precheck.results.filter((row) => selected[row.pathNorm] && !skipped[row.pathNorm]).map((row) => row.path);
       const folder = chosen.map((path) => folderForImportPath(path, parsedRules.rules)).find(Boolean);
       if (folder) target = target.replace(/[\\/]+$/, "") + (target.includes("\\") ? "\\" : "/") + folder;
     }
     setDropError("");
     setImporting(true);
-    importAcceptedFiles(files, dropDialog ? { destination: target || undefined, boothUrl: boothLink.trim() || undefined } : undefined)
+    const boothUrl = dropDialog ? boothLink.trim() || undefined : undefined;
+    const opts = target || boothUrl ? { destination: target || undefined, boothUrl } : undefined;
+    importAcceptedFiles(files, opts)
       .then((r) => {
         if (r.jobIds.length === 0) {
           // 后端还没接 files 形状时会静默返回 0 个作业：明确报出来，不假装已导入。
@@ -271,18 +281,16 @@ export function ImportPanel(props: {
           if (dropDialog) setDropError(message); else props.onToast("bad", message);
           return;
         }
-        if (dropDialog) {
-          try {
-            localStorage.setItem(LAST_DESTINATION_MODE, destinationMode);
-            if (destinationMode === "copy" && baseDestination) {
-              localStorage.setItem(LAST_DESTINATION, baseDestination);
-            }
-          } catch { /* storage is optional */ }
-          setDropDialog(false);
-        }
+        try {
+          localStorage.setItem(LAST_DESTINATION_MODE, destinationMode);
+          if (destinationMode === "copy" && baseDestination) {
+            localStorage.setItem(LAST_DESTINATION, baseDestination);
+          }
+        } catch { /* storage is optional */ }
+        if (dropDialog) setDropDialog(false);
         props.onToast("ok", ti("import.importFilesStarted", { count: r.jobIds.length, dup: r.duplicates.length ? ti("import.dupPathsDedup", { count: r.duplicates.length }) : "" }));
         props.onJobsChanged(); props.onDataChanged();
-        setPrecheck(null); setSelected({}); setSkipped({});
+        setPrecheck(null); setSelected({}); setSkipped({}); setAssoc(null); assocSeq.current++;
       })
       .catch((e) => dropDialog ? setDropError(describeError(e)) : props.onToast("bad", describeError(e)))
       .finally(() => setImporting(false));
@@ -324,10 +332,17 @@ export function ImportPanel(props: {
 
   /** 候选条目：留空列最近 6 条（不依赖 FTS 索引），≥2 字按关键词搜；都只是候选，选中仍由用户点。 */
   const loadAssocHits = (q: string) => {
+    const seq = ++assocSeq.current;
     const t = q.trim();
     listItems(t.length >= 2 ? { q: t, limit: 6 } : { limit: 6 })
-      .then((r) => setAssoc((s) => (s && s.q === q ? { ...s, hits: r.items.map((x) => ({ id: x.id, title: x.title })) } : s)))
-      .catch(() => setAssoc((s) => (s && s.q === q ? { ...s, hits: [] } : s)));
+      .then((r) => {
+        if (seq !== assocSeq.current) return;
+        setAssoc((s) => (s && s.q === q ? { ...s, hits: r.items.map((x) => ({ id: x.id, title: x.title })) } : s));
+      })
+      .catch(() => {
+        if (seq !== assocSeq.current) return;
+        setAssoc((s) => (s && s.q === q ? { ...s, hits: [] } : s));
+      });
   };
 
   const openAssoc = (key: string) => {
@@ -460,7 +475,7 @@ export function ImportPanel(props: {
   const precheckRows = precheck
     ? precheck.results.slice().sort((a, b) => summaryPriority(b.summary) - summaryPriority(a.summary))
     : [];
-  const selectedCount = precheck ? precheck.results.filter((r) => selected[r.pathNorm]).length : 0;
+  const selectedCount = precheck ? precheck.results.filter((r) => selected[r.pathNorm] && !skipped[r.pathNorm]).length : 0;
   const sizeText = (r: PrecheckResult): string => (typeof r.size === "number" && Number.isFinite(r.size) ? formatBytes(r.size) : ti("import.sizeUnknown"));
   const mtimeText = (r: PrecheckResult): string => (typeof r.mtime === "string" && r.mtime ? r.mtime : ti("import.mtimeUnknown"));
   const chooseFolder = typeof window === "undefined" ? undefined : window.assetVaultDesktop?.chooseImportFolder;
@@ -473,9 +488,46 @@ export function ImportPanel(props: {
       setPrecheck(null);
       setSelected({});
       setSkipped({});
+      setAssoc(null);
+      assocSeq.current++;
     }
     props.onOpenItem?.(itemId);
   };
+  const renderDestinationPicker = () => (
+    <>
+      <label>{t("import.destLabel")}
+        <select value={destinationMode} disabled={importing} onChange={(e) => setDestinationMode(e.target.value === "copy" ? "copy" : "in-place")}>
+          <option value="in-place">{t("import.destInPlace")}</option>
+          <option value="copy">{t("import.destCopy")}</option>
+        </select>
+      </label>
+      {destinationMode === "copy" && <>
+        {props.roots.length > 0 && <label>{t("import.registeredRoots")}
+          <select value={props.roots.some((root) => root.enabled && root.path === destination) ? destination : ""} disabled={importing}
+            onChange={(e) => { if (e.target.value) setDestination(e.target.value); }}>
+            <option value="">{t("import.chooseOrTypeRoot")}</option>
+            {props.roots.filter((root) => root.enabled).map((root) => <option key={root.id} value={root.path}>{root.path}</option>)}
+          </select>
+        </label>}
+        <div className="row">
+          <input type="text" aria-label={t("import.destCopy")} placeholder={t("import.targetDirPlaceholder")} value={destination} disabled={importing} onChange={(e) => setDestination(e.target.value)} />
+          {chooseFolder && <button type="button" className="btn" disabled={importing} onClick={async () => {
+            const request = dropRequest.current;
+            try {
+              const folder = await chooseFolder(destination || undefined);
+              if (folder && request === dropRequest.current) setDestination(folder);
+            } catch {
+              if (request === dropRequest.current) {
+                if (dropDialog) setDropError(ti("import.folderPickerFailed"));
+                else props.onToast("bad", ti("import.folderPickerFailed"));
+              }
+            }
+          }}>{t("common.browse")}</button>}
+        </div>
+        <div className="hint">{t("import.copyHint")}</div>
+      </>}
+    </>
+  );
   const renderPrecheckSummaryBar = (rows: PrecheckResult[]) => {
     if (!rows.length) return null;
     const c = precheckCounts(rows);
@@ -563,7 +615,7 @@ export function ImportPanel(props: {
                     {collision && <div className="hint" style={{ color: "var(--warn)" }}>{pathCollisionText(collision)}{collision.itemTitle ? "《" + collision.itemTitle + "》" : ""}</div>}
                     {warningText(row) && <div className="hint" style={{ color: "var(--warn)" }}>{warningText(row)}</div>}
                     <div className="row wrap" style={{ marginTop: "3px" }}>
-                      <button className="btn tiny" onClick={() => skipRow(row)}>{ti("import.skipRowBtn")}</button>
+                      <button type="button" className="btn tiny" aria-pressed={isSkipped} onClick={() => toggleSkipRow(row)}>{ti("import.skipRowBtn")}</button>
                       <button className="btn tiny" disabled={!exp || isSkipped} onClick={() => setSelected((s) => ({ ...s, [key]: true }))}>{ti("import.importAnywayBtn")}</button>
                       {matched && !collision && (
                         <button className="btn tiny" disabled={!props.onOpenItem} onClick={() => openExistingItem(matched.itemId)}>
@@ -601,7 +653,7 @@ export function ImportPanel(props: {
                             <button className="btn tiny" disabled={assoc.itemId === null || assoc.busy} onClick={() => doAssociate(row)}>
                               {assoc.busy ? <Spinner /> : ti("import.assocSubmit")}
                             </button>
-                            <button className="btn tiny ghost" onClick={() => setAssoc(null)}>{ti("common.cancel")}</button>
+                            <button className="btn tiny ghost" onClick={() => { assocSeq.current++; setAssoc(null); }}>{ti("common.cancel")}</button>
                             {assoc.err && <span className="hint" style={{ color: "var(--bad)" }}>{assoc.err}</span>}
                             {assoc.done && (
                               <span className="row" style={{ gap: "4px" }}>
@@ -623,10 +675,13 @@ export function ImportPanel(props: {
                   </div>
                 );
               })}
+              <div style={{ display: "flex", flexDirection: "column", gap: "6px", marginTop: "8px", paddingTop: "8px", borderTop: "1px solid var(--line-soft)" }}>
+                {renderDestinationPicker()}
+              </div>
               <div className="row" style={{ marginTop: "6px" }}>
                 <span className="hint">{ti("import.selectedSummary", { selected: selectedCount, total: precheck.results.length })}</span>
                 <span className="spacer" />
-                <button className="btn primary" disabled={importing || selectedCount === 0} onClick={doImportSelected}>
+                <button className="btn primary" disabled={importing || selectedCount === 0 || (destinationMode === "copy" && !destination.trim())} onClick={doImportSelected}>
                   {importing ? <Spinner /> : ti("import.importSelectedBtn", { count: selectedCount })}
                 </button>
               </div>
@@ -725,32 +780,7 @@ export function ImportPanel(props: {
               <button className="btn" data-dialog-close disabled={importing} onClick={cancelPrecheck}>{t("common.cancel")}</button>
             </div>
             <div className="import-confirm-body">
-              <label>{t("import.destLabel")}
-                <select value={destinationMode} disabled={importing} onChange={(e) => setDestinationMode(e.target.value === "copy" ? "copy" : "in-place")}>
-                  <option value="in-place">{t("import.destInPlace")}</option>
-                  <option value="copy">{t("import.destCopy")}</option>
-                </select>
-              </label>
-              {destinationMode === "copy" && <>
-                {props.roots.length > 0 && <label>{t("import.registeredRoots")}
-                  <select value={props.roots.some((root) => root.enabled && root.path === destination) ? destination : ""} disabled={importing}
-                    onChange={(e) => { if (e.target.value) setDestination(e.target.value); }}>
-                    <option value="">{t("import.chooseOrTypeRoot")}</option>
-                    {props.roots.filter((root) => root.enabled).map((root) => <option key={root.id} value={root.path}>{root.path}</option>)}
-                  </select>
-                </label>}
-                <div className="row">
-                  <input type="text" aria-label={t("import.destCopy")} placeholder={t("import.targetDirPlaceholder")} value={destination} disabled={importing} onChange={(e) => setDestination(e.target.value)} />
-                  {chooseFolder && <button className="btn" disabled={importing} onClick={async () => {
-                    const request = dropRequest.current;
-                    try {
-                      const folder = await chooseFolder(destination || undefined);
-                      if (folder && request === dropRequest.current) setDestination(folder);
-                    } catch { if (request === dropRequest.current) setDropError(ti("import.folderPickerFailed")); }
-                  }}>{t("common.browse")}</button>}
-                </div>
-                <div className="hint">{t("import.copyHint")}</div>
-              </>}
+              {renderDestinationPicker()}
               <label>{t("import.boothLinkLabel")}
                 <input type="text" inputMode="url" value={boothLink} placeholder="https://booth.pm/ja/items/…" disabled={importing} onChange={(e) => setBoothLink(e.target.value)} />
               </label>
@@ -774,11 +804,20 @@ export function ImportPanel(props: {
               {precheckRows.length > 0 && renderPrecheckSummaryBar(precheckRows)}
               {precheckRows.length > 0 && <div className="import-confirm-files">
                 {precheckRows.map((row) => {
+                  const key = row.pathNorm;
+                  const exp = expectedOf(row);
+                  const isSkipped = skipped[key] === true;
                   const matched = matchedItemOf(row);
                   const collision = row.match.pathCollision;
                   return (
-                    <div key={row.pathNorm} className={"import-confirm-file import-confirm-file-" + rowTone(row)}>
-                      <input type="checkbox" checked={selected[row.pathNorm] === true} disabled={!expectedOf(row) || importing} onChange={() => toggleRow(row.pathNorm)} />
+                    <div key={key} className={"import-confirm-file import-confirm-file-" + rowTone(row)} style={isSkipped ? { opacity: 0.6 } : undefined}>
+                      <input
+                        type="checkbox"
+                        checked={selected[key] === true}
+                        disabled={!exp || isSkipped || importing}
+                        onChange={() => toggleRow(key)}
+                        title={exp ? ti("import.checkboxExpectedTitle") : ti("import.checkboxNoExpectedTitle")}
+                      />
                       <div className="import-confirm-file-main">
                         <div className="row wrap" style={{ gap: "6px" }}>
                           <Badge tone={rowTone(row)}>{rowBadgeText(row)}</Badge>
@@ -803,13 +842,17 @@ export function ImportPanel(props: {
                         {row.match.sameName && (row.match.sameProduct || row.match.weak) && (
                           <small>{ti("import.dropSameNameShort", { itemId: row.match.sameName.itemId, title: row.match.sameName.itemTitle, size: formatBytes(row.match.sameName.size) })}</small>
                         )}
-                        {matched && props.onOpenItem && (
-                          <div className="row wrap" style={{ marginTop: "4px" }}>
+                        <div className="row wrap" style={{ marginTop: "4px", gap: "6px" }}>
+                          <button type="button" className="btn tiny" disabled={importing} aria-pressed={isSkipped} onClick={() => toggleSkipRow(row)}>
+                            {ti("import.skipRowBtn")}
+                          </button>
+                          {isSkipped && <span className="hint">{ti("import.rowSkippedInline")}</span>}
+                          {matched && props.onOpenItem && (
                             <button type="button" className="btn tiny" onClick={() => openExistingItem(matched.itemId, true)}>
                               {ti("import.viewExistingItem", { itemId: matched.itemId })}
                             </button>
-                          </div>
-                        )}
+                          )}
+                        </div>
                       </div>
                     </div>
                   );

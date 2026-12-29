@@ -1541,6 +1541,8 @@ export async function updateSettings(patch: Partial<{
   agentApiKey: string;
   agentModel: string;
   agentAllowUnityWrite: boolean;
+  agentAutoSnapshot: boolean;
+  agentCustomInstructions: string;
 }>) {
   return request<Partial<SettingsResponse>>("PUT", "/settings", patch, { timeoutMs: 30000 });
 }
@@ -2708,6 +2710,7 @@ export interface AgentStreamStep {
   args?: unknown;
   durationMs?: number;
   preview?: string;
+  screenshotUrl?: string;
 }
 
 export interface AgentStreamHandlers {
@@ -2791,7 +2794,9 @@ function dispatchSseFrame(frame: string, handlers: AgentStreamHandlers): void {
 export async function streamAgentChat(
   threadId: number,
   body: {
-    message: string;
+    message?: string;
+    regenerate?: boolean;
+    locale?: string;
     context?: { selectedItemId?: number | null; avatarName?: string | null; projectPath?: string | null };
     skillIds?: string[];
     attachments?: AgentAttachment[];

@@ -57,6 +57,7 @@ export function UnityMcpPanel(props: {
   unity: UnityLiveStatus;
   onClose: () => void;
   onToast: (kind: "ok" | "bad" | "info", text: string) => void;
+  embedded?: boolean;
 }) {
   const { t } = useI18n();
   const tw = useWorkbenchT();
@@ -139,21 +140,34 @@ export function UnityMcpPanel(props: {
     };
   }, [projectPath, targetVersion, refreshStatus]);
 
-  const selectProjectPath = (nextPath: string) => {
+  const manualPathRef = useRef(false);
+  const lastEditorPathRef = useRef(currentEditor?.projectPath ?? "");
+
+  const selectProjectPath = useCallback((nextPath: string, manual = false) => {
+    manualPathRef.current = manual && nextPath.trim().length > 0;
     setProjectPath(nextPath);
     setPreview(null);
     setConfirmReplace(false);
     setOperation(null);
     setProbe(null);
     setError("");
-  };
+  }, []);
+
+  const editorProjectPath = currentEditor?.projectPath ?? "";
+  useEffect(() => {
+    if (!editorProjectPath || editorProjectPath === lastEditorPathRef.current) return;
+    lastEditorPathRef.current = editorProjectPath;
+    if (!manualPathRef.current) {
+      selectProjectPath(editorProjectPath, false);
+    }
+  }, [editorProjectPath, selectProjectPath]);
 
   const canBrowseFolder = typeof window !== "undefined" && typeof window.assetVaultDesktop?.chooseImportFolder === "function";
 
   const browseFolder = async () => {
     try {
       const picked = await window.assetVaultDesktop?.chooseImportFolder?.(projectPath.trim() || undefined);
-      if (picked) selectProjectPath(picked);
+      if (picked) selectProjectPath(picked, true);
     } catch (e) {
       const msg = describeError(e);
       setError(msg);
@@ -170,7 +184,8 @@ export function UnityMcpPanel(props: {
         props.onToast("bad", tw("mcp.toastNoEditor"));
         return;
       }
-      selectProjectPath(ed.projectPath);
+      lastEditorPathRef.current = ed.projectPath;
+      selectProjectPath(ed.projectPath, false);
       props.onToast("ok", tw("mcp.toastSwitchedEditor", { name: ed.projectName || ed.projectPath }));
     } finally {
       setBusy("");
@@ -230,6 +245,7 @@ export function UnityMcpPanel(props: {
         setOperation(null);
       }
       await refreshStatus(projectPath, targetVersion);
+      void props.unity.refresh();
       if (opFetchError) {
         const notice = tw("mcp.toastOpFetchErr", { err: opFetchError });
         setError(notice);
@@ -288,6 +304,7 @@ export function UnityMcpPanel(props: {
       const next = await unityInstallProbe(input);
       setProbe(next);
       await refreshStatus(p, targetVersion);
+      void props.unity.refresh();
       if (next.server === "connected" && next.projectMatch && next.tool === "compatible") {
         props.onToast("ok", tw("mcp.toastProbeOk"));
       } else {
@@ -349,16 +366,7 @@ export function UnityMcpPanel(props: {
     warnings: status.warnings,
   } : null);
 
-  return (
-    <div className="drawer mcp-panel">
-      <div className="drawer-head">
-        <h3>{t("mcp.title")}</h3>
-        <button type="button" className="btn tiny" disabled={checkingLatest} onClick={() => void fetchLatest(true)}>
-          {checkingLatest ? t("mcp.checking") : t("mcp.checkLatest")}
-        </button>
-        <button type="button" className="btn" data-dialog-close onClick={props.onClose}>{t("common.close")}</button>
-      </div>
-
+  const mcpBody = (
       <div className="mcp-body">
         <section className="mcp-card">
           <div className="mcp-card-head">
@@ -374,6 +382,11 @@ export function UnityMcpPanel(props: {
               )}
               {latest?.releaseUrl && (
                 <a className="btn tiny ghost" href={latest.releaseUrl} target="_blank" rel="noreferrer">{t("mcp.releaseNotes")}</a>
+              )}
+              {props.embedded && (
+                <button type="button" className="btn tiny" disabled={checkingLatest} onClick={() => void fetchLatest(true)}>
+                  {checkingLatest ? t("mcp.checking") : t("mcp.checkLatest")}
+                </button>
               )}
             </div>
           </div>
@@ -428,7 +441,7 @@ export function UnityMcpPanel(props: {
                   className="mcp-proj-select"
                   aria-label={tw("mcp.registeredAria")}
                   value={props.projects.some((p) => p.path === projectPath) ? projectPath : ""}
-                  onChange={(e) => { if (e.target.value) selectProjectPath(e.target.value); }}
+                  onChange={(e) => { if (e.target.value) selectProjectPath(e.target.value, true); }}
                 >
                   <option value="">{t("mcp.registeredProjects")}</option>
                   {props.projects.map((p) => <option key={p.id} value={p.path}>{p.name}</option>)}
@@ -449,7 +462,7 @@ export function UnityMcpPanel(props: {
               value={projectPath}
               aria-label={tw("mcp.rootPathAria")}
               placeholder={t("mcp.pathPlaceholder")}
-              onChange={(e) => selectProjectPath(e.target.value)}
+              onChange={(e) => selectProjectPath(e.target.value, true)}
             />
             <button
               type="button"
@@ -628,6 +641,26 @@ export function UnityMcpPanel(props: {
           </section>
         )}
       </div>
+  );
+
+  if (props.embedded) {
+    return (
+      <section className="embedded-panel mcp-panel" aria-label={t("mcp.title")}>
+        {mcpBody}
+      </section>
+    );
+  }
+
+  return (
+    <div className="drawer mcp-panel">
+      <div className="drawer-head">
+        <h3>{t("mcp.title")}</h3>
+        <button type="button" className="btn tiny" disabled={checkingLatest} onClick={() => void fetchLatest(true)}>
+          {checkingLatest ? t("mcp.checking") : t("mcp.checkLatest")}
+        </button>
+        <button type="button" className="btn" data-dialog-close onClick={props.onClose}>{t("common.close")}</button>
+      </div>
+      {mcpBody}
     </div>
   );
 }

@@ -1509,6 +1509,97 @@ async fn register_project(
     Ok(Json(json!({ "id": id })))
 }
 
+/// Synchronous-awaitable helper invoked by the AI Modding Agent right before its first Unity write
+/// in a turn so the user always has a Time Machine restore point.
+pub async fn create_ai_prewrite_snapshot(
+    state: &AppState,
+    raw_project_path: &str,
+    name: &str,
+    note: &str,
+) -> Result<Value, String> {
+    let trimmed = raw_project_path.trim();
+    if trimmed.is_empty() {
+        return Err("未提供 Unity 工程路径".to_string());
+    }
+    let real = project_location(trimmed, &state.data_dir).map_err(|e| e.message)?;
+    need_unity_project(&real).map_err(|e| e.message)?;
+    if has_interrupted_restore(&real) {
+        return Err("检测到未完成的快照恢复，跳过自动快照".to_string());
+    }
+    let path_str = real.to_string_lossy().into_owned();
+    let pn = normalize_path(&path_str);
+    let proj_name = real
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&path_str)
+        .to_string();
+
+    let project_id = {
+        let conn = state.db.conn().map_err(|e| e.to_string())?;
+        let existing: Option<i64> = conn
+            .query_row("SELECT id FROM projects WHERE path_norm = ?1", params![pn], |r| r.get(0))
+            .optional()
+            .map_err(|e| e.to_string())?;
+        match existing {
+            Some(eid) => eid,
+            None => {
+                conn.execute(
+                    "INSERT INTO projects(name, path, path_norm, created_at) VALUES (?1, ?2, ?3, ?4)",
+                    params![proj_name, path_str, pn, now_iso()],
+                )
+                .map_err(|e| e.to_string())?;
+                conn.last_insert_rowid()
+            }
+        }
+    };
+
+    let guard_id = format!("ai-snap-{}", Uuid::new_v4());
+    {
+        let mut rt = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
+        if rt.active_job_id.is_some() {
+            return Err("时间机器已有其他快照任务正在运行，已跳过自动快照".to_string());
+        }
+        rt.active_job_id = Some(guard_id.clone());
+    }
+
+    let data_dir = state.data_dir.clone();
+    let snap_name = name.to_string();
+    let snap_note = note.to_string();
+    let res = tokio::task::spawn_blocking(move || {
+        let store = SnapshotStore::new(&data_dir);
+        store.save(
+            project_id,
+            &real,
+            &snap_name,
+            &snap_note,
+            "ai_auto",
+            |_, _| {},
+            None,
+        )
+    })
+    .await;
+
+    {
+        let mut rt = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
+        if rt.active_job_id.as_deref() == Some(guard_id.as_str()) {
+            rt.active_job_id = None;
+        }
+    }
+
+    match res {
+        Ok(Ok(stored)) => Ok(json!({
+            "id": stored.summary.id,
+            "name": stored.summary.name,
+            "projectId": project_id,
+            "files": stored.summary.files,
+            "storedBytes": stored.summary.stored_bytes,
+            "createdAt": stored.summary.created_at,
+        })),
+        Ok(Err(e)) => Err(e.message),
+        Err(e) => Err(format!("快照线程异常：{e}")),
+    }
+}
+
 async fn get_timeline(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1517,7 +1608,7 @@ async fn get_timeline(
     guard_local(&headers, &Method::GET)?;
     let project = registered_project(&state, &id_raw)?;
     let active_job = {
-        let rt = RUNTIME.lock().unwrap();
+        let rt = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
         rt.active_job_id
             .as_ref()
             .and_then(|jid| rt.jobs.get(jid))
@@ -1548,7 +1639,7 @@ async fn get_job(
 ) -> ApiResult<Response> {
     guard_local(&headers, &Method::GET)?;
     let job = {
-        let rt = RUNTIME.lock().unwrap();
+        let rt = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
         rt.jobs
             .get(&job_id)
             .filter(|rec| rec.project_id.to_string() == id_raw)
@@ -1575,7 +1666,7 @@ async fn get_job_file(
         .cloned()
         .ok_or_else(|| AppError::not_found("请先比较工程快照。"))?;
     let (project_path, from_live, to_live, pair) = {
-        let rt = RUNTIME.lock().unwrap();
+        let rt = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
         let rec = rt
             .jobs
             .get(&job_id)
@@ -1759,7 +1850,7 @@ async fn start_job(
     });
 
     let grant = {
-        let mut rt = RUNTIME.lock().unwrap();
+        let mut rt = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
         if rt.active_job_id.is_some() {
             return Err(ApiError(
                 AppError::conflict("已有工程快照任务在运行，请等它完成。")
@@ -1818,7 +1909,7 @@ async fn start_job(
     let job_id_bg = job_id.clone();
     tokio::task::spawn_blocking(move || {
         let update_state = |state_str: &str, phase: Option<&str>, processed: Option<usize>| {
-            let mut rt = RUNTIME.lock().unwrap();
+            let mut rt = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(rec) = rt.jobs.get_mut(&job_id_bg) {
                 rec.job["state"] = Value::String(state_str.to_string());
                 if let Some(p) = phase {
@@ -1894,7 +1985,7 @@ async fn start_job(
                 };
                 if to == "current" && from_tree.fingerprint != to_tree.fingerprint {
                     let token = Uuid::new_v4().to_string();
-                    let mut rt = RUNTIME.lock().unwrap();
+                    let mut rt = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
                     let now = Instant::now();
                     rt.grants.retain(|_, v| v.expires_at > now);
                     rt.grants.insert(
@@ -1928,7 +2019,7 @@ async fn start_job(
             Operation::Delete { snapshot_id } => store
                 .delete_snapshot(project.id, &project.path, &snapshot_id, progress)
                 .map(|deletion| {
-                    let mut rt = RUNTIME.lock().unwrap();
+                    let mut rt = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
                     rt.grants
                         .retain(|_, g| !(g.project.id == project.id && g.snapshot_id == snapshot_id));
                     (json!({ "deletion": deletion }), None)
@@ -1937,7 +2028,7 @@ async fn start_job(
                 .map(|()| (json!({}), None)),
         };
 
-        let mut rt = RUNTIME.lock().unwrap();
+        let mut rt = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(rec) = rt.jobs.get_mut(&job_id_bg) {
             match outcome {
                 Ok((result, preview)) => {

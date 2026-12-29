@@ -13,13 +13,14 @@ import { useI18n } from "../i18n";
 import { tWorkbench, useWorkbenchT } from "../i18n/modules/workbench";
 import "./project-timeline.css";
 
-export function ProjectTimeline({ projects, onClose, onRegisterCurrentProject, onProjectsChanged, preferredProjectPath, refreshSignal }: {
+export function ProjectTimeline({ projects, onClose, onRegisterCurrentProject, onProjectsChanged, preferredProjectPath, refreshSignal, embedded }: {
   projects: ProjectRow[];
   onClose: () => void;
   onRegisterCurrentProject: () => Promise<number>;
   onProjectsChanged: () => Promise<void>;
   preferredProjectPath?: string | null;
   refreshSignal?: number;
+  embedded?: boolean;
 }) {
   const { t } = useI18n();
   const tw = useWorkbenchT();
@@ -31,6 +32,7 @@ export function ProjectTimeline({ projects, onClose, onRegisterCurrentProject, o
   const [projectId, setProjectId] = useState(matchedPreferredId || projects[0]?.id || 0);
   const project = projects.find((row) => row.id === projectId);
   const [snapshots, setSnapshots] = useState<ProjectSnapshot[]>([]);
+  const [snapshotTab, setSnapshotTab] = useState<"all" | "mine" | "ai">("all");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [name, setName] = useState("");
@@ -51,6 +53,7 @@ export function ProjectTimeline({ projects, onClose, onRegisterCurrentProject, o
   const launchLock = useRef(false);
   const closeRef = useRef<HTMLButtonElement>(null);
   const active = useRef(true);
+  const lastPreferredRef = useRef<number>(matchedPreferredId);
 
   const refresh = useCallback(async (signal?: AbortSignal) => {
     if (!projectId) { setLoading(false); return; }
@@ -70,7 +73,8 @@ export function ProjectTimeline({ projects, onClose, onRegisterCurrentProject, o
             if (saved?.type) setLastOperation(saved.type);
           } catch { /* Ignore malformed session metadata. */ }
         }
-        setFrom((old) => old && result.snapshots.some((s) => s.id === old) ? old : result.snapshots[0]?.id ?? "");
+        const newest = [...result.snapshots].sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+        setFrom((old) => old && result.snapshots.some((s) => s.id === old) ? old : newest?.id ?? "");
         setTo((old) => old === "current" || result.snapshots.some((s) => s.id === old) ? old : "current");
       }
     } catch (e) { if (!signal?.aborted) setError(describeError(e)); }
@@ -78,10 +82,16 @@ export function ProjectTimeline({ projects, onClose, onRegisterCurrentProject, o
   }, [projectId]);
 
   useEffect(() => {
-    if (matchedPreferredId && projectId === 0) {
-      setProjectId(matchedPreferredId);
-    } else if (projectId === 0 && projects.length > 0) {
-      setProjectId(projects[0]!.id);
+    if (matchedPreferredId && matchedPreferredId !== lastPreferredRef.current) {
+      lastPreferredRef.current = matchedPreferredId;
+      selectProject(matchedPreferredId);
+    } else if (projectId === 0) {
+      if (matchedPreferredId) {
+        lastPreferredRef.current = matchedPreferredId;
+        setProjectId(matchedPreferredId);
+      } else if (projects.length > 0) {
+        setProjectId(projects[0]!.id);
+      }
     }
   }, [projectId, projects, matchedPreferredId]);
 
@@ -90,7 +100,8 @@ export function ProjectTimeline({ projects, onClose, onRegisterCurrentProject, o
     void refresh();
   }, [refreshSignal, refresh]);
 
-  useEffect(() => { active.current = true; closeRef.current?.focus(); const c = new AbortController(); void refresh(c.signal); return () => { active.current = false; c.abort(); }; }, [refresh]);
+  useEffect(() => { if (!embedded) closeRef.current?.focus(); }, [embedded]);
+  useEffect(() => { active.current = true; const c = new AbortController(); void refresh(c.signal); return () => { active.current = false; c.abort(); }; }, [refresh]);
   useEffect(() => {
     if (!job || job.state === "done" || job.state === "failed") return;
     const controller = new AbortController();
@@ -100,6 +111,10 @@ export function ProjectTimeline({ projects, onClose, onRegisterCurrentProject, o
       setError("");
       setJob(next);
       if (next.state === "done") {
+        if (next.operation === "capture" || lastOperation === "capture") {
+          setName("");
+          setNote("");
+        }
         if (next.result?.diff) setDiff(next.result.diff);
         else if (lastOperation === "restore" || lastOperation === "recover") {
           setDiff(null);
@@ -128,6 +143,21 @@ export function ProjectTimeline({ projects, onClose, onRegisterCurrentProject, o
 
   const busy = job?.state === "queued" || job?.state === "running";
   const sorted = useMemo(() => [...snapshots].sort((a, b) => b.createdAt.localeCompare(a.createdAt)), [snapshots]);
+  const mineSnapshots = useMemo(() => sorted.filter((s) => s.kind !== "ai_auto"), [sorted]);
+  const aiSnapshots = useMemo(() => sorted.filter((s) => s.kind === "ai_auto"), [sorted]);
+  const visibleSnapshots = useMemo(
+    () => (snapshotTab === "mine" ? mineSnapshots : snapshotTab === "ai" ? aiSnapshots : sorted),
+    [snapshotTab, mineSnapshots, aiSnapshots, sorted],
+  );
+  const renderCompareOptions = () => {
+    if (mineSnapshots.length > 0 && aiSnapshots.length > 0) {
+      return <>
+        <optgroup label={tw("tl.groupMine")}>{mineSnapshots.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}</optgroup>
+        <optgroup label={tw("tl.groupAi")}>{aiSnapshots.map((s) => <option key={s.id} value={s.id}>🤖 {s.name}</option>)}</optgroup>
+      </>;
+    }
+    return sorted.map((s) => <option key={s.id} value={s.id}>{s.kind === "ai_auto" ? `🤖 ${s.name}` : s.name}</option>);
+  };
   function selectProject(id: number) {
     setProjectId(id);
     setSnapshots([]);
@@ -201,8 +231,7 @@ export function ProjectTimeline({ projects, onClose, onRegisterCurrentProject, o
     finally { launchLock.current = false; setLaunching(false); }
   }
 
-  return <div className="backdrop" onClick={onClose}><section className="drawer project-timeline" role="dialog" aria-label={t("timeline.title")} onClick={(e) => e.stopPropagation()}>
-    <header className="drawer-head"><div><h3>{t("timeline.title")}</h3><p>{t("timeline.subtitle")}</p></div><button className="btn" data-dialog-close ref={closeRef} onClick={onClose}>{t("common.close")}</button></header>
+  const body = <>
     <div className="project-timeline-body">
       {!!projects.length && <label className="timeline-project">{t("timeline.projectLabel")}
         <select disabled={busy || launching || registering} value={projectId} onChange={(e) => selectProject(Number(e.target.value))}>
@@ -241,13 +270,23 @@ export function ProjectTimeline({ projects, onClose, onRegisterCurrentProject, o
           {job.result.deletion.cleanupFailures > 0 && tw("tl.cleanupFailures", { count: job.result.deletion.cleanupFailures })}
         </div>}
         <div className="timeline-compare"><div><strong>{t("timeline.compareTitle")}</strong><span>{t("timeline.compareHint")}</span></div>
-          <select value={from} onChange={(e) => setFrom(e.target.value)} aria-label={tw("tl.compareFrom")}><option value="">{t("timeline.selectSnapshot")}</option>{sorted.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}</select>
-          <span className="timeline-arrow">→</span><select value={to} onChange={(e) => setTo(e.target.value)} aria-label={tw("tl.compareTo")}><option value="current">{t("timeline.currentProject")}</option>{sorted.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}</select>
+          <select value={from} onChange={(e) => setFrom(e.target.value)} aria-label={tw("tl.compareFrom")}><option value="">{t("timeline.selectSnapshot")}</option>{renderCompareOptions()}</select>
+          <span className="timeline-arrow">→</span><select value={to} onChange={(e) => setTo(e.target.value)} aria-label={tw("tl.compareTo")}><option value="current">{t("timeline.currentProject")}</option>{renderCompareOptions()}</select>
           <button className="btn" disabled={busy || recoveryRequired || !from || from === to} onClick={() => void begin({ type: "compare", from, to })}>{t("timeline.compareBtn")}</button>
         </div>
         {diff && <DiffView key={job?.id} projectId={projectId} jobId={job?.id} diff={diff} restoreMode={!!restoreTarget} onRestore={() => setConfirmRestore(true)} />}
-        <div className="timeline-list-head"><h4>{t("timeline.snapshotsTitle")}</h4><button className="btn tiny" disabled={loading || busy} onClick={() => void refresh()}>{t("common.refresh")}</button></div>
-        {loading ? <div className="timeline-empty">{t("timeline.loadingSnapshots")}</div> : !sorted.length ? <div className="timeline-empty">{t("timeline.emptySnapshots")}</div> : <ol className="timeline-list">{sorted.map((s) => <li key={s.id} className="timeline-entry"><div className="timeline-dot" /><div className="timeline-card"><div className="timeline-card-top"><div><strong>{s.name}</strong>{s.kind === "before_restore" && <span className="timeline-badge">{t("timeline.beforeRestoreBadge")}</span>}</div><time>{formatDate(s.createdAt)}</time></div>
+        <div className="timeline-list-head">
+          <div className="timeline-list-head-left">
+            <h4>{t("timeline.snapshotsTitle")}</h4>
+            <div className="timeline-filter-tabs" role="tablist" aria-label={t("timeline.snapshotsTitle")}>
+              <button type="button" role="tab" aria-selected={snapshotTab === "all"} className={"timeline-filter-tab" + (snapshotTab === "all" ? " active" : "")} onClick={() => setSnapshotTab("all")}>{tw("tl.filterAll", { count: sorted.length })}</button>
+              <button type="button" role="tab" aria-selected={snapshotTab === "mine"} className={"timeline-filter-tab" + (snapshotTab === "mine" ? " active" : "")} onClick={() => setSnapshotTab("mine")}>{tw("tl.filterMine", { count: mineSnapshots.length })}</button>
+              <button type="button" role="tab" aria-selected={snapshotTab === "ai"} className={"timeline-filter-tab ai" + (snapshotTab === "ai" ? " active" : "")} onClick={() => setSnapshotTab("ai")}>🤖 {tw("tl.filterAi", { count: aiSnapshots.length })}</button>
+            </div>
+          </div>
+          <button className="btn tiny" disabled={loading || busy} onClick={() => void refresh()}>{t("common.refresh")}</button>
+        </div>
+        {loading ? <div className="timeline-empty">{t("timeline.loadingSnapshots")}</div> : !sorted.length ? <div className="timeline-empty">{t("timeline.emptySnapshots")}</div> : !visibleSnapshots.length ? <div className="timeline-empty">{snapshotTab === "ai" ? tw("tl.emptyAi") : tw("tl.emptyMine")}</div> : <ol className="timeline-list">{visibleSnapshots.map((s) => <li key={s.id} className={"timeline-entry" + (s.kind === "ai_auto" ? " ai-auto" : "")}><div className="timeline-dot" /><div className="timeline-card"><div className="timeline-card-top"><div><strong>{s.name}</strong>{s.kind === "ai_auto" && <span className="timeline-badge ai">🤖 {tw("tl.aiAutoBadge")}</span>}{s.kind === "before_restore" && <span className="timeline-badge">{t("timeline.beforeRestoreBadge")}</span>}</div><time>{formatDate(s.createdAt)}</time></div>
           {s.note && <p>{s.note}</p>}<div className="timeline-meta">{t("timeline.filesMeta", { files: s.files.toLocaleString(), bytes: formatBytes(s.bytes), stored: formatBytes(s.storedBytes) })}</div>
           <div className="timeline-actions">
             <button className="btn tiny" disabled={busy || recoveryRequired} onClick={() => {
@@ -283,6 +322,15 @@ export function ProjectTimeline({ projects, onClose, onRegisterCurrentProject, o
           document.body,
         )
       : null)}
+  </>;
+
+  if (embedded) {
+    return <section className="embedded-panel project-timeline" aria-label={t("timeline.title")}>{body}</section>;
+  }
+
+  return <div className="backdrop" onClick={onClose}><section className="drawer project-timeline" role="dialog" aria-label={t("timeline.title")} onClick={(e) => e.stopPropagation()}>
+    <header className="drawer-head"><div><h3>{t("timeline.title")}</h3><p>{t("timeline.subtitle")}</p></div><button className="btn" data-dialog-close ref={closeRef} onClick={onClose}>{t("common.close")}</button></header>
+    {body}
   </section></div>;
 }
 

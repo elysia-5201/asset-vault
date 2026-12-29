@@ -153,10 +153,10 @@ pub fn enqueue_watched_file(db: &DbPool, path: &Path) -> Option<i64> {
     let path_norm = normalize_path(&path_str);
     let conn = db.conn().ok()?;
 
-    // Skip if already present in library assets.
+    // Skip if already present in library assets (assets table uses `status`, not `presence`).
     let existing_asset: Option<i64> = conn
         .query_row(
-            "SELECT id FROM assets WHERE path_norm = ?1 AND presence != 'removed' LIMIT 1",
+            "SELECT id FROM assets WHERE path_norm = ?1 AND status <> 'trashed' LIMIT 1",
             [&path_norm],
             |r| r.get(0),
         )
@@ -167,9 +167,9 @@ pub fn enqueue_watched_file(db: &DbPool, path: &Path) -> Option<i64> {
         return None;
     }
 
-    // Skip if an active queued/running import_file job for this path already exists.
+    // Skip if any non-terminal import_file job (queued/resolving/running/etc.) for this path already exists.
     let mut stmt = conn
-        .prepare("SELECT payload FROM jobs WHERE kind = 'import_file' AND state IN ('queued', 'running')")
+        .prepare("SELECT payload FROM jobs WHERE kind = 'import_file' AND state NOT IN ('done', 'failed', 'cancelled', 'abandoned')")
         .ok()?;
     let rows = stmt
         .query_map([], |r| r.get::<_, String>(0))

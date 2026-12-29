@@ -1,5 +1,6 @@
 import { useEffect, type CSSProperties, type ReactNode } from "react";
 import { useShortcutsT } from "../i18n/modules/shortcuts";
+import { dropEscLayer, isTopEscLayer, pushEscLayer } from "../ui-state";
 
 type ShortcutRow = {
   keys: ReactNode;
@@ -46,17 +47,22 @@ function Sep({ text }: { text: string }) {
 export function ShortcutsModal(props: { onClose: () => void }) {
   const ts = useShortcutsT();
   const orLabel = ts("shortcuts.or");
+  const { onClose } = props;
 
   useEffect(() => {
+    pushEscLayer("shortcuts-modal");
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        props.onClose();
-      }
+      if (e.key !== "Escape" || !isTopEscLayer("shortcuts-modal")) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      onClose();
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [props]);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      dropEscLayer("shortcuts-modal");
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [onClose]);
 
   const sections: ShortcutSection[] = [
     {

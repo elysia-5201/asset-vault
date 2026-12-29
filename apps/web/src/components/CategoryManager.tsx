@@ -81,9 +81,15 @@ export function CategoryManager(props: {
     if (i < 0 || j < 0 || j >= list.length) return;
     const a = list[i]; const b = list[j];
     setBusy(true);
-    const jobs: Promise<unknown>[] = a.sort === b.sort
-      ? list.map((n, idx) => updateCategory(n.id, { sort: (idx + 1) * 10 }))
-      : [updateCategory(a.id, { sort: b.sort }), updateCategory(b.id, { sort: a.sort })];
+    let jobs: Promise<unknown>[];
+    if (a.sort === b.sort) {
+      const reordered = [...list];
+      reordered[i] = b;
+      reordered[j] = a;
+      jobs = reordered.map((n, idx) => updateCategory(n.id, { sort: (idx + 1) * 10 }));
+    } else {
+      jobs = [updateCategory(a.id, { sort: b.sort }), updateCategory(b.id, { sort: a.sort })];
+    }
     Promise.all(jobs)
       .then(() => { props.onToast("ok", tc2(dir < 0 ? "catMgr.movedUp" : "catMgr.movedDown", { name: node.name })); props.onChanged(); })
       .catch((e) => props.onToast("bad", categoryApiMessage(e, tc2("catMgr.sortFail"))))
@@ -193,7 +199,7 @@ export function CategoryManager(props: {
                     <button
                       className="btn tiny"
                       disabled={busy || renameFor !== sel.id || !rename.trim() || rename.trim() === sel.name}
-                      onClick={() => run(updateCategory(sel.id, { name: rename.trim() }), tc2("catMgr.renamed", { name: rename.trim() }), tc2("catMgr.rename"))}
+                      onClick={() => run(updateCategory(sel.id, { name: rename.trim() }), tc2("catMgr.renamed", { name: rename.trim() }), tc2("catMgr.rename"), () => setRenameFor(null))}
                     >{tc2("catMgr.rename")}</button>
                     <button className="btn tiny" disabled={busy} title={tc2("catMgr.sortTitle")} onClick={() => shift(sel, -1)}>{tc2("catMgr.moveUp")}</button>
                     <button className="btn tiny" disabled={busy} title={tc2("catMgr.sortTitle")} onClick={() => shift(sel, 1)}>{tc2("catMgr.moveDown")}</button>
@@ -335,7 +341,7 @@ export function CategoryManager(props: {
                       <button
                         className="btn tiny" disabled={busy || !dirty || !draft.name.trim()}
                         title="PATCH /api/tags/:id"
-                        onClick={() => run(updateTag(t.id, { name: draft.name.trim(), color: draft.color }), tc2("catMgr.updatedTag", { name: draft.name.trim() }), tc2("catMgr.save"))}
+                        onClick={() => run(updateTag(t.id, { name: draft.name.trim(), color: draft.color }), tc2("catMgr.updatedTag", { name: draft.name.trim() }), tc2("catMgr.save"), () => setTagEdits((m) => { const next = { ...m }; delete next[t.id]; return next; }))}
                       >{tc2("catMgr.save")}</button>
                       {tagDeleteId === t.id ? (
                         <>

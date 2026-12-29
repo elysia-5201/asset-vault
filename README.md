@@ -5,7 +5,7 @@
 > 面向 **BOOTH / Unity / VRChat** 创作者的本地离线优先素材库、双屏改模工作台与 AI 改模助手。  
 > 基于 **Tauri 2 + Rust (axum 0.8) + React 19** 构建，轻量低内存、单文件便携，默认就地索引，**绝不擅自改写原始素材文件**。
 
-![Version](https://img.shields.io/badge/version-0.8.0-5e9eff?style=flat-square)
+![Version](https://img.shields.io/badge/version-0.9.0-5e9eff?style=flat-square)
 ![Rust](https://img.shields.io/badge/Rust-1.85%2B-f74c00?style=flat-square)
 ![Tauri](https://img.shields.io/badge/Tauri-2-24c8db?style=flat-square)
 ![React](https://img.shields.io/badge/React-19-61dafb?style=flat-square)
@@ -25,11 +25,11 @@
 
 ### 🛠️ 双屏改模模式（Modding Workspace）与 AI 改模助手
 - **双屏改模工作台**：左右可拖拽调节分栏宽度、右侧标签页支持拖拽自定义顺序，左侧素材卡片可直接拖入右侧「速览」「导包工作台」或「AI 助手」。
-- **内置 AI 改模助手（Modding AI Agent）**：
-  - **按工程自动隔离历史对话**：切换 Unity 工程自动打开对应历史会话，支持 AI 自动命名与手动重命名。
-  - **多厂商 API 配置**：统一配置 DeepSeek / OpenAI / Anthropic / Gemini / 通义千问 / 智谱 GLM / Kimi / 豆包 / OpenRouter 及自定义 OpenAI 兼容接口。
-  - **Unity / VRChat / Modular Avatar 技能库**：内置 Modular Avatar、PhysBone 优化、lilToon、Expressions/FX、VRCFury 与 Unity MCP C# 技能，支持在 `data/agent-skills/*.md` 扩展自定义技能。
-  - **多模态与长上下文管理**：支持拖拽素材卡片、粘贴/拖入截图提问，实时展示推理过程（Token 计数）、模型余额/花费与上下文占用条，支持一键或 `/compact` 压缩上下文。
+- **内置 AI 改模助手（Modding AI Agent）与标准 MCP Server（`/api/mcp`）**：
+  - **按工程自动隔离历史对话**：切换 Unity 工程自动打开对应历史会话，支持 AI 自动命名、手动重命名、一键复制回复与无损重新生成；顶部快捷下拉随时切换已配置厂商/模型，并可持久保存「我的改模偏好」全局指令。
+  - **18 个 VRChat 专用改模工具与 8 项自动匹配技能**：内置 `read_item_readme`（直读压缩包内 `Readme.txt`/`説明書`）、`inspect_unity_blendshapes`、`inspect_unity_materials`、`inspect_unity_physbones`、`inspect_unity_hierarchy`、`audit_avatar_setup`（FX Write Defaults 混用 / 256-bit 参数额度 / 断链动画路径静态审计）、`capture_unity_viewport`（Unity 视口实时截图自检）及 Modular Avatar 安全写工具，同时通过 `POST /api/mcp` 暴露标准 JSON-RPC 2.0 MCP 端点供 Claude Code / Cursor / Codex 外部复用。
+  - **AI 写入前自动时间机器快照**：AI 首次修改 Unity 前自动拍增量去重快照，并在时间机器中与用户手动快照分组区分（`全部 / 我的快照 / AI 快照`）。
+  - **多厂商 API、多模态与长上下文管理**：统一配置 DeepSeek / OpenAI / Anthropic / Gemini / 通义千问 / 智谱 GLM / Kimi / 豆包 / OpenRouter 及自定义 OpenAI 兼容接口（Windows DPAPI 透明加密）；支持拖拽素材卡片、粘贴/拖入截图提问、上下文 ≥80% 提醒与一键压缩。
 - **一体化 Unity 工具集成**：
   - **导包工作台**：按 Avatar 查看素材证据与打包策略，生成 `.unitypackage` 导入计划并通过 Unity MCP 执行与校验。
   - **搭配清单（Loadouts）**：按 Avatar 管理多套穿搭方案、版本锁定与工程齐备度核对，并支持从当前 Unity Avatar 反向提取穿搭。

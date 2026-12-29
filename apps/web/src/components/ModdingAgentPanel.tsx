@@ -17,6 +17,7 @@ import {
   describeError,
   getAgentMessages,
   getAgentQuota,
+  getSettings,
   listAgentSkills,
   listAgentThreads,
   renameAgentThread,
@@ -31,6 +32,7 @@ import {
   formatTokenCount,
   getAiProviderPreset,
   getModelCapabilities,
+  localizeAiProvider,
 } from "../ai-providers";
 import type {
   AgentAttachment,
@@ -39,6 +41,7 @@ import type {
   AgentSkill,
   AgentThread,
   AgentToolCallRecord,
+  AiProviderSavedProfile,
 } from "../types";
 import { Spinner } from "./ui";
 import { useI18n } from "../i18n";
@@ -368,6 +371,7 @@ function toolCallsToSteps(toolCalls: AgentToolCallRecord[], keyPrefix: string): 
     args: tc.args,
     durationMs: tc.durationMs,
     preview: tc.preview,
+    screenshotUrl: tc.screenshotUrl,
   }));
 }
 
@@ -399,7 +403,11 @@ function renderThinkingBox(
   );
 }
 
-function renderStepsTimeline(steps: AgentStreamStep[], stepsDoneLabel?: string) {
+function renderStepsTimeline(
+  steps: AgentStreamStep[],
+  stepsDoneLabel?: string,
+  onPreviewImage?: (url: string) => void,
+) {
   if (!steps.length) return null;
   return (
     <div className="agent-steps-timeline">
@@ -426,6 +434,14 @@ function renderStepsTimeline(steps: AgentStreamStep[], stepsDoneLabel?: string) 
               )}
               {dur && <span className="agent-step-dur">{dur}</span>}
             </div>
+            {step.screenshotUrl && (
+              <img
+                src={step.screenshotUrl}
+                alt={step.label || step.name || tWorkbench("ag.stepFallback")}
+                className="agent-step-shot"
+                onClick={() => onPreviewImage?.(step.screenshotUrl!)}
+              />
+            )}
             {hasDetail && (
               <details className="agent-step-detail">
                 <summary>{tWorkbench("ag.stepPreview")}</summary>
@@ -494,7 +510,7 @@ export function ModdingAgentPanel(props: {
     configRefreshKey,
     onToast,
   } = props;
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const tw = useWorkbenchT();
   const projectKey = useMemo(() => normalizePathKey(projectPath), [projectPath]);
   const displayProject = projectName.trim() || (unityConnected ? tw("ag.currentProject") : t("agent.noProject"));
@@ -510,6 +526,20 @@ export function ModdingAgentPanel(props: {
   const [modelName, setModelName] = useState("");
   const [allowUnityWrite, setAllowUnityWrite] = useState(false);
   const [savingWriteToggle, setSavingWriteToggle] = useState(false);
+
+  // Quick provider/model switcher & preferences popover
+  const [savedProviders, setSavedProviders] = useState<Record<string, AiProviderSavedProfile>>({});
+  const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [switchingModel, setSwitchingModel] = useState(false);
+  const [prefsOpen, setPrefsOpen] = useState(false);
+  const [autoSnapshot, setAutoSnapshot] = useState(true);
+  const [savingAutoSnapshot, setSavingAutoSnapshot] = useState(false);
+  const [customInstructions, setCustomInstructions] = useState("");
+  const [customInstructionsDraft, setCustomInstructionsDraft] = useState("");
+  const [savingCustomInstructions, setSavingCustomInstructions] = useState(false);
+  const [ctxWarnDismissed, setCtxWarnDismissed] = useState(false);
+  const modelMenuRef = useRef<HTMLDivElement | null>(null);
+  const prefsMenuRef = useRef<HTMLDivElement | null>(null);
 
   // Thread rename & delete
   const [editingTitle, setEditingTitle] = useState(false);
@@ -559,6 +589,8 @@ export function ModdingAgentPanel(props: {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const loadGenRef = useRef(0);
   const streamAbortRef = useRef<AbortController | null>(null);
+  const activeThreadIdRef = useRef<number | null>(activeThreadId);
+  activeThreadIdRef.current = activeThreadId;
 
   const activeThread = useMemo(
     () => threads.find((t) => t.id === activeThreadId) ?? null,
@@ -574,6 +606,62 @@ export function ModdingAgentPanel(props: {
       streamAbortRef.current?.abort();
     };
   }, []);
+
+  const loadAgentSettings = useCallback(() => {
+    void getSettings()
+      .then((s) => {
+        setSavedProviders(s.aiProviders ?? {});
+        setAutoSnapshot(s.agentAutoSnapshot ?? true);
+        const ci = s.agentCustomInstructions ?? "";
+        setCustomInstructions(ci);
+        setCustomInstructionsDraft(ci);
+      })
+      .catch(() => { /* ignore */ });
+  }, []);
+
+  useEffect(() => {
+    loadAgentSettings();
+  }, [loadAgentSettings]);
+
+  // Close popovers on outside click or Escape
+  useEffect(() => {
+    if (!modelMenuOpen && !prefsOpen) return;
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (modelMenuOpen && modelMenuRef.current && target && !modelMenuRef.current.contains(target)) {
+        setModelMenuOpen(false);
+      }
+      if (prefsOpen && prefsMenuRef.current && target && !prefsMenuRef.current.contains(target)) {
+        setPrefsOpen(false);
+      }
+    };
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setModelMenuOpen(false);
+        setPrefsOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [modelMenuOpen, prefsOpen]);
+
+  // Close lightbox on Escape
+  useEffect(() => {
+    if (!lightboxUrl) return;
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setLightboxUrl(null);
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [lightboxUrl]);
 
   // Load skills catalog on mount
   useEffect(() => {
@@ -660,6 +748,7 @@ export function ModdingAgentPanel(props: {
   useEffect(() => {
     setConfirmDelete(false);
     setEditingTitle(false);
+    setCtxWarnDismissed(false);
   }, [activeThreadId, projectKey]);
 
   const refreshQuota = useCallback(
@@ -706,6 +795,14 @@ export function ModdingAgentPanel(props: {
 
   // Automatically switch thread history whenever projectPath changes
   useEffect(() => {
+    streamAbortRef.current?.abort();
+    streamAbortRef.current = null;
+    setSending(false);
+    setOptimisticUser(null);
+    setLiveThinking("");
+    setLiveContent("");
+    setLiveSteps([]);
+
     const gen = ++loadGenRef.current;
     setLoadingThreads(true);
     setErrorMsg("");
@@ -750,6 +847,7 @@ export function ModdingAgentPanel(props: {
   useEffect(() => {
     if (!configRefreshKey) return;
     let alive = true;
+    loadAgentSettings();
     void listAgentThreads(projectPath || undefined, projectName || undefined)
       .then((res) => {
         if (!alive) return;
@@ -757,13 +855,13 @@ export function ModdingAgentPanel(props: {
         setProviderId(res.provider ?? "");
         setModelName(res.model ?? "");
         setAllowUnityWrite(Boolean(res.allowUnityWrite));
-        void refreshQuota(activeThreadId, true);
+        void refreshQuota(activeThreadIdRef.current, true);
       })
       .catch(() => { /* ignore */ });
     return () => {
       alive = false;
     };
-  }, [configRefreshKey, projectPath, projectName, activeThreadId, refreshQuota]);
+  }, [configRefreshKey, projectPath, projectName, refreshQuota, loadAgentSettings]);
 
   const handleSelectThread = async (threadId: number) => {
     if (sending) return;
@@ -933,6 +1031,7 @@ export function ModdingAgentPanel(props: {
     try {
       const res = await compactAgentThread(activeThreadId, { compactAll });
       setThreads((prev) => prev.map((t) => (t.id === res.thread.id ? res.thread : t)));
+      setCtxWarnDismissed(false);
       onToast(
         "ok",
         tw("ag.compacted", { count: res.compactedCount, tokens: formatTokenCount(res.estimatedTokensAfter) }),
@@ -942,6 +1041,70 @@ export function ModdingAgentPanel(props: {
       onToast("bad", tw("ag.compactErr", { err: describeError(e) }));
     } finally {
       setCompacting(false);
+    }
+  };
+
+  const handleQuickSwitchModel = async (pid: string, nextModel: string) => {
+    if (sending || switchingModel) return;
+    setSwitchingModel(true);
+    try {
+      await updateSettings({
+        agentProvider: pid,
+        aiProviderUpdates: { [pid]: { model: nextModel } },
+      });
+      setProviderId(pid);
+      setModelName(nextModel);
+      const prevProf = savedProviders[pid];
+      const nextApiBase = prevProf?.apiBase ?? getAiProviderPreset(pid).defaultBase;
+      const nextApiKeySet = prevProf?.apiKeySet ?? false;
+      if (nextApiKeySet || (pid === "ollama" && Boolean(nextApiBase?.trim()))) {
+        setConfigReady(true);
+      }
+      setSavedProviders((prev) => ({
+        ...prev,
+        [pid]: {
+          apiBase: prev[pid]?.apiBase ?? getAiProviderPreset(pid).defaultBase,
+          apiKeySet: prev[pid]?.apiKeySet ?? false,
+          model: nextModel,
+        },
+      }));
+      setModelMenuOpen(false);
+      const nextCaps = getModelCapabilities(pid, nextModel);
+      void refreshQuota(activeThreadId, nextCaps.supportsLiveBalance);
+      const pName = localizeAiProvider(getAiProviderPreset(pid), locale).name;
+      onToast("ok", `${pName} · ${nextModel}`);
+    } catch (e) {
+      onToast("bad", describeError(e));
+    } finally {
+      setSwitchingModel(false);
+    }
+  };
+
+  const handleToggleAutoSnapshot = async (next: boolean) => {
+    if (savingAutoSnapshot) return;
+    setSavingAutoSnapshot(true);
+    try {
+      await updateSettings({ agentAutoSnapshot: next });
+      setAutoSnapshot(next);
+      onToast("ok", t("agent.prefsSaved"));
+    } catch (e) {
+      onToast("bad", describeError(e));
+    } finally {
+      setSavingAutoSnapshot(false);
+    }
+  };
+
+  const handleSaveCustomInstructions = async () => {
+    if (savingCustomInstructions) return;
+    setSavingCustomInstructions(true);
+    try {
+      await updateSettings({ agentCustomInstructions: customInstructionsDraft });
+      setCustomInstructions(customInstructionsDraft);
+      onToast("ok", t("agent.prefsSaved"));
+    } catch (e) {
+      onToast("bad", describeError(e));
+    } finally {
+      setSavingCustomInstructions(false);
     }
   };
 
@@ -1010,6 +1173,13 @@ export function ModdingAgentPanel(props: {
       .catch(() => onToast("bad", tw("ag.copyErr")));
   };
 
+  const handleCopyReply = (content: string) => {
+    void navigator.clipboard
+      ?.writeText(content)
+      .then(() => onToast("ok", t("agent.replyCopied")))
+      .catch(() => onToast("bad", tw("ag.copyErr")));
+  };
+
   const quickPrompts = useMemo(() => {
     const inspectPrompt = selectedItemTitle
       ? tw("ag.promptInspectItem", { title: selectedItemTitle })
@@ -1025,6 +1195,10 @@ export function ModdingAgentPanel(props: {
       {
         label: t("agent.quickMa"),
         prompt: tw("ag.promptMA"),
+      },
+      {
+        label: t("agent.quickViewport"),
+        prompt: tw("ag.promptViewport"),
       },
       {
         label: t("agent.quickConsole"),
@@ -1044,6 +1218,71 @@ export function ModdingAgentPanel(props: {
   const stopStreaming = () => {
     streamAbortRef.current?.abort();
   };
+
+  const buildStreamHandlers = (state: {
+    onUserReceived?: () => void;
+    onFinished?: () => void;
+    onStreamErr?: (msg: string) => void;
+  }) => ({
+    onStart: (data: { thread: AgentThread; userMessage?: AgentMessage }) => {
+      state.onUserReceived?.();
+      setOptimisticUser(null);
+      if (data.userMessage) {
+        const um = data.userMessage;
+        setMessages((prev) => (
+          prev.some((m) => m.id === um.id)
+            ? prev
+            : [...prev, um]
+        ));
+      }
+      setThreads((prev) => {
+        const rest = prev.filter((t) => t.id !== data.thread.id);
+        return [data.thread, ...rest];
+      });
+    },
+    onThinking: (delta: string) => {
+      setLiveThinking((prev) => prev + delta);
+    },
+    onContent: (delta: string) => {
+      setLiveContent((prev) => prev + delta);
+    },
+    onStep: (step: AgentStreamStep) => {
+      setLiveSteps((prev) => {
+        const idx = prev.findIndex((s) => s.id === step.id);
+        if (idx >= 0) {
+          const next = prev.slice();
+          next[idx] = { ...next[idx], ...step };
+          return next;
+        }
+        return [...prev, step];
+      });
+    },
+    onTitle: ({ thread }: { thread: AgentThread }) => {
+      setThreads((prev) => prev.map((t) => (t.id === thread.id ? thread : t)));
+    },
+    onDone: (data: { thread: AgentThread; assistantMessage: AgentMessage }) => {
+      state.onFinished?.();
+      setOptimisticUser(null);
+      setLiveThinking("");
+      setLiveContent("");
+      setLiveSteps([]);
+      setMessages((prev) => (
+        prev.some((m) => m.id === data.assistantMessage.id)
+          ? prev
+          : [...prev, data.assistantMessage]
+      ));
+      setThreads((prev) => {
+        const rest = prev.filter((t) => t.id !== data.thread.id);
+        return [data.thread, ...rest];
+      });
+      void refreshQuota(data.thread.id, modelCaps.supportsLiveBalance);
+    },
+    onError: (msg: string) => {
+      state.onStreamErr?.(msg);
+      setErrorMsg(msg);
+      onToast("bad", tw("ag.genErr", { err: msg }));
+    },
+  });
 
   const sendMessage = async (rawText: string, overrideAttachments?: AgentAttachment[]) => {
     const text = rawText.trim();
@@ -1096,88 +1335,44 @@ export function ModdingAgentPanel(props: {
           message: text,
           skillIds: pinnedSkillIds,
           attachments: atts,
+          locale,
           context: {
             selectedItemId: selectedItemId ?? null,
             avatarName: activeAvatarName ?? null,
             projectPath: projectPath || null,
           },
         },
-        {
-          onStart: (data) => {
-            receivedUserMessage = true;
-            setOptimisticUser(null);
-            setMessages((prev) => (
-              prev.some((m) => m.id === data.userMessage.id)
-                ? prev
-                : [...prev, data.userMessage]
-            ));
-            setThreads((prev) => {
-              const rest = prev.filter((t) => t.id !== data.thread.id);
-              return [data.thread, ...rest];
-            });
-          },
-          onThinking: (delta) => {
-            setLiveThinking((prev) => prev + delta);
-          },
-          onContent: (delta) => {
-            setLiveContent((prev) => prev + delta);
-          },
-          onStep: (step) => {
-            setLiveSteps((prev) => {
-              const idx = prev.findIndex((s) => s.id === step.id);
-              if (idx >= 0) {
-                const next = prev.slice();
-                next[idx] = { ...next[idx], ...step };
-                return next;
-              }
-              return [...prev, step];
-            });
-          },
-          onTitle: ({ thread }) => {
-            setThreads((prev) => prev.map((t) => (t.id === thread.id ? thread : t)));
-          },
-          onDone: (data) => {
-            receivedDone = true;
-            setOptimisticUser(null);
-            setLiveThinking("");
-            setLiveContent("");
-            setLiveSteps([]);
-            setMessages((prev) => (
-              prev.some((m) => m.id === data.assistantMessage.id)
-                ? prev
-                : [...prev, data.assistantMessage]
-            ));
-            setThreads((prev) => {
-              const rest = prev.filter((t) => t.id !== data.thread.id);
-              return [data.thread, ...rest];
-            });
-            void refreshQuota(data.thread.id, modelCaps.supportsLiveBalance);
-          },
-          onError: (msg) => {
-            streamErrorText = msg;
-            setErrorMsg(msg);
-            onToast("bad", tw("ag.genErr", { err: msg }));
-          },
-        },
+        buildStreamHandlers({
+          onUserReceived: () => { receivedUserMessage = true; },
+          onFinished: () => { receivedDone = true; },
+          onStreamErr: (msg) => { streamErrorText = msg; },
+        }),
         ctl.signal,
       );
 
-      if (!receivedDone && !streamErrorText && !ctl.signal.aborted) {
+      if (!receivedDone || streamErrorText) {
+        setOptimisticUser(null);
         setLiveThinking("");
         setLiveContent("");
         setLiveSteps([]);
-      }
-    } catch (e) {
-      if (ctl.signal.aborted) {
-        setLiveThinking("");
-        setLiveContent("");
-        setLiveSteps([]);
-        if (!receivedUserMessage) {
-          setOptimisticUser(null);
+        if (!receivedUserMessage && !ctl.signal.aborted) {
           setInput(text);
           if (!overrideAttachments && atts.length) setPendingAttachments(atts);
         }
-        onToast("info", tw("ag.stopped"));
+      }
+    } catch (e) {
+      if (ctl.signal.aborted) {
+        setOptimisticUser(null);
+        setLiveThinking("");
+        setLiveContent("");
+        setLiveSteps([]);
+        if (!receivedUserMessage && streamAbortRef.current === ctl) {
+          setInput(text);
+          if (!overrideAttachments && atts.length) setPendingAttachments(atts);
+        }
+        if (streamAbortRef.current === ctl) {
+          onToast("info", tw("ag.stopped"));
+        }
       } else {
         setOptimisticUser(null);
         setLiveThinking("");
@@ -1187,6 +1382,83 @@ export function ModdingAgentPanel(props: {
           setInput(text);
           if (!overrideAttachments && atts.length) setPendingAttachments(atts);
         }
+        const msg = describeError(e);
+        setErrorMsg(msg);
+        onToast("bad", tw("ag.sendErr", { err: msg }));
+      }
+    } finally {
+      if (streamAbortRef.current === ctl) {
+        streamAbortRef.current = null;
+      }
+      setSending(false);
+    }
+  };
+
+  const lastAssistantMsgId = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i]!.role === "assistant") return messages[i]!.id;
+    }
+    return null;
+  }, [messages]);
+
+  const regenerateLastReply = async () => {
+    if (sending || !activeThreadId || lastAssistantMsgId === null) return;
+    const prevMessages = messages;
+    setErrorMsg("");
+    setSending(true);
+    setMessages((prev) => prev.filter((m) => m.id !== lastAssistantMsgId));
+    setLiveThinking("");
+    setLiveContent("");
+    setLiveSteps([]);
+    stickyBottomRef.current = true;
+    setShowScrollDown(false);
+    scrollToBottom(true);
+
+    const ctl = new AbortController();
+    streamAbortRef.current = ctl;
+    let receivedDone = false;
+    let streamErrorText = "";
+
+    try {
+      await streamAgentChat(
+        activeThreadId,
+        {
+          regenerate: true,
+          skillIds: pinnedSkillIds,
+          locale,
+          context: {
+            selectedItemId: selectedItemId ?? null,
+            avatarName: activeAvatarName ?? null,
+            projectPath: projectPath || null,
+          },
+        },
+        buildStreamHandlers({
+          onFinished: () => { receivedDone = true; },
+          onStreamErr: (msg) => { streamErrorText = msg; },
+        }),
+        ctl.signal,
+      );
+
+      if (!receivedDone || streamErrorText) {
+        setOptimisticUser(null);
+        setLiveThinking("");
+        setLiveContent("");
+        setLiveSteps([]);
+        setMessages(prevMessages);
+      }
+    } catch (e) {
+      setOptimisticUser(null);
+      setLiveThinking("");
+      setLiveContent("");
+      setLiveSteps([]);
+      if (!receivedDone) {
+        setMessages(prevMessages);
+      }
+      if (ctl.signal.aborted) {
+        if (streamAbortRef.current === ctl) {
+          onToast("info", tw("ag.stopped"));
+        }
+      } else {
         const msg = describeError(e);
         setErrorMsg(msg);
         onToast("bad", tw("ag.sendErr", { err: msg }));
@@ -1295,11 +1567,66 @@ export function ModdingAgentPanel(props: {
       {m.role === "user" && renderMessageAttachments(m.attachments)}
       {m.role === "assistant" && m.thinking && renderThinkingBox(m.thinking, false, true, m.reasoningTokens, t("agent.thinking"))}
       {m.role === "assistant" && m.toolCalls && m.toolCalls.length > 0 && (
-        renderStepsTimeline(toolCallsToSteps(m.toolCalls, `msg-${m.id}`), t("agent.stepsDone", { count: m.toolCalls.length }))
+        renderStepsTimeline(
+          toolCallsToSteps(m.toolCalls, `msg-${m.id}`),
+          t("agent.stepsDone", { count: m.toolCalls.length }),
+          (url) => setLightboxUrl(url),
+        )
       )}
       <div className="agent-bubble">{renderAgentMarkdown(m.content, handleCopyCode, t("common.copy"))}</div>
+      {m.role === "assistant" && (
+        <div className="agent-msg-actions">
+          <button
+            type="button"
+            className="agent-msg-action-btn"
+            onClick={() => handleCopyReply(m.content)}
+          >
+            {t("agent.copyReply")}
+          </button>
+          {m.id === lastAssistantMsgId && m.id > compactedBeforeId && !sending && activeThreadId !== null && (
+            <button
+              type="button"
+              className="agent-msg-action-btn"
+              onClick={() => void regenerateLastReply()}
+            >
+              {t("agent.regenerate")}
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
+
+  // Configured providers for quick switcher
+  const configuredProviders = useMemo(() => {
+    const entries: Array<[string, AiProviderSavedProfile]> = Object.entries(savedProviders).filter(
+      ([id, prof]) => Boolean(prof.apiKeySet) || (id === "ollama" && Boolean(prof.apiBase?.trim())) || id === providerId,
+    );
+    if (providerId && !entries.some(([id]) => id === providerId)) {
+      entries.unshift([providerId, { apiBase: "", model: modelName, apiKeySet: false }]);
+    }
+    return entries.map(([pid, prof]) => {
+      const preset = getAiProviderPreset(pid);
+      const localized = localizeAiProvider(preset, locale);
+      const models = [...preset.models];
+      const savedM = prof.model?.trim();
+      if (savedM && !models.includes(savedM)) {
+        models.unshift(savedM);
+      }
+      if (pid === providerId && modelName.trim() && !models.includes(modelName.trim())) {
+        models.unshift(modelName.trim());
+      }
+      return {
+        id: pid,
+        name: localized.name,
+        models,
+      };
+    });
+  }, [savedProviders, providerId, modelName, locale]);
+
+  const providerLabel = providerId
+    ? localizeAiProvider(getAiProviderPreset(providerId), locale).name
+    : t("agent.noProvider");
 
   // Quota badge summary
   const balanceText = useMemo(() => {
@@ -1461,29 +1788,153 @@ export function ModdingAgentPanel(props: {
           <button
             type="button"
             className={"btn tiny" + (skillsOpen || pinnedSkillIds.length > 0 ? " primary" : " ghost")}
-            onClick={() => setSkillsOpen((v) => !v)}
+            onClick={() => {
+              const next = !skillsOpen;
+              setSkillsOpen(next);
+              if (next) {
+                setPrefsOpen(false);
+                setModelMenuOpen(false);
+                setQuotaOpen(false);
+              }
+            }}
             title={t("agent.skills")}
           >
             📚 {t("agent.skills")}{pinnedSkillIds.length > 0 ? ` (${pinnedSkillIds.length})` : ` · ${skills.length}`}
           </button>
 
+          <div className="agent-prefs-wrap" ref={prefsMenuRef}>
+            <button
+              type="button"
+              className={"btn tiny" + (prefsOpen ? " primary" : " ghost")}
+              onClick={() => {
+                const next = !prefsOpen;
+                setPrefsOpen(next);
+                if (next) {
+                  setSkillsOpen(false);
+                  setModelMenuOpen(false);
+                  setQuotaOpen(false);
+                  setCustomInstructionsDraft(customInstructions);
+                }
+              }}
+              title={t("agent.prefsTitle")}
+            >
+              ⚙ {t("agent.prefsBtn")}
+              {customInstructions.trim().length > 0 && (
+                <span className="agent-prefs-dot" aria-hidden="true" />
+              )}
+            </button>
+            {prefsOpen && (
+              <div className="agent-prefs-popover" role="dialog">
+                <div className="agent-prefs-head">
+                  <b>{t("agent.prefsTitle")}</b>
+                  <button
+                    type="button"
+                    className="btn tiny ghost"
+                    onClick={() => setPrefsOpen(false)}
+                    aria-label={t("common.close")}
+                  >
+                    ×
+                  </button>
+                </div>
+                <label className="agent-prefs-check">
+                  <input
+                    type="checkbox"
+                    checked={autoSnapshot}
+                    disabled={savingAutoSnapshot}
+                    onChange={(e) => void handleToggleAutoSnapshot(e.target.checked)}
+                  />
+                  <span>{t("agent.autoSnapshotLabel")}</span>
+                </label>
+                <div className="agent-prefs-field">
+                  <label htmlFor="agent-custom-instructions-input">
+                    {t("settings.aiCustomInstructions")}
+                  </label>
+                  <textarea
+                    id="agent-custom-instructions-input"
+                    rows={4}
+                    value={customInstructionsDraft}
+                    disabled={savingCustomInstructions}
+                    placeholder={t("settings.aiCustomInstructionsPlaceholder")}
+                    onChange={(e) => setCustomInstructionsDraft(e.target.value)}
+                  />
+                </div>
+                <div className="agent-prefs-actions">
+                  <button
+                    type="button"
+                    className="btn tiny primary"
+                    disabled={savingCustomInstructions}
+                    onClick={() => void handleSaveCustomInstructions()}
+                  >
+                    {t("agent.prefsSave")}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
           <span className="spacer" />
 
-          <span
-            className="agent-model-pill"
-            title={modelName}
-          >
-            {modelCaps.supportsVision === true ? "👁 " : ""}
-            {providerId ? getAiProviderPreset(providerId).name : t("agent.noProvider")}
-            {modelName ? ` · ${modelName}` : ""}
-          </span>
-          <button
-            type="button"
-            className={"btn tiny" + (!configReady ? " primary" : " ghost")}
-            onClick={() => onOpenAiSettings?.()}
-          >
-            ⚙ {t("agent.apiSettings")}
-          </button>
+          <div className="agent-model-menu-wrap" ref={modelMenuRef}>
+            <button
+              type="button"
+              className={"agent-model-pill agent-model-pill-btn" + (modelMenuOpen ? " open" : "")}
+              disabled={switchingModel}
+              onClick={() => {
+                const next = !modelMenuOpen;
+                setModelMenuOpen(next);
+                if (next) {
+                  setSkillsOpen(false);
+                  setPrefsOpen(false);
+                  setQuotaOpen(false);
+                }
+              }}
+              title={t("agent.switchModelTip")}
+            >
+              {modelCaps.supportsVision === true ? "👁 " : ""}
+              {providerLabel} · {modelName || "..."} ▾
+            </button>
+            {modelMenuOpen && (
+              <div className="agent-model-menu" role="menu">
+                {configuredProviders.length === 0 ? (
+                  <div className="agent-model-menu-empty">{t("agent.noOtherProviders")}</div>
+                ) : (
+                  configuredProviders.map((prov) => (
+                    <div key={prov.id} className="agent-model-menu-group">
+                      <div className="agent-model-menu-provider">{prov.name}</div>
+                      <div className="agent-model-menu-models">
+                        {prov.models.map((m) => {
+                          const isActive = prov.id === providerId && m === modelName;
+                          return (
+                            <button
+                              key={`${prov.id}:${m}`}
+                              type="button"
+                              className={"agent-model-option" + (isActive ? " active" : "")}
+                              disabled={switchingModel}
+                              onClick={() => void handleQuickSwitchModel(prov.id, m)}
+                            >
+                              {m}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ))
+                )}
+                <div className="agent-model-menu-footer">
+                  <button
+                    type="button"
+                    className="btn tiny ghost"
+                    onClick={() => {
+                      setModelMenuOpen(false);
+                      onOpenAiSettings?.();
+                    }}
+                  >
+                    {t("agent.openFullSettings")}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       </div>
 
@@ -1695,7 +2146,12 @@ export function ModdingAgentPanel(props: {
                 <div className="agent-msg assistant">
                   <div className="agent-msg-role">{t("agent.roleAssistant")}</div>
                   {liveThinking && renderThinkingBox(liveThinking, true, Boolean(liveContent), undefined, t("agent.thinking"))}
-                  {liveSteps.length > 0 && renderStepsTimeline(liveSteps, t("agent.stepsDone", { count: liveSteps.length }))}
+                  {liveSteps.length > 0 &&
+                    renderStepsTimeline(
+                      liveSteps,
+                      t("agent.stepsDone", { count: liveSteps.length }),
+                      (url) => setLightboxUrl(url),
+                    )}
                   {liveContent ? (
                     <div className="agent-bubble">{renderAgentMarkdown(liveContent, handleCopyCode, t("common.copy"))}</div>
                   ) : !liveThinking && liveSteps.length === 0 ? (
@@ -1779,7 +2235,12 @@ export function ModdingAgentPanel(props: {
           onClick={() => {
             const next = !quotaOpen;
             setQuotaOpen(next);
-            if (next) void refreshQuota(activeThreadId, true);
+            if (next) {
+              setSkillsOpen(false);
+              setPrefsOpen(false);
+              setModelMenuOpen(false);
+              void refreshQuota(activeThreadId, true);
+            }
           }}
           title={t("agent.quota")}
         >
@@ -1897,6 +2358,31 @@ export function ModdingAgentPanel(props: {
                 {modelCaps.supportsVision === true ? t("agent.visionSupported") : modelCaps.supportsVision === false ? t("agent.visionUnsupported") : t("common.unknown")}
               </div>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* 上下文 ≥ 80% 温和压缩提醒条 */}
+      {!sending && ctxPct >= 80 && !ctxWarnDismissed && activeThreadId !== null && messages.length > 0 && (
+        <div className="agent-ctx-warn-bar" role="status">
+          <span className="agent-ctx-warn-text">{t("agent.ctxHighWarn", { pct: ctxPct })}</span>
+          <div className="agent-ctx-warn-actions">
+            <button
+              type="button"
+              className="btn tiny primary"
+              disabled={compacting}
+              onClick={() => void handleCompactThread(false)}
+            >
+              {compacting ? t("agent.compacting") : t("agent.ctxCompactNow")}
+            </button>
+            <button
+              type="button"
+              className="agent-ctx-warn-dismiss"
+              onClick={() => setCtxWarnDismissed(true)}
+              aria-label={t("common.close")}
+            >
+              ×
+            </button>
           </div>
         </div>
       )}

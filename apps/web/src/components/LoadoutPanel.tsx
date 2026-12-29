@@ -504,7 +504,14 @@ export function LoadoutPanel(props: LoadoutPanelProps) {
     const raw = noteDraft[it.itemId] ?? it.note ?? "";
     const note = raw.trim();
     run("note:" + it.itemId, patchLoadoutItem(detail.loadout.id, it.itemId, { note: note === "" ? null : note, expectedVersion: it.version }),
-      tt("loadout.noteSaved"));
+      tt("loadout.noteSaved"), () => {
+        setNoteDraft((prev) => {
+          if (!(it.itemId in prev)) return prev;
+          const next = { ...prev };
+          delete next[it.itemId];
+          return next;
+        });
+      });
   };
 
   const removeItem = (it: LoadoutItem) => {

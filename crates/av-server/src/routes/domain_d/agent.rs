@@ -1,3 +1,4 @@
+use super::agent_modding_tools::{self, ExtraToolOutcome, SystemPromptContext};
 use super::agent_skills;
 use super::common::{
     base64_encode, base_name, unity_endpoint_plan, unity_project_guard, UnityMcpClient,
@@ -50,6 +51,7 @@ pub fn router() -> Router<AppState> {
             "/api/agent/threads/{id}/chat/stream",
             post(chat_in_thread_stream),
         )
+        .route("/api/mcp", get(mcp_info_handler).post(mcp_rpc_handler))
 }
 
 #[derive(Debug, Clone)]
@@ -59,6 +61,8 @@ struct AgentConfig {
     api_key: String,
     model: String,
     allow_unity_write: bool,
+    auto_snapshot: bool,
+    custom_instructions: String,
 }
 
 impl AgentConfig {
@@ -129,6 +133,8 @@ fn load_agent_config(conn: &Connection) -> AgentConfig {
     let mut api_key = load_setting(conn, "agent_api_key");
     let mut model = load_setting(conn, "agent_model");
     let allow_unity_write = load_setting(conn, "agent_allow_unity_write") == "1";
+    let auto_snapshot = load_setting(conn, "agent_auto_snapshot") != "0";
+    let custom_instructions = load_setting(conn, "agent_custom_instructions");
 
     // Also inspect ai_providers_json for active provider if flat keys are empty.
     if api_base.is_empty() {
@@ -175,6 +181,8 @@ fn load_agent_config(conn: &Connection) -> AgentConfig {
         api_key,
         model,
         allow_unity_write,
+        auto_snapshot,
+        custom_instructions,
     }
 }
 
@@ -447,6 +455,8 @@ async fn test_connection(
             api_key,
             model,
             allow_unity_write: false,
+            auto_snapshot: false,
+            custom_instructions: String::new(),
         }
     };
 
@@ -645,11 +655,12 @@ fn agent_tool_definitions(allow_unity_write: bool) -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "check_unity_console",
-                "description": "读取 Unity Console 控制台最新的报错（Errors），用于排查编译错误、Shader 报错或 VRChat SDK 上传报错。",
+                "description": "读取 Unity Console 控制台最新的报错（Errors，可选含 Warnings），用于排查编译错误、Shader 报错、NDMF/MA 警告或 VRChat SDK 上传报错。",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "count": { "type": "integer", "description": "最多读取条数（默认 20）" }
+                        "count": { "type": "integer", "description": "最多读取条数（默认 20）" },
+                        "includeWarnings": { "type": "boolean", "description": "是否同时读取 Warning 警告日志（排查 NDMF/MA/VRCSDK 警告时传 true）" }
                     }
                 }
             }
@@ -714,7 +725,7 @@ fn agent_tool_definitions(allow_unity_write: bool) -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "read_skill",
-                "description": "按需读取内置或用户自定义的 Unity / VRChat 改模技能文档（如 modular-avatar、vrc-physbone-optimize、liltoon-shader-setup、vrc-expressions-fx、vrcfury-and-tools、unity-mcp-csharp），获取精确组件名、排查清单与最佳实践。",
+                "description": "按需读取内置或用户自定义的 Unity / VRChat 改模技能文档（如 modular-avatar、vrc-outfit-fitting-clipping、vrc-preupload-audit、vrc-physbone-optimize、liltoon-shader-setup、vrc-expressions-fx、vrcfury-and-tools、unity-mcp-csharp），获取精确组件名、排查清单与最佳实践。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -726,12 +737,14 @@ fn agent_tool_definitions(allow_unity_write: bool) -> Vec<Value> {
         }),
     ];
 
+    tools.extend(agent_modding_tools::extra_tool_definitions(allow_unity_write));
+
     if allow_unity_write {
         tools.push(json!({
             "type": "function",
             "function": {
                 "name": "execute_unity_csharp",
-                "description": "在当前 Unity 编辑器中直接执行一段编辑器 C# 代码来修复改模问题（如替换 Shader、修复材质、清理 Missing Script、调整 BlendShape、挂载 Prefab 等）。注意：常规体检直接用 inspect_unity_avatar 即可，无需手写长脚本重复诊断。代码运行在方法体内：禁止写 using 语句和顶级 class/struct 声明；除 UnityEngine/UnityEditor 常用类外，System.Collections.Generic.List/HashSet、System.Text.StringBuilder、System.Linq 等请一律写完整命名空间；禁止使用 out/ref/in/params 作为变量名；修改对象务必配合 Undo.RecordObject / EditorUtility.SetDirty，并以 return \"...\" 返回结果字符串。",
+                "description": "【兜底高级工具】在当前 Unity 编辑器中直接执行一段编辑器 C# 代码。注意：常见任务请优先使用专用工具（inspect_unity_blendshapes / inspect_unity_materials / audit_avatar_setup / unity_modify_blendshapes / unity_fix_materials / unity_setup_modular_avatar），仅在专用工具无法覆盖时才使用本工具。代码运行在方法体内：禁止写 using 语句和顶级 class/struct 声明；除 UnityEngine/UnityEditor 常用类外，System.Collections.Generic.List/HashSet、System.Text.StringBuilder、System.Linq 等请一律写完整命名空间；禁止使用 out/ref/in/params 作为变量名；修改对象务必配合 Undo.RecordObject / EditorUtility.SetDirty，并以 return \"...\" 返回结果字符串。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -758,6 +771,9 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
 }
 
 fn tool_display_label(name: &str, args: &Value, locale: &str) -> String {
+    if let Some(extra) = agent_modding_tools::extra_tool_display_label(name, args, locale) {
+        return extra;
+    }
     match (locale, name) {
         ("en-US", "get_unity_context") => {
             "Read Unity editor and selection context".to_string()
@@ -1338,6 +1354,38 @@ async fn execute_agent_tool(
     args: &Value,
     ctx_project_path: Option<&str>,
     locale: &str,
+) -> ExtraToolOutcome {
+    if let Some(outcome) = agent_modding_tools::execute_extra_tool(
+        state,
+        cfg.allow_unity_write,
+        tool_name,
+        args,
+        ctx_project_path,
+        locale,
+        connect_mcp(state),
+    )
+    .await
+    {
+        return outcome;
+    }
+    let (ok, summary, result_json) =
+        execute_core_agent_tool(state, cfg, tool_name, args, ctx_project_path, locale).await;
+    ExtraToolOutcome {
+        ok,
+        summary,
+        result_json,
+        screenshot_url: None,
+        vision_data_url: None,
+    }
+}
+
+async fn execute_core_agent_tool(
+    state: &AppState,
+    cfg: &AgentConfig,
+    tool_name: &str,
+    args: &Value,
+    ctx_project_path: Option<&str>,
+    locale: &str,
 ) -> (bool, String, Value) {
     let mcp_err_msg = |msg: &str| match locale {
         "en-US" => format!("Unity MCP disconnected: {msg}"),
@@ -1410,6 +1458,8 @@ return sb.ToString();
                     info.unity_version, info.project_name, scene_label
                 ),
             };
+            let installed_pkgs =
+                agent_modding_tools::read_installed_unity_packages(&info.project_path);
             (
                 true,
                 summary,
@@ -1421,6 +1471,7 @@ return sb.ToString();
                     "scenePath": info.scene_path,
                     "isPlaying": info.is_playing,
                     "isCompiling": info.is_compiling,
+                    "installedPackages": installed_pkgs,
                     "selectionAndRoots": truncate_str(&sel_raw, 3000),
                 }),
             )
@@ -1432,6 +1483,10 @@ return sb.ToString();
                 .and_then(|v| v.as_u64())
                 .unwrap_or(20)
                 .clamp(1, 50) as usize;
+            let include_warnings = args
+                .get("includeWarnings")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let mut mcp = match connect_mcp(state).await {
                 Ok(m) => m,
                 Err(e) => {
@@ -1442,24 +1497,25 @@ return sb.ToString();
                     );
                 }
             };
-            let errors = mcp.read_console_errors(count).await;
+            let errors = mcp.read_console_logs(count, include_warnings).await;
             let summary = if errors.is_empty() {
                 match locale {
-                    "en-US" => "No Error logs in Unity Console".to_string(),
-                    "ja-JP" => "Unity コンソールに Error はありません".to_string(),
-                    _ => "Unity 控制台当前无 Error 报错".to_string(),
+                    "en-US" => "No matching logs in Unity Console".to_string(),
+                    "ja-JP" => "Unity コンソールに該当ログはありません".to_string(),
+                    _ => "Unity 控制台当前无报错/告警日志".to_string(),
                 }
             } else {
                 match locale {
-                    "en-US" => format!("Found {} Unity Console error(s)", errors.len()),
-                    "ja-JP" => format!("Unity コンソールで {} 件の Error を検出", errors.len()),
-                    _ => format!("读取到 {} 条 Unity 控制台 Error 报错", errors.len()),
+                    "en-US" => format!("Found {} Unity Console log(s)", errors.len()),
+                    "ja-JP" => format!("Unity コンソールで {} 件のログを検出", errors.len()),
+                    _ => format!("读取到 {} 条 Unity 控制台日志", errors.len()),
                 }
             };
             (
                 true,
                 summary,
                 json!({
+                    "includeWarnings": include_warnings,
                     "errorCount": errors.len(),
                     "errors": errors,
                 }),
@@ -1930,6 +1986,21 @@ return sb.ToString();
                     false,
                     msg.to_string(),
                     json!({ "error": "code required" }),
+                );
+            }
+            if let Err(syntax_hint) = agent_modding_tools::validate_unity_csharp_preflight(code) {
+                let msg = match locale {
+                    "en-US" => format!("Pre-flight C# syntax check failed: {syntax_hint}"),
+                    "ja-JP" => format!("C# 事前構文チェック失敗: {syntax_hint}"),
+                    _ => format!("C# 预检未通过：{syntax_hint}"),
+                };
+                return (
+                    false,
+                    msg,
+                    json!({
+                        "error": syntax_hint,
+                        "hint": "请按上述提示修正代码后重试，或优先使用专用工具（unity_modify_blendshapes / unity_fix_materials / unity_setup_modular_avatar）。"
+                    }),
                 );
             }
             let mut mcp = match connect_mcp(state).await {
@@ -2945,43 +3016,32 @@ async fn chat_in_thread(
         (cfg, locale, proj_name, hist, uid, now, item_hint)
     };
 
-    let mut sys_lines = vec![
-        "你是内置在 AssetVault 改模模式中的 VRChat / Unity 3D 改模专家 AI Agent。".to_string(),
-        "你精通 VRChat SDK3、Unity 2022、lilToon / Poiyomi 着色器、Modular Avatar (MA)、VRCFury、PhysBone 动骨、BlendShape 穿模修形、FX/Gesture 表情层、BOOTH 素材导入与常见报错排查。".to_string(),
-        "工作原则：".to_string(),
-        "1. 尽量先调用内置工具（get_unity_context / inspect_unity_avatar / check_unity_console / search_vault_items / get_item_details）获取真实的 Unity 场景、控制台报错与 BOOTH 素材说明。常规体检在拿到 inspect_unity_avatar 与 check_unity_console 结果后即可直接总结结论，不要再用 execute_unity_csharp 反复写探测脚本浪费轮次。".to_string(),
-        "2. 思考过程保持简明扼要（2~5 行关键判断即可，避免冗长重复）；非原生推理模型可将简短思路放在 `<think>...</think>` 中，再输出清晰简体中文结论与可落地步骤（保留 Unity/VRChat 专有名词如 lilToon、BlendShape、PhysBone、Modular Avatar、Prefab）。".to_string(),
-        format!(
-            "3. 当前 Unity 写入权限：{}。",
-            if cfg.allow_unity_write {
-                "已开启（可调用 execute_unity_csharp 直接修改场景/资产；修改前请提醒用户或先确认安全，务必配合 Undo）"
-            } else {
-                "只读诊断模式（只能读取诊断，不能直接改动 Unity；如需修改请给出明确步骤，或提示用户在右上角开启「允许修改 Unity」）"
-            }
-        ),
-    ];
-    if !thread_proj_name.is_empty() {
-        sys_lines.push(format!("当前对话绑定工程：{thread_proj_name}"));
-    }
-    if let Some(ref pp) = ctx_project_path {
-        sys_lines.push(format!("当前 Unity 工程路径：{pp}"));
-    }
-    if let Some(ref av) = ctx_avatar {
-        if !av.trim().is_empty() {
-            sys_lines.push(format!("当前改模目标素体：{av}"));
-        }
-    }
-    if let Some(ref ih) = selected_item_hint {
-        sys_lines.push(format!(
-            "用户在 AssetVault 右侧速览区当前选中的素材：{ih}（可用 get_item_details 查看其完整说明与文件）"
-        ));
-    }
-    if let Some(rule) = locale_prompt_rule(locale) {
-        sys_lines.push(rule.to_string());
-    }
+    let auto_skill_ids = agent_skills::match_triggered_skills(
+        &state.data_dir,
+        &user_text,
+        &[],
+        cfg.allow_unity_write,
+        2,
+    );
+    let system_prompt = agent_modding_tools::build_agent_system_prompt(
+        &state.data_dir,
+        &SystemPromptContext {
+            allow_unity_write: cfg.allow_unity_write,
+            custom_instructions: &cfg.custom_instructions,
+            thread_proj_name: &thread_proj_name,
+            project_path: ctx_project_path.as_deref(),
+            avatar_name: ctx_avatar.as_deref(),
+            selected_item_hint: selected_item_hint.as_deref(),
+            locale,
+            locale_rule: locale_prompt_rule(locale),
+            pinned_skill_ids: &[],
+            auto_skill_ids: &auto_skill_ids,
+            context_summary: "",
+        },
+    );
 
     let mut llm_messages: Vec<Value> = Vec::with_capacity(history_msgs.len() + 2);
-    llm_messages.push(json!({ "role": "system", "content": sys_lines.join("\n") }));
+    llm_messages.push(json!({ "role": "system", "content": system_prompt }));
     for (r, c) in history_msgs {
         if r == "user" || r == "assistant" {
             llm_messages.push(json!({ "role": r, "content": truncate_str(&c, 2500) }));
@@ -2996,7 +3056,7 @@ async fn chat_in_thread(
     let mut final_reply = String::new();
     let mut use_tools = true;
 
-    for _round in 0..8 {
+    for _round in 0..10 {
         let mut round_thinking = String::new();
         let mut round_content = String::new();
         let turn = match call_llm_chat_stream(
@@ -3070,7 +3130,7 @@ async fn chat_in_thread(
                     serde_json::from_str::<Value>(raw_args).unwrap_or_else(|_| json!({}));
                 let label = tool_display_label(&fn_name, &parsed_args, locale);
                 let t0 = Instant::now();
-                let (ok, summary, result_json) = execute_agent_tool(
+                let outcome = execute_agent_tool(
                     &state,
                     &cfg,
                     &fn_name,
@@ -3080,20 +3140,24 @@ async fn chat_in_thread(
                 )
                 .await;
                 let duration_ms = t0.elapsed().as_millis() as u64;
-                let preview = truncate_str(&result_json.to_string(), 600);
+                let preview = truncate_str(&outcome.result_json.to_string(), 600);
 
-                tool_log.push(json!({
+                let mut step_entry = json!({
                     "name": fn_name,
                     "label": label,
                     "args": parsed_args,
-                    "ok": ok,
-                    "status": if ok { "done" } else { "error" },
-                    "summary": summary,
+                    "ok": outcome.ok,
+                    "status": if outcome.ok { "done" } else { "error" },
+                    "summary": outcome.summary,
                     "durationMs": duration_ms,
                     "preview": preview,
-                }));
+                });
+                if let Some(ref surl) = outcome.screenshot_url {
+                    step_entry["screenshotUrl"] = json!(surl);
+                }
+                tool_log.push(step_entry);
 
-                let tool_content = truncate_str(&result_json.to_string(), 6000);
+                let tool_content = truncate_str(&outcome.result_json.to_string(), 6000);
                 llm_messages.push(json!({
                     "role": "tool",
                     "tool_call_id": tc_id,
@@ -3205,6 +3269,11 @@ async fn chat_in_thread_stream(
     Path(thread_id): Path<i64>,
     Json(body): Json<Value>,
 ) -> Result<Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let regenerate = body
+        .get("regenerate")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
     let raw_message = body
         .get("message")
         .and_then(|v| v.as_str())
@@ -3228,10 +3297,10 @@ async fn chat_in_thread_stream(
         })
         .unwrap_or_default();
 
-    if raw_message.is_empty() && raw_attachments.is_empty() {
+    if !regenerate && raw_message.is_empty() && raw_attachments.is_empty() {
         return Err(ApiError(AppError::invalid("请输入问题或附带素材/图片")));
     }
-    let user_text = if raw_message.is_empty() {
+    let mut user_text = if raw_message.is_empty() {
         "请帮我查看并分析我附带的素材或图片。".to_string()
     } else {
         raw_message
@@ -3241,48 +3310,49 @@ async fn chat_in_thread_stream(
     let mut stored_attachments: Vec<Value> = Vec::new();
     let mut turn_image_data_urls: Vec<String> = Vec::new();
     let mut attached_item_ids: Vec<i64> = Vec::new();
-    for att in raw_attachments.into_iter().take(8) {
-        let kind = att.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-        if kind == "image" {
-            let data_url = att
-                .get("dataUrl")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            if data_url.is_empty() {
-                continue;
-            }
-            let name = att
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("image.png")
-                .trim()
-                .to_string();
-            let (filename, mime) = save_data_url_image(&state.data_dir, data_url)?;
-            stored_attachments.push(json!({
-                "kind": "image",
-                "name": name,
-                "mime": mime,
-                "filename": filename,
-                "url": format!("/api/agent/attachments/{filename}"),
-            }));
-            turn_image_data_urls.push(data_url.to_string());
-        } else if kind == "item" {
-            if let Some(iid) = att.get("itemId").and_then(|v| v.as_i64()) {
-                if iid > 0 && !attached_item_ids.contains(&iid) {
-                    attached_item_ids.push(iid);
-                    stored_attachments.push(json!({
-                        "kind": "item",
-                        "itemId": iid,
-                        "title": att.get("title").and_then(|v| v.as_str()).unwrap_or(""),
-                        "titleZh": att.get("titleZh").and_then(|v| v.as_str()),
-                        "coverUrl": att.get("coverUrl").and_then(|v| v.as_str()),
-                    }));
+    if !regenerate {
+        for att in raw_attachments.into_iter().take(8) {
+            let kind = att.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+            if kind == "image" {
+                let data_url = att
+                    .get("dataUrl")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if data_url.is_empty() {
+                    continue;
+                }
+                let name = att
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("image.png")
+                    .trim()
+                    .to_string();
+                let (filename, mime) = save_data_url_image(&state.data_dir, data_url)?;
+                stored_attachments.push(json!({
+                    "kind": "image",
+                    "name": name,
+                    "mime": mime,
+                    "filename": filename,
+                    "url": format!("/api/agent/attachments/{filename}"),
+                }));
+                turn_image_data_urls.push(data_url.to_string());
+            } else if kind == "item" {
+                if let Some(iid) = att.get("itemId").and_then(|v| v.as_i64()) {
+                    if iid > 0 && !attached_item_ids.contains(&iid) {
+                        attached_item_ids.push(iid);
+                        stored_attachments.push(json!({
+                            "kind": "item",
+                            "itemId": iid,
+                            "title": att.get("title").and_then(|v| v.as_str()).unwrap_or(""),
+                            "titleZh": att.get("titleZh").and_then(|v| v.as_str()),
+                            "coverUrl": att.get("coverUrl").and_then(|v| v.as_str()),
+                        }));
+                    }
                 }
             }
         }
     }
-    let has_images = !turn_image_data_urls.is_empty();
 
     let ctx = body.get("context");
     let req_locale = body.get("locale").and_then(|v| v.as_str());
@@ -3331,6 +3401,106 @@ async fn chat_in_thread_stream(
             return Err(ApiError(AppError::not_found("对话不存在")));
         };
 
+        let (uid, u_created, hist) = if regenerate {
+            let last_user: Option<(i64, String, Option<String>, String)> = conn
+                .query_row(
+                    "SELECT id, content, attachments_json, created_at FROM agent_messages \
+                     WHERE thread_id = ?1 AND role = 'user' ORDER BY id DESC LIMIT 1",
+                    [thread_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            let Some((last_uid, last_content, last_att_raw, last_at)) = last_user else {
+                return Err(ApiError(AppError::invalid("当前对话暂无可重新生成的提问")));
+            };
+            if compacted_before_id > 0 && last_uid <= compacted_before_id {
+                return Err(ApiError(AppError::invalid("上一条提问已被压缩归档，请发送新消息继续对话")));
+            }
+            // Note: Do NOT delete prior assistant messages here; delete them atomically right before
+            // inserting the newly generated reply so failures/aborts never destroy the old answer.
+            user_text = last_content;
+            if let Some(ar) = last_att_raw.as_deref() {
+                if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(ar) {
+                    for a in arr {
+                        let k = a.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                        if k == "item" {
+                            if let Some(iid) = a.get("itemId").and_then(|v| v.as_i64()) {
+                                if iid > 0 && !attached_item_ids.contains(&iid) {
+                                    attached_item_ids.push(iid);
+                                }
+                            }
+                        } else if k == "image" {
+                            if let Some(fname) = a.get("filename").and_then(|v| v.as_str()) {
+                                let mime = a
+                                    .get("mime")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("image/png");
+                                let fpath = state.data_dir.join("agent-attachments").join(fname);
+                                if let Ok(bytes) = std::fs::read(&fpath) {
+                                    turn_image_data_urls.push(format!(
+                                        "data:{mime};base64,{}",
+                                        base64_encode(&bytes)
+                                    ));
+                                }
+                            }
+                        }
+                        stored_attachments.push(a);
+                    }
+                }
+            }
+            let mut stmt = conn.prepare(
+                "SELECT role, content, attachments_json FROM agent_messages \
+                 WHERE thread_id = ?1 AND id > ?2 AND id < ?3 ORDER BY id DESC LIMIT 30",
+            )?;
+            let mut h: Vec<(String, String, Option<String>)> = stmt
+                .query_map(params![thread_id, compacted_before_id, last_uid], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .filter_map(|r| r.ok())
+                .collect();
+            h.reverse();
+            (last_uid, last_at, h)
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT role, content, attachments_json FROM agent_messages \
+                 WHERE thread_id = ?1 AND id > ?2 ORDER BY id DESC LIMIT 30",
+            )?;
+            let mut h: Vec<(String, String, Option<String>)> = stmt
+                .query_map(params![thread_id, compacted_before_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .filter_map(|r| r.ok())
+                .collect();
+            h.reverse();
+
+            let att_json = if stored_attachments.is_empty() {
+                None
+            } else {
+                Some(Value::Array(stored_attachments.clone()).to_string())
+            };
+            let now = now_iso();
+            conn.execute(
+                "INSERT INTO agent_messages(thread_id, role, content, thinking, tool_calls_json, attachments_json, created_at) \
+                 VALUES (?1, 'user', ?2, NULL, NULL, ?3, ?4)",
+                params![thread_id, user_text, att_json, now],
+            )?;
+            let new_uid = conn.last_insert_rowid();
+            if t_locked == 0 && (cur_title == "新对话" || cur_title.trim().is_empty()) {
+                let auto_title =
+                    truncate_str(user_text.lines().next().unwrap_or(&user_text).trim(), 24);
+                let _ = conn.execute(
+                    "UPDATE agent_threads SET title = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![auto_title, now, thread_id],
+                );
+            } else {
+                let _ = conn.execute(
+                    "UPDATE agent_threads SET updated_at = ?1 WHERE id = ?2",
+                    params![now, thread_id],
+                );
+            }
+            (new_uid, now, h)
+        };
+
         let prior_asst_cnt: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM agent_messages WHERE thread_id = ?1 AND role = 'assistant'",
@@ -3339,44 +3509,6 @@ async fn chat_in_thread_stream(
             )
             .unwrap_or(0);
 
-        let mut stmt = conn.prepare(
-            "SELECT role, content, attachments_json FROM agent_messages \
-             WHERE thread_id = ?1 AND id > ?2 ORDER BY id DESC LIMIT 30",
-        )?;
-        let mut hist: Vec<(String, String, Option<String>)> = stmt
-            .query_map(params![thread_id, compacted_before_id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })?
-            .filter_map(|r| r.ok())
-            .collect();
-        hist.reverse();
-
-        let att_json = if stored_attachments.is_empty() {
-            None
-        } else {
-            Some(Value::Array(stored_attachments.clone()).to_string())
-        };
-
-        let now = now_iso();
-        conn.execute(
-            "INSERT INTO agent_messages(thread_id, role, content, thinking, tool_calls_json, attachments_json, created_at) \
-             VALUES (?1, 'user', ?2, NULL, NULL, ?3, ?4)",
-            params![thread_id, user_text, att_json, now],
-        )?;
-        let uid = conn.last_insert_rowid();
-
-        if t_locked == 0 && (cur_title == "新对话" || cur_title.trim().is_empty()) {
-            let auto_title = truncate_str(user_text.lines().next().unwrap_or(&user_text).trim(), 24);
-            let _ = conn.execute(
-                "UPDATE agent_threads SET title = ?1, updated_at = ?2 WHERE id = ?3",
-                params![auto_title, now, thread_id],
-            );
-        } else {
-            let _ = conn.execute(
-                "UPDATE agent_threads SET updated_at = ?1 WHERE id = ?2",
-                params![now, thread_id],
-            );
-        }
         let th = thread_json(&conn, thread_id)?
             .ok_or_else(|| AppError::not_found("对话不存在"))?;
 
@@ -3407,12 +3539,13 @@ async fn chat_in_thread_stream(
             ctx_summary.unwrap_or_default(),
             hist,
             uid,
-            now,
+            u_created,
             th,
             item_hint,
             attached_ctx,
         )
     };
+    let has_images = !turn_image_data_urls.is_empty();
 
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(128);
 
@@ -3438,60 +3571,38 @@ async fn chat_in_thread_stream(
             return;
         }
 
-        let mut sys_lines = vec![
-            "你是内置在 AssetVault 改模模式中的 VRChat / Unity 3D 改模专家 AI Agent。".to_string(),
-            "你精通 VRChat SDK3、Unity 2022、lilToon / Poiyomi 着色器、Modular Avatar (MA)、VRCFury、AAO (Avatar Optimizer)、PhysBone 动骨、BlendShape 穿模修形、FX/Gesture 表情层、BOOTH 素材导入与常见报错排查。".to_string(),
-            "工作原则：".to_string(),
-            "1. 尽量先调用内置工具（get_unity_context / inspect_unity_avatar / check_unity_console / search_vault_items / get_item_details / read_skill）获取真实的 Unity 场景、控制台报错、改模技能文档与 BOOTH 素材说明。常规体检在拿到 inspect_unity_avatar 与 check_unity_console 结果后即可直接总结结论，不要再用 execute_unity_csharp 反复写探测脚本浪费轮次。".to_string(),
-            "2. 思考过程保持简明扼要（2~5 行关键判断即可，避免冗长重复）；非原生推理模型可将简短思路放在 `<think>...</think>` 中，再输出清晰简体中文结论与可落地步骤（保留 Unity/VRChat 专有名词如 lilToon、BlendShape、PhysBone、Modular Avatar、Prefab）。".to_string(),
-            format!(
-                "3. 当前 Unity 写入权限：{}。",
-                if cfg.allow_unity_write {
-                    "已开启（可调用 execute_unity_csharp 直接修改场景/资产；修改前请提醒用户或先确认安全，务必配合 Undo）"
-                } else {
-                    "只读诊断模式（只能读取诊断，不能直接改动 Unity；如需修改请给出明确步骤，或提示用户在右上角开启「允许修改 Unity」）"
-                }
-            ),
-        ];
-        if !thread_proj_name.is_empty() {
-            sys_lines.push(format!("当前对话绑定工程：{thread_proj_name}"));
-        }
-        if let Some(ref pp) = ctx_project_path {
-            sys_lines.push(format!("当前 Unity 工程路径：{pp}"));
-        }
-        if let Some(ref av) = ctx_avatar {
-            if !av.trim().is_empty() {
-                sys_lines.push(format!("当前改模目标素体：{av}"));
-            }
-        }
-        if let Some(ref ih) = selected_item_hint {
-            sys_lines.push(format!(
-                "用户在 AssetVault 右侧速览区当前选中的素材：{ih}（可用 get_item_details 查看其完整说明与文件）"
-            ));
-        }
-        if let Some(rule) = locale_prompt_rule(locale) {
-            sys_lines.push(rule.to_string());
-        }
-
-        let skills_section = agent_skills::skills_prompt_section(&state.data_dir, &skill_ids);
-        if !skills_section.trim().is_empty() {
-            sys_lines.push(String::new());
-            sys_lines.push(skills_section);
-        }
-
-        if !context_summary.trim().is_empty() {
-            sys_lines.push(String::new());
-            let sum_hdr = match locale {
-                "en-US" => "[Compressed memory summary from earlier in this conversation — continue with this context]",
-                "ja-JP" => "【これまでの会話の圧縮メモリ要約（文脈を引き継いでください）】",
-                _ => "【此前对话的压缩记忆摘要（请延续其中上下文）】",
-            };
-            sys_lines.push(sum_hdr.to_string());
-            sys_lines.push(context_summary.trim().to_string());
-        }
+        let trigger_probe = format!(
+            "{}\n{}\n{}",
+            user_text,
+            selected_item_hint.as_deref().unwrap_or(""),
+            attached_items_context
+        );
+        let auto_skill_ids = agent_skills::match_triggered_skills(
+            &state.data_dir,
+            &trigger_probe,
+            &skill_ids,
+            cfg.allow_unity_write,
+            2,
+        );
+        let system_prompt = agent_modding_tools::build_agent_system_prompt(
+            &state.data_dir,
+            &SystemPromptContext {
+                allow_unity_write: cfg.allow_unity_write,
+                custom_instructions: &cfg.custom_instructions,
+                thread_proj_name: &thread_proj_name,
+                project_path: ctx_project_path.as_deref(),
+                avatar_name: ctx_avatar.as_deref(),
+                selected_item_hint: selected_item_hint.as_deref(),
+                locale,
+                locale_rule: locale_prompt_rule(locale),
+                pinned_skill_ids: &skill_ids,
+                auto_skill_ids: &auto_skill_ids,
+                context_summary: &context_summary,
+            },
+        );
 
         let mut llm_messages: Vec<Value> = Vec::with_capacity(history_msgs.len() + 2);
-        llm_messages.push(json!({ "role": "system", "content": sys_lines.join("\n") }));
+        llm_messages.push(json!({ "role": "system", "content": system_prompt }));
         for (r, c, att_raw) in history_msgs {
             if r == "user" || r == "assistant" {
                 let mut msg_txt = truncate_str(&c, 2500);
@@ -3571,7 +3682,9 @@ async fn chat_in_thread_stream(
             }
         };
 
-        for round in 0..8 {
+        let mut round_has_tool_images = false;
+        let mut snapshot_taken_this_turn = false;
+        for round in 0..10 {
             if tx.is_closed() {
                 return;
             }
@@ -3603,7 +3716,7 @@ async fn chat_in_thread_stream(
                 &cfg,
                 &llm_messages,
                 if use_tools { Some(&tools) } else { None },
-                has_images,
+                has_images || round_has_tool_images,
                 |t| {
                     if need_think_sep && !t.trim().is_empty() {
                         need_think_sep = false;
@@ -3619,6 +3732,63 @@ async fn chat_in_thread_stream(
 
             let turn = match call_res {
                 Ok(v) => v,
+                Err(e) if round_has_tool_images && !has_images && e.code == "VISION_UNSUPPORTED" => {
+                    // Graceful fallback for text-only models after capture_unity_viewport:
+                    // strip tool-captured image_url parts and retry as text-only so the user still sees the thumbnail.
+                    round_has_tool_images = false;
+                    for msg in &mut llm_messages {
+                        if let Some(arr) = msg.get("content").and_then(|v| v.as_array()) {
+                            let text_only: Vec<String> = arr
+                                .iter()
+                                .filter_map(|p| p.get("text").and_then(|t| t.as_str()).map(String::from))
+                                .collect();
+                            if !text_only.is_empty() {
+                                msg["content"] = json!(format!(
+                                    "{} (注：当前模型不支持视觉输入，截图已展示给用户查看)",
+                                    text_only.join("\n")
+                                ));
+                            }
+                        }
+                    }
+                    let tx_t2 = tx.clone();
+                    let tx_c2 = tx.clone();
+                    match call_llm_chat_stream(
+                        &client,
+                        &cfg,
+                        &llm_messages,
+                        if use_tools { Some(&tools) } else { None },
+                        false,
+                        |t| {
+                            let _ = tx_t2.try_send(sse_json("thinking", &json!({ "delta": t })));
+                        },
+                        |c| {
+                            let _ = tx_c2.try_send(sse_json("content", &json!({ "delta": c })));
+                        },
+                    )
+                    .await
+                    {
+                        Ok(v) => v,
+                        Err(err2) => {
+                            let _ = tx
+                                .send(sse_json(
+                                    "step",
+                                    &json!({
+                                        "id": llm_step_id,
+                                        "kind": "llm",
+                                        "label": llm_label,
+                                        "status": "error",
+                                        "summary": err2.message,
+                                        "durationMs": round_start.elapsed().as_millis() as u64,
+                                    }),
+                                ))
+                                .await;
+                            let _ = tx
+                                .send(sse_json("error", &json!({ "message": err2.message })))
+                                .await;
+                            return;
+                        }
+                    }
+                }
                 Err(e)
                     if use_tools
                         && e.status == 400
@@ -3634,7 +3804,7 @@ async fn chat_in_thread_stream(
                         &cfg,
                         &llm_messages,
                         None,
-                        has_images,
+                        has_images || round_has_tool_images,
                         |t| {
                             let _ = tx_t2.try_send(sse_json("thinking", &json!({ "delta": t })));
                         },
@@ -3734,6 +3904,7 @@ async fn chat_in_thread_stream(
                     assistant_msg["reasoning_content"] = json!(turn.thinking.trim());
                 }
                 llm_messages.push(assistant_msg);
+                let mut pending_vision_shots: Vec<(String, String)> = Vec::new();
                 for tc in turn.tool_calls {
                     if tx.is_closed() {
                         return;
@@ -3772,8 +3943,89 @@ async fn chat_in_thread_stream(
                         ))
                         .await;
 
+                    // Auto-snapshot with Time Machine before the first Unity write tool in this turn
+                    if cfg.allow_unity_write
+                        && cfg.auto_snapshot
+                        && !snapshot_taken_this_turn
+                        && agent_modding_tools::is_unity_write_tool(&fn_name)
+                    {
+                        snapshot_taken_this_turn = true;
+                        let snap_project_path = match ctx_project_path.clone() {
+                            Some(p) if !p.trim().is_empty() => Some(p),
+                            _ => match connect_mcp(&state).await {
+                                Ok(mut m) => m.editor_info().await.ok().map(|i| i.project_path),
+                                Err(_) => None,
+                            },
+                        };
+                        if let Some(ref spp) = snap_project_path.filter(|s| !s.trim().is_empty()) {
+                            step_seq += 1;
+                            let snap_step_id = format!("tool-snap-{step_seq}");
+                            let snap_label = match locale {
+                                "en-US" => "Auto-create Time Machine safety snapshot",
+                                "ja-JP" => "タイムマシン安全スナップショットを自動作成",
+                                _ => "自动创建时间机器安全快照（防改炸）",
+                            };
+                            let _ = tx
+                                .send(sse_json(
+                                    "step",
+                                    &json!({
+                                        "id": snap_step_id,
+                                        "kind": "tool",
+                                        "name": "auto_time_machine_snapshot",
+                                        "label": snap_label,
+                                        "status": "running",
+                                    }),
+                                ))
+                                .await;
+                            let ts_short = chrono::Local::now().format("%m-%d %H:%M").to_string();
+                            let snap_name = format!("AI 修改前 · {ts_short}");
+                            let snap_note = format!("Auto snapshot before AI tool `{fn_name}`");
+                            let t_snap = Instant::now();
+                            let snap_res = crate::routes::domain_b::timeline::create_ai_prewrite_snapshot(
+                                &state,
+                                spp,
+                                &snap_name,
+                                &snap_note,
+                            )
+                            .await;
+                            let snap_ms = t_snap.elapsed().as_millis() as u64;
+                            let (snap_ok, snap_summary, snap_preview) = match snap_res {
+                                Ok(val) => {
+                                    let files = val.get("files").and_then(|v| v.as_u64()).unwrap_or(0);
+                                    let sum = match locale {
+                                        "en-US" => format!("Saved snapshot \"{snap_name}\" ({files} files)"),
+                                        "ja-JP" => format!("スナップショット「{snap_name}」を保存（{files} ファイル）"),
+                                        _ => format!("已拍时间机器快照「{snap_name}」（{files} 个文件）"),
+                                    };
+                                    (true, sum, val.to_string())
+                                }
+                                Err(err_msg) => {
+                                    let sum = match locale {
+                                        "en-US" => format!("Skipped auto-snapshot: {err_msg}"),
+                                        "ja-JP" => format!("自動スナップショットをスキップ: {err_msg}"),
+                                        _ => format!("跳过自动快照：{err_msg}"),
+                                    };
+                                    (false, sum, err_msg)
+                                }
+                            };
+                            let snap_rec = json!({
+                                "id": snap_step_id,
+                                "kind": "tool",
+                                "name": "auto_time_machine_snapshot",
+                                "label": snap_label,
+                                "ok": snap_ok,
+                                "status": if snap_ok { "done" } else { "error" },
+                                "summary": snap_summary,
+                                "durationMs": snap_ms,
+                                "preview": truncate_str(&snap_preview, 400),
+                            });
+                            let _ = tx.send(sse_json("step", &snap_rec)).await;
+                            tool_log.push(snap_rec);
+                        }
+                    }
+
                     let t0 = Instant::now();
-                    let (ok, summary, result_json) = execute_agent_tool(
+                    let outcome = execute_agent_tool(
                         &state,
                         &cfg,
                         &fn_name,
@@ -3783,29 +4035,49 @@ async fn chat_in_thread_stream(
                     )
                     .await;
                     let duration_ms = t0.elapsed().as_millis() as u64;
-                    let preview = truncate_str(&result_json.to_string(), 600);
+                    let preview = truncate_str(&outcome.result_json.to_string(), 600);
 
-                    let step_record = json!({
+                    let mut step_record = json!({
                         "id": tool_step_id,
                         "kind": "tool",
                         "name": fn_name,
                         "label": label,
                         "args": parsed_args,
-                        "ok": ok,
-                        "status": if ok { "done" } else { "error" },
-                        "summary": summary,
+                        "ok": outcome.ok,
+                        "status": if outcome.ok { "done" } else { "error" },
+                        "summary": outcome.summary,
                         "durationMs": duration_ms,
                         "preview": preview,
                     });
+                    if let Some(ref surl) = outcome.screenshot_url {
+                        step_record["screenshotUrl"] = json!(surl);
+                    }
+                    if let Some(vdata) = outcome.vision_data_url {
+                        pending_vision_shots.push((outcome.summary.clone(), vdata));
+                    }
                     let _ = tx.send(sse_json("step", &step_record)).await;
                     tool_log.push(step_record);
 
-                    let tool_content = truncate_str(&result_json.to_string(), 6000);
+                    let tool_content = truncate_str(&outcome.result_json.to_string(), 6000);
                     llm_messages.push(json!({
                         "role": "tool",
                         "tool_call_id": tc_id,
                         "content": tool_content,
                     }));
+                }
+                if !pending_vision_shots.is_empty() {
+                    round_has_tool_images = true;
+                    let mut parts = vec![json!({
+                        "type": "text",
+                        "text": "以下是刚才从 Unity 编辑器实时拍摄的 Avatar 视口图，请结合画面检查穿模、粉红材质、明暗色差或穿戴效果："
+                    })];
+                    for (_desc, data_url) in pending_vision_shots.into_iter().take(2) {
+                        parts.push(json!({
+                            "type": "image_url",
+                            "image_url": { "url": data_url }
+                        }));
+                    }
+                    llm_messages.push(json!({ "role": "user", "content": parts }));
                 }
                 continue;
             }
@@ -3846,7 +4118,7 @@ async fn chat_in_thread_stream(
                 &cfg,
                 &llm_messages,
                 None,
-                has_images,
+                has_images || round_has_tool_images,
                 |t| {
                     if need_sep && !t.trim().is_empty() {
                         need_sep = false;
@@ -3966,6 +4238,12 @@ async fn chat_in_thread_stream(
             } else {
                 Some(Value::Array(tool_log.clone()).to_string())
             };
+            if regenerate {
+                let _ = conn.execute(
+                    "DELETE FROM agent_messages WHERE thread_id = ?1 AND id > ?2",
+                    params![thread_id, user_msg_id],
+                );
+            }
             conn.execute(
                 "INSERT INTO agent_messages(thread_id, role, content, thinking, tool_calls_json, prompt_tokens, completion_tokens, reasoning_tokens, created_at) \
                  VALUES (?1, 'assistant', ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -4076,6 +4354,202 @@ async fn chat_in_thread_stream(
         rx.recv().await.map(|ev| (ev, rx))
     });
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+// ---------- Standard MCP Server Endpoint (/api/mcp) ----------
+
+async fn mcp_info_handler(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    let cfg = {
+        let conn = state.db.conn()?;
+        load_agent_config(&conn)
+    };
+    let tools = agent_tool_definitions(cfg.allow_unity_write);
+    Ok(Json(json!({
+        "name": "asset-vault-mcp",
+        "version": state.version,
+        "protocolVersion": "2024-11-05",
+        "endpoint": format!("{}/api/mcp", state.url.trim_end_matches('/')),
+        "allowUnityWrite": cfg.allow_unity_write,
+        "toolCount": tools.len(),
+    })))
+}
+
+async fn mcp_rpc_dispatch(state: &AppState, req: Value) -> Option<Value> {
+    let has_id = req.as_object().is_some_and(|o| o.contains_key("id"));
+    let id = req.get("id").cloned().unwrap_or(Value::Null);
+    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    let params_val = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    // Per JSON-RPC 2.0 & MCP Streamable HTTP spec, notifications (requests without `id`)
+    // MUST NOT produce a JSON-RPC response body.
+    if !has_id {
+        return None;
+    }
+
+    let cfg = match state.db.conn() {
+        Ok(conn) => load_agent_config(&conn),
+        Err(e) => {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32603, "message": format!("DB error: {e}") }
+            }));
+        }
+    };
+
+    let resp = match method {
+        "initialize" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {
+                    "tools": { "listChanged": false }
+                },
+                "serverInfo": {
+                    "name": "asset-vault-mcp",
+                    "version": state.version
+                },
+                "instructions": "AssetVault VRChat/Unity Modding & BOOTH Asset Library MCP Server. Use read_item_readme, inspect_unity_avatar, audit_avatar_setup, inspect_unity_blendshapes, inspect_unity_materials, inspect_unity_physbones, inspect_unity_hierarchy, and capture_unity_viewport before any Unity write."
+            }
+        }),
+        "notifications/initialized" | "ping" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {}
+        }),
+        "tools/list" => {
+            let defs = agent_tool_definitions(cfg.allow_unity_write);
+            let mcp_tools: Vec<Value> = defs
+                .into_iter()
+                .filter_map(|t| {
+                    let f = t.get("function")?;
+                    Some(json!({
+                        "name": f.get("name")?,
+                        "description": f.get("description").cloned().unwrap_or_else(|| json!("")),
+                        "inputSchema": f.get("parameters").cloned().unwrap_or_else(|| json!({ "type": "object", "properties": {} }))
+                    }))
+                })
+                .collect();
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "tools": mcp_tools }
+            })
+        }
+        "tools/call" => {
+            let name = params_val
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let args = params_val
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            if name.is_empty() {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32602, "message": "Missing tool name" }
+                }));
+            }
+            let locale = state
+                .db
+                .conn()
+                .ok()
+                .map(|c| resolve_agent_locale(&c, None))
+                .unwrap_or("zh-CN");
+            // Apply the same Time Machine pre-write auto-snapshot guard for external MCP write calls.
+            if cfg.allow_unity_write
+                && cfg.auto_snapshot
+                && agent_modding_tools::is_unity_write_tool(name)
+            {
+                if let Ok(mut m) = connect_mcp(state).await {
+                    if let Ok(info) = m.editor_info().await {
+                        if !info.project_path.trim().is_empty() {
+                            let ts_short = chrono::Local::now().format("%m-%d %H:%M").to_string();
+                            let snap_name = format!("AI(MCP) 修改前 · {ts_short}");
+                            let snap_note = format!("Auto snapshot before external MCP tool `{name}`");
+                            let _ = crate::routes::domain_b::timeline::create_ai_prewrite_snapshot(
+                                state,
+                                &info.project_path,
+                                &snap_name,
+                                &snap_note,
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+            let outcome = execute_agent_tool(state, &cfg, name, &args, None, locale).await;
+            let text_payload = serde_json::to_string_pretty(&outcome.result_json)
+                .unwrap_or_else(|_| outcome.result_json.to_string());
+            let mut content = vec![json!({
+                "type": "text",
+                "text": format!("{}\n\n{}", outcome.summary, text_payload)
+            })];
+            if let Some(ref vurl) = outcome.vision_data_url {
+                if let Some(b64) = vurl.strip_prefix("data:image/png;base64,") {
+                    content.push(json!({
+                        "type": "image",
+                        "data": b64,
+                        "mimeType": "image/png"
+                    }));
+                }
+            }
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "content": content,
+                    "isError": !outcome.ok
+                }
+            })
+        }
+        other => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": format!("Method not found: {other}") }
+        }),
+    };
+    Some(resp)
+}
+
+async fn mcp_rpc_handler(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Some(arr) = body.as_array() {
+        let mut out = Vec::new();
+        for item in arr {
+            if let Some(resp) = mcp_rpc_dispatch(&state, item.clone()).await {
+                out.push(resp);
+            }
+        }
+        if out.is_empty() {
+            return Response::builder()
+                .status(StatusCode::ACCEPTED)
+                .body(Body::empty())
+                .unwrap();
+        }
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(Value::Array(out).to_string()))
+            .unwrap();
+    }
+    match mcp_rpc_dispatch(&state, body).await {
+        Some(resp) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(resp.to_string()))
+            .unwrap(),
+        None => Response::builder()
+            .status(StatusCode::ACCEPTED)
+            .body(Body::empty())
+            .unwrap(),
+    }
 }
 
 #[cfg(test)]

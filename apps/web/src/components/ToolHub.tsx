@@ -1,6 +1,12 @@
-import { useEffect, useRef, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useMemo, useRef, type ReactNode } from "react";
 import { useI18n } from "../i18n";
 import { dropEscLayer, isTopEscLayer, pushEscLayer } from "../ui-state";
+
+const ToolHubContext = createContext<{ embedded: boolean; hidden: boolean } | null>(null);
+
+export function useToolHubContext() {
+  return useContext(ToolHubContext);
+}
 
 export interface ToolHubTab<T extends string> {
   id: T;
@@ -22,6 +28,7 @@ export function ToolHub<T extends string>(props: {
   const { t } = useI18n();
   const closeRef = useRef<HTMLButtonElement>(null);
   const escId = "tool-hub:" + props.id;
+  const hubContextValue = useMemo(() => ({ embedded: true, hidden: Boolean(props.hidden) }), [props.hidden]);
 
   useEffect(() => {
     if (props.hidden) return;
@@ -73,7 +80,9 @@ export function ToolHub<T extends string>(props: {
             ))}
           </nav>
           <div className="hub-pane">
-            {props.children}
+            <ToolHubContext.Provider value={hubContextValue}>
+              {props.children}
+            </ToolHubContext.Provider>
           </div>
         </div>
       </div>

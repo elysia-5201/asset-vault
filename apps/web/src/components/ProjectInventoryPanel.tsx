@@ -13,12 +13,13 @@ import { tWorkbench, useWorkbenchT } from "../i18n/modules/workbench";
 
 const ProjectReproductionPanel = lazy(() => import("./ProjectReproductionPanel").then((module) => ({ default: module.ProjectReproductionPanel })));
 
-export function ProjectInventoryPanel({ unity, onClose, onOpenItem, onRecover, hidden }: {
+export function ProjectInventoryPanel({ unity, onClose, onOpenItem, onRecover, hidden, embedded }: {
   unity: UnityLiveStatus;
   onClose: () => void;
   onOpenItem: (id: number) => void;
   onRecover: (focus: WorkbenchFocus) => void;
   hidden?: boolean;
+  embedded?: boolean;
 }) {
   const { t } = useI18n();
   const [projects, setProjects] = useState<ProjectInventoryProject[]>([]);
@@ -28,10 +29,13 @@ export function ProjectInventoryPanel({ unity, onClose, onOpenItem, onRecover, h
   const [showReproduction, setShowReproduction] = useState(false);
   const [error, setError] = useState("");
   const close = useRef<HTMLButtonElement>(null);
-  const initial = useRef(unity.status?.ok ? unity.status.editor : undefined);
+  const liveEditor = unity.status?.ok ? unity.status.editor : undefined;
+  const liveEditorRef = useRef(liveEditor);
+  liveEditorRef.current = liveEditor;
+  const lastEditorPathRef = useRef(liveEditor?.projectPath ? normalizePath(liveEditor.projectPath) : "");
 
   useEffect(() => {
-    if (hidden) return;
+    if (hidden || embedded) return;
     close.current?.focus();
     pushEscLayer("project-inventory");
     const onKey = (e: KeyboardEvent) => {
@@ -41,13 +45,13 @@ export function ProjectInventoryPanel({ unity, onClose, onOpenItem, onRecover, h
     };
     document.addEventListener("keydown", onKey);
     return () => { dropEscLayer("project-inventory"); document.removeEventListener("keydown", onKey); };
-  }, [hidden, onClose]);
+  }, [hidden, embedded, onClose]);
 
   useEffect(() => {
     const request = new AbortController();
     void getInventoryProjects(request.signal).then(({ projects }) => {
       if (request.signal.aborted) return;
-      const editor = initial.current;
+      const editor = liveEditorRef.current;
       const known = editor && projects.find((project) => normalizePath(project.path) === normalizePath(editor.projectPath));
       if (editor && !known) setProjects([...projects, { path: editor.projectPath, name: editor.projectName || tWorkbench("inv.currentProject") }]);
       else setProjects(projects);
@@ -57,6 +61,24 @@ export function ProjectInventoryPanel({ unity, onClose, onOpenItem, onRecover, h
     }).finally(() => { if (!request.signal.aborted) setLoading(false); });
     return () => request.abort();
   }, []);
+
+  const liveEditorPath = liveEditor?.projectPath ?? "";
+  const liveEditorName = liveEditor?.projectName ?? "";
+  useEffect(() => {
+    if (!liveEditorPath) return;
+    const norm = normalizePath(liveEditorPath);
+    if (norm === lastEditorPathRef.current) return;
+    lastEditorPathRef.current = norm;
+    setProjects((before) => {
+      const known = before.find((project) => normalizePath(project.path) === norm);
+      if (known) {
+        setPath(known.path);
+        return before;
+      }
+      setPath(liveEditorPath);
+      return [...before, { path: liveEditorPath, name: liveEditorName || tWorkbench("inv.currentProject") }];
+    });
+  }, [liveEditorPath, liveEditorName]);
 
   async function selectCurrent() {
     setReadingEditor(true);
@@ -72,26 +94,36 @@ export function ProjectInventoryPanel({ unity, onClose, onOpenItem, onRecover, h
     finally { setReadingEditor(false); }
   }
 
+  const content = <>
+    <div className="row wrap project-inventory-toolbar">
+      <select aria-label={t("inv.selectProject")} value={path} onChange={(e) => { setPath(e.target.value); setError(""); }} disabled={loading || readingEditor}>
+        <option value="">{loading ? t("common.loading") : t("inv.selectProject")}</option>
+        {projects.map((project) => <option key={project.path} value={project.path}>{project.name} · {project.path}</option>)}
+      </select>
+      <button className="btn" disabled={loading || readingEditor} onClick={() => void selectCurrent()}>{readingEditor ? t("inv.readingUnity") : t("inv.useCurrentUnity")}</button>
+      <button className="btn" aria-expanded={showReproduction} onClick={() => setShowReproduction((open) => !open)}>{showReproduction ? t("inv.backToInventory") : t("inv.reproduce")}</button>
+    </div>
+    {error && <div className="err project-inventory-note" role="alert">{error}</div>}
+    {showReproduction ? <Suspense fallback={<div className="project-inventory-note" role="status"><Spinner /></div>}>
+        <ProjectReproductionPanel key={path} path={path} onOpenItem={onOpenItem} onRecover={onRecover} />
+      </Suspense>
+      : path ? <InventoryProject key={path} path={path} onOpenItem={onOpenItem} />
+      : !loading && !error && <div className="hint project-inventory-note">{t("inv.emptyProjectHint")}</div>}
+  </>;
+
+  if (embedded) {
+    return <section className="embedded-panel project-inventory-dialog" hidden={hidden} aria-label={t("inv.title")}>
+      {content}
+    </section>;
+  }
+
   return <div className="backdrop" hidden={hidden} onClick={onClose}>
     <div className="drawer project-inventory-dialog" role="dialog" aria-modal="true" aria-label={t("inv.title")} onClick={(e) => e.stopPropagation()}>
       <div className="drawer-head">
         <h3>{t("inv.title")}</h3>
         <button className="btn" data-dialog-close ref={close} onClick={onClose}>{t("common.close")}</button>
       </div>
-      <div className="row wrap project-inventory-toolbar">
-        <select aria-label={t("inv.selectProject")} value={path} onChange={(e) => { setPath(e.target.value); setError(""); }} disabled={loading || readingEditor}>
-          <option value="">{loading ? t("common.loading") : t("inv.selectProject")}</option>
-          {projects.map((project) => <option key={project.path} value={project.path}>{project.name} · {project.path}</option>)}
-        </select>
-        <button className="btn" disabled={loading || readingEditor} onClick={() => void selectCurrent()}>{readingEditor ? t("inv.readingUnity") : t("inv.useCurrentUnity")}</button>
-        <button className="btn" aria-expanded={showReproduction} onClick={() => setShowReproduction((open) => !open)}>{showReproduction ? t("inv.backToInventory") : t("inv.reproduce")}</button>
-      </div>
-      {error && <div className="err project-inventory-note" role="alert">{error}</div>}
-      {showReproduction ? <Suspense fallback={<div className="project-inventory-note" role="status"><Spinner /></div>}>
-          <ProjectReproductionPanel key={path} path={path} onOpenItem={onOpenItem} onRecover={onRecover} />
-        </Suspense>
-        : path ? <InventoryProject key={path} path={path} onOpenItem={onOpenItem} />
-        : !loading && !error && <div className="hint project-inventory-note">{t("inv.emptyProjectHint")}</div>}
+      {content}
     </div>
   </div>;
 }

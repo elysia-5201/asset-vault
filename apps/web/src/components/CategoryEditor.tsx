@@ -207,10 +207,7 @@ export function CategoryEditor(props: {
   const pct = (c: number | null | undefined): string => (typeof c === "number" ? Math.round(c * 100) + "%" : "—");
 
   return (
-    <Section
-      title={t("detail.mainCategory")}
-      right={<button className="btn tiny" disabled={!dirty || busy} onClick={save} title="POST /items/:id/category (source=manual)">{t("common.save")}</button>}
-    >
+    <Section title={t("detail.mainCategory")}>
       {catErr && (
         <div className="notice bad" style={{ marginBottom: "6px" }}>
           {catErr}

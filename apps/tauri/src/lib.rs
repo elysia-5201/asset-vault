@@ -491,29 +491,38 @@ async fn install_app_update(
         }
         let client = client_builder.build().map_err(|e| e.to_string())?;
 
-        let resp = client
-            .get(url.as_str())
-            .send()
-            .await
-            .map_err(|e| format!("Failed to download update: {e}"))?;
+        let resp = match client.get(url.as_str()).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&update_root);
+                return Err(format!("Failed to download update: {e}"));
+            }
+        };
         if !resp.status().is_success() {
-            return Err(format!("Update download failed (HTTP {})", resp.status().as_u16()));
+            let code = resp.status().as_u16();
+            let _ = std::fs::remove_dir_all(&update_root);
+            return Err(format!("Update download failed (HTTP {code})"));
         }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("Failed to read update payload: {e}"))?;
+        let bytes = match resp.bytes().await {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&update_root);
+                return Err(format!("Failed to read update payload: {e}"));
+            }
+        };
         if bytes.len() < 1024 * 100 {
+            let _ = std::fs::remove_dir_all(&update_root);
             return Err("Downloaded update archive is unexpectedly small".to_string());
         }
-        tokio::fs::write(&zip_path, &bytes)
-            .await
-            .map_err(|e| e.to_string())?;
+        if let Err(e) = tokio::fs::write(&zip_path, &bytes).await {
+            let _ = std::fs::remove_dir_all(&update_root);
+            return Err(e.to_string());
+        }
 
         // Extract and verify portable archive contents safely on a blocking thread.
         let zip_for_extract = zip_path.clone();
         let staged_for_extract = staged_dir.clone();
-        tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let extract_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
             let file = std::fs::File::open(&zip_for_extract).map_err(|e| e.to_string())?;
             let mut archive = zip::ZipArchive::new(file)
                 .map_err(|e| format!("Invalid update zip archive: {e}"))?;
@@ -540,8 +549,18 @@ async fn install_app_update(
             }
             Ok(())
         })
-        .await
-        .map_err(|e| e.to_string())??;
+        .await;
+        match extract_res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                let _ = std::fs::remove_dir_all(&update_root);
+                return Err(e);
+            }
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&update_root);
+                return Err(e.to_string());
+            }
+        }
 
         let pid = std::process::id();
         let ps_escape = |p: &Path| p.to_string_lossy().replace('\'', "''");
@@ -881,21 +900,33 @@ async fn choose_import_folder(app: AppHandle, default_path: Option<String>) -> O
             dialog = dialog.set_directory(pb);
         }
     }
-    dialog
-        .blocking_pick_folder()
-        .and_then(|p| p.into_path().ok())
-        .map(|p| p.to_string_lossy().to_string())
+    tokio::task::spawn_blocking(move || {
+        dialog
+            .blocking_pick_folder()
+            .and_then(|p| p.into_path().ok())
+            .map(|p| p.to_string_lossy().to_string())
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 #[tauri::command]
 async fn choose_missing_asset_file(app: AppHandle) -> Option<String> {
     let loc = current_ui_locale_from_app(&app);
-    app.dialog()
+    let dialog = app
+        .dialog()
         .file()
-        .set_title(desktop_dialog_text(loc, "choose_missing_asset_file"))
-        .blocking_pick_file()
-        .and_then(|p| p.into_path().ok())
-        .map(|p| p.to_string_lossy().to_string())
+        .set_title(desktop_dialog_text(loc, "choose_missing_asset_file"));
+    tokio::task::spawn_blocking(move || {
+        dialog
+            .blocking_pick_file()
+            .and_then(|p| p.into_path().ok())
+            .map(|p| p.to_string_lossy().to_string())
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 #[derive(Deserialize)]
@@ -918,22 +949,18 @@ async fn choose_local_files(app: AppHandle, options: Option<LocalFilesOpts>) -> 
                 &["png", "jpg", "jpeg", "webp", "gif", "bmp", "avif"],
             )
             .add_filter(desktop_dialog_text(loc, "filter_all"), &["*"]);
-        dialog
-            .blocking_pick_files()
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|p| p.into_path().ok())
-            .map(|p| p.to_string_lossy().to_string())
-            .collect()
-    } else {
-        dialog
-            .blocking_pick_files()
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|p| p.into_path().ok())
-            .map(|p| p.to_string_lossy().to_string())
-            .collect()
     }
+    tokio::task::spawn_blocking(move || {
+        dialog
+            .blocking_pick_files()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|p| p.into_path().ok())
+            .map(|p| p.to_string_lossy().to_string())
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -987,7 +1014,12 @@ async fn export_catalog(
     if let Some(dl) = dirs::download_dir() {
         dialog = dialog.set_directory(dl);
     }
-    let Some(target) = dialog.blocking_save_file().and_then(|p| p.into_path().ok()) else {
+    let target_opt = tokio::task::spawn_blocking(move || {
+        dialog.blocking_save_file().and_then(|p| p.into_path().ok())
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some(target) = target_opt else {
         return Ok(false);
     };
     let url = format!(
@@ -1426,11 +1458,14 @@ pub fn run() {
             let data_dir_menu = data_dir.clone();
             let quitting_menu = quitting_tray.clone();
 
-            let tray = TrayIconBuilder::new()
-                .icon(app.default_window_icon().cloned().expect("default icon"))
+            let mut tray_builder = TrayIconBuilder::new()
                 .tooltip(ts.tooltip)
                 .menu(&menu)
-                .show_menu_on_left_click(false)
+                .show_menu_on_left_click(false);
+            if let Some(icon) = app.default_window_icon().cloned() {
+                tray_builder = tray_builder.icon(icon);
+            }
+            let tray = tray_builder
                 .on_tray_icon_event(move |tray, event| {
                     if let TrayIconEvent::Click {
                         button: MouseButton::Left,

@@ -103,7 +103,7 @@ export function SearchBar(props: {
       case "category": {
         const top = cats.find((x) => x.id === f.catTop);
         const sub = f.catSub ? (top?.children ?? []).find((x) => x.id === f.catSub) : undefined;
-        const topName = f.catTop === "__uncategorized__" ? t("category.uncategorized") : tc(f.catTop, top?.name ?? f.catTop);
+        const topName = f.catTop === "uncategorized" ? t("category.uncategorized") : tc(f.catTop, top?.name ?? f.catTop);
         const subName = f.catSub ? tc(f.catSub, sub?.name ?? f.catSub) : "";
         return `${t("category.label")}: ${topName}${subName ? " / " + subName : ""}`;
       }

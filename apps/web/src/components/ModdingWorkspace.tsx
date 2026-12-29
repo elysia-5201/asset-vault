@@ -52,7 +52,7 @@ type LeftScope = "avatar" | "installed" | "loadouts" | "all";
 const VIRTUAL_MOD_GRID_THRESHOLD = 60;
 const MOD_GRID_MIN_COL = 230;
 const MOD_GRID_GAP = 10;
-const MOD_GRID_DEFAULT_ROW_HEIGHT = 136;
+const MOD_GRID_ROW_HEIGHT = 176;
 const MOD_GRID_OVERSCAN_ROWS = 3;
 
 function VirtualModGrid({ items, render }: {
@@ -60,10 +60,8 @@ function VirtualModGrid({ items, render }: {
   render: (item: ItemCardWeb) => ReactNode;
 }) {
   const rootRef = useRef<HTMLDivElement>(null);
-  const gridRef = useRef<HTMLDivElement>(null);
   const [win, setWin] = useState({
     columns: 1,
-    rowHeight: MOD_GRID_DEFAULT_ROW_HEIGHT,
     start: 0,
     end: 12,
   });
@@ -73,27 +71,12 @@ function VirtualModGrid({ items, render }: {
     const scroller = root?.closest(".mod-left-body");
     if (!root || !scroller) return;
 
+    const stride = MOD_GRID_ROW_HEIGHT + MOD_GRID_GAP;
     let frame = 0;
     const update = () => {
       frame = 0;
       const width = Math.max(0, root.clientWidth);
       const columns = Math.max(1, Math.floor((width + MOD_GRID_GAP) / (MOD_GRID_MIN_COL + MOD_GRID_GAP)));
-
-      let rowHeight = MOD_GRID_DEFAULT_ROW_HEIGHT;
-      const gridEl = gridRef.current;
-      if (gridEl && gridEl.children.length > 0) {
-        let maxCardH = 0;
-        const count = Math.min(gridEl.children.length, columns * 6);
-        for (let i = 0; i < count; i++) {
-          const h = (gridEl.children[i] as HTMLElement).getBoundingClientRect().height;
-          if (h > maxCardH) maxCardH = h;
-        }
-        if (maxCardH > 0) {
-          rowHeight = Math.max(112, Math.ceil(maxCardH));
-        }
-      }
-
-      const stride = rowHeight + MOD_GRID_GAP;
       const rows = Math.max(1, Math.ceil(items.length / columns));
       const above = Math.max(0, scroller.getBoundingClientRect().top - root.getBoundingClientRect().top);
       const firstVisibleRow = Math.floor(above / stride);
@@ -102,18 +85,10 @@ function VirtualModGrid({ items, render }: {
       const end = Math.min(rows, firstVisibleRow + visibleRowCount + MOD_GRID_OVERSCAN_ROWS);
 
       setWin((prev) => {
-        const nextRowHeight = prev.columns === columns && Math.abs(rowHeight - prev.rowHeight) <= 2
-          ? prev.rowHeight
-          : rowHeight;
-        if (
-          prev.columns === columns
-          && prev.rowHeight === nextRowHeight
-          && prev.start === start
-          && prev.end === end
-        ) {
+        if (prev.columns === columns && prev.start === start && prev.end === end) {
           return prev;
         }
-        return { columns, rowHeight: nextRowHeight, start, end };
+        return { columns, start, end };
       });
     };
 
@@ -121,8 +96,9 @@ function VirtualModGrid({ items, render }: {
       if (!frame) frame = requestAnimationFrame(update);
     };
 
+    // Only observe the scroll container (never rootRef, whose height depends on items.length)
+    // and never re-measure variable child heights so scroll/resize cannot enter a feedback loop.
     const observer = new ResizeObserver(schedule);
-    observer.observe(root);
     observer.observe(scroller);
     scroller.addEventListener("scroll", schedule, { passive: true });
     update();
@@ -132,9 +108,9 @@ function VirtualModGrid({ items, render }: {
       observer.disconnect();
       scroller.removeEventListener("scroll", schedule);
     };
-  }, [items.length]);
+  }, [items]);
 
-  const stride = win.rowHeight + MOD_GRID_GAP;
+  const stride = MOD_GRID_ROW_HEIGHT + MOD_GRID_GAP;
   const rows = Math.max(1, Math.ceil(items.length / win.columns));
   const start = Math.min(win.start, Math.max(0, rows - 1));
   const end = Math.max(start + 1, Math.min(rows, win.end));
@@ -144,14 +120,14 @@ function VirtualModGrid({ items, render }: {
   return (
     <div ref={rootRef} style={{ position: "relative", width: "100%", height: totalHeight }}>
       <div
-        ref={gridRef}
-        className="mod-grid"
+        className="mod-grid mod-grid-virtual"
         style={{
           position: "absolute",
           left: 0,
           right: 0,
           top: start * stride,
           gridTemplateColumns: `repeat(${win.columns}, minmax(0, 1fr))`,
+          gridAutoRows: `${MOD_GRID_ROW_HEIGHT}px`,
         }}
       >
         {slice.map(render)}
@@ -304,6 +280,15 @@ export function ModdingWorkspace(props: {
     [props.unity.status?.projectAvatar?.id, editorName, props.avatars],
   );
   const [manualAvatarId, setManualAvatarId] = useState<number | "all" | null>(null);
+  const lastProjectKeyRef = useRef(normalizePathKey(editorPath));
+  useEffect(() => {
+    const nextKey = normalizePathKey(editorPath);
+    if (!nextKey) return;
+    if (lastProjectKeyRef.current && lastProjectKeyRef.current !== nextKey) {
+      setManualAvatarId(null);
+    }
+    lastProjectKeyRef.current = nextKey;
+  }, [editorPath]);
   const activeAvatarId = manualAvatarId === "all" ? null : (manualAvatarId ?? autoAvatarId);
   const activeAvatar = useMemo(
     () => props.avatars.find((a) => a.id === activeAvatarId) ?? null,
@@ -324,6 +309,10 @@ export function ModdingWorkspace(props: {
   const debouncedQ = useDebounced(query, 220);
   const [categoryId, setCategoryId] = useState<string>("");
   const [onlyNotInstalled, setOnlyNotInstalled] = useState(false);
+  const leftBodyRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (leftBodyRef.current) leftBodyRef.current.scrollTop = 0;
+  }, [scope, categoryId, query, activeAvatarId, onlyNotInstalled]);
 
   const [items, setItems] = useState<ItemCardWeb[]>([]);
   const [total, setTotal] = useState(0);
@@ -368,7 +357,7 @@ export function ModdingWorkspace(props: {
         avatarMatch: scope === "avatar" && activeAvatarId ? "any" : undefined,
         includeUniversal: scope === "avatar" && activeAvatarId ? true : undefined,
         categoryIds: categoryId ? [categoryId] : undefined,
-        limit: 240,
+        limit: (scope === "installed" || onlyNotInstalled) ? 500 : 240,
         sort: "updated",
       },
       ctl.signal,
@@ -386,7 +375,7 @@ export function ModdingWorkspace(props: {
         if (!ctl.signal.aborted) setItemsLoading(false);
       });
     return () => ctl.abort();
-  }, [scope, debouncedQ, activeAvatarId, categoryId]);
+  }, [scope, debouncedQ, activeAvatarId, categoryId, onlyNotInstalled]);
 
   const visibleItems = useMemo(() => {
     let list = items;
@@ -400,6 +389,17 @@ export function ModdingWorkspace(props: {
 
   // Right pane state
   const [rightTab, setRightTab] = useState<ModdingRightTab>(props.initialTab ?? "inspect");
+  const [visitedTabs, setVisitedTabs] = useState<Set<ModdingRightTab>>(
+    () => new Set([props.initialTab ?? "inspect"]),
+  );
+  useEffect(() => {
+    setVisitedTabs((prev) => {
+      if (prev.has(rightTab)) return prev;
+      const next = new Set(prev);
+      next.add(rightTab);
+      return next;
+    });
+  }, [rightTab]);
   const [tabOrder, setTabOrder] = useState<ModdingRightTab[]>(() => readInitialRightTabOrder());
   const [draggingTab, setDraggingTab] = useState<ModdingRightTab | null>(null);
   const tabBtnRefs = useRef<Partial<Record<ModdingRightTab, HTMLButtonElement | null>>>({});
@@ -796,6 +796,11 @@ export function ModdingWorkspace(props: {
   }, [canPin]);
 
   // One-click Quick Snapshot
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
   const [snapBusy, setSnapBusy] = useState(false);
   const runQuickSnapshot = async () => {
     if (snapBusy) return;
@@ -809,16 +814,20 @@ export function ModdingWorkspace(props: {
     try {
       const matchedProj = props.projects.find((p) => normalizePathKey(p.path) === normalizePathKey(editorPath));
       const projectId = matchedProj ? matchedProj.id : await props.onRegisterCurrentProject();
+      if (!mountedRef.current) return;
       const now = new Date();
       const hh = String(now.getHours()).padStart(2, "0");
       const mm = String(now.getMinutes()).padStart(2, "0");
       const label = tWorkbench("mw.snapLabel", { time: `${hh}:${mm}` });
       const job = await startProjectTimelineJob(projectId, { type: "capture", name: label, note: editor?.scenePath ? tWorkbench("mw.snapNote", { scene: editor.scenePath }) : "" });
+      if (!mountedRef.current) return;
       props.onToast("info", tWorkbench("mw.snapStarted", { label }));
       // Poll until complete
       for (let i = 0; i < 120; i++) {
         await new Promise((r) => setTimeout(r, 1000));
+        if (!mountedRef.current) return;
         const st = await getProjectTimelineJob(projectId, job.id);
+        if (!mountedRef.current) return;
         if (st.state === "done") {
           props.onToast("ok", tWorkbench("mw.snapSaved", { label }));
           setTimelineRefresh((n) => n + 1);
@@ -830,9 +839,11 @@ export function ModdingWorkspace(props: {
         }
       }
     } catch (e) {
-      props.onToast("bad", tWorkbench("mw.snapFailed", { err: describeError(e) }));
+      if (mountedRef.current) {
+        props.onToast("bad", tWorkbench("mw.snapFailed", { err: describeError(e) }));
+      }
     } finally {
-      setSnapBusy(false);
+      if (mountedRef.current) setSnapBusy(false);
     }
   };
 
@@ -1026,18 +1037,6 @@ export function ModdingWorkspace(props: {
           </button>
           <button
             type="button"
-            className="btn tiny"
-            disabled={!editor}
-            onClick={() => {
-              setRightTab("lookup");
-              setLookupKey((k) => k + 1);
-            }}
-            title={t("modding.lookupSelection")}
-          >
-            🔍 {t("modding.tabLookup")}
-          </button>
-          <button
-            type="button"
             className={"btn tiny" + (autoFollow ? " primary" : "")}
             disabled={!editor}
             aria-pressed={autoFollow}
@@ -1172,7 +1171,7 @@ export function ModdingWorkspace(props: {
             )}
           </div>
 
-          <div className="mod-left-body">
+          <div ref={leftBodyRef} className="mod-left-body">
             {scope === "loadouts" ? (
               <div className="mod-loadouts-wrap">
                 {activeAvatarId === null ? (
@@ -1248,14 +1247,6 @@ export function ModdingWorkspace(props: {
                             title={t("card.importUnity")}
                           >
                             {t("modding.cardImport")}
-                          </button>
-                          <button
-                            type="button"
-                            className="btn tiny"
-                            onClick={() => openInspectItem(it.id)}
-                            title={t("modding.tabInspect")}
-                          >
-                            {t("modding.cardFiles")}
                           </button>
                           {isInstalled && editor && (
                             <button
@@ -1624,38 +1615,44 @@ export function ModdingWorkspace(props: {
               </div>
             )}
 
-            {rightTab === "agent" && (
-              <Suspense fallback={<div className="pane-body"><Spinner /></div>}>
-                <ModdingAgentPanel
-                  projectPath={editorPath}
-                  projectName={editorName}
-                  unityConnected={!!editor}
-                  selectedItemId={selectedItemId}
-                  selectedItemTitle={selectedDetail?.item.title ?? null}
-                  activeAvatarName={activeAvatar?.name ?? null}
-                  onOpenInspectItem={openInspectItem}
-                  onOpenAiSettings={props.onOpenAiSettings}
-                  configRefreshKey={props.agentConfigRevision}
-                  onToast={props.onToast}
-                  pendingAttachItem={pendingAgentItem}
-                  onClearPendingAttachItem={clearPendingAgentItem}
-                />
-              </Suspense>
+            {(visitedTabs.has("agent") || rightTab === "agent") && (
+              <div className="hub-pane" style={{ display: rightTab === "agent" ? "flex" : "none" }}>
+                <Suspense fallback={<div className="pane-body"><Spinner /></div>}>
+                  <ModdingAgentPanel
+                    projectPath={editorPath}
+                    projectName={editorName}
+                    unityConnected={!!editor}
+                    selectedItemId={selectedItemId}
+                    selectedItemTitle={selectedDetail?.item.title ?? null}
+                    activeAvatarName={activeAvatar?.name ?? null}
+                    onOpenInspectItem={openInspectItem}
+                    onOpenAiSettings={props.onOpenAiSettings}
+                    configRefreshKey={props.agentConfigRevision}
+                    onToast={props.onToast}
+                    pendingAttachItem={pendingAgentItem}
+                    onClearPendingAttachItem={clearPendingAgentItem}
+                  />
+                </Suspense>
+              </div>
             )}
 
-            {rightTab === "workbench" && (
-              <Suspense fallback={<div className="pane-body"><Spinner /></div>}>
-                <AvatarWorkbench
-                  key={`wb-${workbenchFocus?.itemId ?? "all"}-${workbenchLoadout?.id ?? "none"}`}
-                  focus={workbenchFocus}
-                  loadout={workbenchLoadout}
-                  projects={props.projects}
-                  unity={props.unity}
-                  initialAvatarId={activeAvatarId}
-                  onClose={() => { setWorkbenchFocus(null); setWorkbenchLoadout(null); setRightTab("inspect"); }}
-                  onToast={props.onToast}
-                />
-              </Suspense>
+            {(visitedTabs.has("workbench") || rightTab === "workbench") && (
+              <div className="hub-pane" style={{ display: rightTab === "workbench" ? "flex" : "none" }}>
+                <Suspense fallback={<div className="pane-body"><Spinner /></div>}>
+                  <AvatarWorkbench
+                    embedded
+                    key={`wb-${workbenchFocus?.itemId ?? "all"}-${workbenchLoadout?.id ?? "none"}`}
+                    focus={workbenchFocus}
+                    loadout={workbenchLoadout}
+                    projects={props.projects}
+                    unity={props.unity}
+                    initialAvatarId={activeAvatarId}
+                    onImported={() => setInventoryRev((r) => r + 1)}
+                    onClose={() => { setWorkbenchFocus(null); setWorkbenchLoadout(null); setRightTab("inspect"); }}
+                    onToast={props.onToast}
+                  />
+                </Suspense>
+              </div>
             )}
 
             {rightTab === "lookup" && (
@@ -1671,6 +1668,7 @@ export function ModdingWorkspace(props: {
             {rightTab === "timeline" && (
               <Suspense fallback={<div className="pane-body"><Spinner /></div>}>
                 <ProjectTimeline
+                  embedded
                   projects={props.projects}
                   preferredProjectPath={editorPath || null}
                   refreshSignal={timelineRefresh}
@@ -1695,6 +1693,7 @@ export function ModdingWorkspace(props: {
                   <Suspense fallback={<div className="pane-body"><Spinner /></div>}>
                     {toolsSub === "inventory" && (
                       <ProjectInventoryPanel
+                        embedded
                         unity={props.unity}
                         onClose={() => setRightTab("inspect")}
                         hidden={false}
@@ -1707,13 +1706,14 @@ export function ModdingWorkspace(props: {
                       />
                     )}
                     {toolsSub === "avatar-health" && (
-                      <AvatarHealthPanel onClose={() => setRightTab("inspect")} />
+                      <AvatarHealthPanel embedded unity={props.unity} onClose={() => setRightTab("inspect")} />
                     )}
                     {toolsSub === "history" && (
                       <ImportHistoryPanel embedded onClose={() => setRightTab("inspect")} />
                     )}
                     {toolsSub === "mcp-install" && (
                       <UnityMcpPanel
+                        embedded
                         projects={props.projects}
                         unity={props.unity}
                         onClose={() => setRightTab("inspect")}

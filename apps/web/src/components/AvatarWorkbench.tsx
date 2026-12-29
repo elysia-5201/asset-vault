@@ -2,7 +2,7 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { normalizePath } from "@core/pathnorm";
 import {
   analyzeWorkbenchItem, confirmImportPlan, createImportPlans, describeError, downloadImportRunReport, executeImportPlan, getImportPlan, getImportRun, getInventoryItems,
-  checkImportRunLocations, getJob, instantiateUnityPrefab, listImportPlans, locateImportRunAsset, mediaUrl, pingUnityAsset, retryImportRunFolderRename, scanAllWorkbench, unityStatus, workbenchAvatars, workbenchItems, type ImportLocationStatus,
+  checkImportRunLocations, getJob, instantiateUnityPrefab, listImportPlans, locateImportRunAsset, mediaUrl, pingUnityAsset, retryImportRunFolderRename, scanAllWorkbench, workbenchAvatars, workbenchItems, type ImportLocationStatus,
 } from "../api";
 import { getProjectTimelineJob, listProjectSnapshots, registerTimelineProject, startProjectTimelineJob } from "../project-timeline-api";
 import type { ImportPlan, PlanLatestRun, ImportRun, ImportRunUnit, WorkbenchAvatar, WorkbenchItem } from "../types";
@@ -799,6 +799,8 @@ export function AvatarWorkbench(props: {
   projects?: { id: number; name: string; path: string }[];
   unity: UnityLiveStatus;
   initialAvatarId?: number | null;
+  onImported?: () => void;
+  embedded?: boolean;
 }) {
   const { t } = useI18n();
   const tw = useWorkbenchT();
@@ -831,6 +833,11 @@ export function AvatarWorkbench(props: {
   const [conflict, setConflict] = useState<{ next: WorkbenchItem; previous: WorkbenchItem[] } | null>(null);
   const preferenceApplied = useRef(false);
   const loadoutDefaults = useRef(new Set<number>());
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
   const editor = props.unity.status;
   const editorPath = editor?.ok ? editor.editor?.projectPath : undefined;
   const [refreshingUnity, setRefreshingUnity] = useState(false);
@@ -1101,7 +1108,8 @@ export function AvatarWorkbench(props: {
     if (!canSubmit) return;
     setBusy(true); setActionError(""); setSnapProgress(""); setSubmitted([]); setSubmitErrors([]);
     try {
-      const current = await unityStatus().catch(() => null);
+      const current = await props.unity.refresh().catch(() => null);
+      if (!mountedRef.current) return;
       const currentPath = current?.ok ? current.editor?.projectPath : undefined;
       if (!currentPath || normalizePath(currentPath) !== normalizePath(projectPath.trim())) {
         setActionError(tWorkbench("aw.unityMismatch"));
@@ -1112,7 +1120,9 @@ export function AvatarWorkbench(props: {
           setSnapProgress(tWorkbench("aw.checkingSnap"));
           const savedMatch = savedProjects.find((p) => normalizePath(p.path) === normalizePath(projectPath.trim()));
           const projId = savedMatch ? savedMatch.id : (await registerTimelineProject(projectPath.trim())).id;
+          if (!mountedRef.current) return;
           const hist = await listProjectSnapshots(projId);
+          if (!mountedRef.current) return;
           const latestTs = hist.snapshots[0]?.createdAt ? Date.parse(hist.snapshots[0].createdAt) : 0;
           const needSnap = !latestTs || (Date.now() - latestTs > 5 * 60 * 1000);
           if (needSnap) {
@@ -1120,9 +1130,12 @@ export function AvatarWorkbench(props: {
             const label = tWorkbench("aw.snapLabel", { time: `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}` });
             setSnapProgress(tWorkbench("aw.takingSnap", { label }));
             const sjob = await startProjectTimelineJob(projId, { type: "capture", name: label, note: tWorkbench("aw.snapNote", { count: countToImport }) });
+            if (!mountedRef.current) return;
             for (let i = 0; i < 90; i++) {
               await new Promise((r) => setTimeout(r, 1000));
+              if (!mountedRef.current) return;
               const st = await getProjectTimelineJob(projId, sjob.id);
+              if (!mountedRef.current) return;
               if (st.state === "done") {
                 props.onToast("info", tWorkbench("aw.snapSavedToast", { label }));
                 break;
@@ -1136,16 +1149,21 @@ export function AvatarWorkbench(props: {
         } catch {
           /* 快照失败不阻断用户导入 */
         } finally {
-          setSnapProgress("");
+          if (mountedRef.current) setSnapProgress("");
         }
       }
+      if (!mountedRef.current) return;
       setPage("result");
+      let anySubmitted = false;
       for (const plan of readyPlans) {
         try {
           await confirmImportPlan(plan.id, riskAck);
           const ack = await executeImportPlan(plan.id);
           if (ack.jobId === null && ack.runId === null) throw new Error(tWorkbench("aw.execNoJob"));
-          setSubmitted((before) => [...before, { ...plan, jobId: ack.jobId, runId: ack.runId }]);
+          anySubmitted = true;
+          if (mountedRef.current) {
+            setSubmitted((before) => [...before, { ...plan, jobId: ack.jobId, runId: ack.runId }]);
+          }
           if (plan.rootFolderName && plan.folderRenamePreview?.status === "ready") {
             try {
               const names = recentFolderNames(projectPath).filter((name) => name !== plan.rootFolderName);
@@ -1153,10 +1171,15 @@ export function AvatarWorkbench(props: {
             } catch { /* optional folder suggestions */ }
           }
         } catch (e) {
-          setSubmitErrors((before) => [...before, titleOf(plan.itemId) + "：" + describeError(e)]);
+          if (mountedRef.current) {
+            setSubmitErrors((before) => [...before, titleOf(plan.itemId) + "：" + describeError(e)]);
+          }
         }
       }
-    } finally { setBusy(false); }
+      if (anySubmitted && mountedRef.current) {
+        props.onImported?.();
+      }
+    } finally { if (mountedRef.current) setBusy(false); }
   }
 
   function backToSelection() {
@@ -1203,20 +1226,9 @@ export function AvatarWorkbench(props: {
   const canInspect = !busy && picked.length > 0 && !!projectPath.trim() && !conflict
     && (!(loadout || recovery) || (!loading && !analysisBusy && !analysis));
 
-  return (
-    <div className="backdrop" onClick={() => { if (!busy) props.onClose(); }}>
-      <div className="drawer wb-drawer" role="dialog" aria-label={t("wb.title")} onClick={(e) => e.stopPropagation()}>
-        <div className="drawer-head">
-          <h3>{recovery ? tw("aw.titleRecovery", { name: focus?.title || recovery.source.relPath })
-            : loadout ? tw("aw.titleLoadout", { name: loadout.name })
-            : focusOnly && focus ? tw("aw.titleFocus", { name: focus.title || tw("aw.itemLabel", { id: focus.itemId }) }) : t("wb.title")}</h3>
-          <button className="btn tiny" disabled={busy} onClick={() => page === "history" ? backToSelection() : setPage("history")}>
-            {page === "history" ? t("wb.backToPick") : t("wb.importHistory")}
-          </button>
-          <button className="btn" data-dialog-close disabled={busy} onClick={props.onClose}>{recovery ? tw("aw.backToReport") : loadout ? tw("aw.backToLoadout") : t("common.close")}</button>
-        </div>
-
-        {page !== "history" && <div className="wb-project">
+  const content = (
+    <>
+      {page !== "history" && <div className="wb-project">
           <div className="row wrap">
             <b>{t("wb.targetProject")}</b>
             <Badge tone={matchesEditor ? "ok" : "warn"}>
@@ -1480,6 +1492,30 @@ export function AvatarWorkbench(props: {
           {(page === "result" ? submitted : history).map((plan) => <ImportResult key={plan.id} plan={plan} onToast={props.onToast} />)}
           {page === "result" && <button className="btn" disabled={busy} onClick={backToSelection}>{t("wb.backToPick")}</button>}
         </div>}
+    </>
+  );
+
+  if (props.embedded) {
+    return (
+      <section className="embedded-panel wb-drawer" aria-label={t("wb.title")}>
+        {content}
+      </section>
+    );
+  }
+
+  return (
+    <div className="backdrop" onClick={() => { if (!busy) props.onClose(); }}>
+      <div className="drawer wb-drawer" role="dialog" aria-label={t("wb.title")} onClick={(e) => e.stopPropagation()}>
+        <div className="drawer-head">
+          <h3>{recovery ? tw("aw.titleRecovery", { name: focus?.title || recovery.source.relPath })
+            : loadout ? tw("aw.titleLoadout", { name: loadout.name })
+            : focusOnly && focus ? tw("aw.titleFocus", { name: focus.title || tw("aw.itemLabel", { id: focus.itemId }) }) : t("wb.title")}</h3>
+          <button className="btn tiny" disabled={busy} onClick={() => page === "history" ? backToSelection() : setPage("history")}>
+            {page === "history" ? t("wb.backToPick") : t("wb.importHistory")}
+          </button>
+          <button className="btn" data-dialog-close disabled={busy} onClick={props.onClose}>{recovery ? tw("aw.backToReport") : loadout ? tw("aw.backToLoadout") : t("common.close")}</button>
+        </div>
+        {content}
       </div>
     </div>
   );
