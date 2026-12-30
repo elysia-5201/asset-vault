@@ -2627,10 +2627,17 @@ pub(super) async fn chat_in_thread_stream(
                                 ctx_project_path.as_deref(),
                                 locale,
                             );
-                            let Some(outcome) = (tokio::select! {
-                                biased;
-                                _ = wait_cancelled(&mut cancel_rx) => None,
-                                res = tool_fut => Some(res),
+                            let is_write_tool = agent_modding_tools::is_unity_write_tool(&fn_name);
+                            let Some(outcome) = (if is_write_tool {
+                                // Never drop an in-flight Unity write tool mid-execution: Unity's main thread
+                                // would still finish mutating the scene while history loses the actual outcome.
+                                Some(tool_fut.await)
+                            } else {
+                                tokio::select! {
+                                    biased;
+                                    _ = wait_cancelled(&mut cancel_rx) => None,
+                                    res = tool_fut => Some(res),
+                                }
                             }) else {
                                 run_bg.emit(
                                     "step",
@@ -2693,6 +2700,16 @@ pub(super) async fn chat_in_thread_stream(
                             "tool_call_id": tc_id,
                             "content": tool_content,
                         }));
+
+                        if run_bg.is_cancelled() {
+                            let cancel_payload = json!({
+                                "threadId": thread_id,
+                                "runId": run_bg.run_id,
+                            });
+                            run_bg.emit("cancelled", &cancel_payload);
+                            run_guard.reason = "cancelled";
+                            return;
+                        }
                     }
                     if !pending_vision_shots.is_empty() {
                         round_has_tool_images = true;

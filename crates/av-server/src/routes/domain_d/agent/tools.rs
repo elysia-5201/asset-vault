@@ -1209,7 +1209,6 @@ return "OK|"
 
             let guarded = format!("{}\n{body}", unity_project_guard(&target_project_path));
             let decode_b64 = |s: &str| -> String {
-                use std::iter::Iterator;
                 let bytes: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
                 let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
                 let mut vals = [0u8; 4];
@@ -1342,6 +1341,7 @@ return "OK|"
                         msg.clone(),
                         json!({
                             "ok": false,
+                            "error": "AVATAR_NOT_FOUND",
                             "errorCode": "AVATAR_NOT_FOUND",
                             "targetAvatarName": target_avatar_name,
                             "activeAvatars": active_avatars,

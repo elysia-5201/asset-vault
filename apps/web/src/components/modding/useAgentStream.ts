@@ -913,6 +913,8 @@ export function useAgentStream(params: UseAgentStreamParams) {
                     setPendingApproval(null);
                     setPendingAskUser(null);
                   }
+                  // Hand off to a fresh live SSE stream so the UI never stays stuck on a dead controller.
+                  void attachActiveRun(threadId);
                 } else {
                   setOptimisticUser(null);
                   setLiveThinking("");
@@ -1077,6 +1079,8 @@ export function useAgentStream(params: UseAgentStreamParams) {
                     setPendingApproval(null);
                     setPendingAskUser(null);
                   }
+                  // Hand off to a fresh live SSE stream so the UI never stays stuck on a dead controller.
+                  void attachActiveRun(threadId);
                 } else {
                   setOptimisticUser(null);
                   setLiveThinking("");
