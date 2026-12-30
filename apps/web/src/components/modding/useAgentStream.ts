@@ -9,14 +9,22 @@ import {
   type WheelEvent,
 } from "react";
 import {
+  cancelAgentRun,
   compactAgentThread,
   createAgentThread,
   describeError,
+  respondAgentInteraction,
   streamAgentChat,
   type AgentStreamStep,
 } from "../../api";
 import { formatTokenCount } from "../../ai-providers";
-import type { AgentAttachment, AgentMessage, AgentThread } from "../../types";
+import type {
+  AgentApprovalRequest,
+  AgentAskUserRequest,
+  AgentAttachment,
+  AgentMessage,
+  AgentThread,
+} from "../../types";
 import { useI18n } from "../../i18n";
 import { useWorkbenchT } from "../../i18n/modules/workbench";
 import type { OptimisticUserMessage } from "./agentRenderers";
@@ -38,6 +46,7 @@ export type UseAgentStreamParams = {
   setErrorMsg: Dispatch<SetStateAction<string>>;
   setCtxWarnDismissed: Dispatch<SetStateAction<boolean>>;
   supportsLiveBalance: boolean;
+  contextWindow: number;
   refreshQuota: (tid: number | null, refreshBalance: boolean) => Promise<void>;
   onToast: (kind: "ok" | "bad" | "info", text: string) => void;
 };
@@ -60,6 +69,7 @@ export function useAgentStream(params: UseAgentStreamParams) {
     setErrorMsg,
     setCtxWarnDismissed,
     supportsLiveBalance,
+    contextWindow,
     refreshQuota,
     onToast,
   } = params;
@@ -73,12 +83,17 @@ export function useAgentStream(params: UseAgentStreamParams) {
   const [liveThinking, setLiveThinking] = useState("");
   const [liveContent, setLiveContent] = useState("");
   const [liveSteps, setLiveSteps] = useState<AgentStreamStep[]>([]);
+  const [pendingApproval, setPendingApproval] = useState<AgentApprovalRequest | null>(null);
+  const [pendingAskUser, setPendingAskUser] = useState<AgentAskUserRequest | null>(null);
+  const [interactionBusy, setInteractionBusy] = useState(false);
+  const [lastPrunedTokens, setLastPrunedTokens] = useState(0);
 
   // Smart sticky auto-scroll state
   const messagesBoxRef = useRef<HTMLDivElement | null>(null);
   const stickyBottomRef = useRef(true);
   const [showScrollDown, setShowScrollDown] = useState(false);
   const streamAbortRef = useRef<AbortController | null>(null);
+  const activeStreamThreadIdRef = useRef<number | null>(null);
 
   useEffect(() => {
     return () => {
@@ -127,21 +142,87 @@ export function useAgentStream(params: UseAgentStreamParams) {
 
   useEffect(() => {
     scrollToBottom(false);
-  }, [messages.length, optimisticUser, sending, liveThinking, liveContent, liveSteps.length, scrollToBottom]);
+  }, [
+    messages.length,
+    optimisticUser,
+    sending,
+    liveThinking,
+    liveContent,
+    liveSteps.length,
+    pendingApproval,
+    pendingAskUser,
+    scrollToBottom,
+  ]);
 
   const abortAndResetStream = useCallback(() => {
     streamAbortRef.current?.abort();
     streamAbortRef.current = null;
+    activeStreamThreadIdRef.current = null;
     setSending(false);
     setOptimisticUser(null);
     setLiveThinking("");
     setLiveContent("");
     setLiveSteps([]);
+    setPendingApproval(null);
+    setPendingAskUser(null);
+    setInteractionBusy(false);
+    setLastPrunedTokens(0);
   }, []);
 
   const stopStreaming = useCallback(() => {
+    const tid = activeStreamThreadIdRef.current ?? activeThreadId;
+    if (tid) {
+      void cancelAgentRun(tid).catch(() => { /* ignore */ });
+    }
+    setPendingApproval(null);
+    setPendingAskUser(null);
+    setInteractionBusy(false);
     streamAbortRef.current?.abort();
-  }, []);
+  }, [activeThreadId]);
+
+  const submitApproval = useCallback(
+    async (decision: "approve_once" | "approve_session" | "reject", reason?: string) => {
+      const req = pendingApproval;
+      const tid = activeStreamThreadIdRef.current ?? activeThreadId;
+      if (!req || !tid || interactionBusy) return;
+      setInteractionBusy(true);
+      try {
+        await respondAgentInteraction(tid, req.interactionId, {
+          kind: "approval",
+          decision,
+          reason,
+        });
+        setPendingApproval((prev) => (prev?.interactionId === req.interactionId ? null : prev));
+      } catch (e) {
+        onToast("bad", tw("ag.interactionErr", { err: describeError(e) }));
+      } finally {
+        setInteractionBusy(false);
+      }
+    },
+    [pendingApproval, activeThreadId, interactionBusy, onToast, tw],
+  );
+
+  const submitAskUser = useCallback(
+    async (selectedIds: string[], customText?: string) => {
+      const req = pendingAskUser;
+      const tid = activeStreamThreadIdRef.current ?? activeThreadId;
+      if (!req || !tid || interactionBusy) return;
+      setInteractionBusy(true);
+      try {
+        await respondAgentInteraction(tid, req.interactionId, {
+          kind: "ask_user",
+          selectedIds,
+          customText,
+        });
+        setPendingAskUser((prev) => (prev?.interactionId === req.interactionId ? null : prev));
+      } catch (e) {
+        onToast("bad", tw("ag.interactionErr", { err: describeError(e) }));
+      } finally {
+        setInteractionBusy(false);
+      }
+    },
+    [pendingAskUser, activeThreadId, interactionBusy, onToast, tw],
+  );
 
   const handleCompactThread = async (compactAll = false) => {
     if (!activeThreadId || compacting || sending) return;
@@ -204,12 +285,51 @@ export function useAgentStream(params: UseAgentStreamParams) {
     onTitle: ({ thread }: { thread: AgentThread }) => {
       setThreads((prev) => prev.map((t) => (t.id === thread.id ? thread : t)));
     },
+    onApprovalRequest: (req: AgentApprovalRequest) => {
+      setPendingApproval(req);
+    },
+    onAskUserRequest: (req: AgentAskUserRequest) => {
+      setPendingAskUser(req);
+    },
+    onInteractionResolved: (data: { interactionId: string; kind: string; status: string }) => {
+      setPendingApproval((prev) => (prev?.interactionId === data.interactionId ? null : prev));
+      setPendingAskUser((prev) => (prev?.interactionId === data.interactionId ? null : prev));
+    },
+    onCompacted: (data: {
+      thread: AgentThread;
+      compactedCount: number;
+      summary: string;
+      estimatedTokensAfter: number;
+      prunedTokensSaved?: number;
+      automatic?: boolean;
+    }) => {
+      setThreads((prev) => prev.map((t) => (t.id === data.thread.id ? data.thread : t)));
+      setCtxWarnDismissed(false);
+      if (typeof data.prunedTokensSaved === "number" && data.prunedTokensSaved > 0) {
+        setLastPrunedTokens((prev) => Math.max(prev, data.prunedTokensSaved!));
+      }
+      onToast(
+        "info",
+        tw(data.automatic ? "ag.autoCompacted" : "ag.compacted", {
+          count: data.compactedCount,
+          tokens: formatTokenCount(data.estimatedTokensAfter),
+        }),
+      );
+    },
+    onContextPruned: (data: { prunedCount: number; tokensSaved: number; totalPrunedSaved: number }) => {
+      if (data.totalPrunedSaved > 0) {
+        setLastPrunedTokens(data.totalPrunedSaved);
+      }
+    },
     onDone: (data: { thread: AgentThread; assistantMessage: AgentMessage }) => {
       state.onFinished?.();
       setOptimisticUser(null);
       setLiveThinking("");
       setLiveContent("");
       setLiveSteps([]);
+      setPendingApproval(null);
+      setPendingAskUser(null);
+      setInteractionBusy(false);
       setMessages((prev) => (
         prev.some((m) => m.id === data.assistantMessage.id)
           ? prev
@@ -273,6 +393,8 @@ export function useAgentStream(params: UseAgentStreamParams) {
         setActiveThreadId(threadId);
       }
 
+      activeStreamThreadIdRef.current = threadId;
+
       await streamAgentChat(
         threadId,
         {
@@ -280,6 +402,7 @@ export function useAgentStream(params: UseAgentStreamParams) {
           skillIds: pinnedSkillIds,
           attachments: atts,
           locale,
+          contextWindow,
           context: {
             selectedItemId: selectedItemId ?? null,
             avatarName: activeAvatarName ?? null,
@@ -334,6 +457,10 @@ export function useAgentStream(params: UseAgentStreamParams) {
       if (streamAbortRef.current === ctl) {
         streamAbortRef.current = null;
       }
+      activeStreamThreadIdRef.current = null;
+      setPendingApproval(null);
+      setPendingAskUser(null);
+      setInteractionBusy(false);
       setSending(false);
     }
   };
@@ -364,12 +491,14 @@ export function useAgentStream(params: UseAgentStreamParams) {
     let streamErrorText = "";
 
     try {
+      activeStreamThreadIdRef.current = activeThreadId;
       await streamAgentChat(
         activeThreadId,
         {
           regenerate: true,
           skillIds: pinnedSkillIds,
           locale,
+          contextWindow,
           context: {
             selectedItemId: selectedItemId ?? null,
             avatarName: activeAvatarName ?? null,
@@ -411,6 +540,10 @@ export function useAgentStream(params: UseAgentStreamParams) {
       if (streamAbortRef.current === ctl) {
         streamAbortRef.current = null;
       }
+      activeStreamThreadIdRef.current = null;
+      setPendingApproval(null);
+      setPendingAskUser(null);
+      setInteractionBusy(false);
       setSending(false);
     }
   };
@@ -422,6 +555,10 @@ export function useAgentStream(params: UseAgentStreamParams) {
     liveThinking,
     liveContent,
     liveSteps,
+    pendingApproval,
+    pendingAskUser,
+    interactionBusy,
+    lastPrunedTokens,
     messagesBoxRef,
     showScrollDown,
     lastAssistantMsgId,
@@ -433,5 +570,7 @@ export function useAgentStream(params: UseAgentStreamParams) {
     handleCompactThread,
     sendMessage,
     regenerateLastReply,
+    submitApproval,
+    submitAskUser,
   };
 }

@@ -10,12 +10,62 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::time::Duration;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnityWritePolicy {
+    ReadOnly,
+    Approve,
+    Auto,
+}
+
+impl UnityWritePolicy {
+    pub fn from_db(policy_raw: &str, legacy_allow_write: &str) -> Self {
+        match policy_raw.trim().to_ascii_lowercase().as_str() {
+            "readonly" => Self::ReadOnly,
+            "approve" => Self::Approve,
+            "auto" => Self::Auto,
+            _ => {
+                if legacy_allow_write.trim() == "1" {
+                    Self::Approve
+                } else {
+                    Self::ReadOnly
+                }
+            }
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ReadOnly => "readonly",
+            Self::Approve => "approve",
+            Self::Auto => "auto",
+        }
+    }
+
+    pub fn allows_write(&self) -> bool {
+        !matches!(self, Self::ReadOnly)
+    }
+}
+
+pub(super) fn infer_model_context_window(provider: &str, model: &str) -> u64 {
+    let p = provider.trim().to_ascii_lowercase();
+    let m = model.trim().to_ascii_lowercase();
+    if m.contains("gemini") || p == "gemini" || m.contains("gpt-4.1") || m.contains("gpt-5") {
+        1_000_000
+    } else if m.contains("claude") || p == "anthropic" {
+        200_000
+    } else {
+        // Covers deepseek, gpt-4o, qwen, glm, moonshot, kimi, doubao, and default fallback.
+        128_000
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct AgentConfig {
     pub(super) provider: String,
     pub(super) api_base: String,
     pub(super) api_key: String,
     pub(super) model: String,
+    pub(super) write_policy: UnityWritePolicy,
     pub(super) allow_unity_write: bool,
     pub(super) auto_snapshot: bool,
     pub(super) custom_instructions: String,
@@ -88,7 +138,10 @@ pub(super) fn load_agent_config(conn: &Connection) -> AgentConfig {
     let mut api_base = load_setting(conn, "agent_api_base");
     let mut api_key = load_setting(conn, "agent_api_key");
     let mut model = load_setting(conn, "agent_model");
-    let allow_unity_write = load_setting(conn, "agent_allow_unity_write") == "1";
+    let write_policy_raw = load_setting(conn, "agent_unity_write_policy");
+    let legacy_allow_write = load_setting(conn, "agent_allow_unity_write");
+    let write_policy = UnityWritePolicy::from_db(&write_policy_raw, &legacy_allow_write);
+    let allow_unity_write = write_policy.allows_write();
     let auto_snapshot = load_setting(conn, "agent_auto_snapshot") != "0";
     let custom_instructions = load_setting(conn, "agent_custom_instructions");
 
@@ -136,6 +189,7 @@ pub(super) fn load_agent_config(conn: &Connection) -> AgentConfig {
         api_base,
         api_key,
         model,
+        write_policy,
         allow_unity_write,
         auto_snapshot,
         custom_instructions,
@@ -265,6 +319,7 @@ pub(super) async fn test_connection(
             api_base,
             api_key,
             model,
+            write_policy: UnityWritePolicy::ReadOnly,
             allow_unity_write: false,
             auto_snapshot: false,
             custom_instructions: String::new(),

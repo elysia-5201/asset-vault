@@ -3347,3 +3347,259 @@ body.mod-dragging-cursor, body.mod-dragging-cursor * { cursor: grabbing !importa
   background: rgba(240, 106, 92, 0.08);
 }
 .mig-error-reason { color: var(--bad); margin-top: 2px; }
+
+/* ---------------- AI Agent Wave A: 3-tier write policy & interaction cards ---------------- */
+.agent-policy-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  gap: 2px;
+  border-radius: 7px;
+  border: 1px solid var(--line-soft);
+  background: var(--surface-inset);
+  user-select: none;
+}
+.agent-policy-btn {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--fg-dim);
+  font-size: 11px;
+  font-weight: 550;
+  padding: 2px 7px;
+  border-radius: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+.agent-policy-btn:hover:not(:disabled) {
+  color: var(--fg);
+  background: var(--surface-hover, rgba(255, 255, 255, 0.06));
+}
+.agent-policy-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.agent-policy-btn.active.tone-readonly {
+  background: var(--bg-panel);
+  border-color: var(--line-hi);
+  color: var(--fg);
+}
+.agent-policy-btn.active.tone-approve {
+  background: rgba(235, 176, 56, 0.16);
+  border-color: rgba(235, 176, 56, 0.55);
+  color: var(--warn);
+}
+.agent-policy-btn.active.tone-auto {
+  background: rgba(240, 106, 92, 0.16);
+  border-color: rgba(240, 106, 92, 0.55);
+  color: var(--bad);
+}
+:root[data-theme="light"] .agent-policy-btn.active.tone-approve {
+  color: #8a5600;
+}
+
+.agent-pruned-tag {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--accent);
+  background: rgba(104, 164, 255, 0.12);
+  border: 1px solid rgba(104, 164, 255, 0.3);
+}
+.agent-pruned-banner {
+  color: var(--fg-dim);
+}
+
+.agent-interaction-card {
+  margin: 8px 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line-hi);
+  background: var(--bg-card);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12px;
+}
+.agent-approval-card {
+  border-color: rgba(235, 176, 56, 0.65);
+  background: linear-gradient(180deg, rgba(235, 176, 56, 0.1) 0%, var(--bg-card) 100%);
+}
+.agent-ask-card {
+  border-color: rgba(104, 164, 255, 0.6);
+  background: linear-gradient(180deg, rgba(104, 164, 255, 0.1) 0%, var(--bg-card) 100%);
+}
+.agent-interaction-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.agent-interaction-title {
+  font-weight: 650;
+  font-size: 12.5px;
+  color: var(--fg);
+}
+.agent-approval-card .agent-interaction-title {
+  color: var(--warn);
+}
+.agent-ask-card .agent-interaction-title {
+  color: var(--accent);
+}
+:root[data-theme="light"] .agent-approval-card .agent-interaction-title {
+  color: #8a5600;
+}
+.agent-interaction-tool-badge {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface-inset);
+  color: var(--fg-dim);
+}
+.agent-interaction-label {
+  font-weight: 550;
+  color: var(--fg);
+}
+.agent-interaction-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+}
+.agent-interaction-meta-row {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+}
+.agent-interaction-meta-key {
+  color: var(--fg-mute);
+  flex: none;
+}
+.agent-interaction-meta-val {
+  color: var(--fg-dim);
+  word-break: break-all;
+}
+.agent-approval-snapshot-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  align-self: flex-start;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  color: var(--ok);
+  background: rgba(60, 208, 128, 0.12);
+  border: 1px solid rgba(60, 208, 128, 0.35);
+}
+.agent-approval-code {
+  border: 1px solid var(--line-soft);
+  border-radius: 7px;
+  background: var(--surface-inset);
+  padding: 5px 8px;
+  font-size: 11.5px;
+}
+.agent-approval-code > summary {
+  cursor: pointer;
+  color: var(--fg-dim);
+  font-weight: 550;
+  user-select: none;
+}
+.agent-approval-code pre {
+  margin: 6px 0 0;
+  max-height: 220px;
+  overflow: auto;
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--fg);
+}
+.agent-interaction-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+.agent-reject-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+.agent-reject-row input {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface-input);
+  color: var(--fg);
+  font-size: 11.5px;
+}
+.agent-ask-question {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--fg);
+  white-space: pre-wrap;
+}
+.agent-ask-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.agent-ask-option {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  text-align: left;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface-inset);
+  color: var(--fg);
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+.agent-ask-option:hover:not(:disabled) {
+  border-color: rgba(104, 164, 255, 0.55);
+  background: rgba(104, 164, 255, 0.08);
+}
+.agent-ask-option.selected {
+  border-color: var(--accent);
+  background: rgba(104, 164, 255, 0.16);
+}
+.agent-ask-option:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+.agent-ask-option-label {
+  font-weight: 600;
+  font-size: 12px;
+  color: var(--fg);
+}
+.agent-ask-option-desc {
+  font-size: 11px;
+  color: var(--fg-dim);
+  line-height: 1.4;
+}
+.agent-ask-custom input {
+  width: 100%;
+  height: 30px;
+  padding: 4px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--surface-input);
+  color: var(--fg);
+  font-size: 12px;
+}

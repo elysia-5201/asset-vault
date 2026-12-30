@@ -86,7 +86,10 @@ pub(super) async fn mcp_info_handler(State(state): State<AppState>) -> ApiResult
             Ok((cfg, auth_required))
         })
         .await?;
-    let tools = agent_tool_definitions(cfg.allow_unity_write);
+    let tools: Vec<Value> = agent_tool_definitions(cfg.allow_unity_write)
+        .into_iter()
+        .filter(|t| t.pointer("/function/name").and_then(|v| v.as_str()) != Some("ask_user"))
+        .collect();
     Ok(Json(json!({
         "name": "asset-vault-mcp",
         "version": state.version,
@@ -148,8 +151,12 @@ async fn mcp_rpc_dispatch(state: &AppState, req: Value) -> Option<Value> {
                 .into_iter()
                 .filter_map(|t| {
                     let f = t.get("function")?;
+                    let name = f.get("name")?;
+                    if name.as_str() == Some("ask_user") {
+                        return None;
+                    }
                     Some(json!({
-                        "name": f.get("name")?,
+                        "name": name,
                         "description": f.get("description").cloned().unwrap_or_else(|| json!("")),
                         "inputSchema": f.get("parameters").cloned().unwrap_or_else(|| json!({ "type": "object", "properties": {} }))
                     }))

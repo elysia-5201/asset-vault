@@ -511,8 +511,15 @@ fn settings_payload(state: &AppState) -> ApiResult<Value> {
         .unwrap_or_default()
         .trim()
         .to_string();
-    let agent_allow_unity_write =
-        get_setting_val(&state.db, "agent_allow_unity_write")?.unwrap_or_default() == "1";
+    let agent_write_policy_raw =
+        get_setting_val(&state.db, "agent_unity_write_policy")?.unwrap_or_default();
+    let agent_allow_unity_write_raw =
+        get_setting_val(&state.db, "agent_allow_unity_write")?.unwrap_or_default();
+    let agent_write_policy = crate::routes::domain_d::agent::config::UnityWritePolicy::from_db(
+        &agent_write_policy_raw,
+        &agent_allow_unity_write_raw,
+    );
+    let agent_allow_unity_write = agent_write_policy.allows_write();
     let agent_auto_snapshot =
         get_setting_val(&state.db, "agent_auto_snapshot")?.unwrap_or_default() != "0";
     let agent_custom_instructions =
@@ -589,6 +596,10 @@ fn settings_payload(state: &AppState) -> ApiResult<Value> {
         m.insert("agentApiBase".into(), json!(agent_api_base));
         m.insert("agentApiKeySet".into(), json!(agent_api_key_set));
         m.insert("agentModel".into(), json!(agent_model));
+        m.insert(
+            "agentUnityWritePolicy".into(),
+            json!(agent_write_policy.as_str()),
+        );
         m.insert("agentAllowUnityWrite".into(), json!(agent_allow_unity_write));
         m.insert("agentAutoSnapshot".into(), json!(agent_auto_snapshot));
         m.insert("agentCustomInstructions".into(), json!(agent_custom_instructions));
@@ -792,6 +803,23 @@ async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>) ->
         Some(Value::Null) => Some(String::new()),
         Some(Value::String(s)) => Some(s.trim().to_string()),
         Some(_) => return Err(ApiError(AppError::invalid("agentModel 必须是字符串"))),
+        None => None,
+    };
+    let next_agent_write_policy: Option<String> = match body.get("agentUnityWritePolicy") {
+        Some(Value::String(s)) => {
+            let v = s.trim().to_ascii_lowercase();
+            if !matches!(v.as_str(), "readonly" | "approve" | "auto") {
+                return Err(ApiError(AppError::invalid(
+                    "agentUnityWritePolicy 只能是 readonly、approve 或 auto",
+                )));
+            }
+            Some(v)
+        }
+        Some(_) => {
+            return Err(ApiError(AppError::invalid(
+                "agentUnityWritePolicy 只能是 readonly、approve 或 auto",
+            )))
+        }
         None => None,
     };
     let next_agent_allow_unity_write = body.get("agentAllowUnityWrite").and_then(|v| v.as_bool());
@@ -1022,8 +1050,33 @@ async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>) ->
             set_setting_val(&state.db, "agent_model", Some(am))?;
         }
     }
-    if let Some(v) = next_agent_allow_unity_write {
-        set_setting_val(&state.db, "agent_allow_unity_write", Some(if v { "1" } else { "0" }))?;
+    if let Some(ref policy) = next_agent_write_policy {
+        set_setting_val(&state.db, "agent_unity_write_policy", Some(policy))?;
+        let allow = policy != "readonly";
+        set_setting_val(
+            &state.db,
+            "agent_allow_unity_write",
+            Some(if allow { "1" } else { "0" }),
+        )?;
+    } else if let Some(v) = next_agent_allow_unity_write {
+        set_setting_val(
+            &state.db,
+            "agent_allow_unity_write",
+            Some(if v { "1" } else { "0" }),
+        )?;
+        if !v {
+            set_setting_val(&state.db, "agent_unity_write_policy", Some("readonly"))?;
+        } else {
+            let cur_raw = get_setting_val(&state.db, "agent_unity_write_policy")?
+                .unwrap_or_default();
+            let cur_policy = crate::routes::domain_d::agent::config::UnityWritePolicy::from_db(
+                &cur_raw,
+                "0",
+            );
+            if cur_policy == crate::routes::domain_d::agent::config::UnityWritePolicy::ReadOnly {
+                set_setting_val(&state.db, "agent_unity_write_policy", Some("approve"))?;
+            }
+        }
     }
     if let Some(v) = next_agent_auto_snapshot {
         set_setting_val(&state.db, "agent_auto_snapshot", Some(if v { "1" } else { "0" }))?;

@@ -180,6 +180,7 @@ pub(super) async fn list_threads(
         "configReady": cfg.is_ready(),
         "provider": cfg.provider,
         "model": cfg.model,
+        "unityWritePolicy": cfg.write_policy.as_str(),
         "allowUnityWrite": cfg.allow_unity_write,
     })))
 }

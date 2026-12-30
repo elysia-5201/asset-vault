@@ -1,7 +1,8 @@
 use super::config::{
-    build_openai_endpoint, estimate_tokens, load_agent_config, locale_prompt_rule,
-    record_usage_log, resolve_agent_locale, AgentConfig,
+    build_openai_endpoint, estimate_tokens, infer_model_context_window, load_agent_config,
+    locale_prompt_rule, record_usage_log, resolve_agent_locale, AgentConfig, UnityWritePolicy,
 };
+use super::runtime::{ActiveAgentRun, ApprovalDecision};
 use super::threads::{save_data_url_image, thread_json};
 use super::tools::{
     agent_tool_definitions, execute_agent_tool, tool_display_label, truncate_str,
@@ -21,6 +22,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::convert::Infallible;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 struct ThinkTagSplitter {
@@ -621,27 +623,115 @@ async fn generate_short_title(
     Some(truncate_str(cleaned, max_len))
 }
 
-pub(super) async fn compact_thread_handler(
-    State(state): State<AppState>,
-    Path(thread_id): Path<i64>,
-    body: Option<Json<Value>>,
-) -> ApiResult<Json<Value>> {
-    let compact_all = body
-        .as_ref()
-        .and_then(|b| b.get("compactAll"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let req_locale = body
-        .as_ref()
-        .and_then(|b| b.get("locale"))
-        .and_then(|v| v.as_str());
+const PRUNE_MARKER: &str = "[...已裁剪较早工具输出：";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct PruneReport {
+    pub pruned_count: usize,
+    pub tokens_saved: u64,
+}
+
+pub(super) fn prune_old_tool_results(
+    llm_messages: &mut [Value],
+    keep_recent_tool_rounds: usize,
+) -> PruneReport {
+    let mut tool_groups: Vec<Vec<usize>> = Vec::new();
+    let mut in_tool_group = false;
+    for (idx, msg) in llm_messages.iter().enumerate() {
+        let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
+        if role == "tool" {
+            if !in_tool_group {
+                tool_groups.push(vec![idx]);
+                in_tool_group = true;
+            } else if let Some(last) = tool_groups.last_mut() {
+                last.push(idx);
+            }
+        } else {
+            in_tool_group = false;
+        }
+    }
+
+    if tool_groups.len() <= keep_recent_tool_rounds {
+        return PruneReport::default();
+    }
+
+    let cutoff = tool_groups.len() - keep_recent_tool_rounds;
+    let mut report = PruneReport::default();
+    for group in &tool_groups[..cutoff] {
+        for &idx in group {
+            let Some(content) = llm_messages[idx].get("content").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if content.contains(PRUNE_MARKER) {
+                continue;
+            }
+            let char_len = content.chars().count();
+            if char_len <= 300 {
+                continue;
+            }
+            let before_tokens = estimate_tokens(content);
+            let preview = truncate_str(content, 260);
+            let replacement = format!(
+                "{preview}\n\n{PRUNE_MARKER}原长 {char_len} 字符 / 约 {before_tokens} tokens，如需完整内容可重新调用对应只读工具]"
+            );
+            let after_tokens = estimate_tokens(&replacement);
+            llm_messages[idx]["content"] = Value::String(replacement);
+            report.pruned_count += 1;
+            report.tokens_saved += before_tokens.saturating_sub(after_tokens);
+        }
+    }
+    report
+}
+
+fn estimate_messages_tokens(llm_messages: &[Value]) -> u64 {
+    let mut est = 0u64;
+    for m in llm_messages {
+        if let Some(s) = m.get("content").and_then(|v| v.as_str()) {
+            est += estimate_tokens(s);
+        } else if let Some(arr) = m.get("content").and_then(|v| v.as_array()) {
+            for part in arr {
+                if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+                    est += estimate_tokens(t);
+                } else if part.get("type").and_then(|v| v.as_str()) == Some("image_url") {
+                    est += 1024;
+                }
+            }
+        }
+        if let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_array()) {
+            for tc in tcs {
+                if let Some(args) = tc.pointer("/function/arguments").and_then(|v| v.as_str()) {
+                    est += estimate_tokens(args);
+                }
+            }
+        }
+    }
+    est
+}
+
+pub(super) struct CompactionOutcome {
+    pub thread: Value,
+    pub compacted_count: usize,
+    pub summary: String,
+    pub estimated_tokens_after: u64,
+}
+
+pub(super) async fn perform_thread_compaction(
+    state: &AppState,
+    thread_id: i64,
+    compact_all: bool,
+    req_locale: Option<&str>,
+) -> Result<CompactionOutcome, AppError> {
+    let _lock = state
+        .agent_runtime
+        .try_lock_compaction(thread_id)
+        .ok_or_else(|| AppError::conflict("该对话正在执行上下文压缩，请稍候"))?;
 
     let (cfg, locale, prev_summary, prev_compacted_id, uncompacted) = {
         let conn = state.db.conn()?;
         let cfg = load_agent_config(&conn);
         let locale = resolve_agent_locale(&conn, req_locale);
         if !cfg.is_ready() {
-            return Err(ApiError(AppError::invalid("尚未配置 AI 模型 API，无法执行上下文压缩")));
+            return Err(AppError::invalid("尚未配置 AI 模型 API，无法执行上下文压缩"));
         }
         let row: Option<(Option<String>, i64)> = conn
             .query_row(
@@ -649,26 +739,30 @@ pub(super) async fn compact_thread_handler(
                 [thread_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .optional()?;
+            .optional()
+            .map_err(|e| AppError::internal(e.to_string()))?;
         let Some((prev_sum, prev_cid)) = row else {
-            return Err(ApiError(AppError::not_found("对话不存在")));
+            return Err(AppError::not_found("对话不存在"));
         };
-        let mut stmt = conn.prepare(
-            "SELECT id, role, content FROM agent_messages WHERE thread_id = ?1 AND id > ?2 ORDER BY id ASC",
-        )?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, role, content FROM agent_messages WHERE thread_id = ?1 AND id > ?2 ORDER BY id ASC",
+            )
+            .map_err(|e| AppError::internal(e.to_string()))?;
         let rows: Vec<(i64, String, String)> = stmt
             .query_map(params![thread_id, prev_cid], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })?
+            })
+            .map_err(|e| AppError::internal(e.to_string()))?
             .filter_map(|r| r.ok())
             .collect();
         (cfg, locale, prev_sum.unwrap_or_default(), prev_cid, rows)
     };
 
     if uncompacted.len() < 2 {
-        return Err(ApiError(AppError::invalid(
+        return Err(AppError::invalid(
             "当前未压缩的消息少于 2 条，暂无需压缩",
-        )));
+        ));
     }
 
     let split_idx = if !compact_all && uncompacted.len() >= 4 {
@@ -732,7 +826,7 @@ pub(super) async fn compact_thread_handler(
     let client = state.booth.client();
     let (summary, usage) = call_llm_simple(&client, &cfg, &msgs, 1200, 60).await?;
     if summary.trim().is_empty() {
-        return Err(ApiError(AppError::upstream("上下文压缩返回了空摘要")));
+        return Err(AppError::upstream("上下文压缩返回了空摘要"));
     }
 
     let mut est_after = estimate_tokens(&summary) + 600;
@@ -757,7 +851,8 @@ pub(super) async fn compact_thread_handler(
                 now,
                 thread_id,
             ],
-        )?;
+        )
+        .map_err(|e| AppError::internal(e.to_string()))?;
         record_usage_log(
             &conn,
             Some(thread_id),
@@ -770,12 +865,37 @@ pub(super) async fn compact_thread_handler(
         thread_json(&conn, thread_id)?.ok_or_else(|| AppError::not_found("对话不存在"))?
     };
 
+    Ok(CompactionOutcome {
+        thread: updated_thread,
+        compacted_count: to_compact.len(),
+        summary,
+        estimated_tokens_after: est_after,
+    })
+}
+
+pub(super) async fn compact_thread_handler(
+    State(state): State<AppState>,
+    Path(thread_id): Path<i64>,
+    body: Option<Json<Value>>,
+) -> ApiResult<Json<Value>> {
+    let compact_all = body
+        .as_ref()
+        .and_then(|b| b.get("compactAll"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let req_locale = body
+        .as_ref()
+        .and_then(|b| b.get("locale"))
+        .and_then(|v| v.as_str());
+
+    let outcome = perform_thread_compaction(&state, thread_id, compact_all, req_locale).await?;
+
     Ok(Json(json!({
         "ok": true,
-        "thread": updated_thread,
-        "compactedCount": to_compact.len(),
-        "summary": summary,
-        "estimatedTokensAfter": est_after,
+        "thread": outcome.thread,
+        "compactedCount": outcome.compacted_count,
+        "summary": outcome.summary,
+        "estimatedTokensAfter": outcome.estimated_tokens_after,
     })))
 }
 
@@ -1264,6 +1384,10 @@ pub(super) async fn chat_in_thread_stream(
 
     let ctx = body.get("context");
     let req_locale = body.get("locale").and_then(|v| v.as_str());
+    let req_context_window = body
+        .get("contextWindow")
+        .and_then(|v| v.as_u64())
+        .map(|w| w.clamp(8_192, 2_000_000));
     let ctx_item_id = ctx.and_then(|c| c.get("selectedItemId")).and_then(|v| v.as_i64());
     let ctx_avatar = ctx
         .and_then(|c| c.get("avatarName"))
@@ -1454,10 +1578,22 @@ pub(super) async fn chat_in_thread_stream(
         )
     };
     let has_images = !turn_image_data_urls.is_empty();
+    let context_window = req_context_window
+        .unwrap_or_else(|| infer_model_context_window(&cfg.provider, &cfg.model));
 
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(128);
 
     tokio::spawn(async move {
+        struct RunFinishGuard(Arc<ActiveAgentRun>);
+        impl Drop for RunFinishGuard {
+            fn drop(&mut self) {
+                self.0.mark_finished();
+            }
+        }
+        let run = state.agent_runtime.start_run(thread_id);
+        let _run_guard = RunFinishGuard(Arc::clone(&run));
+        let mut cancel_rx = run.subscribe_cancel();
+
         let user_msg_json = json!({
             "id": user_msg_id,
             "threadId": thread_id,
@@ -1468,14 +1604,13 @@ pub(super) async fn chat_in_thread_stream(
             "attachments": stored_attachments,
             "createdAt": user_msg_at,
         });
-        if tx
-            .send(sse_json(
-                "start",
-                &json!({ "thread": initial_thread, "userMessage": user_msg_json }),
-            ))
-            .await
-            .is_err()
-        {
+        let start_payload = json!({
+            "runId": run.run_id,
+            "thread": initial_thread,
+            "userMessage": user_msg_json,
+        });
+        run.emit("start", &start_payload);
+        if tx.send(sse_json("start", &start_payload)).await.is_err() {
             return;
         }
 
@@ -1543,6 +1678,7 @@ pub(super) async fn chat_in_thread_stream(
         }
 
         let enriched_user_text = format!("{user_text}{attached_items_context}");
+        let mut current_turn_start_idx = llm_messages.len();
         if has_images {
             let mut parts = vec![json!({ "type": "text", "text": enriched_user_text })];
             for data_url in &turn_image_data_urls {
@@ -1563,6 +1699,8 @@ pub(super) async fn chat_in_thread_stream(
         let mut final_reply = String::new();
         let mut use_tools = true;
         let mut step_seq = 0usize;
+        let mut total_pruned_saved: u64 = 0;
+        let mut auto_compacted_this_turn = false;
 
         let mut last_prompt_tokens: u64 = 0;
         let mut sum_prompt_tokens: u64 = 0;
@@ -1593,9 +1731,92 @@ pub(super) async fn chat_in_thread_stream(
         let mut round_has_tool_images = false;
         let mut snapshot_taken_this_turn = false;
         for round in 0..10 {
-            if tx.is_closed() {
-                return;
+            if tx.is_closed() || run.is_cancelled() {
+                break;
             }
+
+            // Stage 1: prune older tool results (>2 rounds ago, >300 chars) in-place.
+            let prune_report = prune_old_tool_results(&mut llm_messages, 2);
+            if prune_report.pruned_count > 0 {
+                total_pruned_saved += prune_report.tokens_saved;
+                let prune_payload = json!({
+                    "prunedCount": prune_report.pruned_count,
+                    "tokensSaved": prune_report.tokens_saved,
+                    "totalPrunedSaved": total_pruned_saved,
+                });
+                run.emit("context_pruned", &prune_payload);
+                let _ = tx.send(sse_json("context_pruned", &prune_payload)).await;
+            }
+
+            // Stage 2: automatic compaction when estimated context >= 75% of model window.
+            let est_tokens = estimate_messages_tokens(&llm_messages);
+            if !auto_compacted_this_turn
+                && est_tokens.saturating_mul(100) >= context_window.saturating_mul(75)
+            {
+                let uncompacted_count: i64 = state
+                    .db
+                    .conn()
+                    .ok()
+                    .and_then(|c| {
+                        let cid: i64 = c
+                            .query_row(
+                                "SELECT COALESCE(compacted_before_id, 0) FROM agent_threads WHERE id = ?1",
+                                [thread_id],
+                                |r| r.get(0),
+                            )
+                            .unwrap_or(0);
+                        c.query_row(
+                            "SELECT COUNT(*) FROM agent_messages WHERE thread_id = ?1 AND id > ?2",
+                            params![thread_id, cid],
+                            |r| r.get(0),
+                        )
+                        .ok()
+                    })
+                    .unwrap_or(0);
+                if uncompacted_count >= 4 {
+                    if let Ok(outcome) =
+                        perform_thread_compaction(&state, thread_id, false, Some(locale)).await
+                    {
+                        auto_compacted_this_turn = true;
+                        let new_sys = agent_modding_tools::build_agent_system_prompt(
+                            &state.data_dir,
+                            &SystemPromptContext {
+                                allow_unity_write: cfg.allow_unity_write,
+                                custom_instructions: &cfg.custom_instructions,
+                                thread_proj_name: &thread_proj_name,
+                                project_path: ctx_project_path.as_deref(),
+                                avatar_name: ctx_avatar.as_deref(),
+                                selected_item_hint: selected_item_hint.as_deref(),
+                                locale,
+                                locale_rule: locale_prompt_rule(locale),
+                                pinned_skill_ids: &skill_ids,
+                                auto_skill_ids: &auto_skill_ids,
+                                context_summary: &outcome.summary,
+                            },
+                        );
+                        if let Some(sys_msg) = llm_messages.first_mut() {
+                            sys_msg["content"] = json!(new_sys);
+                        }
+                        if current_turn_start_idx > 1
+                            && current_turn_start_idx < llm_messages.len()
+                        {
+                            llm_messages.drain(1..current_turn_start_idx);
+                            current_turn_start_idx = 1;
+                        }
+                        let compact_payload = json!({
+                            "thread": outcome.thread,
+                            "compactedCount": outcome.compacted_count,
+                            "summary": outcome.summary,
+                            "estimatedTokensAfter": outcome.estimated_tokens_after,
+                            "prunedTokensSaved": total_pruned_saved,
+                            "automatic": true,
+                        });
+                        run.emit("compacted", &compact_payload);
+                        let _ = tx.send(sse_json("compacted", &compact_payload)).await;
+                    }
+                }
+            }
+
             step_seq += 1;
             let llm_step_id = format!("llm-{step_seq}");
             let llm_label = if round == 0 {
@@ -1814,8 +2035,8 @@ pub(super) async fn chat_in_thread_stream(
                 llm_messages.push(assistant_msg);
                 let mut pending_vision_shots: Vec<(String, String)> = Vec::new();
                 for tc in turn.tool_calls {
-                    if tx.is_closed() {
-                        return;
+                    if tx.is_closed() || run.is_cancelled() {
+                        break;
                     }
                     step_seq += 1;
                     let tool_step_id = format!("tool-{step_seq}");
@@ -1850,6 +2071,320 @@ pub(super) async fn chat_in_thread_stream(
                             }),
                         ))
                         .await;
+
+                    // Interactive ask_user suspend-resume
+                    if fn_name == "ask_user" {
+                        let t0 = Instant::now();
+                        let question = parsed_args
+                            .get("question")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        let options = parsed_args
+                            .get("options")
+                            .cloned()
+                            .unwrap_or_else(|| json!([]));
+                        let allow_custom = parsed_args
+                            .get("allowCustom")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(true);
+                        let multi_select = parsed_args
+                            .get("multiSelect")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let mut ask_payload = json!({
+                            "question": question,
+                            "options": options,
+                            "allowCustom": allow_custom,
+                            "multiSelect": multi_select,
+                        });
+                        let (interaction_id, answer_rx) = run.request_ask_user(ask_payload.clone());
+                        ask_payload["interactionId"] = json!(interaction_id);
+                        run.emit("ask_user_request", &ask_payload);
+                        let _ = tx.send(sse_json("ask_user_request", &ask_payload)).await;
+
+                        enum AskWaitResult {
+                            Answered(super::runtime::AskUserAnswer),
+                            Cancelled,
+                            Timeout,
+                        }
+                        let wait_res = tokio::select! {
+                            res = answer_rx => match res {
+                                Ok(ans) => AskWaitResult::Answered(ans),
+                                Err(_) => {
+                                    if run.is_cancelled() {
+                                        AskWaitResult::Cancelled
+                                    } else {
+                                        AskWaitResult::Timeout
+                                    }
+                                }
+                            },
+                            _ = async {
+                                while !*cancel_rx.borrow() {
+                                    if cancel_rx.changed().await.is_err() {
+                                        break;
+                                    }
+                                }
+                            } => AskWaitResult::Cancelled,
+                            _ = tokio::time::sleep(Duration::from_secs(600)) => AskWaitResult::Timeout,
+                        };
+                        run.clear_interaction(&interaction_id);
+                        let duration_ms = t0.elapsed().as_millis() as u64;
+
+                        let (outcome_ok, outcome_summary, outcome_result_json, status_str) =
+                            match wait_res {
+                                AskWaitResult::Answered(ans) => {
+                                    let chosen = if !ans.selected_ids.is_empty() {
+                                        ans.selected_ids.join(", ")
+                                    } else {
+                                        ans.custom_text.clone().unwrap_or_default()
+                                    };
+                                    let sum = match locale {
+                                        "en-US" => {
+                                            format!("User selected: {}", truncate_str(&chosen, 60))
+                                        }
+                                        "ja-JP" => format!(
+                                            "ユーザーの選択: {}",
+                                            truncate_str(&chosen, 60)
+                                        ),
+                                        _ => format!("用户已选择：{}", truncate_str(&chosen, 60)),
+                                    };
+                                    (
+                                        true,
+                                        sum,
+                                        json!({
+                                            "ok": true,
+                                            "selectedIds": ans.selected_ids,
+                                            "customText": ans.custom_text,
+                                        }),
+                                        "answered",
+                                    )
+                                }
+                                AskWaitResult::Cancelled => {
+                                    let sum = match locale {
+                                        "en-US" => "User cancelled the prompt".to_string(),
+                                        "ja-JP" => "ユーザーが確認をキャンセルしました".to_string(),
+                                        _ => "用户已取消本次交互确认".to_string(),
+                                    };
+                                    (
+                                        false,
+                                        sum,
+                                        json!({ "error": "USER_CANCELLED" }),
+                                        "cancelled",
+                                    )
+                                }
+                                AskWaitResult::Timeout => {
+                                    let sum = match locale {
+                                        "en-US" => "Timed out waiting for user selection".to_string(),
+                                        "ja-JP" => "ユーザー選択の待機がタイムアウトしました".to_string(),
+                                        _ => "等待用户选择超时（10 分钟）".to_string(),
+                                    };
+                                    (
+                                        false,
+                                        sum,
+                                        json!({ "error": "INTERACTION_TIMEOUT" }),
+                                        "timeout",
+                                    )
+                                }
+                            };
+
+                        let resolved_payload = json!({
+                            "interactionId": interaction_id,
+                            "kind": "ask_user",
+                            "status": status_str,
+                        });
+                        run.emit("interaction_resolved", &resolved_payload);
+                        let _ = tx
+                            .send(sse_json("interaction_resolved", &resolved_payload))
+                            .await;
+
+                        let preview = truncate_str(&outcome_result_json.to_string(), 600);
+                        let step_record = json!({
+                            "id": tool_step_id,
+                            "kind": "tool",
+                            "name": fn_name,
+                            "label": label,
+                            "args": parsed_args,
+                            "ok": outcome_ok,
+                            "status": if outcome_ok { "done" } else { "error" },
+                            "summary": outcome_summary,
+                            "durationMs": duration_ms,
+                            "preview": preview,
+                        });
+                        let _ = tx.send(sse_json("step", &step_record)).await;
+                        tool_log.push(step_record);
+
+                        let tool_content = truncate_str(&outcome_result_json.to_string(), 6000);
+                        llm_messages.push(json!({
+                            "role": "tool",
+                            "tool_call_id": tc_id,
+                            "content": tool_content,
+                        }));
+                        if run.is_cancelled() {
+                            break;
+                        }
+                        continue;
+                    }
+
+                    // Write approval suspend-resume when policy == Approve
+                    let mut approval_reject_err: Option<(String, Option<String>)> = None;
+                    if cfg.write_policy == UnityWritePolicy::Approve
+                        && agent_modding_tools::is_unity_write_tool(&fn_name)
+                        && !run.is_tool_approved(&fn_name)
+                    {
+                        if let Some(bound_pp) = ctx_project_path
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let reason = parsed_args
+                                .get("reason")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            let code_preview = if fn_name == "execute_unity_csharp" {
+                                parsed_args
+                                    .get("code")
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| truncate_str(s, 1500))
+                            } else {
+                                None
+                            };
+                            let args_summary = truncate_str(&parsed_args.to_string(), 600);
+                            let mut approval_payload = json!({
+                                "toolName": fn_name,
+                                "label": label,
+                                "targetProject": bound_pp,
+                                "reason": reason,
+                                "codePreview": code_preview,
+                                "argsSummary": args_summary,
+                                "autoSnapshotEnabled": cfg.auto_snapshot,
+                            });
+                            let (interaction_id, decision_rx) =
+                                run.request_approval(approval_payload.clone());
+                            approval_payload["interactionId"] = json!(interaction_id);
+                            run.emit("approval_request", &approval_payload);
+                            let _ = tx.send(sse_json("approval_request", &approval_payload)).await;
+
+                            enum ApprovalWaitResult {
+                                Decided(ApprovalDecision),
+                                Cancelled,
+                                Timeout,
+                            }
+                            let wait_res = tokio::select! {
+                                res = decision_rx => match res {
+                                    Ok(dec) => ApprovalWaitResult::Decided(dec),
+                                    Err(_) => {
+                                        if run.is_cancelled() {
+                                            ApprovalWaitResult::Cancelled
+                                        } else {
+                                            ApprovalWaitResult::Timeout
+                                        }
+                                    }
+                                },
+                                _ = async {
+                                    while !*cancel_rx.borrow() {
+                                        if cancel_rx.changed().await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                } => ApprovalWaitResult::Cancelled,
+                                _ = tokio::time::sleep(Duration::from_secs(600)) => ApprovalWaitResult::Timeout,
+                            };
+                            run.clear_interaction(&interaction_id);
+
+                            let resolved_status = match wait_res {
+                                ApprovalWaitResult::Decided(ApprovalDecision::ApproveOnce) => {
+                                    "approved_once"
+                                }
+                                ApprovalWaitResult::Decided(ApprovalDecision::ApproveSession) => {
+                                    run.approve_tool(&fn_name);
+                                    "approved_session"
+                                }
+                                ApprovalWaitResult::Decided(ApprovalDecision::Reject { reason }) => {
+                                    let sum = match (locale, reason.as_deref()) {
+                                        ("en-US", Some(r)) => format!("User rejected write: {r}"),
+                                        ("en-US", None) => {
+                                            "User rejected this Unity write".to_string()
+                                        }
+                                        ("ja-JP", Some(r)) => {
+                                            format!("ユーザーが書き込みを拒否しました: {r}")
+                                        }
+                                        ("ja-JP", None) => {
+                                            "ユーザーがこの Unity 書き込みを拒否しました".to_string()
+                                        }
+                                        (_, Some(r)) => format!("用户拒绝了此次写入：{r}"),
+                                        (_, None) => "用户拒绝了此次 Unity 写入".to_string(),
+                                    };
+                                    approval_reject_err = Some((sum, reason));
+                                    "rejected"
+                                }
+                                ApprovalWaitResult::Cancelled => {
+                                    let sum = match locale {
+                                        "en-US" => "Cancelled before Unity write".to_string(),
+                                        "ja-JP" => "Unity 書き込み前にキャンセルされました".to_string(),
+                                        _ => "已取消本次 Unity 写入".to_string(),
+                                    };
+                                    approval_reject_err = Some((sum, Some("cancelled".to_string())));
+                                    "cancelled"
+                                }
+                                ApprovalWaitResult::Timeout => {
+                                    let sum = match locale {
+                                        "en-US" => "Approval timed out (10 min)".to_string(),
+                                        "ja-JP" => "承認待機がタイムアウトしました（10分）".to_string(),
+                                        _ => "等待写入审批超时（10 分钟）".to_string(),
+                                    };
+                                    approval_reject_err = Some((sum, Some("timeout".to_string())));
+                                    "timeout"
+                                }
+                            };
+
+                            let resolved_payload = json!({
+                                "interactionId": interaction_id,
+                                "kind": "approval",
+                                "status": resolved_status,
+                            });
+                            run.emit("interaction_resolved", &resolved_payload);
+                            let _ = tx
+                                .send(sse_json("interaction_resolved", &resolved_payload))
+                                .await;
+                        }
+                    }
+
+                    if let Some((reject_summary, reject_reason)) = approval_reject_err {
+                        let reject_json = json!({
+                            "error": "USER_REJECTED",
+                            "reason": reject_reason,
+                            "message": reject_summary,
+                        });
+                        let preview = truncate_str(&reject_json.to_string(), 600);
+                        let step_record = json!({
+                            "id": tool_step_id,
+                            "kind": "tool",
+                            "name": fn_name,
+                            "label": label,
+                            "args": parsed_args,
+                            "ok": false,
+                            "status": "error",
+                            "summary": reject_summary,
+                            "durationMs": 0u64,
+                            "preview": preview,
+                        });
+                        let _ = tx.send(sse_json("step", &step_record)).await;
+                        tool_log.push(step_record);
+
+                        llm_messages.push(json!({
+                            "role": "tool",
+                            "tool_call_id": tc_id,
+                            "content": truncate_str(&reject_json.to_string(), 6000),
+                        }));
+                        if run.is_cancelled() {
+                            break;
+                        }
+                        continue;
+                    }
 
                     // Auto-snapshot with Time Machine before the first Unity write tool in this turn (fail-closed when enabled)
                     let mut snapshot_block_err: Option<String> = None;
@@ -2023,6 +2558,16 @@ pub(super) async fn chat_in_thread_stream(
                 turn.content.trim().to_string()
             };
             break;
+        }
+
+        if run.is_cancelled() {
+            let cancel_payload = json!({
+                "threadId": thread_id,
+                "runId": run.run_id,
+            });
+            run.emit("cancelled", &cancel_payload);
+            let _ = tx.send(sse_json("cancelled", &cancel_payload)).await;
+            return;
         }
 
         if final_reply.is_empty() && !tx.is_closed() {

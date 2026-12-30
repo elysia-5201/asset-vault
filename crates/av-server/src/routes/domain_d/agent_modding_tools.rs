@@ -74,7 +74,8 @@ pub fn build_agent_system_prompt(data_dir: &StdPath, ctx: &SystemPromptContext<'
         "   - 执行任何 Unity 修改前先确认目标物体/组件真实存在；优先使用专用结构化工具，减少手写 C# 报错。".to_string(),
         "   - 修改完成后，必须做一次轻量复检（检查 Console 有无新报错，或复查目标属性/拍一张 `capture_unity_viewport` 核对外观），再向用户汇报最终变更清单与可撤回提示（Ctrl+Z）。".to_string(),
         "4. **视觉自检（按需使用）**：当需要判断穿模、粉红材质、光照色差或穿戴外观且 Unity 已连接时，可调用 `capture_unity_viewport` 拍摄当前 Avatar 视口图（front/back/side/face/scene）。".to_string(),
-        "5. **思考与输出规范**：".to_string(),
+        "5. **交互式确认（`ask_user`）**：当用户偏好或修改方向存在多种合理方案（如防穿模采用 Shrink BlendShape 还是 MeshCutter、目标服装/着色器/预设选择）时，优先调用 `ask_user` 给出清晰选项让用户一键选择，不要输出冗长的纯文本问卷。".to_string(),
+        "6. **思考与输出规范**：".to_string(),
         "   - 思考过程保持精炼（2~5 行关键判断，不重复啰嗦）；非原生推理模型可将简短思路置于 `<think>...</think>`。".to_string(),
         "   - 正式回复结构清晰：先给 **诊断结论（引用实测路径/数值）**，再给 **修复方案或已执行变更**，最后给 **下一步验证建议（如 Gesture Manager 进 Play 实测）**；保留 Unity/VRChat 专有名词（lilToon、BlendShape、PhysBone、Modular Avatar、Prefab、Write Defaults）。".to_string(),
     ];

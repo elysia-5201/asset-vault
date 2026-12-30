@@ -13,7 +13,7 @@ import {
 import type { DesktopPrefs } from "../file-intake";
 import type {
   LibraryRootRow, SettingsResponse, StagingCleanupResult, StagingUsage, UnityInstallOperation,
-  UnityInstallPreview, UnityInstallProbe, UnityInstallStatus, WatchEntry,
+  UnityInstallPreview, UnityInstallProbe, UnityInstallStatus, UnityWritePolicy, WatchEntry,
   LibraryMaintenanceResult,
 } from "../types";
 import {
@@ -132,7 +132,7 @@ export function SettingsPanel(props: {
   // 多厂商 AI API 设置
   const [selectedVendor, setSelectedVendor] = useState<string>("deepseek");
   const [aiDrafts, setAiDrafts] = useState<Record<string, { apiBase: string; model: string; apiKey: string }>>({});
-  const [aiAllowUnityWrite, setAiAllowUnityWrite] = useState(false);
+  const [aiWritePolicy, setAiWritePolicy] = useState<UnityWritePolicy>("readonly");
   const [aiAutoSnapshot, setAiAutoSnapshot] = useState(true);
   const [aiCustomInstructions, setAiCustomInstructions] = useState("");
   const [aiTesting, setAiTesting] = useState(false);
@@ -201,7 +201,7 @@ export function SettingsPanel(props: {
         translateModel: s.translateModel ?? "",
       });
       setSelectedVendor(s.agentProvider?.trim() || "deepseek");
-      setAiAllowUnityWrite(s.agentAllowUnityWrite === true);
+      setAiWritePolicy(s.agentUnityWritePolicy ?? (s.agentAllowUnityWrite === true ? "approve" : "readonly"));
       setAiAutoSnapshot(s.agentAutoSnapshot !== false);
       setAiCustomInstructions(s.agentCustomInstructions ?? "");
     })
@@ -276,7 +276,8 @@ export function SettingsPanel(props: {
     await updateSettings({
       agentProvider: vendor,
       aiProviderUpdates: { [vendor]: update },
-      agentAllowUnityWrite: aiAllowUnityWrite,
+      agentUnityWritePolicy: aiWritePolicy,
+      agentAllowUnityWrite: aiWritePolicy !== "readonly",
       agentAutoSnapshot: aiAutoSnapshot,
       agentCustomInstructions: aiCustomInstructions,
     });
@@ -290,10 +291,11 @@ export function SettingsPanel(props: {
     props.onChanged();
   });
 
-  const doToggleAiAllowUnityWrite = (next: boolean) => run(t("settings.aiAllowWrite"), async () => {
-    await updateSettings({ agentAllowUnityWrite: next });
-    setAiAllowUnityWrite(next);
-    mergeServerSettings({ agentAllowUnityWrite: next });
+  const doChangeAiWritePolicy = (next: UnityWritePolicy) => run(t("settings.aiWritePolicy"), async () => {
+    const allow = next !== "readonly";
+    await updateSettings({ agentUnityWritePolicy: next, agentAllowUnityWrite: allow });
+    setAiWritePolicy(next);
+    mergeServerSettings({ agentUnityWritePolicy: next, agentAllowUnityWrite: allow });
     props.onToast("ok", t("agent.prefsSaved"));
     props.onChanged();
   });
@@ -974,15 +976,33 @@ export function SettingsPanel(props: {
                     />
                   </div>
                 </div>
-                <label className="chk" style={{ marginTop: "8px" }}>
-                  <input
-                    type="checkbox"
-                    checked={aiAllowUnityWrite}
-                    disabled={!!busy}
-                    onChange={(e) => doToggleAiAllowUnityWrite(e.target.checked)}
-                  />
-                  {t("settings.aiAllowWrite")}
-                </label>
+                <div style={{ marginTop: "8px" }}>
+                  <div className="row wrap" style={{ gap: "8px", alignItems: "center" }}>
+                    <span style={{ fontSize: "12.5px", fontWeight: 550 }}>{t("settings.aiWritePolicy")}</span>
+                    <div className="agent-policy-seg" role="group" aria-label={t("settings.aiWritePolicy")}>
+                      {(
+                        [
+                          ["readonly", t("agent.policyReadonly"), t("agent.policyReadonlyTip")],
+                          ["approve", t("agent.policyApprove"), t("agent.policyApproveTip")],
+                          ["auto", t("agent.policyAuto"), t("agent.policyAutoTip")],
+                        ] as const
+                      ).map(([val, label, tip]) => (
+                        <button
+                          key={val}
+                          type="button"
+                          className={`agent-policy-btn tone-${val}${aiWritePolicy === val ? " active" : ""}`}
+                          disabled={!!busy}
+                          aria-pressed={aiWritePolicy === val}
+                          title={tip}
+                          onClick={() => doChangeAiWritePolicy(val)}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="hint" style={{ marginTop: "3px" }}>{t("settings.aiWritePolicyHint")}</div>
+                </div>
                 <label className="chk" style={{ marginTop: "6px" }}>
                   <input
                     type="checkbox"

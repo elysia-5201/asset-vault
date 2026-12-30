@@ -108,6 +108,35 @@ pub(super) fn agent_tool_definitions(allow_unity_write: bool) -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "ask_user",
+                "description": "当用户需求或偏好存在多种合理方案（例如防穿模方式选择、目标服装/着色器/预设选择）时，弹出交互式选项卡片让用户直接点选确认，避免输出冗长的纯文本问卷。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "question": { "type": "string", "description": "简洁明确的问题" },
+                        "options": {
+                            "type": "array",
+                            "description": "候选项列表",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "id": { "type": "string" },
+                                    "label": { "type": "string" },
+                                    "description": { "type": "string" }
+                                },
+                                "required": ["id", "label"]
+                            }
+                        },
+                        "allowCustom": { "type": "boolean", "description": "是否允许用户输入自定义文本补充" },
+                        "multiSelect": { "type": "boolean", "description": "是否允许多选" }
+                    },
+                    "required": ["question", "options"]
+                }
+            }
+        }),
     ];
 
     tools.extend(agent_modding_tools::extra_tool_definitions(allow_unity_write));
@@ -238,6 +267,10 @@ pub(super) fn tool_display_label(name: &str, args: &Value, locale: &str) -> Stri
                 (_, false) => format!("执行 Unity 操作：{}", truncate_str(r, 36)),
             }
         }
+        ("en-US", "ask_user") => "Ask user to choose".to_string(),
+        ("ja-JP", "ask_user") => "ユーザーに選択を確認".to_string(),
+        (_, "ask_user") => "向用户确认选项".to_string(),
+
         ("en-US", other) => format!("Call tool {other}"),
         ("ja-JP", other) => format!("ツール {other} を呼び出し"),
         (_, other) => format!("调用工具 {other}"),
@@ -1011,6 +1044,19 @@ return sb.ToString();
                     )
                 }
             }
+        }
+
+        "ask_user" => {
+            let msg = match locale {
+                "en-US" => "Interactive ask_user card is only available in streaming chat; please ask the user directly in your reply.",
+                "ja-JP" => "対話型 ask_user カードはストリーミングチャットでのみ利用可能です。回答内で直接ユーザーに質問してください。",
+                _ => "交互式选项卡片仅在流式对话中可用；请直接在回复中简明向用户确认选项。",
+            };
+            (
+                false,
+                msg.to_string(),
+                json!({ "error": "ASK_USER_UNAVAILABLE_NON_STREAMING", "message": msg }),
+            )
         }
 
         other => {

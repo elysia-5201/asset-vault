@@ -41,6 +41,7 @@ pub struct AppState {
     pub active_watches: Arc<Mutex<Vec<String>>>,
     pub db_health: Arc<Mutex<Option<Value>>>,
     pub maintenance_wakeup: Arc<tokio::sync::Notify>,
+    pub agent_runtime: Arc<crate::routes::domain_d::agent::runtime::AgentRuntimeHub>,
 }
 
 impl AppState {
@@ -86,6 +87,9 @@ impl AppState {
             active_watches: Arc::new(Mutex::new(Vec::new())),
             db_health: Arc::new(Mutex::new(None)),
             maintenance_wakeup: Arc::new(tokio::sync::Notify::new()),
+            agent_runtime: Arc::new(
+                crate::routes::domain_d::agent::runtime::AgentRuntimeHub::new(),
+            ),
         }
     }
 

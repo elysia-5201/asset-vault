@@ -171,6 +171,7 @@ export interface SettingsResponse {
   agentApiKeySet?: boolean;
   agentModel?: string;
   agentAllowUnityWrite?: boolean;
+  agentUnityWritePolicy?: UnityWritePolicy;
   agentAutoSnapshot?: boolean;
   agentCustomInstructions?: string;
   mcpEndpointUrl?: string;
@@ -1314,6 +1315,33 @@ export interface UnityInstallProbe {
 }
 
 // ---------------- 改模 AI Agent 会话 ----------------
+export type UnityWritePolicy = "readonly" | "approve" | "auto";
+
+export interface AgentApprovalRequest {
+  interactionId: string;
+  toolName: string;
+  label: string;
+  targetProject: string;
+  reason?: string;
+  codePreview?: string;
+  argsSummary?: string;
+  autoSnapshotEnabled?: boolean;
+}
+
+export interface AgentAskUserOption {
+  id: string;
+  label: string;
+  description?: string;
+}
+
+export interface AgentAskUserRequest {
+  interactionId: string;
+  question: string;
+  options: AgentAskUserOption[];
+  allowCustom?: boolean;
+  multiSelect?: boolean;
+}
+
 export interface AgentSkill {
   id: string;
   name: string;

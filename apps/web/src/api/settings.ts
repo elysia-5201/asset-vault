@@ -1,6 +1,6 @@
 import type { LibraryRootRow } from "@core/contracts";
 import { tHelper } from "../i18n/modules/helpers";
-import type { RootsResponse, SettingsResponse, UpdateCheckResponse, WatchEntry } from "../types";
+import type { RootsResponse, SettingsResponse, UnityWritePolicy, UpdateCheckResponse, WatchEntry } from "../types";
 import { apiMode, describeError, pickArray, queryString, rec, request } from "./http";
 
 // ---------------- 检查更新 ----------------
@@ -89,6 +89,7 @@ export async function updateSettings(patch: Partial<{
   agentApiKey: string;
   agentModel: string;
   agentAllowUnityWrite: boolean;
+  agentUnityWritePolicy: UnityWritePolicy;
   agentAutoSnapshot: boolean;
   agentCustomInstructions: string;
 }>) {

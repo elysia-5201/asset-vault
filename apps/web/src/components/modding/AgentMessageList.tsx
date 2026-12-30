@@ -1,10 +1,17 @@
 import type { RefObject, WheelEvent } from "react";
 import type { AgentStreamStep } from "../../api";
 import { formatTokenCount } from "../../ai-providers";
-import type { AgentAttachment, AgentMessage, AgentThread } from "../../types";
+import type {
+  AgentApprovalRequest,
+  AgentAskUserRequest,
+  AgentAttachment,
+  AgentMessage,
+  AgentThread,
+} from "../../types";
 import { Spinner } from "../ui";
 import { useI18n } from "../../i18n";
 import { useWorkbenchT } from "../../i18n/modules/workbench";
+import { AgentApprovalCard, AgentAskUserCard } from "./AgentInteractionCards";
 import {
   renderAgentMarkdown,
   renderStepsTimeline,
@@ -39,6 +46,10 @@ export type AgentMessageListProps = {
   liveThinking: string;
   liveContent: string;
   liveSteps: AgentStreamStep[];
+  pendingApproval: AgentApprovalRequest | null;
+  pendingAskUser: AgentAskUserRequest | null;
+  interactionBusy: boolean;
+  lastPrunedTokens: number;
   errorMsg: string;
   onOpenAiSettings?: () => void;
   onOpenInspectItem?: (itemId: number) => void;
@@ -47,6 +58,8 @@ export type AgentMessageListProps = {
   onCopyReply: (content: string) => void;
   onRegenerate: () => void;
   onPreviewImage: (url: string) => void;
+  onSubmitApproval: (decision: "approve_once" | "approve_session" | "reject", reason?: string) => void;
+  onSubmitAskUser: (selectedIds: string[], customText?: string) => void;
 };
 
 export function AgentMessageList(props: AgentMessageListProps) {
@@ -75,6 +88,10 @@ export function AgentMessageList(props: AgentMessageListProps) {
     liveThinking,
     liveContent,
     liveSteps,
+    pendingApproval,
+    pendingAskUser,
+    interactionBusy,
+    lastPrunedTokens,
     errorMsg,
     onOpenAiSettings,
     onOpenInspectItem,
@@ -83,6 +100,8 @@ export function AgentMessageList(props: AgentMessageListProps) {
     onCopyReply,
     onRegenerate,
     onPreviewImage,
+    onSubmitApproval,
+    onSubmitAskUser,
   } = props;
 
   const { t } = useI18n();
@@ -228,10 +247,15 @@ export function AgentMessageList(props: AgentMessageListProps) {
           </div>
         ) : (
           <>
-            {compactedMsgs.length > 0 && (
+            {compactedMsgs.length > 0 ? (
               <details className="agent-compacted-banner">
                 <summary>
-                  🗜️ {tw("ag.compactedSummary", { count: compactedMsgs.length })}
+                  <span>🗜️ {tw("ag.compactedSummary", { count: compactedMsgs.length })}</span>
+                  {lastPrunedTokens > 0 && (
+                    <span className="agent-pruned-tag">
+                      ✂ {tw("ag.prunedBadge", { tokens: formatTokenCount(lastPrunedTokens) })}
+                    </span>
+                  )}
                 </summary>
                 {activeThread?.contextSummary && (
                   <div className="agent-compacted-summary">
@@ -246,7 +270,11 @@ export function AgentMessageList(props: AgentMessageListProps) {
                   </div>
                 </details>
               </details>
-            )}
+            ) : lastPrunedTokens > 0 ? (
+              <div className="agent-compacted-banner agent-pruned-banner">
+                <span>✂ {tw("ag.prunedBadge", { tokens: formatTokenCount(lastPrunedTokens) })}</span>
+              </div>
+            ) : null}
 
             {activeMsgs.map(renderSingleMessage)}
 
@@ -268,9 +296,23 @@ export function AgentMessageList(props: AgentMessageListProps) {
                     t("agent.stepsDone", { count: liveSteps.length }),
                     onPreviewImage,
                   )}
+                {pendingApproval && (
+                  <AgentApprovalCard
+                    request={pendingApproval}
+                    submitting={interactionBusy}
+                    onSubmit={onSubmitApproval}
+                  />
+                )}
+                {pendingAskUser && (
+                  <AgentAskUserCard
+                    request={pendingAskUser}
+                    submitting={interactionBusy}
+                    onSubmit={onSubmitAskUser}
+                  />
+                )}
                 {liveContent ? (
                   <div className="agent-bubble">{renderAgentMarkdown(liveContent, onCopyCode, t("common.copy"))}</div>
-                ) : !liveThinking && liveSteps.length === 0 ? (
+                ) : !liveThinking && liveSteps.length === 0 && !pendingApproval && !pendingAskUser ? (
                   <div className="agent-thinking" role="status">
                     <span className="agent-dots" aria-hidden="true">
                       <span />

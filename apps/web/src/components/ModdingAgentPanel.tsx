@@ -33,6 +33,7 @@ import type {
   AgentSkill,
   AgentThread,
   AiProviderSavedProfile,
+  UnityWritePolicy,
 } from "../types";
 import { useI18n } from "../i18n";
 import { useWorkbenchT } from "../i18n/modules/workbench";
@@ -76,7 +77,7 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
   const [configReady, setConfigReady] = useState(true);
   const [providerId, setProviderId] = useState("");
   const [modelName, setModelName] = useState("");
-  const [allowUnityWrite, setAllowUnityWrite] = useState(false);
+  const [unityWritePolicy, setUnityWritePolicy] = useState<UnityWritePolicy>("readonly");
   const [savingWriteToggle, setSavingWriteToggle] = useState(false);
 
   // Quick provider/model switcher & preferences popover
@@ -160,6 +161,10 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
     liveThinking,
     liveContent,
     liveSteps,
+    pendingApproval,
+    pendingAskUser,
+    interactionBusy,
+    lastPrunedTokens,
     messagesBoxRef,
     showScrollDown,
     lastAssistantMsgId,
@@ -171,6 +176,8 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
     handleCompactThread,
     sendMessage,
     regenerateLastReply,
+    submitApproval,
+    submitAskUser,
   } = useAgentStream({
     projectPath,
     projectName,
@@ -188,6 +195,7 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
     setErrorMsg,
     setCtxWarnDismissed,
     supportsLiveBalance: modelCaps.supportsLiveBalance,
+    contextWindow: modelCaps.contextWindow,
     refreshQuota,
     onToast,
   });
@@ -338,7 +346,7 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
         setConfigReady(res.configReady);
         setProviderId(res.provider ?? "");
         setModelName(res.model ?? "");
-        setAllowUnityWrite(Boolean(res.allowUnityWrite));
+        setUnityWritePolicy(res.unityWritePolicy ?? (res.allowUnityWrite ? "approve" : "readonly"));
         if (list.length > 0) {
           const latest = list[0]!;
           setActiveThreadId(latest.id);
@@ -373,7 +381,7 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
         setConfigReady(res.configReady);
         setProviderId(res.provider ?? "");
         setModelName(res.model ?? "");
-        setAllowUnityWrite(Boolean(res.allowUnityWrite));
+        setUnityWritePolicy(res.unityWritePolicy ?? (res.allowUnityWrite ? "approve" : "readonly"));
         void refreshQuota(activeThreadIdRef.current, true);
       })
       .catch(() => { /* ignore */ });
@@ -471,18 +479,19 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
     }
   };
 
-  const handleToggleUnityWrite = async (next: boolean) => {
-    if (savingWriteToggle) return;
+  const handleChangeWritePolicy = async (next: UnityWritePolicy) => {
+    if (savingWriteToggle || next === unityWritePolicy) return;
     setSavingWriteToggle(true);
     try {
-      await updateSettings({ agentAllowUnityWrite: next });
-      setAllowUnityWrite(next);
-      onToast(
-        "info",
-        next
-          ? tw("ag.writeEnabled")
-          : tw("ag.writeDisabled"),
-      );
+      await updateSettings({ agentUnityWritePolicy: next });
+      setUnityWritePolicy(next);
+      const toastKey =
+        next === "auto"
+          ? "ag.policyAutoToast"
+          : next === "approve"
+            ? "ag.policyApproveToast"
+            : "ag.policyReadonlyToast";
+      onToast("info", tw(toastKey));
     } catch (e) {
       onToast("bad", tw("ag.writeToggleErr", { err: describeError(e) }));
     } finally {
@@ -867,22 +876,27 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
         </div>
 
         <div className="agent-header-row">
-          <label
-            className={"agent-write-toggle" + (allowUnityWrite ? " on" : "")}
-            title={
-              allowUnityWrite
-                ? t("agent.allowWrite")
-                : t("agent.readOnly")
-            }
-          >
-            <input
-              type="checkbox"
-              checked={allowUnityWrite}
-              disabled={savingWriteToggle}
-              onChange={(e) => void handleToggleUnityWrite(e.target.checked)}
-            />
-            {allowUnityWrite ? t("agent.allowWrite") : t("agent.readOnly")}
-          </label>
+          <div className="agent-policy-seg" role="group" aria-label={t("settings.aiWritePolicy")}>
+            {(
+              [
+                ["readonly", t("agent.policyReadonly"), t("agent.policyReadonlyTip")],
+                ["approve", t("agent.policyApprove"), t("agent.policyApproveTip")],
+                ["auto", t("agent.policyAuto"), t("agent.policyAutoTip")],
+              ] as const
+            ).map(([val, label, tip]) => (
+              <button
+                key={val}
+                type="button"
+                className={`agent-policy-btn tone-${val}${unityWritePolicy === val ? " active" : ""}`}
+                disabled={savingWriteToggle}
+                aria-pressed={unityWritePolicy === val}
+                title={tip}
+                onClick={() => void handleChangeWritePolicy(val)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
 
           <button
             type="button"
@@ -1183,6 +1197,10 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
         liveThinking={liveThinking}
         liveContent={liveContent}
         liveSteps={liveSteps}
+        pendingApproval={pendingApproval}
+        pendingAskUser={pendingAskUser}
+        interactionBusy={interactionBusy}
+        lastPrunedTokens={lastPrunedTokens}
         errorMsg={errorMsg}
         onOpenAiSettings={onOpenAiSettings}
         onOpenInspectItem={onOpenInspectItem}
@@ -1191,6 +1209,8 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
         onCopyReply={handleCopyReply}
         onRegenerate={() => void regenerateLastReply()}
         onPreviewImage={(url) => setLightboxUrl(url)}
+        onSubmitApproval={(decision, reason) => void submitApproval(decision, reason)}
+        onSubmitAskUser={(selectedIds, customText) => void submitAskUser(selectedIds, customText)}
       />
 
       {/* Quick prompts, status bar, quota card & composer */}

@@ -1,5 +1,15 @@
 import { tHelper } from "../i18n/modules/helpers";
-import type { AgentAttachment, AgentMessage, AgentQuotaResponse, AgentSkill, AgentThread, AgentTokenUsage } from "../types";
+import type {
+  AgentApprovalRequest,
+  AgentAskUserRequest,
+  AgentAttachment,
+  AgentMessage,
+  AgentQuotaResponse,
+  AgentSkill,
+  AgentThread,
+  AgentTokenUsage,
+  UnityWritePolicy,
+} from "../types";
 import { API_BASE, ApiError, queryString, readHttpError, rec, request } from "./http";
 
 // ---------------- 改模模式 AI Agent 接口 ----------------
@@ -12,6 +22,7 @@ export interface AgentThreadsResponse {
   provider?: string;
   model: string;
   allowUnityWrite: boolean;
+  unityWritePolicy?: UnityWritePolicy;
 }
 
 export interface AgentTestConnectionResponse {
@@ -91,6 +102,22 @@ export function compactAgentThread(
   return request("POST", "/agent/threads/" + threadId + "/compact", opts ?? {}, { timeoutMs: 90000 });
 }
 
+export type AgentInteractionResponseBody =
+  | { kind: "approval"; decision: "approve_once" | "approve_session" | "reject"; reason?: string }
+  | { kind: "ask_user"; selectedIds: string[]; customText?: string };
+
+export function respondAgentInteraction(
+  threadId: number,
+  interactionId: string,
+  body: AgentInteractionResponseBody,
+): Promise<{ ok: boolean }> {
+  return request("POST", `/agent/threads/${threadId}/interaction/${encodeURIComponent(interactionId)}`, body);
+}
+
+export function cancelAgentRun(threadId: number): Promise<{ ok: boolean; cancelled: boolean }> {
+  return request("POST", `/agent/threads/${threadId}/cancel`, {});
+}
+
 export interface AgentStreamStep {
   id: string;
   kind: "llm" | "tool";
@@ -111,6 +138,18 @@ export interface AgentStreamHandlers {
   onContent?: (delta: string) => void;
   onStep?: (step: AgentStreamStep) => void;
   onUsage?: (usage: AgentTokenUsage) => void;
+  onApprovalRequest?: (req: AgentApprovalRequest) => void;
+  onAskUserRequest?: (req: AgentAskUserRequest) => void;
+  onInteractionResolved?: (data: { interactionId: string; kind: string; status: string }) => void;
+  onCompacted?: (data: {
+    thread: AgentThread;
+    compactedCount: number;
+    summary: string;
+    estimatedTokensAfter: number;
+    prunedTokensSaved?: number;
+    automatic?: boolean;
+  }) => void;
+  onContextPruned?: (data: { prunedCount: number; tokensSaved: number; totalPrunedSaved: number }) => void;
   onDone?: (data: { thread: AgentThread; assistantMessage: AgentMessage }) => void;
   onError?: (message: string) => void;
 }
@@ -166,6 +205,50 @@ function dispatchSseFrame(frame: string, handlers: AgentStreamHandlers): void {
     case "usage":
       handlers.onUsage?.(obj as unknown as AgentTokenUsage);
       break;
+    case "approval_request":
+      if (typeof obj.interactionId === "string" && typeof obj.toolName === "string") {
+        handlers.onApprovalRequest?.(obj as unknown as AgentApprovalRequest);
+      }
+      break;
+    case "ask_user_request":
+      if (typeof obj.interactionId === "string" && typeof obj.question === "string") {
+        handlers.onAskUserRequest?.({
+          interactionId: obj.interactionId,
+          question: obj.question,
+          options: Array.isArray(obj.options) ? (obj.options as AgentAskUserRequest["options"]) : [],
+          allowCustom: typeof obj.allowCustom === "boolean" ? obj.allowCustom : undefined,
+          multiSelect: typeof obj.multiSelect === "boolean" ? obj.multiSelect : undefined,
+        });
+      }
+      break;
+    case "interaction_resolved":
+      if (typeof obj.interactionId === "string") {
+        handlers.onInteractionResolved?.({
+          interactionId: obj.interactionId,
+          kind: typeof obj.kind === "string" ? obj.kind : "",
+          status: typeof obj.status === "string" ? obj.status : "",
+        });
+      }
+      break;
+    case "compacted":
+      if (obj.thread) {
+        handlers.onCompacted?.({
+          thread: obj.thread as AgentThread,
+          compactedCount: typeof obj.compactedCount === "number" ? obj.compactedCount : 0,
+          summary: typeof obj.summary === "string" ? obj.summary : "",
+          estimatedTokensAfter: typeof obj.estimatedTokensAfter === "number" ? obj.estimatedTokensAfter : 0,
+          prunedTokensSaved: typeof obj.prunedTokensSaved === "number" ? obj.prunedTokensSaved : undefined,
+          automatic: typeof obj.automatic === "boolean" ? obj.automatic : undefined,
+        });
+      }
+      break;
+    case "context_pruned":
+      handlers.onContextPruned?.({
+        prunedCount: typeof obj.prunedCount === "number" ? obj.prunedCount : 0,
+        tokensSaved: typeof obj.tokensSaved === "number" ? obj.tokensSaved : 0,
+        totalPrunedSaved: typeof obj.totalPrunedSaved === "number" ? obj.totalPrunedSaved : 0,
+      });
+      break;
     case "done":
       if (obj.thread && obj.assistantMessage) {
         handlers.onDone?.({
@@ -191,6 +274,7 @@ export async function streamAgentChat(
     context?: { selectedItemId?: number | null; avatarName?: string | null; projectPath?: string | null };
     skillIds?: string[];
     attachments?: AgentAttachment[];
+    contextWindow?: number;
   },
   handlers: AgentStreamHandlers,
   signal?: AbortSignal,
