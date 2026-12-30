@@ -12,7 +12,9 @@ use self::runtime::{
     enqueue_followup_handler, get_run_status_handler, resolve_interaction_handler,
     steer_run_handler,
 };
-use self::stream::{chat_in_thread, chat_in_thread_stream, compact_thread_handler};
+use self::stream::{
+    chat_in_thread, chat_in_thread_stream, compact_thread_handler, optimize_prompt_handler,
+};
 use self::threads::{
     create_thread, delete_skill_handler, delete_thread, delete_thread_goal,
     get_attachment_handler, list_messages, list_skills_handler, list_threads, put_thread_goal,
@@ -25,6 +27,7 @@ use axum::Router;
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/agent/test-connection", post(test_connection))
+        .route("/api/agent/optimize-prompt", post(optimize_prompt_handler))
         .route("/api/agent/quota", get(get_quota_handler))
         .route(
             "/api/agent/skills",
@@ -84,7 +87,7 @@ mod tests {
     use super::runtime::{
         AgentRuntimeHub, ApprovalDecision, AskUserAnswer, InteractionResponse,
     };
-    use super::stream::prune_old_tool_results;
+    use super::stream::{compute_context_breakdown, prune_old_tool_results};
     use super::threads::{normalize_goal_value, parse_goal_max_rounds, thread_json};
     use super::tools::tool_display_label;
     use rusqlite::{params, Connection};
@@ -421,5 +424,85 @@ mod tests {
         assert_eq!(tool_display_label("update_goal", &empty, "zh-CN"), "更新任务目标与进度");
         assert_eq!(tool_display_label("update_goal", &empty, "en-US"), "Update task goal & checklist");
         assert_eq!(tool_display_label("update_goal", &empty, "ja-JP"), "タスク目標と進捗を更新");
+    }
+
+    #[test]
+    fn test_compute_context_breakdown_segments_and_pruned_saved() {
+        let sys_text = "You are AssetVault AI Modding Agent. Follow non-destructive Modular Avatar rules. Active Goal: fix skirt clipping.";
+        let prior_user = "先帮我检查一下 Manuka 衣服的穿模点";
+        let prior_asst = "好的，我先查看场景层级和 BlendShape 列表。";
+        let attached_ctx = "\n\n【用户附带的素材】\n- itemId=42 《水手服裙子》";
+        let cur_user = format!("请修一下裙子穿模{attached_ctx}");
+        let tc_args = r#"{"rootName":"Manuka","includeBlendShapes":true}"#;
+        let tool_out = r#"{"ok":true,"meshes":["Body","Skirt_01"],"blendshapes":["Shrink_Skirt"]}"#;
+
+        let msgs = vec![
+            json!({ "role": "system", "content": sys_text }),
+            json!({ "role": "user", "content": prior_user }),
+            json!({ "role": "assistant", "content": prior_asst }),
+            json!({ "role": "user", "content": cur_user }),
+            json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": { "name": "inspect_unity_avatar", "arguments": tc_args }
+                }]
+            }),
+            json!({ "role": "tool", "tool_call_id": "call_1", "content": tool_out }),
+        ];
+
+        let goal_tokens = 12u64;
+        let attachments_tokens = 20u64;
+        let pruned_saved = 180u64;
+
+        let bd = compute_context_breakdown(&msgs, goal_tokens, attachments_tokens, pruned_saved);
+        let sys_skills = bd["systemAndSkills"].as_u64().unwrap();
+        let goal = bd["goal"].as_u64().unwrap();
+        let att = bd["attachmentsAndReadme"].as_u64().unwrap();
+        let tools = bd["toolOutputs"].as_u64().unwrap();
+        let history = bd["history"].as_u64().unwrap();
+        let pruned = bd["prunedSaved"].as_u64().unwrap();
+        let total = bd["totalEstimated"].as_u64().unwrap();
+
+        assert!(sys_skills > 0);
+        assert_eq!(goal, goal_tokens);
+        assert_eq!(att, attachments_tokens);
+        assert!(tools > 0);
+        assert!(history > 0);
+        assert_eq!(pruned, pruned_saved);
+        assert_eq!(total, sys_skills + goal + att + tools + history);
+
+        // Oversized goal_tokens clamps systemAndSkills at 0; oversized attachments_tokens
+        // clamps current user message without erasing prior history.
+        let bd_clamped = compute_context_breakdown(&msgs, 9999, 9999, 0);
+        assert_eq!(bd_clamped["systemAndSkills"].as_u64().unwrap(), 0);
+        assert!(bd_clamped["history"].as_u64().unwrap() > 0);
+
+        // Verify thread_json returns contextBreakdown after saving last_context_breakdown_json
+        let conn = Connection::open_in_memory().unwrap();
+        av_db::migrate::migrate(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO agent_threads(project_key, project_name, title, created_at, updated_at) \
+             VALUES ('__global__', 'Test', 'Breakdown Thread', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let tid = conn.last_insert_rowid();
+
+        let th_before = thread_json(&conn, tid).unwrap().unwrap();
+        assert!(th_before["contextBreakdown"].is_null());
+
+        conn.execute(
+            "UPDATE agent_threads SET last_context_breakdown_json = ?1 WHERE id = ?2",
+            params![bd.to_string(), tid],
+        )
+        .unwrap();
+
+        let th_after = thread_json(&conn, tid).unwrap().unwrap();
+        assert_eq!(th_after["contextBreakdown"]["goal"], goal_tokens);
+        assert_eq!(th_after["contextBreakdown"]["prunedSaved"], pruned_saved);
+        assert_eq!(th_after["contextBreakdown"]["totalEstimated"], total);
     }
 }

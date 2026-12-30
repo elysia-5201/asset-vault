@@ -2633,6 +2633,21 @@ body.mod-dragging-cursor, body.mod-dragging-cursor * { cursor: grabbing !importa
   align-items: center;
   gap: 7px;
 }
+.agent-ctx-meter.clickable {
+  border: 1px solid transparent;
+  background: transparent;
+  padding: 2px 6px;
+  margin: -2px -6px;
+  border-radius: 7px;
+  cursor: pointer;
+  text-align: left;
+  transition: border-color .15s ease, background .15s ease;
+}
+.agent-ctx-meter.clickable:hover,
+.agent-ctx-meter.clickable.open {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
 .agent-ctx-label {
   white-space: nowrap;
   color: var(--fg-mute);
@@ -2648,6 +2663,7 @@ body.mod-dragging-cursor, body.mod-dragging-cursor * { cursor: grabbing !importa
   background: var(--surface-inset);
   border: 1px solid var(--line-soft);
   overflow: hidden;
+  display: flex;
 }
 .agent-ctx-fill {
   height: 100%;
@@ -2657,6 +2673,81 @@ body.mod-dragging-cursor, body.mod-dragging-cursor * { cursor: grabbing !importa
 .agent-ctx-fill.ok { background: var(--ok); }
 .agent-ctx-fill.warn { background: var(--warn); }
 .agent-ctx-fill.bad { background: var(--bad); }
+.agent-ctx-seg {
+  height: 100%;
+  flex: none;
+  transition: width .2s ease;
+}
+.agent-xray-card {
+  flex: none;
+  padding: 9px 12px;
+  border-top: 1px solid var(--line);
+  background: var(--bg-card);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.agent-xray-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+}
+.agent-xray-total {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--fg-dim);
+}
+.agent-xray-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.agent-xray-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  color: var(--fg-dim);
+}
+.agent-xray-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex: none;
+}
+.agent-xray-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.agent-xray-val {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--fg);
+}
+.agent-xray-pct {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--fg-mute);
+  min-width: 34px;
+  text-align: right;
+}
+.agent-xray-saved {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  align-self: flex-start;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(34, 197, 94, 0.4);
+  background: rgba(34, 197, 94, 0.14);
+  color: #4ade80;
+  font-size: 11px;
+  font-weight: 550;
+}
 .agent-quota-pill {
   flex: none;
   padding: 2px 8px;
@@ -2831,6 +2922,57 @@ body.mod-dragging-cursor, body.mod-dragging-cursor * { cursor: grabbing !importa
   padding: 0;
   flex: none;
   font-size: 15px;
+}
+.agent-opt-btn {
+  height: 36px;
+  width: 36px;
+  padding: 0;
+  flex: none;
+  font-size: 15px;
+}
+.agent-opt-btn:not(:disabled):hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.agent-opt-btn.busy {
+  opacity: 0.7;
+  cursor: wait;
+}
+.agent-undo-opt-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(168, 85, 247, 0.4);
+  background: rgba(168, 85, 247, 0.12);
+  font-size: 11px;
+  color: var(--fg);
+}
+.agent-undo-opt-text {
+  color: var(--fg-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.agent-undo-opt-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+.agent-undo-opt-dismiss {
+  border: none;
+  background: transparent;
+  color: var(--fg-mute);
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1;
+  padding: 0 3px;
+}
+.agent-undo-opt-dismiss:hover {
+  color: var(--fg);
 }
 .agent-msg-attachments {
   display: flex;

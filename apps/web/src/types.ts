@@ -1367,6 +1367,15 @@ export interface AgentAttachmentImage {
   dataUrl?: string;
 }
 export type AgentAttachment = AgentAttachmentItem | AgentAttachmentImage;
+export interface AgentContextBreakdown {
+  systemAndSkills: number;
+  goal: number;
+  attachmentsAndReadme: number;
+  toolOutputs: number;
+  history: number;
+  prunedSaved: number;
+  totalEstimated: number;
+}
 export interface AgentTokenUsage {
   promptTokens: number;
   completionTokens: number;
@@ -1374,6 +1383,7 @@ export interface AgentTokenUsage {
   reasoningExact?: boolean;
   cachedTokens?: number;
   totalTokens?: number;
+  breakdown?: AgentContextBreakdown;
 }
 export interface AgentToolCallRecord {
   name: string;
@@ -1432,6 +1442,7 @@ export interface AgentThread {
   totalReasoningTokens?: number;
   messageCount?: number;
   goal?: AgentGoal | null;
+  contextBreakdown?: AgentContextBreakdown | null;
   createdAt: string;
   updatedAt: string;
 }

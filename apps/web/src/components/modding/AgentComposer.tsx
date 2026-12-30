@@ -1,4 +1,5 @@
 import {
+  useEffect,
   useRef,
   useState,
   type ClipboardEvent,
@@ -8,7 +9,7 @@ import {
   type RefObject,
   type SetStateAction,
 } from "react";
-import { describeError } from "../../api";
+import { describeError, optimizeAgentPrompt } from "../../api";
 import {
   estimateCostText,
   formatTokenCount,
@@ -16,6 +17,8 @@ import {
 } from "../../ai-providers";
 import type {
   AgentAttachment,
+  AgentAttachmentItem,
+  AgentContextBreakdown,
   AgentQueuedItem,
   AgentQuotaResponse,
   AgentSkill,
@@ -38,8 +41,15 @@ export type AgentComposerProps = {
   usedCtxTokens: number;
   ctxPct: number;
   ctxTone: "ok" | "warn" | "bad";
+  contextBreakdown: AgentContextBreakdown | null;
+  lastPrunedTokens: number;
   modelCaps: ReturnType<typeof getModelCapabilities>;
   modelName: string;
+  configReady: boolean;
+  selectedItemId: number | null;
+  activeAvatarName?: string | null;
+  projectPath: string;
+  projectName: string;
   canCompact: boolean;
   compacting: boolean;
   onCompact: (compactAll?: boolean) => void;
@@ -82,8 +92,15 @@ export function AgentComposer(props: AgentComposerProps) {
     usedCtxTokens,
     ctxPct,
     ctxTone,
+    contextBreakdown,
+    lastPrunedTokens,
     modelCaps,
     modelName,
+    configReady,
+    selectedItemId,
+    activeAvatarName,
+    projectPath,
+    projectName,
     canCompact,
     compacting,
     onCompact,
@@ -116,12 +133,85 @@ export function AgentComposer(props: AgentComposerProps) {
     onToast,
   } = props;
 
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const tw = useWorkbenchT();
 
   const [fileDropHover, setFileDropHover] = useState(false);
+  const [optimizingPrompt, setOptimizingPrompt] = useState(false);
+  const [undoDraft, setUndoDraft] = useState<string | null>(null);
+  const [xrayOpen, setXrayOpen] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const hasPendingImages = pendingAttachments.some((a) => a.kind === "image");
+
+  useEffect(() => {
+    setUndoDraft(null);
+  }, [activeThreadId]);
+
+  useEffect(() => {
+    if (quotaOpen) {
+      setXrayOpen(false);
+    }
+  }, [quotaOpen]);
+
+  const handleSubmitMessage = (text: string) => {
+    setUndoDraft(null);
+    onSendMessage(text);
+  };
+
+  const handleOptimizePrompt = async () => {
+    const draft = input.trim();
+    if (!draft || optimizingPrompt) return;
+    const prevDraft = input;
+    setOptimizingPrompt(true);
+    try {
+      const attachedItemIds = pendingAttachments
+        .filter((a): a is AgentAttachmentItem => a.kind === "item")
+        .map((a) => a.itemId);
+      const res = await optimizeAgentPrompt({
+        draft: prevDraft,
+        locale,
+        context: {
+          selectedItemId,
+          avatarName: activeAvatarName ?? null,
+          projectPath: projectPath || null,
+          projectName: projectName || null,
+          attachedItemIds: attachedItemIds.length > 0 ? attachedItemIds : undefined,
+        },
+      });
+      const nextPrompt = res.optimizedPrompt?.trim();
+      if (nextPrompt) {
+        setUndoDraft(prevDraft);
+        setInput(nextPrompt);
+        onToast("ok", tw("ag.optimizePromptDone"));
+        requestAnimationFrame(() => textareaRef.current?.focus());
+      }
+    } catch (e) {
+      onToast("bad", tw("ag.optimizePromptErr", { err: describeError(e) }));
+    } finally {
+      setOptimizingPrompt(false);
+    }
+  };
+
+  const handleUndoOptimize = () => {
+    if (undoDraft === null) return;
+    setInput(undoDraft);
+    setUndoDraft(null);
+    requestAnimationFrame(() => textareaRef.current?.focus());
+  };
+
+  const xraySegments =
+    contextBreakdown && contextBreakdown.totalEstimated > 0
+      ? [
+          { key: "systemAndSkills", label: tw("ag.xraySystem"), color: "#6366f1", tokens: Math.max(0, contextBreakdown.systemAndSkills) },
+          { key: "goal", label: tw("ag.xrayGoal"), color: "#a855f7", tokens: Math.max(0, contextBreakdown.goal) },
+          { key: "attachmentsAndReadme", label: tw("ag.xrayAttachments"), color: "#06b6d4", tokens: Math.max(0, contextBreakdown.attachmentsAndReadme) },
+          { key: "toolOutputs", label: tw("ag.xrayToolOutputs"), color: "#f59e0b", tokens: Math.max(0, contextBreakdown.toolOutputs) },
+          { key: "history", label: tw("ag.xrayHistory"), color: "#22c55e", tokens: Math.max(0, contextBreakdown.history) },
+        ]
+      : null;
+  const xraySegSum = xraySegments ? Math.max(1, xraySegments.reduce((sum, s) => sum + s.tokens, 0)) : 0;
+  const xrayTotalBarPct = Math.max(ctxPct, usedCtxTokens > 0 ? 3 : 0);
+  const prunedSavedTokens = Math.max(contextBreakdown?.prunedSaved ?? 0, lastPrunedTokens);
 
   const addImageFiles = async (files: File[]) => {
     const imgs = files.filter((f) => f.type.startsWith("image/"));
@@ -184,7 +274,7 @@ export function AgentComposer(props: AgentComposerProps) {
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      onSendMessage(input);
+      handleSubmitMessage(input);
     }
   };
 
@@ -207,19 +297,89 @@ export function AgentComposer(props: AgentComposerProps) {
         </div>
       )}
 
+      {/* Context composition X-Ray popover */}
+      {xrayOpen && (
+        <div className="agent-xray-card" role="region" aria-label={tw("ag.xrayTitle")}>
+          <div className="agent-xray-head">
+            <b>{tw("ag.xrayTitle")}</b>
+            <div className="row" style={{ gap: "8px", alignItems: "center" }}>
+              <span className="agent-xray-total">
+                {formatTokenCount(contextBreakdown?.totalEstimated ?? usedCtxTokens)} / {formatTokenCount(modelCaps.contextWindow)} ({ctxPct}%)
+              </span>
+              <button
+                type="button"
+                className="btn tiny ghost"
+                onClick={() => setXrayOpen(false)}
+                aria-label={t("common.close")}
+              >
+                ×
+              </button>
+            </div>
+          </div>
+
+          {xraySegments ? (
+            <div className="agent-xray-rows">
+              {xraySegments.map((seg) => {
+                const sharePct = Math.round((seg.tokens / xraySegSum) * 100);
+                return (
+                  <div key={seg.key} className="agent-xray-row">
+                    <span className="agent-xray-dot" style={{ background: seg.color }} />
+                    <span className="agent-xray-label">{seg.label}</span>
+                    <span className="agent-xray-val">{formatTokenCount(seg.tokens)} tok</span>
+                    <span className="agent-xray-pct">{sharePct}%</span>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="hint" style={{ fontSize: "11px" }}>
+              {tw("ag.xrayEmpty")}
+            </div>
+          )}
+
+          {prunedSavedTokens > 0 && (
+            <div className="agent-xray-saved">
+              ✂️ {tw("ag.xrayPrunedSaved", { tokens: formatTokenCount(prunedSavedTokens) })}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Context & quota status bar */}
       <div className="agent-status-bar">
-        <div
-          className="agent-ctx-meter"
-          title={tw("ag.ctxTooltip", { used: usedCtxTokens.toLocaleString(), max: modelCaps.contextWindow.toLocaleString(), pct: ctxPct })}
+        <button
+          type="button"
+          className={"agent-ctx-meter clickable" + (xrayOpen ? " open" : "")}
+          aria-expanded={xrayOpen}
+          onClick={() => {
+            const next = !xrayOpen;
+            setXrayOpen(next);
+            if (next && quotaOpen) onCloseQuota();
+          }}
+          title={tw("ag.ctxXrayTooltip", { used: usedCtxTokens.toLocaleString(), max: modelCaps.contextWindow.toLocaleString(), pct: ctxPct })}
         >
           <span className="agent-ctx-label">
             {t("agent.contextLabel")} {formatTokenCount(usedCtxTokens)} / {formatTokenCount(modelCaps.contextWindow)} ({ctxPct}%)
           </span>
           <div className="agent-ctx-track">
-            <div className={`agent-ctx-fill ${ctxTone}`} style={{ width: `${Math.max(ctxPct, usedCtxTokens > 0 ? 3 : 0)}%` }} />
+            {xraySegments ? (
+              xraySegments.map((seg) =>
+                seg.tokens > 0 ? (
+                  <div
+                    key={seg.key}
+                    className="agent-ctx-seg"
+                    style={{
+                      width: `${(seg.tokens / xraySegSum) * xrayTotalBarPct}%`,
+                      background: seg.color,
+                    }}
+                  />
+                ) : null,
+              )
+            ) : (
+              <div className={`agent-ctx-fill ${ctxTone}`} style={{ width: `${xrayTotalBarPct}%` }} />
+            )}
           </div>
-        </div>
+        </button>
 
         <button
           type="button"
@@ -234,7 +394,10 @@ export function AgentComposer(props: AgentComposerProps) {
         <button
           type="button"
           className={"agent-quota-pill" + (quotaOpen ? " open" : "")}
-          onClick={onToggleQuotaOpen}
+          onClick={() => {
+            setXrayOpen(false);
+            onToggleQuotaOpen();
+          }}
           title={t("agent.quota")}
         >
           {quotaLoading && !quota ? t("common.loading") : balanceText}
@@ -506,6 +669,29 @@ export function AgentComposer(props: AgentComposerProps) {
           </div>
         )}
 
+        {undoDraft !== null && (
+          <div className="agent-undo-opt-bar" role="status">
+            <span className="agent-undo-opt-text">{tw("ag.optimizeApplied")}</span>
+            <div className="agent-undo-opt-actions">
+              <button
+                type="button"
+                className="btn tiny ghost"
+                onClick={handleUndoOptimize}
+              >
+                ↩ {tw("ag.undoOptimize")}
+              </button>
+              <button
+                type="button"
+                className="agent-undo-opt-dismiss"
+                onClick={() => setUndoDraft(null)}
+                aria-label={t("common.close")}
+              >
+                ×
+              </button>
+            </div>
+          </div>
+        )}
+
         <div className="agent-input-row">
           <input
             ref={fileInputRef}
@@ -527,6 +713,18 @@ export function AgentComposer(props: AgentComposerProps) {
           >
             🖼️
           </button>
+          {configReady && (
+            <button
+              type="button"
+              className={"btn ghost agent-opt-btn" + (optimizingPrompt ? " busy" : "")}
+              disabled={!input.trim() || optimizingPrompt}
+              onClick={() => void handleOptimizePrompt()}
+              title={optimizingPrompt ? tw("ag.optimizingPrompt") : tw("ag.optimizePromptTitle")}
+              aria-label={optimizingPrompt ? tw("ag.optimizingPrompt") : tw("ag.optimizePromptTitle")}
+            >
+              {optimizingPrompt ? "⏳" : "✨"}
+            </button>
+          )}
           <textarea
             ref={textareaRef}
             className="agent-textarea"
@@ -549,7 +747,7 @@ export function AgentComposer(props: AgentComposerProps) {
                 type="button"
                 className={"btn agent-send-btn" + (runInputMode === "steer" ? " agent-steer-submit" : " primary")}
                 disabled={!input.trim() && pendingAttachments.length === 0}
-                onClick={() => onSendMessage(input)}
+                onClick={() => handleSubmitMessage(input)}
               >
                 {runInputMode === "steer" ? `⚡ ${tw("ag.modeSteer")}` : tw("ag.modeQueue")}
               </button>
@@ -566,7 +764,7 @@ export function AgentComposer(props: AgentComposerProps) {
               type="button"
               className="btn primary agent-send-btn"
               disabled={!input.trim() && pendingAttachments.length === 0}
-              onClick={() => onSendMessage(input)}
+              onClick={() => handleSubmitMessage(input)}
             >
               {t("agent.send")}
             </button>

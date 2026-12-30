@@ -27,10 +27,12 @@ import type {
   AgentApprovalRequest,
   AgentAskUserRequest,
   AgentAttachment,
+  AgentContextBreakdown,
   AgentGoal,
   AgentMessage,
   AgentQueuedItem,
   AgentThread,
+  AgentTokenUsage,
 } from "../../types";
 import { useI18n } from "../../i18n";
 import { useWorkbenchT } from "../../i18n/modules/workbench";
@@ -94,6 +96,7 @@ export function useAgentStream(params: UseAgentStreamParams) {
   const [pendingAskUser, setPendingAskUser] = useState<AgentAskUserRequest | null>(null);
   const [interactionBusy, setInteractionBusy] = useState(false);
   const [lastPrunedTokens, setLastPrunedTokens] = useState(0);
+  const [liveBreakdown, setLiveBreakdown] = useState<AgentContextBreakdown | null>(null);
   const [queuedFollowups, setQueuedFollowups] = useState<AgentQueuedItem[]>([]);
   const [pendingSteers, setPendingSteers] = useState<AgentQueuedItem[]>([]);
   const [runInputMode, setRunInputMode] = useState<"queue" | "steer">("queue");
@@ -106,6 +109,10 @@ export function useAgentStream(params: UseAgentStreamParams) {
   const activeStreamThreadIdRef = useRef<number | null>(null);
   const lastEventSeqRef = useRef(0);
   const attachGenRef = useRef(0);
+
+  useEffect(() => {
+    setLiveBreakdown(null);
+  }, [activeThreadId]);
 
   useEffect(() => {
     return () => {
@@ -183,6 +190,7 @@ export function useAgentStream(params: UseAgentStreamParams) {
     setPendingAskUser(null);
     setInteractionBusy(false);
     setLastPrunedTokens(0);
+    setLiveBreakdown(null);
     setQueuedFollowups([]);
     setPendingSteers([]);
   }, []);
@@ -310,6 +318,11 @@ export function useAgentStream(params: UseAgentStreamParams) {
     },
     onTitle: ({ thread }: { thread: AgentThread }) => {
       setThreads((prev) => prev.map((t) => (t.id === thread.id ? thread : t)));
+    },
+    onUsage: (usage: AgentTokenUsage) => {
+      if (usage.breakdown) {
+        setLiveBreakdown(usage.breakdown);
+      }
     },
     onApprovalRequest: (req: AgentApprovalRequest) => {
       setPendingApproval(req);
@@ -752,6 +765,7 @@ export function useAgentStream(params: UseAgentStreamParams) {
     pendingAskUser,
     interactionBusy,
     lastPrunedTokens,
+    liveBreakdown,
     queuedFollowups,
     pendingSteers,
     runInputMode,

@@ -169,6 +169,7 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
     pendingAskUser,
     interactionBusy,
     lastPrunedTokens,
+    liveBreakdown,
     queuedFollowups,
     pendingSteers,
     runInputMode,
@@ -737,6 +738,7 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
 
   const ctxPct = Math.min(100, Math.round((usedCtxTokens / Math.max(1, modelCaps.contextWindow)) * 100));
   const ctxTone: "ok" | "warn" | "bad" = ctxPct >= 85 ? "bad" : ctxPct >= 65 ? "warn" : "ok";
+  const contextBreakdown = liveBreakdown ?? activeThread?.contextBreakdown ?? null;
   const canCompact = Boolean(activeThreadId) && activeMsgs.length >= 2 && !sending && !compacting;
 
   const pinnedSkills = useMemo(
@@ -1281,8 +1283,15 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
         usedCtxTokens={usedCtxTokens}
         ctxPct={ctxPct}
         ctxTone={ctxTone}
+        contextBreakdown={contextBreakdown}
+        lastPrunedTokens={lastPrunedTokens}
         modelCaps={modelCaps}
         modelName={modelName}
+        configReady={configReady}
+        selectedItemId={selectedItemId}
+        activeAvatarName={activeAvatarName}
+        projectPath={projectPath}
+        projectName={projectName}
         canCompact={canCompact}
         compacting={compacting}
         onCompact={(compactAll) => void handleCompactThread(compactAll)}

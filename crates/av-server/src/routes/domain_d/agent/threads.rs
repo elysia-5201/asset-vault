@@ -203,12 +203,17 @@ pub(super) fn thread_json(conn: &Connection, id: i64) -> Result<Option<Value>, A
              COALESCE(t.title_locked, 0), t.context_summary, COALESCE(t.compacted_before_id, 0), \
              COALESCE(t.last_prompt_tokens, 0), COALESCE(t.total_prompt_tokens, 0), \
              COALESCE(t.total_completion_tokens, 0), COALESCE(t.total_reasoning_tokens, 0), \
-             t.goal_json \
+             t.goal_json, t.last_context_breakdown_json \
              FROM agent_threads t WHERE t.id = ?1",
             [id],
             |r| {
                 let goal_raw: Option<String> = r.get(14)?;
                 let goal = goal_raw
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .unwrap_or(Value::Null);
+                let breakdown_raw: Option<String> = r.get(15)?;
+                let context_breakdown = breakdown_raw
                     .as_deref()
                     .and_then(|s| serde_json::from_str::<Value>(s).ok())
                     .unwrap_or(Value::Null);
@@ -228,6 +233,7 @@ pub(super) fn thread_json(conn: &Connection, id: i64) -> Result<Option<Value>, A
                     "totalCompletionTokens": r.get::<_, i64>(12)?,
                     "totalReasoningTokens": r.get::<_, i64>(13)?,
                     "goal": goal,
+                    "contextBreakdown": context_breakdown,
                 }))
             },
         )
@@ -262,13 +268,18 @@ pub(super) async fn list_threads(
          COALESCE(t.title_locked, 0), t.context_summary, COALESCE(t.compacted_before_id, 0), \
          COALESCE(t.last_prompt_tokens, 0), COALESCE(t.total_prompt_tokens, 0), \
          COALESCE(t.total_completion_tokens, 0), COALESCE(t.total_reasoning_tokens, 0), \
-         t.goal_json \
+         t.goal_json, t.last_context_breakdown_json \
          FROM agent_threads t WHERE t.project_key = ?1 ORDER BY t.updated_at DESC, t.id DESC LIMIT 100",
     )?;
     let threads: Vec<Value> = stmt
         .query_map([&project_key], |r| {
             let goal_raw: Option<String> = r.get(14)?;
             let goal = goal_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .unwrap_or(Value::Null);
+            let breakdown_raw: Option<String> = r.get(15)?;
+            let context_breakdown = breakdown_raw
                 .as_deref()
                 .and_then(|s| serde_json::from_str::<Value>(s).ok())
                 .unwrap_or(Value::Null);
@@ -288,6 +299,7 @@ pub(super) async fn list_threads(
                 "totalCompletionTokens": r.get::<_, i64>(12)?,
                 "totalReasoningTokens": r.get::<_, i64>(13)?,
                 "goal": goal,
+                "contextBreakdown": context_breakdown,
             }))
         })?
         .filter_map(|r| r.ok())

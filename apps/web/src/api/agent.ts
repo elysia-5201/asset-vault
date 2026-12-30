@@ -157,6 +157,20 @@ export function removeAgentQueuedFollowup(
   return request("DELETE", `/agent/threads/${threadId}/queue/${encodeURIComponent(qid)}`);
 }
 
+export function optimizeAgentPrompt(body: {
+  draft: string;
+  locale?: string;
+  context?: {
+    selectedItemId?: number | null;
+    avatarName?: string | null;
+    projectPath?: string | null;
+    projectName?: string | null;
+    attachedItemIds?: number[];
+  };
+}): Promise<{ ok: boolean; optimizedPrompt: string; usage?: AgentTokenUsage }> {
+  return request("POST", "/agent/optimize-prompt", body, { timeoutMs: 35000 });
+}
+
 export interface AgentStreamStep {
   id: string;
   kind: "llm" | "tool";
