@@ -2845,6 +2845,127 @@ body.mod-dragging-cursor, body.mod-dragging-cursor * { cursor: grabbing !importa
 .agent-quota-v.warn { color: var(--warn); font-size: 11.5px; font-weight: 500; }
 
 /* Attachments, dragged assets & images */
+/* Interactive post-write changelog & scene backup rollback card */
+.agent-changelog-card {
+  margin-top: 4px;
+  border: 1px solid rgba(104, 164, 255, 0.35);
+  border-radius: 9px;
+  background: var(--surface-pill);
+  overflow: hidden;
+}
+.agent-changelog-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border: none;
+  background: transparent;
+  color: var(--fg);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+}
+.agent-changelog-head:hover {
+  background: var(--accent-soft);
+}
+.agent-changelog-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--fg-dim);
+  font-weight: 400;
+}
+.agent-changelog-badge {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--fg-dim);
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.agent-changelog-body {
+  padding: 6px 10px 8px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.agent-changelog-ops {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 11.5px;
+  color: var(--fg-dim);
+}
+.agent-changelog-op-label {
+  color: var(--fg);
+  font-weight: 500;
+  margin-right: 6px;
+}
+.agent-changelog-targets {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.agent-changelog-sublabel {
+  font-size: 10.5px;
+  color: var(--fg-dim);
+}
+.agent-changelog-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.agent-changelog-chip {
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 11px;
+  cursor: pointer;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: border-color .14s ease, background .14s ease;
+}
+.agent-changelog-chip:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.agent-changelog-chip:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.agent-changelog-rollback {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px dashed var(--line);
+}
+.agent-changelog-confirm {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.agent-changelog-confirm-hint {
+  font-size: 11px;
+  color: var(--warn);
+}
+
 /* Common modding SOP quick-workflow bar */
 .agent-sop-bar {
   display: flex;

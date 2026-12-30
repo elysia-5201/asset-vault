@@ -916,6 +916,7 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
         loadingMessages={loadingMessages}
         isEmpty={isEmpty}
         unityConnected={unityConnected}
+        projectPath={projectPath}
         displayProject={displayProject}
         skillsCount={skills.length}
         quickPrompts={quickPrompts}
@@ -945,6 +946,7 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
         onPreviewImage={(url) => setLightboxUrl(url)}
         onSubmitApproval={(decision, reason) => void submitApproval(decision, reason)}
         onSubmitAskUser={(selectedIds, customText) => void submitAskUser(selectedIds, customText)}
+        onToast={onToast}
       />
 
       {/* Quick prompts, status bar, quota card & composer */}

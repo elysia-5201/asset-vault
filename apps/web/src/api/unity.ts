@@ -854,8 +854,24 @@ export function sendFilesToUnity(body: {
   return request("POST", "/unity/send-files", body, { timeoutMs: 30000 });
 }
 
-export function pingUnityAsset(body: { itemId?: number; assetPath?: string }): Promise<{ ok: boolean; pingedPath: string }> {
+export function pingUnityAsset(body: { itemId?: number; assetPath?: string; sceneObjectPath?: string }): Promise<{ ok: boolean; pingedPath: string }> {
   return request("POST", "/unity/ping", body, { timeoutMs: 10000 });
+}
+
+export interface UnityRestoreSceneBackupResult {
+  ok: boolean;
+  restoredName: string;
+  backupName: string;
+  deactivatedPrevious: boolean;
+  scenePath: string;
+}
+
+export function restoreUnitySceneBackup(body: {
+  backupName: string;
+  originalName?: string;
+  projectPath?: string;
+}): Promise<UnityRestoreSceneBackupResult> {
+  return request("POST", "/unity/restore-scene-backup", body, { timeoutMs: 32000 });
 }
 
 export function extractUnityAvatarLoadout(): Promise<UnityAvatarLoadoutExtractResult> {
