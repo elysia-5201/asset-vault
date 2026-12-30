@@ -1851,7 +1851,8 @@ pub(super) async fn chat_in_thread_stream(
                         ))
                         .await;
 
-                    // Auto-snapshot with Time Machine before the first Unity write tool in this turn
+                    // Auto-snapshot with Time Machine before the first Unity write tool in this turn (fail-closed when enabled)
+                    let mut snapshot_block_err: Option<String> = None;
                     if cfg.allow_unity_write
                         && cfg.auto_snapshot
                         && !snapshot_taken_this_turn
@@ -1862,7 +1863,6 @@ pub(super) async fn chat_in_thread_stream(
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                         {
-                            snapshot_taken_this_turn = true;
                             step_seq += 1;
                             let snap_step_id = format!("tool-snap-{step_seq}");
                             let snap_label = match locale {
@@ -1896,6 +1896,7 @@ pub(super) async fn chat_in_thread_stream(
                             let snap_ms = t_snap.elapsed().as_millis() as u64;
                             let (snap_ok, snap_summary, snap_preview) = match snap_res {
                                 Ok(val) => {
+                                    snapshot_taken_this_turn = true;
                                     let files = val.get("files").and_then(|v| v.as_u64()).unwrap_or(0);
                                     let sum = match locale {
                                         "en-US" => format!("Saved snapshot \"{snap_name}\" ({files} files)"),
@@ -1906,10 +1907,11 @@ pub(super) async fn chat_in_thread_stream(
                                 }
                                 Err(err_msg) => {
                                     let sum = match locale {
-                                        "en-US" => format!("Skipped auto-snapshot: {err_msg}"),
-                                        "ja-JP" => format!("自動スナップショットをスキップ: {err_msg}"),
-                                        _ => format!("跳过自动快照：{err_msg}"),
+                                        "en-US" => format!("Auto-snapshot failed; blocked Unity write: {err_msg}"),
+                                        "ja-JP" => format!("自動スナップショットに失敗したため書き込みをブロック: {err_msg}"),
+                                        _ => format!("自动快照失败，已拦截 Unity 写入：{err_msg}"),
                                     };
+                                    snapshot_block_err = Some(err_msg.clone());
                                     (false, sum, err_msg)
                                 }
                             };
@@ -1929,18 +1931,46 @@ pub(super) async fn chat_in_thread_stream(
                         }
                     }
 
-                    let t0 = Instant::now();
-                    let outcome = execute_agent_tool(
-                        &state,
-                        &cfg,
-                        &fn_name,
-                        &parsed_args,
-                        ctx_project_path.as_deref(),
-                        locale,
-                    )
-                    .await;
-                    let duration_ms = t0.elapsed().as_millis() as u64;
-                    let preview = truncate_str(&outcome.result_json.to_string(), 600);
+                    let (outcome_ok, outcome_summary, outcome_result_json, outcome_screenshot_url, outcome_vision_data_url, duration_ms) =
+                        if let Some(err_msg) = snapshot_block_err {
+                            let blocked_summary = match locale {
+                                "en-US" => format!("Blocked Unity write because pre-write auto-snapshot failed: {err_msg}"),
+                                "ja-JP" => format!("書き込み前の自動スナップショットに失敗したため Unity 書き込みをブロックしました: {err_msg}"),
+                                _ => format!("已拦截 Unity 写入：写前自动快照失败（{err_msg}）"),
+                            };
+                            (
+                                false,
+                                blocked_summary,
+                                json!({
+                                    "error": "AUTO_SNAPSHOT_FAILED",
+                                    "message": format!("Auto-snapshot failed before Unity write: {err_msg}"),
+                                }),
+                                None,
+                                None,
+                                0u64,
+                            )
+                        } else {
+                            let t0 = Instant::now();
+                            let outcome = execute_agent_tool(
+                                &state,
+                                &cfg,
+                                &fn_name,
+                                &parsed_args,
+                                ctx_project_path.as_deref(),
+                                locale,
+                            )
+                            .await;
+                            let duration_ms = t0.elapsed().as_millis() as u64;
+                            (
+                                outcome.ok,
+                                outcome.summary,
+                                outcome.result_json,
+                                outcome.screenshot_url,
+                                outcome.vision_data_url,
+                                duration_ms,
+                            )
+                        };
+                    let preview = truncate_str(&outcome_result_json.to_string(), 600);
 
                     let mut step_record = json!({
                         "id": tool_step_id,
@@ -1948,22 +1978,22 @@ pub(super) async fn chat_in_thread_stream(
                         "name": fn_name,
                         "label": label,
                         "args": parsed_args,
-                        "ok": outcome.ok,
-                        "status": if outcome.ok { "done" } else { "error" },
-                        "summary": outcome.summary,
+                        "ok": outcome_ok,
+                        "status": if outcome_ok { "done" } else { "error" },
+                        "summary": outcome_summary,
                         "durationMs": duration_ms,
                         "preview": preview,
                     });
-                    if let Some(ref surl) = outcome.screenshot_url {
+                    if let Some(ref surl) = outcome_screenshot_url {
                         step_record["screenshotUrl"] = json!(surl);
                     }
-                    if let Some(vdata) = outcome.vision_data_url {
-                        pending_vision_shots.push((outcome.summary.clone(), vdata));
+                    if let Some(vdata) = outcome_vision_data_url {
+                        pending_vision_shots.push((outcome_summary.clone(), vdata));
                     }
                     let _ = tx.send(sse_json("step", &step_record)).await;
                     tool_log.push(step_record);
 
-                    let tool_content = truncate_str(&outcome.result_json.to_string(), 6000);
+                    let tool_content = truncate_str(&outcome_result_json.to_string(), 6000);
                     llm_messages.push(json!({
                         "role": "tool",
                         "tool_call_id": tc_id,

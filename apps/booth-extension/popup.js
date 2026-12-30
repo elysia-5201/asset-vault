@@ -59,6 +59,9 @@
           };
         }
       }
+      if (res.status === 403) {
+        return { ok: false, state: "unauthorized", port, totalItems: null, boothItems: null, checkedAt: Date.now(), reason: "HTTP 403" };
+      }
       if (res.status === 404) {
         const fb = await fetch("http://127.0.0.1:" + port + "/api/booth-extension/status", {
           method: "POST",
@@ -75,6 +78,9 @@
             return { ok: true, state: "connected", port, totalItems: null, boothItems: null, checkedAt: Date.now() };
           }
         }
+        if (fb.status === 403) {
+          return { ok: false, state: "unauthorized", port, totalItems: null, boothItems: null, checkedAt: Date.now(), reason: "HTTP 403" };
+        }
       }
       return { ok: false, reason: "HTTP " + res.status };
     } catch (e) {
@@ -85,10 +91,15 @@
   async function directProbe() {
     const results = await Promise.allSettled(PORTS.map((port) => probePort(port)));
     let lastError = "";
+    let unauthorizedHit = null;
     for (const r of results) {
       if (r.status === "fulfilled" && r.value?.ok) return r.value;
+      if (r.status === "fulfilled" && r.value?.state === "unauthorized" && !unauthorizedHit) {
+        unauthorizedHit = r.value;
+      }
       if (r.status === "fulfilled" && r.value?.reason) lastError = r.value.reason;
     }
+    if (unauthorizedHit) return unauthorizedHit;
     return { ok: false, state: "offline", port: null, totalItems: null, boothItems: null, checkedAt: Date.now(), reason: lastError };
   }
 
@@ -104,6 +115,11 @@
           : t("badgeCounts", [String(info.totalItems)], " · 库内 " + info.totalItems + " 条"))
         : "";
       chrome.action.setTitle({ title: t("actionTitleConnected", [String(info.port), counts], "AssetVault 已连接 (127.0.0.1:" + info.port + ")" + counts) }).catch(() => {});
+    } else if (info?.state === "unauthorized") {
+      chrome.action.setBadgeText({ text: "403" }).catch(() => {});
+      chrome.action.setBadgeBackgroundColor({ color: "#d97706" }).catch(() => {});
+      chrome.action.setBadgeTextColor?.({ color: "#ffffff" }).catch?.(() => {});
+      chrome.action.setTitle({ title: t("actionTitleUnauthorized", undefined, "AssetVault 拒绝了扩展访问 — 请检查桌面端扩展白名单设置") }).catch(() => {});
     } else if (info?.state === "offline") {
       chrome.action.setBadgeText({ text: "OFF" }).catch(() => {});
       chrome.action.setBadgeBackgroundColor({ color: "#dc2626" }).catch(() => {});
@@ -143,6 +159,25 @@
       line3.textContent = t("lastChecked", [formatTime(info.checkedAt)], "上次检测：" + formatTime(info.checkedAt));
       meta.append(line3);
       openBtn.disabled = false;
+    } else if (info?.state === "unauthorized") {
+      lastConnectedPort = info.port ?? null;
+      dot.className = "dot bad";
+      statusText.textContent = t("statusUnauthorized", undefined, "扩展访问被拒绝");
+      if (info.port) {
+        const line0 = document.createElement("div");
+        line0.append(t("localAddressLabel", undefined, "本机地址："));
+        const addr = document.createElement("span");
+        addr.className = "mono";
+        addr.textContent = "http://127.0.0.1:" + info.port;
+        line0.append(addr);
+        meta.append(line0);
+      }
+      const line1 = document.createElement("div");
+      line1.textContent = t("unauthorizedHint", undefined, "AssetVault 桌面端已运行，但拒绝了当前扩展（HTTP 403）。请检查桌面端设置中的扩展 ID 白名单配置，然后点击「重新检测」。");
+      const line2 = document.createElement("div");
+      line2.textContent = t("lastChecked", [formatTime(info.checkedAt ?? Date.now())], "上次检测：" + formatTime(info.checkedAt ?? Date.now()));
+      meta.append(line1, line2);
+      openBtn.disabled = !info.port;
     } else {
       lastConnectedPort = null;
       dot.className = "dot bad";
@@ -169,7 +204,7 @@
       } catch {
         reply = null;
       }
-      if (!reply || (reply.state !== "connected" && reply.state !== "offline")) {
+      if (!reply || (reply.state !== "connected" && reply.state !== "unauthorized" && reply.state !== "offline")) {
         reply = await directProbe();
       }
       syncBadge(reply);

@@ -71,6 +71,12 @@
         connCheckedAt = Date.now();
         return reply.items;
       }
+      if (reply?.error === "forbidden") {
+        connState = "unauthorized";
+        connPort = reply.port ?? connPort;
+        connCheckedAt = Date.now();
+        return null;
+      }
       if (reply?.error && reply.error !== "offline") {
         connCheckedAt = Date.now();
         return null;
@@ -90,8 +96,16 @@
   async function ping(refresh = false) {
     try {
       const reply = await chrome.runtime.sendMessage({ type: "booth-ping", refresh });
-      connState = reply?.ok ? "connected" : "offline";
-      connPort = reply?.ok ? (reply.port ?? connPort) : null;
+      if (reply?.ok) {
+        connState = "connected";
+        connPort = reply.port ?? connPort;
+      } else if (reply?.state === "unauthorized" || reply?.error === "forbidden") {
+        connState = "unauthorized";
+        connPort = reply.port ?? null;
+      } else {
+        connState = "offline";
+        connPort = null;
+      }
       connCheckedAt = Date.now();
       return Boolean(reply?.ok);
     } catch {
@@ -169,6 +183,15 @@
             ? t("pillConnectedTitlePort", [String(connPort)], "AssetVault 已连接 (127.0.0.1:" + connPort + ") · 点击刷新状态")
             : t("pillConnectedTitle", undefined, "AssetVault 已连接 · 点击刷新状态"),
         }
+      : connState === "unauthorized"
+        ? {
+            bg: "rgba(33, 25, 14, 0.94)",
+            border: "1px solid rgba(245, 158, 11, 0.65)",
+            color: "#fef3c7",
+            dot: "#f59e0b",
+            text: t("pillUnauthorized", undefined, "AssetVault 拒绝访问 · 重试"),
+            title: t("pillUnauthorizedTitle", undefined, "扩展访问被 AssetVault 桌面端拒绝，请检查扩展白名单设置 · 点击重试"),
+          }
       : connState === "offline"
         ? {
             bg: "rgba(28, 19, 22, 0.94)",
@@ -292,6 +315,7 @@
             setTimeout(() => { button.remove(); schedule(); }, 1200);
           } else {
             if (reply?.error === "offline") { connState = "offline"; renderConnectionPill(); }
+            else if (reply?.error === "forbidden") { connState = "unauthorized"; connPort = reply.port ?? connPort; renderConnectionPill(); }
             button.disabled = false;
             button.textContent = reply?.error === "invalid-request" ? t("errCannotAdd", undefined, "无法添加此商品")
               : reply?.error === "forbidden" ? t("errForbidden", undefined, "扩展访问被拒绝，请检查桌面端设置")
@@ -325,6 +349,7 @@
           }
           if (reply?.ok) { connState = "connected"; renderConnectionPill(); }
           else if (reply?.error === "offline") { connState = "offline"; renderConnectionPill(); }
+          else if (reply?.error === "forbidden") { connState = "unauthorized"; connPort = reply.port ?? connPort; renderConnectionPill(); }
           button.disabled = false;
           button.textContent = reply?.ok ? t("msgOpened", undefined, "已在 AssetVault 中打开")
             : reply?.error === "forbidden" ? t("errForbidden", undefined, "扩展访问被拒绝，请检查桌面端设置")

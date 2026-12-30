@@ -179,5 +179,20 @@
   },
   "errForbidden": {
     "message": "拡張機能のアクセスが拒否されました。デスクトップ設定を確認してください"
+  },
+  "actionTitleUnauthorized": {
+    "message": "AssetVault が拡張機能のアクセスを拒否しました — デスクトップの許可リスト設定を確認してください"
+  },
+  "pillUnauthorized": {
+    "message": "AssetVault アクセス拒否・再試行"
+  },
+  "pillUnauthorizedTitle": {
+    "message": "AssetVault デスクトップが拡張機能を拒否しました（HTTP 403）・設定を確認して再試行"
+  },
+  "statusUnauthorized": {
+    "message": "拡張機能のアクセスが拒否されました"
+  },
+  "unauthorizedHint": {
+    "message": "AssetVault デスクトップは起動中ですが、この拡張機能を拒否しました（HTTP 403）。デスクトップ設定の拡張機能 ID 許可リストを確認し、「再確認」を押してください。"
   }
 }

@@ -64,6 +64,11 @@ function updateActionBadge() {
         : t("badgeCounts", [String(totalItems)], " · 库内 " + totalItems + " 条"))
       : "";
     chrome.action.setTitle({ title: t("actionTitleConnected", [String(port), counts], "AssetVault 已连接 (127.0.0.1:" + port + ")" + counts) }).catch(() => {});
+  } else if (state === "unauthorized") {
+    chrome.action.setBadgeText({ text: "403" }).catch(() => {});
+    chrome.action.setBadgeBackgroundColor({ color: "#d97706" }).catch(() => {});
+    chrome.action.setBadgeTextColor?.({ color: "#ffffff" }).catch?.(() => {});
+    chrome.action.setTitle({ title: t("actionTitleUnauthorized", undefined, "AssetVault 拒绝了扩展访问 — 请检查桌面端扩展白名单设置") }).catch(() => {});
   } else if (state === "offline") {
     chrome.action.setBadgeText({ text: "OFF" }).catch(() => {});
     chrome.action.setBadgeBackgroundColor({ color: "#dc2626" }).catch(() => {});
@@ -96,10 +101,14 @@ async function probePort(port) {
       if (data?.protocol === PROTOCOL && data?.ok === true) {
         return {
           port,
+          unauthorized: false,
           totalItems: typeof data.totalItems === "number" ? data.totalItems : null,
           boothItems: typeof data.boothItems === "number" ? data.boothItems : null,
         };
       }
+    }
+    if (response.status === 403) {
+      return { port, unauthorized: true, totalItems: null, boothItems: null };
     }
     if (response.status === 404) {
       // Fallback for older AssetVault desktop servers without /ping.
@@ -115,8 +124,11 @@ async function probePort(port) {
       if (fallback.ok) {
         const data = await fallback.json();
         if (data?.protocol === PROTOCOL && data.items) {
-          return { port, totalItems: null, boothItems: null };
+          return { port, unauthorized: false, totalItems: null, boothItems: null };
         }
+      }
+      if (fallback.status === 403) {
+        return { port, unauthorized: true, totalItems: null, boothItems: null };
       }
     }
   } catch { /* Port unavailable. */ }
@@ -142,21 +154,31 @@ async function probeConnection(force = false) {
   if (probePromise) return probePromise;
   probePromise = (async () => {
     const firstPort = successfulPort;
+    let unauthorizedHit = null;
     if (firstPort !== null) {
       const hit = await probePort(firstPort);
-      if (hit) {
+      if (hit && !hit.unauthorized) {
         successfulPort = hit.port;
         setConnection({ state: "connected", port: hit.port, totalItems: hit.totalItems, boothItems: hit.boothItems });
         return { ok: true, ...connectionState };
       }
+      if (hit?.unauthorized) unauthorizedHit = hit;
     }
     const remaining = firstPort !== null ? PORTS.filter((port) => port !== firstPort) : PORTS;
     const results = await Promise.allSettled(remaining.map((port) => probePort(port)));
-    const hit = results.find((r) => r.status === "fulfilled" && r.value)?.value ?? null;
-    if (hit) {
-      successfulPort = hit.port;
-      setConnection({ state: "connected", port: hit.port, totalItems: hit.totalItems, boothItems: hit.boothItems });
+    const okHit = results.find((r) => r.status === "fulfilled" && r.value && !r.value.unauthorized)?.value ?? null;
+    if (okHit) {
+      successfulPort = okHit.port;
+      setConnection({ state: "connected", port: okHit.port, totalItems: okHit.totalItems, boothItems: okHit.boothItems });
       return { ok: true, ...connectionState };
+    }
+    if (!unauthorizedHit) {
+      unauthorizedHit = results.find((r) => r.status === "fulfilled" && r.value?.unauthorized)?.value ?? null;
+    }
+    if (unauthorizedHit) {
+      successfulPort = null;
+      setConnection({ state: "unauthorized", port: unauthorizedHit.port, totalItems: null, boothItems: null });
+      return { ok: false, error: "forbidden", ...connectionState };
     }
     successfulPort = null;
     setConnection({ state: "offline", port: null, totalItems: null, boothItems: null });
@@ -179,6 +201,11 @@ async function lookup(itemIds) {
       });
       if (!response.ok) {
         const appError = await parseAppError(response, port);
+        if (appError === "forbidden") {
+          successfulPort = null;
+          setConnection({ state: "unauthorized", port, totalItems: null, boothItems: null });
+          return { ok: false, error: appError, port };
+        }
         if (appError) {
           successfulPort = port;
           setConnection({ state: "connected", port });
@@ -217,6 +244,11 @@ async function addInbox(itemId, title) {
       });
       if (!response.ok) {
         const appError = await parseAppError(response, port);
+        if (appError === "forbidden") {
+          successfulPort = null;
+          setConnection({ state: "unauthorized", port, totalItems: null, boothItems: null });
+          return { ok: false, error: appError, port };
+        }
         if (appError) {
           successfulPort = port;
           setConnection({ state: "connected", port });
@@ -258,6 +290,11 @@ async function openLocalItem(itemId) {
       });
       if (!response.ok) {
         const appError = await parseAppError(response, port);
+        if (appError === "forbidden") {
+          successfulPort = null;
+          setConnection({ state: "unauthorized", port, totalItems: null, boothItems: null });
+          return { ok: false, error: appError, port };
+        }
         if (appError) {
           successfulPort = port;
           setConnection({ state: "connected", port });

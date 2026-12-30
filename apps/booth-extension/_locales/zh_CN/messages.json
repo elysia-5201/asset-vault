@@ -179,5 +179,20 @@
   },
   "errForbidden": {
     "message": "扩展访问被拒绝，请检查桌面端设置"
+  },
+  "actionTitleUnauthorized": {
+    "message": "AssetVault 拒绝了扩展访问 — 请检查桌面端扩展白名单设置"
+  },
+  "pillUnauthorized": {
+    "message": "AssetVault 拒绝访问 · 重试"
+  },
+  "pillUnauthorizedTitle": {
+    "message": "扩展访问被 AssetVault 桌面端拒绝，请检查扩展白名单设置 · 点击重试"
+  },
+  "statusUnauthorized": {
+    "message": "扩展访问被拒绝"
+  },
+  "unauthorizedHint": {
+    "message": "AssetVault 桌面端已运行，但拒绝了当前扩展（HTTP 403）。请检查桌面端设置中的扩展 ID 白名单配置，然后点击「重新检测」。"
   }
 }

@@ -179,5 +179,20 @@
   },
   "errForbidden": {
     "message": "Extension access denied — check desktop settings"
+  },
+  "actionTitleUnauthorized": {
+    "message": "AssetVault denied extension access — check desktop allowlist settings"
+  },
+  "pillUnauthorized": {
+    "message": "AssetVault Denied · Retry"
+  },
+  "pillUnauthorizedTitle": {
+    "message": "AssetVault desktop denied this extension (HTTP 403) — check extension allowlist · Click to retry"
+  },
+  "statusUnauthorized": {
+    "message": "Extension Access Denied"
+  },
+  "unauthorizedHint": {
+    "message": "AssetVault desktop is running but rejected this extension (HTTP 403). Check the extension ID allowlist in desktop settings, then click Check Again."
   }
 }
