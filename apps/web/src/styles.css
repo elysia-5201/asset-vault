@@ -2845,6 +2845,97 @@ body.mod-dragging-cursor, body.mod-dragging-cursor * { cursor: grabbing !importa
 .agent-quota-v.warn { color: var(--warn); font-size: 11.5px; font-weight: 500; }
 
 /* Attachments, dragged assets & images */
+/* Common modding SOP quick-workflow bar */
+.agent-sop-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 12px 6px;
+  flex: none;
+  min-width: 0;
+}
+.agent-sop-label {
+  flex: none;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--fg-dim);
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+.agent-sop-list {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  overflow-x: auto;
+  min-width: 0;
+  scrollbar-width: none;
+}
+.agent-sop-list::-webkit-scrollbar {
+  display: none;
+}
+.agent-sop-chip {
+  flex: none;
+  display: inline-flex;
+  align-items: stretch;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface-pill);
+  overflow: hidden;
+  transition: border-color .14s ease, background .14s ease;
+}
+.agent-sop-chip:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.agent-sop-chip.active {
+  border-color: rgba(104, 164, 255, 0.55);
+  background: var(--accent-soft);
+}
+.agent-sop-chip-main,
+.agent-sop-chip-run {
+  border: none;
+  background: transparent;
+  color: var(--fg-dim);
+  font-size: 11px;
+  line-height: 1.25;
+  cursor: pointer;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  transition: color .14s ease, background .14s ease;
+}
+.agent-sop-chip-main {
+  gap: 4px;
+  padding: 3px 7px 3px 8px;
+}
+.agent-sop-chip.active .agent-sop-chip-main,
+.agent-sop-chip:hover .agent-sop-chip-main {
+  color: var(--fg);
+}
+.agent-sop-chip-icon {
+  font-size: 11.5px;
+  line-height: 1;
+}
+.agent-sop-chip-run {
+  padding: 3px 7px 3px 5px;
+  border-left: 1px solid var(--line);
+  font-size: 9px;
+  color: var(--fg-dim);
+}
+.agent-sop-chip-run:hover:not(:disabled) {
+  background: rgba(104, 164, 255, 0.22);
+  color: var(--fg);
+}
+.agent-sop-chip-main:focus-visible,
+.agent-sop-chip-run:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.agent-sop-chip-run:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
 .agent-composer.file-hover {
   outline: 2px dashed var(--accent);
   outline-offset: -3px;

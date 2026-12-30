@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ClipboardEvent,
@@ -31,12 +32,17 @@ import {
   currencySymbol,
   type QuickPromptItem,
 } from "./agentRenderers";
+import {
+  isSopTemplateText,
+  resolveSopWorkflows,
+  type ResolvedSopWorkflow,
+} from "./sopWorkflows";
 
 export type AgentComposerProps = {
   isEmpty: boolean;
   quickPrompts: QuickPromptItem[];
   sending: boolean;
-  onSendMessage: (text: string) => void;
+  onSendMessage: (text: string, extraSkillIds?: string[]) => void;
   onStopStreaming: () => void;
   usedCtxTokens: number;
   ctxPct: number;
@@ -66,8 +72,10 @@ export type AgentComposerProps = {
   ctxWarnDismissed: boolean;
   onDismissCtxWarn: () => void;
   contextParts: string[];
+  skills: AgentSkill[];
   pinnedSkills: AgentSkill[];
   onTogglePinSkill: (id: string) => void;
+  onPinSkills: (ids: string[]) => void;
   pendingAttachments: AgentAttachment[];
   setPendingAttachments: Dispatch<SetStateAction<AgentAttachment[]>>;
   queuedFollowups: AgentQueuedItem[];
@@ -117,8 +125,10 @@ export function AgentComposer(props: AgentComposerProps) {
     ctxWarnDismissed,
     onDismissCtxWarn,
     contextParts,
+    skills,
     pinnedSkills,
     onTogglePinSkill,
+    onPinSkills,
     pendingAttachments,
     setPendingAttachments,
     queuedFollowups,
@@ -149,6 +159,40 @@ export function AgentComposer(props: AgentComposerProps) {
   const latestThreadIdRef = useRef(activeThreadId);
   latestThreadIdRef.current = activeThreadId;
   const hasPendingImages = pendingAttachments.some((a) => a.kind === "image");
+  const sopWorkflows = useMemo(() => resolveSopWorkflows(skills, locale), [skills, locale]);
+  const pinnedIdSet = useMemo(() => new Set(pinnedSkills.map((s) => s.id)), [pinnedSkills]);
+
+  const buildSopMessage = (wf: ResolvedSopWorkflow): string => {
+    const trimmed = input.trim();
+    if (!trimmed || isSopTemplateText(trimmed)) {
+      return wf.prompt;
+    }
+    if (trimmed.includes(wf.prompt)) {
+      return trimmed;
+    }
+    return `${wf.prompt}\n\n${tw("ag.sopExtraPrefix")}${trimmed}`;
+  };
+
+  const handleSelectSop = (wf: ResolvedSopWorkflow, runImmediately: boolean) => {
+    onPinSkills(wf.skillIds);
+    const nextText = buildSopMessage(wf);
+    if (runImmediately) {
+      if (sending) return;
+      setUndoDraft(null);
+      onSendMessage(nextText, wf.skillIds);
+      return;
+    }
+    setUndoDraft(null);
+    setInput(nextText);
+    onToast("info", tw("ag.sopPinnedToast", { name: wf.label }));
+    window.requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(el.value.length, el.value.length);
+      }
+    });
+  };
 
   useEffect(() => {
     return () => {
@@ -594,6 +638,50 @@ export function AgentComposer(props: AgentComposerProps) {
           </div>
         </div>
       )}
+
+      {/* Common modding SOP quick workflows (backed by agent_skills) */}
+      <div className="agent-sop-bar" role="toolbar" aria-label={tw("ag.sopBarLabel")}>
+        <span className="agent-sop-label">{tw("ag.sopBarLabel")}</span>
+        <div className="agent-sop-list">
+          {sopWorkflows.map((wf) => {
+            const isPinned = wf.skillIds.length > 0 && wf.skillIds.every((id) => pinnedIdSet.has(id));
+            const skillNames = wf.matchedSkills.map((s) => s.name).join(" + ");
+            const tooltip = [
+              wf.desc,
+              skillNames ? `📚 ${skillNames}` : "",
+              tw("ag.sopFillHint"),
+            ]
+              .filter(Boolean)
+              .join("\n");
+            return (
+              <div
+                key={wf.id}
+                className={"agent-sop-chip" + (isPinned ? " active" : "")}
+              >
+                <button
+                  type="button"
+                  className="agent-sop-chip-main"
+                  title={tooltip}
+                  onClick={(e) => handleSelectSop(wf, e.shiftKey)}
+                >
+                  <span className="agent-sop-chip-icon" aria-hidden="true">{wf.icon}</span>
+                  <span>{wf.label}</span>
+                </button>
+                <button
+                  type="button"
+                  className="agent-sop-chip-run"
+                  disabled={sending}
+                  title={tw("ag.sopRunNowAria", { name: wf.label })}
+                  aria-label={tw("ag.sopRunNowAria", { name: wf.label })}
+                  onClick={() => handleSelectSop(wf, true)}
+                >
+                  ▶
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      </div>
 
       {/* Composer input area */}
       <div

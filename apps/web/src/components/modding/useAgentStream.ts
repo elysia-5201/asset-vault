@@ -730,7 +730,11 @@ export function useAgentStream(params: UseAgentStreamParams) {
     }
   }, [activeThreadId, onToast, tw]);
 
-  const sendMessage = async (rawText: string, overrideAttachments?: AgentAttachment[]) => {
+  const sendMessage = async (
+    rawText: string,
+    overrideAttachments?: AgentAttachment[],
+    extraSkillIds?: string[],
+  ) => {
     const text = rawText.trim();
     const atts = overrideAttachments ?? pendingAttachments;
     if (!text && atts.length === 0) return;
@@ -844,7 +848,9 @@ export function useAgentStream(params: UseAgentStreamParams) {
         threadId,
         {
           message: text,
-          skillIds: pinnedSkillIds,
+          skillIds: extraSkillIds?.length
+            ? Array.from(new Set([...pinnedSkillIds, ...extraSkillIds]))
+            : pinnedSkillIds,
           attachments: atts,
           locale,
           contextWindow,

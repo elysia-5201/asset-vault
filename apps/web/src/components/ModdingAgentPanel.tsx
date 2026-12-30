@@ -606,6 +606,19 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
     });
   };
 
+  const pinSkills = (ids: string[]) => {
+    if (ids.length === 0) return;
+    const validIds =
+      skills.length > 0 ? ids.filter((id) => skills.some((s) => s.id === id)) : ids;
+    const toAdd = validIds.length > 0 ? validIds : ids;
+    setPinnedSkillIds((prev) => {
+      const next = Array.from(new Set([...prev, ...toAdd]));
+      if (next.length === prev.length) return prev;
+      savePinnedSkills(next);
+      return next;
+    });
+  };
+
   const handleCreateCustomSkill = async () => {
     if (savingSkill) return;
     if (!newSkillId.trim() || !newSkillName.trim() || !newSkillContent.trim()) {
@@ -1330,7 +1343,7 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
         isEmpty={isEmpty}
         quickPrompts={quickPrompts}
         sending={sending}
-        onSendMessage={(text) => void sendMessage(text)}
+        onSendMessage={(text, extraSkillIds) => void sendMessage(text, undefined, extraSkillIds)}
         onStopStreaming={stopStreaming}
         usedCtxTokens={usedCtxTokens}
         ctxPct={ctxPct}
@@ -1369,8 +1382,10 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
         ctxWarnDismissed={ctxWarnDismissed}
         onDismissCtxWarn={() => setCtxWarnDismissed(true)}
         contextParts={contextParts}
+        skills={skills}
         pinnedSkills={pinnedSkills}
         onTogglePinSkill={togglePinSkill}
+        onPinSkills={pinSkills}
         pendingAttachments={pendingAttachments}
         setPendingAttachments={setPendingAttachments}
         queuedFollowups={queuedFollowups}

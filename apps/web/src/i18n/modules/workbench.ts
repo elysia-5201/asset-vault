@@ -578,6 +578,11 @@ export const {
   "ag.xrayHistory": { "zh-CN": "对话历史", "en-US": "History", "ja-JP": "会話履歴" },
   "ag.xrayEmpty": { "zh-CN": "发送消息后将展示实时上下文 Token 构成明细", "en-US": "Send a message to view live context token breakdown", "ja-JP": "メッセージを送信するとコンテキスト内訳が表示されます" },
   "ag.xrayPrunedSaved": { "zh-CN": "自动剪枝已节省 {tokens} tok", "en-US": "Auto-pruning saved {tokens} tok", "ja-JP": "自動プルーニングで {tokens} tok 節約" },
+  "ag.sopBarLabel": { "zh-CN": "改模 SOP", "en-US": "Modding SOP", "ja-JP": "改変 SOP" },
+  "ag.sopFillHint": { "zh-CN": "点击挂载对应技能并填入 SOP 模板；Shift+点击或点 ▶ 直接执行", "en-US": "Click to pin skills & fill SOP prompt; Shift+Click or ▶ to run immediately", "ja-JP": "クリックでスキル固定＆SOP入力、Shift+クリックまたは ▶ で即実行" },
+  "ag.sopRunNowAria": { "zh-CN": "立即执行「{name}」工作流", "en-US": "Run \"{name}\" workflow now", "ja-JP": "「{name}」ワークフローを今すぐ実行" },
+  "ag.sopPinnedToast": { "zh-CN": "已挂载技能并填入「{name}」SOP，可补充细节后发送", "en-US": "Pinned skills & filled \"{name}\" SOP — add details or send", "ja-JP": "スキルを固定し「{name}」SOPを入力しました" },
+  "ag.sopExtraPrefix": { "zh-CN": "补充说明：", "en-US": "Additional notes: ", "ja-JP": "補足：" },
 
   // ---------------- ModdingWorkspace ----------------
   "mw.phaseCompiling": { "zh-CN": "编译中", "en-US": "Compiling", "ja-JP": "コンパイル中" },
