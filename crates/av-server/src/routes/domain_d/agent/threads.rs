@@ -1,0 +1,378 @@
+use super::config::{load_agent_config, normalize_project_key};
+use super::super::agent_skills;
+use super::super::common::base_name;
+use crate::error::{ApiError, ApiResult};
+use crate::state::AppState;
+use av_core::error::AppError;
+use av_db::repo::now_iso;
+use axum::body::Body;
+use axum::extract::{Path, Query, State};
+use axum::http::{header, StatusCode};
+use axum::response::Response;
+use axum::Json;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::Path as StdPath;
+
+fn base64_decode(input: &str) -> Result<Vec<u8>, AppError> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err(AppError::invalid("无效的图片 base64 编码")),
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+pub(super) fn save_data_url_image(
+    data_dir: &StdPath,
+    data_url: &str,
+) -> Result<(String, String), AppError> {
+    let trimmed = data_url.trim();
+    let Some(rest) = trimmed.strip_prefix("data:") else {
+        return Err(AppError::invalid("仅支持 data:image/... base64 图片格式"));
+    };
+    let Some((meta, b64)) = rest.split_once(',') else {
+        return Err(AppError::invalid("图片 data URL 格式无效"));
+    };
+    let mime = meta
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let ext = match mime.as_str() {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        _ => return Err(AppError::invalid("仅支持 PNG / JPEG / WebP / GIF 图片附件")),
+    };
+    // Reject oversized base64 payloads before allocating decoded bytes.
+    if b64.len() > (8 * 1024 * 1024 * 4) / 3 + 1024 {
+        return Err(AppError::invalid("单张图片大小不能超过 8 MB"));
+    }
+    let bytes = base64_decode(b64)?;
+    if bytes.is_empty() {
+        return Err(AppError::invalid("图片内容为空"));
+    }
+    if bytes.len() > 8 * 1024 * 1024 {
+        return Err(AppError::invalid("单张图片大小不能超过 8 MB"));
+    }
+    let dir = data_dir.join("agent-attachments");
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| AppError::internal(format!("创建附件目录失败：{e}")))?;
+    let filename = format!("{}.{ext}", uuid::Uuid::new_v4().simple());
+    let path = dir.join(&filename);
+    std::fs::write(&path, &bytes)
+        .map_err(|e| AppError::internal(format!("保存图片附件失败：{e}")))?;
+    Ok((filename, mime))
+}
+
+pub(super) fn thread_json(conn: &Connection, id: i64) -> Result<Option<Value>, AppError> {
+    let row = conn
+        .query_row(
+            "SELECT t.id, t.project_key, t.project_name, t.title, t.created_at, t.updated_at, \
+             (SELECT COUNT(*) FROM agent_messages m WHERE m.thread_id = t.id) AS msg_cnt, \
+             COALESCE(t.title_locked, 0), t.context_summary, COALESCE(t.compacted_before_id, 0), \
+             COALESCE(t.last_prompt_tokens, 0), COALESCE(t.total_prompt_tokens, 0), \
+             COALESCE(t.total_completion_tokens, 0), COALESCE(t.total_reasoning_tokens, 0) \
+             FROM agent_threads t WHERE t.id = ?1",
+            [id],
+            |r| {
+                Ok(json!({
+                    "id": r.get::<_, i64>(0)?,
+                    "projectKey": r.get::<_, String>(1)?,
+                    "projectName": r.get::<_, String>(2)?,
+                    "title": r.get::<_, String>(3)?,
+                    "createdAt": r.get::<_, String>(4)?,
+                    "updatedAt": r.get::<_, String>(5)?,
+                    "messageCount": r.get::<_, i64>(6)?,
+                    "titleLocked": r.get::<_, i64>(7)? != 0,
+                    "contextSummary": r.get::<_, Option<String>>(8)?,
+                    "compactedBeforeId": r.get::<_, i64>(9)?,
+                    "lastPromptTokens": r.get::<_, i64>(10)?,
+                    "totalPromptTokens": r.get::<_, i64>(11)?,
+                    "totalCompletionTokens": r.get::<_, i64>(12)?,
+                    "totalReasoningTokens": r.get::<_, i64>(13)?,
+                }))
+            },
+        )
+        .optional()
+        .map_err(|e| AppError::internal(e.to_string()))?;
+    Ok(row)
+}
+
+pub(super) async fn list_threads(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult<Json<Value>> {
+    let raw_path = q.get("projectPath").map(|s| s.as_str());
+    let project_key = normalize_project_key(raw_path);
+    let project_name = q
+        .get("projectName")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if project_key == "__global__" {
+                "全局会话".to_string()
+            } else {
+                base_name(raw_path.unwrap_or(""))
+            }
+        });
+
+    let conn = state.db.conn()?;
+    let cfg = load_agent_config(&conn);
+    let mut stmt = conn.prepare(
+        "SELECT t.id, t.project_key, t.project_name, t.title, t.created_at, t.updated_at, \
+         (SELECT COUNT(*) FROM agent_messages m WHERE m.thread_id = t.id) AS msg_cnt, \
+         COALESCE(t.title_locked, 0), t.context_summary, COALESCE(t.compacted_before_id, 0), \
+         COALESCE(t.last_prompt_tokens, 0), COALESCE(t.total_prompt_tokens, 0), \
+         COALESCE(t.total_completion_tokens, 0), COALESCE(t.total_reasoning_tokens, 0) \
+         FROM agent_threads t WHERE t.project_key = ?1 ORDER BY t.updated_at DESC, t.id DESC LIMIT 100",
+    )?;
+    let threads: Vec<Value> = stmt
+        .query_map([&project_key], |r| {
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "projectKey": r.get::<_, String>(1)?,
+                "projectName": r.get::<_, String>(2)?,
+                "title": r.get::<_, String>(3)?,
+                "createdAt": r.get::<_, String>(4)?,
+                "updatedAt": r.get::<_, String>(5)?,
+                "messageCount": r.get::<_, i64>(6)?,
+                "titleLocked": r.get::<_, i64>(7)? != 0,
+                "contextSummary": r.get::<_, Option<String>>(8)?,
+                "compactedBeforeId": r.get::<_, i64>(9)?,
+                "lastPromptTokens": r.get::<_, i64>(10)?,
+                "totalPromptTokens": r.get::<_, i64>(11)?,
+                "totalCompletionTokens": r.get::<_, i64>(12)?,
+                "totalReasoningTokens": r.get::<_, i64>(13)?,
+            }))
+        })?
+        .filter_map(|r| r.ok())
+        .collect();
+
+    Ok(Json(json!({
+        "projectKey": project_key,
+        "projectName": project_name,
+        "threads": threads,
+        "configReady": cfg.is_ready(),
+        "provider": cfg.provider,
+        "model": cfg.model,
+        "allowUnityWrite": cfg.allow_unity_write,
+    })))
+}
+
+pub(super) async fn create_thread(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let raw_path = body.get("projectPath").and_then(|v| v.as_str());
+    let project_key = normalize_project_key(raw_path);
+    let project_name = body
+        .get("projectName")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if project_key == "__global__" {
+                "全局会话".to_string()
+            } else {
+                base_name(raw_path.unwrap_or(""))
+            }
+        });
+    let title = body
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "新对话".to_string());
+
+    let now = now_iso();
+    let conn = state.db.conn()?;
+    conn.execute(
+        "INSERT INTO agent_threads(project_key, project_name, title, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)",
+        params![project_key, project_name, title, now],
+    )?;
+    let id = conn.last_insert_rowid();
+    let thread = thread_json(&conn, id)?
+        .ok_or_else(|| AppError::internal("创建对话失败"))?;
+    Ok(Json(json!({ "thread": thread })))
+}
+
+pub(super) async fn rename_thread(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let title = body
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::invalid("title 必填"))?;
+    let conn = state.db.conn()?;
+    let changed = conn.execute(
+        "UPDATE agent_threads SET title = ?1, title_locked = 1, updated_at = ?2 WHERE id = ?3",
+        params![title, now_iso(), id],
+    )?;
+    if changed == 0 {
+        return Err(ApiError(AppError::not_found("对话不存在")));
+    }
+    let thread = thread_json(&conn, id)?
+        .ok_or_else(|| AppError::not_found("对话不存在"))?;
+    Ok(Json(json!({ "thread": thread })))
+}
+
+pub(super) async fn delete_thread(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let conn = state.db.conn()?;
+    let _ = conn.execute("DELETE FROM agent_messages WHERE thread_id = ?1", [id]);
+    let changed = conn.execute("DELETE FROM agent_threads WHERE id = ?1", [id])?;
+    if changed == 0 {
+        return Err(ApiError(AppError::not_found("对话不存在")));
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub(super) async fn list_messages(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let conn = state.db.conn()?;
+    let thread = thread_json(&conn, id)?
+        .ok_or_else(|| AppError::not_found("对话不存在"))?;
+    let mut stmt = conn.prepare(
+        "SELECT id, thread_id, role, content, thinking, tool_calls_json, created_at, \
+         attachments_json, COALESCE(prompt_tokens, 0), COALESCE(completion_tokens, 0), COALESCE(reasoning_tokens, 0) \
+         FROM agent_messages WHERE thread_id = ?1 ORDER BY id ASC LIMIT 300",
+    )?;
+    let messages: Vec<Value> = stmt
+        .query_map([id], |r| {
+            let thinking: Option<String> = r.get(4)?;
+            let tc_raw: Option<String> = r.get(5)?;
+            let tc: Value = tc_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .unwrap_or_else(|| json!([]));
+            let att_raw: Option<String> = r.get(7)?;
+            let attachments: Value = att_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .unwrap_or_else(|| json!([]));
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "threadId": r.get::<_, i64>(1)?,
+                "role": r.get::<_, String>(2)?,
+                "content": r.get::<_, String>(3)?,
+                "thinking": thinking,
+                "toolCalls": tc,
+                "createdAt": r.get::<_, String>(6)?,
+                "attachments": attachments,
+                "promptTokens": r.get::<_, i64>(8)?,
+                "completionTokens": r.get::<_, i64>(9)?,
+                "reasoningTokens": r.get::<_, i64>(10)?,
+            }))
+        })?
+        .filter_map(|r| r.ok())
+        .collect();
+    Ok(Json(json!({
+        "thread": thread,
+        "messages": messages,
+    })))
+}
+
+pub(super) async fn list_skills_handler(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    let skills = agent_skills::list_skills(&state.data_dir);
+    Ok(Json(json!({ "skills": skills })))
+}
+
+pub(super) async fn save_skill_handler(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let category = body
+        .get("category")
+        .and_then(|v| v.as_str())
+        .unwrap_or("自定义");
+    let summary = body.get("summary").and_then(|v| v.as_str()).unwrap_or("");
+    let content = body.get("content").and_then(|v| v.as_str()).unwrap_or("");
+    let triggers: Vec<String> = body
+        .get("triggers")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let skill = agent_skills::save_custom_skill(
+        &state.data_dir,
+        id,
+        name,
+        category,
+        summary,
+        &triggers,
+        content,
+    )?;
+    Ok(Json(json!({ "skill": skill })))
+}
+
+pub(super) async fn delete_skill_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    agent_skills::delete_custom_skill(&state.data_dir, &id)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub(super) async fn get_attachment_handler(
+    State(state): State<AppState>,
+    Path(filename): Path<String>,
+) -> Result<Response, ApiError> {
+    if filename.is_empty()
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains("..")
+    {
+        return Err(ApiError(AppError::invalid("无效的附件文件名")));
+    }
+    let path = state.data_dir.join("agent-attachments").join(&filename);
+    let bytes = std::fs::read(&path)
+        .map_err(|_| ApiError(AppError::not_found("附件不存在")))?;
+    let mime = mime_guess::from_path(&path)
+        .first_or_octet_stream()
+        .to_string();
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+        .body(Body::from(bytes))
+        .map_err(|e| ApiError(AppError::internal(e.to_string())))
+}

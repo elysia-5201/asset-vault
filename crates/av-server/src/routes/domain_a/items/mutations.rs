@@ -1,0 +1,729 @@
+use super::super::common::*;
+use crate::error::{ApiError, ApiResult};
+use crate::state::AppState;
+use av_core::booth::extract_booth_id;
+use av_core::error::AppError;
+use av_db::repo::now_iso;
+use axum::extract::{Path, Query, State};
+use axum::Json;
+use rusqlite::{params, types::Value as SqlVal, Connection, OptionalExtension};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use uuid::Uuid;
+
+pub async fn create_item(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let title = body
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::invalid("title 必填"))?;
+    let source_url = body.get("sourceUrl").and_then(|v| v.as_str());
+    let (source_site, source_item_id, canonical_url) = if let Some(u) = source_url {
+        if let Some(bid) = extract_booth_id(u) {
+            ("booth", Some(bid.clone()), Some(format!("https://booth.pm/ja/items/{bid}")))
+        } else {
+            ("local", None, None)
+        }
+    } else {
+        ("local", None, None)
+    };
+    let status = body
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or(if source_item_id.is_some() { "active" } else { "inbox" });
+    let notes = body.get("notes").and_then(|v| v.as_str());
+    let t = now_iso();
+    let uid = Uuid::new_v4().to_string();
+    let conn = state.db.conn()?;
+    conn.execute(
+        "INSERT INTO items(uid, source_site, source_item_id, source_url, canonical_url, title, status, notes, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+        params![uid, source_site, source_item_id, source_url, canonical_url, title, status, notes, t],
+    )
+    .map_err(|e| {
+        if e.to_string().contains("UNIQUE") {
+            AppError::conflict("该 BOOTH 商品已存在于素材库中")
+        } else {
+            AppError::internal(e.to_string())
+        }
+    })?;
+    let id = conn.last_insert_rowid();
+    sync_items_fts(&conn, id);
+    let _ = super::super::classify::apply_category_evidence(&conn, id, true);
+    let _ = reindex_item_search(&conn, id);
+    let item = get_item_detail(&conn, id)?
+        .ok_or_else(|| AppError::internal("failed to load created item"))?;
+    Ok(Json(item))
+}
+
+fn update_item_status_trashed_check(conn: &Connection, id: i64, force: bool) -> Result<Value, AppError> {
+    let status: Option<String> = conn
+        .query_row("SELECT status FROM items WHERE id=?1", [id], |r| r.get(0))
+        .optional()
+        .map_err(|e| AppError::internal(e.to_string()))?;
+    let Some(cur_status) = status else {
+        return Err(AppError::not_found("条目不存在"));
+    };
+    if cur_status != "trashed" && !force && item_has_dependencies(conn, id) {
+        return Err(
+            AppError::conflict("此素材有工程或 Avatar 搭配记录，请先检查条目的「素材依赖」")
+                .with_details(json!({ "code": "ITEM_HAS_DEPENDENCIES" })),
+        );
+    }
+    conn.execute(
+        "UPDATE items SET status='trashed', updated_at=?1 WHERE id=?2",
+        params![now_iso(), id],
+    )
+    .map_err(|e| AppError::internal(e.to_string()))?;
+    sync_items_fts(conn, id);
+    item_row_json(conn, id)?.ok_or_else(|| AppError::not_found("条目不存在"))
+}
+
+fn purge_item_tx(conn: &mut Connection, id: i64, force: bool, not_trashed_msg: &str) -> Result<Value, AppError> {
+    let tx = conn.transaction().map_err(|e| AppError::internal(e.to_string()))?;
+    let existing: Option<(i64, String, String, String, Option<String>)> = tx
+        .query_row(
+            "SELECT id, title, status, source_site, source_item_id FROM items WHERE id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()
+        .map_err(|e| AppError::internal(e.to_string()))?;
+    let Some((eid, title, status, source_site, source_item_id)) = existing else {
+        return Err(AppError::not_found("条目不存在"));
+    };
+    if status != "trashed" && !force {
+        return Err(AppError::conflict(not_trashed_msg).with_details(json!({ "code": "NOT_TRASHED" })));
+    }
+    if !force && item_has_dependencies(&tx, id) {
+        return Err(
+            AppError::conflict("此素材有工程或 Avatar 搭配记录，请先检查条目的「素材依赖」")
+                .with_details(json!({ "code": "ITEM_HAS_DEPENDENCIES" })),
+        );
+    }
+    let t = now_iso();
+    tx.execute("UPDATE items SET cover_image_id = NULL WHERE id = ?1", [id])
+        .map_err(|e| AppError::internal(e.to_string()))?;
+    tx.execute(
+        "UPDATE items SET cover_image_id = NULL WHERE cover_image_id IN (SELECT id FROM item_images WHERE item_id = ?1)",
+        [id],
+    )
+    .map_err(|e| AppError::internal(e.to_string()))?;
+    tx.execute(
+        "UPDATE loadouts SET cover_image_id = NULL, version = version + 1, updated_at = ?1 WHERE cover_image_id IN (SELECT id FROM item_images WHERE item_id = ?2)",
+        params![t, id],
+    )
+    .map_err(|e| AppError::internal(e.to_string()))?;
+    tx.execute(
+        "DELETE FROM project_imports WHERE item_id = ?1 OR asset_id IN (SELECT id FROM assets WHERE item_id = ?1)",
+        [id],
+    )
+    .map_err(|e| AppError::internal(e.to_string()))?;
+    tx.execute("DELETE FROM items_fts WHERE rowid = ?1", [id])
+        .map_err(|e| AppError::internal(e.to_string()))?;
+    tx.execute("DELETE FROM items WHERE id = ?1", [id])
+        .map_err(|e| AppError::internal(e.to_string()))?;
+    log_audit(
+        &tx,
+        "item.purge",
+        "item",
+        Some(&id.to_string()),
+        Some(json!({
+            "id": eid,
+            "title": title,
+            "status": status,
+            "source_site": source_site,
+            "source_item_id": source_item_id,
+        })),
+        None,
+    );
+    tx.commit().map_err(|e| AppError::internal(e.to_string()))?;
+    Ok(json!({ "deleted": true, "id": id }))
+}
+
+fn parse_batch_ids(raw: Option<&Value>) -> Result<Vec<i64>, AppError> {
+    let arr = raw
+        .and_then(|v| v.as_array())
+        .filter(|a| !a.is_empty() && a.len() <= 500)
+        .ok_or_else(|| AppError::invalid("itemIds 需为 1..500 个有效条目编号"))?;
+    let mut seen = HashSet::new();
+    let mut ids = Vec::new();
+    for v in arr {
+        let n = to_pos_i64_val(Some(v))
+            .ok_or_else(|| AppError::invalid("itemIds 含无效条目编号"))?;
+        if seen.insert(n) {
+            ids.push(n);
+        }
+    }
+    Ok(ids)
+}
+
+pub async fn batch_delete_items(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let ids = parse_batch_ids(body.get("itemIds"))?;
+    let force = body.get("force").and_then(|v| v.as_bool()) == Some(true);
+    let permanent = body.get("permanent").and_then(|v| v.as_bool()) == Some(true);
+    let mut conn = state.db.conn()?;
+    let mut deleted = 0usize;
+    let mut failed = Vec::new();
+    for id in &ids {
+        let r = if permanent {
+            purge_item_tx(
+                &mut conn,
+                *id,
+                force,
+                "仅允许彻底删除回收站中的素材（或显式强制删除）",
+            )
+        } else {
+            update_item_status_trashed_check(&conn, *id, force)
+        };
+        match r {
+            Ok(_) => deleted += 1,
+            Err(e) => {
+                let mut f = json!({ "itemId": id, "reason": e.message });
+                if let Some(code) = e.details.as_ref().and_then(|d| d.get("code")) {
+                    f["code"] = code.clone();
+                }
+                failed.push(f);
+            }
+        }
+    }
+    Ok(Json(json!({ "requested": ids.len(), "deleted": deleted, "failed": failed })))
+}
+
+pub async fn batch_restore_items(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let ids = parse_batch_ids(body.get("itemIds"))?;
+    let conn = state.db.conn()?;
+    let mut restored = 0usize;
+    let mut failed = Vec::new();
+    for id in &ids {
+        let status: Option<String> = conn
+            .query_row("SELECT status FROM items WHERE id=?1", [id], |r| r.get(0))
+            .optional()?;
+        match status.as_deref() {
+            None => failed.push(json!({ "itemId": id, "reason": "条目不存在" })),
+            Some("trashed") => {
+                conn.execute(
+                    "UPDATE items SET status='active', updated_at=?1 WHERE id=?2",
+                    params![now_iso(), id],
+                )?;
+                sync_items_fts(&conn, *id);
+                mark_search_dirty(&conn, *id);
+                restored += 1;
+            }
+            Some(_) => failed.push(json!({
+                "itemId": id,
+                "reason": "仅允许恢复回收站中的素材",
+                "code": "NOT_TRASHED",
+            })),
+        }
+    }
+    Ok(Json(json!({ "requested": ids.len(), "restored": restored, "failed": failed })))
+}
+
+pub async fn patch_item(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let conn = state.db.conn()?;
+    let Some(obj) = body.as_object() else {
+        let d = get_item_detail(&conn, id)?.ok_or_else(|| AppError::not_found("条目不存在"))?;
+        return Ok(Json(d));
+    };
+    let tags_in: Option<Vec<String>> = obj.get("tags").and_then(|v| v.as_array()).map(|a| {
+        a.iter()
+            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+            .collect()
+    });
+    const ALLOWED: &[&str] = &[
+        "title", "title_ja", "shop_name", "shop_subdomain", "author", "price_text", "price_yen",
+        "purchased", "published_at", "category_name", "category_parent", "description", "adult",
+        "status", "rating", "favorite", "notes", "cover_image_id", "compat_declared_count",
+        "id_confidence", "id_match_method", "source_url", "canonical_url", "source_item_id",
+        "source_site", "source_gone", "last_checked_at",
+    ];
+    let mut sets: Vec<String> = Vec::new();
+    let mut vals: Vec<SqlVal> = Vec::new();
+    let mut setting_trashed = false;
+    for (k, v) in obj {
+        if !ALLOWED.contains(&k.as_str()) {
+            continue;
+        }
+        if k == "status" && v.as_str() == Some("trashed") {
+            setting_trashed = true;
+        }
+        let sql_v = match v {
+            Value::Null => SqlVal::Null,
+            Value::Bool(b) => SqlVal::Integer(if *b { 1 } else { 0 }),
+            Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    SqlVal::Integer(i)
+                } else if let Some(f) = n.as_f64() {
+                    SqlVal::Real(f)
+                } else {
+                    SqlVal::Null
+                }
+            }
+            Value::String(s) => SqlVal::Text(s.clone()),
+            other => SqlVal::Text(other.to_string()),
+        };
+        sets.push(format!("{k} = ?"));
+        vals.push(sql_v);
+    }
+    if setting_trashed {
+        let cur_status: Option<String> = conn
+            .query_row("SELECT status FROM items WHERE id=?1", [id], |r| r.get(0))
+            .optional()?;
+        let Some(cs) = cur_status else {
+            return Err(ApiError(AppError::not_found("条目不存在")));
+        };
+        if cs != "trashed" && item_has_dependencies(&conn, id) {
+            return Err(ApiError(
+                AppError::conflict("此素材有工程或 Avatar 搭配记录，请先检查条目的「素材依赖」")
+                    .with_details(json!({ "code": "ITEM_HAS_DEPENDENCIES" })),
+            ));
+        }
+    }
+    if !sets.is_empty() {
+        sets.push("updated_at = ?".into());
+        vals.push(SqlVal::Text(now_iso()));
+        vals.push(SqlVal::Integer(id));
+        let sql = format!("UPDATE items SET {} WHERE id = ?", sets.join(", "));
+        let changes = conn.execute(&sql, rusqlite::params_from_iter(vals))?;
+        if changes > 0 {
+            sync_items_fts(&conn, id);
+        }
+    }
+    if let Some(ref tags) = tags_in {
+        set_item_tags(&conn, id, tags, "manual")?;
+    }
+    let cat_trigger = obj.keys().any(|k| {
+        matches!(
+            k.as_str(),
+            "title" | "title_ja" | "description" | "shop_name" | "author" | "category_name" | "category_parent" | "tags"
+        )
+    });
+    if cat_trigger {
+        let _ = super::super::classify::apply_category_evidence(&conn, id, true);
+    }
+    let _ = reindex_item_search(&conn, id);
+    let item = get_item_detail(&conn, id)?
+        .ok_or_else(|| AppError::not_found("条目不存在"))?;
+    Ok(Json(item))
+}
+
+pub async fn delete_item(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult<Json<Value>> {
+    let force = is_true_str(q.get("force").map(|s| s.as_str()));
+    let permanent = is_true_str(q.get("permanent").map(|s| s.as_str()));
+    let mut conn = state.db.conn()?;
+    if permanent {
+        Ok(Json(purge_item_tx(
+            &mut conn,
+            id,
+            force,
+            "请先将素材移入回收站，再执行彻底删除",
+        )?))
+    } else {
+        Ok(Json(update_item_status_trashed_check(&conn, id, force)?))
+    }
+}
+
+pub async fn restore_item(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let conn = state.db.conn()?;
+    let status: Option<String> = conn
+        .query_row("SELECT status FROM items WHERE id=?1", [id], |r| r.get(0))
+        .optional()?;
+    let Some(st) = status else {
+        return Err(ApiError(AppError::not_found("条目不存在")));
+    };
+    if st != "trashed" {
+        return Err(ApiError(
+            AppError::conflict("仅允许恢复回收站中的素材")
+                .with_details(json!({ "code": "NOT_TRASHED" })),
+        ));
+    }
+    conn.execute(
+        "UPDATE items SET status='active', updated_at=?1 WHERE id=?2",
+        params![now_iso(), id],
+    )?;
+    sync_items_fts(&conn, id);
+    mark_search_dirty(&conn, id);
+    let row = item_row_json(&conn, id)?.ok_or_else(|| AppError::not_found("条目不存在"))?;
+    Ok(Json(row))
+}
+
+pub async fn merge_items(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let source_id = to_pos_i64_val(body.get("sourceId")).unwrap_or(0);
+    let target_id = to_pos_i64_val(body.get("targetId")).unwrap_or(0);
+    if source_id == 0 || target_id == 0 {
+        return Err(ApiError(AppError::invalid("sourceId/targetId 必填")));
+    }
+    if source_id == target_id {
+        return Err(ApiError(AppError::invalid("不能合并到自己")));
+    }
+    let mut conn = state.db.conn()?;
+    let src = item_row_json(&conn, source_id)?
+        .ok_or_else(|| AppError::not_found("条目不存在"))?;
+    let tgt = item_row_json(&conn, target_id)?
+        .ok_or_else(|| AppError::not_found("条目不存在"))?;
+    let t = now_iso();
+    let tx = conn.transaction()?;
+
+    // Move assets and version links
+    let moved_assets = tx.execute(
+        "UPDATE assets SET item_id=?1 WHERE item_id=?2",
+        params![target_id, source_id],
+    )?;
+    let moved_links = tx.execute(
+        "UPDATE asset_version_links SET item_id=?1 WHERE item_id=?2",
+        params![target_id, source_id],
+    )?;
+    log_audit(
+        &tx,
+        "merge.version_links_moved",
+        "item",
+        Some(&target_id.to_string()),
+        Some(json!({ "sourceItemId": source_id })),
+        Some(json!({ "links": moved_links })),
+    );
+
+    // Move cleanup ignores
+    let moved_ignores = tx.execute(
+        "INSERT OR IGNORE INTO cleanup_ignores(item_id, rule, note, ignored_at) SELECT ?1, rule, note, ignored_at FROM cleanup_ignores WHERE item_id=?2",
+        params![target_id, source_id],
+    )?;
+    tx.execute("DELETE FROM cleanup_ignores WHERE item_id=?1", [source_id])?;
+
+    // Ensure target has cover if missing
+    if tgt.get("cover_image_id").and_then(|v| v.as_i64()).is_none() {
+        let first_img: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM item_images WHERE item_id=?1 ORDER BY position, id LIMIT 1",
+                [target_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(fid) = first_img {
+            tx.execute("UPDATE items SET cover_image_id=?1 WHERE id=?2", params![fid, target_id])?;
+        }
+    }
+
+    // Merge avatars (manual/confirmed wins over auto)
+    let src_avs: Vec<(i64, String, f64, Option<String>, String)> = tx
+        .prepare("SELECT avatar_id, match, confidence, evidence, source FROM item_avatars WHERE item_id=?1")?
+        .query_map([source_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+        .filter_map(|r| r.ok())
+        .collect();
+    for (aid, m, conf, ev, src_kind) in src_avs {
+        let cur: Option<String> = tx
+            .query_row(
+                "SELECT source FROM item_avatars WHERE item_id=?1 AND avatar_id=?2",
+                params![target_id, aid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match cur.as_deref() {
+            None => {
+                tx.execute(
+                    "INSERT INTO item_avatars(item_id, avatar_id, match, confidence, evidence, source) VALUES (?1,?2,?3,?4,?5,?6)",
+                    params![target_id, aid, m, conf, ev, src_kind],
+                )?;
+            }
+            Some("auto") if src_kind != "auto" => {
+                tx.execute(
+                    "UPDATE item_avatars SET source=?1, confidence=?2, evidence=?3 WHERE item_id=?4 AND avatar_id=?5",
+                    params![src_kind, conf, ev, target_id, aid],
+                )?;
+            }
+            _ => {}
+        }
+    }
+    tx.execute("DELETE FROM item_avatars WHERE item_id=?1", [source_id])?;
+
+    // Merge tags
+    tx.execute(
+        "INSERT OR IGNORE INTO item_tags(item_id, tag_id, source) SELECT ?1, tag_id, source FROM item_tags WHERE item_id=?2",
+        params![target_id, source_id],
+    )?;
+    tx.execute("DELETE FROM item_tags WHERE item_id=?1", [source_id])?;
+
+    // Merge updates, snapshots, imports, refs, plans
+    tx.execute("UPDATE updates SET item_id=?1 WHERE item_id=?2", params![target_id, source_id])?;
+    tx.execute("UPDATE source_snapshots SET item_id=?1 WHERE item_id=?2", params![target_id, source_id])?;
+    tx.execute("UPDATE OR IGNORE project_imports SET item_id=?1 WHERE item_id=?2", params![target_id, source_id])?;
+    tx.execute("DELETE FROM project_imports WHERE item_id=?1", [source_id])?;
+    tx.execute("UPDATE OR IGNORE project_refs SET item_id=?1 WHERE item_id=?2", params![target_id, source_id])?;
+    tx.execute("DELETE FROM project_refs WHERE item_id=?1", [source_id])?;
+    tx.execute("UPDATE import_plans SET item_id=?1 WHERE item_id=?2", params![target_id, source_id])?;
+
+    // Merge loadout_items
+    let moved_loadouts = tx.execute(
+        "UPDATE OR IGNORE loadout_items SET item_id=?1 WHERE item_id=?2",
+        params![target_id, source_id],
+    )?;
+    tx.execute("DELETE FROM loadout_items WHERE item_id=?1", [source_id])?;
+
+    // Inherit booth metadata if target lacks source_item_id
+    if tgt.get("source_item_id").and_then(|v| v.as_str()).is_none()
+        && src.get("source_item_id").and_then(|v| v.as_str()).is_some()
+    {
+        for k in [
+            "source_site", "source_item_id", "source_url", "canonical_url", "shop_name",
+            "shop_subdomain", "author", "price_text", "price_yen", "category_name", "category_parent",
+        ] {
+            if tgt.get(k).map(|v| v.is_null()).unwrap_or(true) {
+                if let Some(sv) = src.get(k).filter(|v| !v.is_null()) {
+                    let sql = format!("UPDATE items SET {k}=?1 WHERE id=?2");
+                    match sv {
+                        Value::String(s) => {
+                            let _ = tx.execute(&sql, params![s, target_id]);
+                        }
+                        Value::Number(n) => {
+                            let _ = tx.execute(&sql, params![n.as_i64(), target_id]);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    // Category inheritance
+    let mut category_inherited = false;
+    let mut category_conflicts = Vec::new();
+    let src_cat = src.get("cat_id").and_then(|v| v.as_str());
+    let tgt_cat = tgt.get("cat_id").and_then(|v| v.as_str());
+    if let Some(sc) = src_cat {
+        match tgt_cat {
+            None => {
+                tx.execute(
+                    "UPDATE items SET cat_id=?1, cat_sub_id=?2, cat_source=?3, cat_confidence=?4, cat_reason=?5, cat_evidence=?6, cat_assigned_at=?7 WHERE id=?8",
+                    params![
+                        sc,
+                        src.get("cat_sub_id").and_then(|v| v.as_str()),
+                        src.get("cat_source").and_then(|v| v.as_str()).unwrap_or("migrated"),
+                        src.get("cat_confidence").and_then(|v| v.as_f64()),
+                        src.get("cat_reason").and_then(|v| v.as_str()),
+                        src.get("cat_evidence").and_then(|v| v.as_str()),
+                        src.get("cat_assigned_at").and_then(|v| v.as_str()).unwrap_or(&t),
+                        target_id
+                    ],
+                )?;
+                category_inherited = true;
+            }
+            Some(tc) if tc != sc => {
+                let s_user = matches!(src.get("cat_source").and_then(|v| v.as_str()), Some("manual") | Some("confirmed"));
+                let t_user = matches!(tgt.get("cat_source").and_then(|v| v.as_str()), Some("manual") | Some("confirmed"));
+                if s_user && !t_user {
+                    tx.execute(
+                        "UPDATE items SET cat_id=?1, cat_sub_id=?2, cat_source=?3, cat_confidence=?4, cat_reason=?5, cat_evidence=?6, cat_assigned_at=?7 WHERE id=?8",
+                        params![
+                            sc,
+                            src.get("cat_sub_id").and_then(|v| v.as_str()),
+                            src.get("cat_source").and_then(|v| v.as_str()),
+                            src.get("cat_confidence").and_then(|v| v.as_f64()),
+                            src.get("cat_reason").and_then(|v| v.as_str()),
+                            src.get("cat_evidence").and_then(|v| v.as_str()),
+                            t,
+                            target_id
+                        ],
+                    )?;
+                    category_inherited = true;
+                } else if s_user && t_user {
+                    category_conflicts.push(json!({
+                        "categoryId": sc,
+                        "sourceCategoryId": sc,
+                        "targetCategoryId": tc,
+                        "kept": "target",
+                    }));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let tgt_title = tgt.get("title").and_then(|v| v.as_str()).unwrap_or("");
+    let merge_note = format!("已合并到 #{target_id}《{tgt_title}》");
+    let existing_notes = src.get("notes").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let new_notes = if existing_notes.is_empty() {
+        merge_note
+    } else {
+        format!("{existing_notes}\n{merge_note}")
+    };
+    tx.execute(
+        "UPDATE items SET status='trashed', notes=?1, updated_at=?2 WHERE id=?3",
+        params![new_notes, t, source_id],
+    )?;
+    tx.execute(
+        "UPDATE items SET updated_at=?1 WHERE id=?2",
+        params![t, target_id],
+    )?;
+    tx.commit()?;
+    sync_items_fts(&conn, target_id);
+    sync_items_fts(&conn, source_id);
+    let _ = super::super::classify::match_item_avatars_db(&conn, target_id);
+    let _ = super::super::classify::apply_category_evidence(&conn, target_id, true);
+    mark_search_dirty(&conn, target_id);
+    mark_search_dirty(&conn, source_id);
+    let target = get_item_detail(&conn, target_id)?;
+    Ok(Json(json!({
+        "movedAssets": moved_assets,
+        "movedImages": 0,
+        "targetId": target_id,
+        "categoryInherited": category_inherited,
+        "categoryConflicts": category_conflicts,
+        "loadoutMerge": { "moved": moved_loadouts },
+        "cleanupIgnoresMoved": moved_ignores,
+        "target": target,
+    })))
+}
+
+// ---------- Item tags ----------
+
+pub async fn post_item_tags(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let conn = state.db.conn()?;
+    let names: Vec<String> = body
+        .get("tags")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default();
+    attach_tags(&conn, id, &names, "manual")?;
+    let item = get_item_detail(&conn, id)?
+        .ok_or_else(|| AppError::not_found("条目不存在"))?;
+    Ok(Json(item))
+}
+
+pub async fn delete_item_tag(
+    State(state): State<AppState>,
+    Path((id, tag_id)): Path<(i64, i64)>,
+) -> ApiResult<Json<Value>> {
+    let conn = state.db.conn()?;
+    if item_row_json(&conn, id)?.is_none() {
+        return Err(ApiError(AppError::not_found("条目不存在")));
+    }
+    conn.execute(
+        "DELETE FROM item_tags WHERE item_id=?1 AND tag_id=?2",
+        params![id, tag_id],
+    )?;
+    sync_items_fts(&conn, id);
+    mark_search_dirty(&conn, id);
+    let item = get_item_detail(&conn, id)?
+        .ok_or_else(|| AppError::not_found("条目不存在"))?;
+    Ok(Json(item))
+}
+
+// ---------- Collections ----------
+
+pub async fn create_collection(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let name = body
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::invalid("name 必填"))?;
+    let conn = state.db.conn()?;
+    let id: i64 = match conn
+        .query_row("SELECT id FROM collections WHERE name=?1", [name], |r| r.get(0))
+        .optional()?
+    {
+        Some(ex) => ex,
+        None => {
+            conn.execute(
+                "INSERT INTO collections(name, kind, sort, created_at) VALUES (?1, 'manual', 0, ?2)",
+                params![name, now_iso()],
+            )?;
+            conn.last_insert_rowid()
+        }
+    };
+    if let Some(arr) = body.get("itemIds").and_then(|v| v.as_array()) {
+        for v in arr {
+            if let Some(iid) = to_pos_i64_val(Some(v)) {
+                let _ = conn.execute(
+                    "INSERT OR IGNORE INTO collection_items(collection_id, item_id, position) VALUES (?1, ?2, 0)",
+                    params![id, iid],
+                );
+            }
+        }
+    }
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM collection_items WHERE collection_id=?1",
+        [id],
+        |r| r.get(0),
+    )?;
+    Ok(Json(json!({ "id": id, "name": name, "itemCount": count })))
+}
+
+pub async fn delete_collection(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let conn = state.db.conn()?;
+    conn.execute("DELETE FROM collections WHERE id=?1", [id])?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub async fn add_collection_items(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let conn = state.db.conn()?;
+    let mut added = 0usize;
+    if let Some(arr) = body.get("itemIds").and_then(|v| v.as_array()) {
+        for v in arr {
+            if let Some(iid) = to_pos_i64_val(Some(v)) {
+                added += conn
+                    .execute(
+                        "INSERT OR IGNORE INTO collection_items(collection_id, item_id, position) VALUES (?1, ?2, 0)",
+                        params![id, iid],
+                    )
+                    .unwrap_or(0);
+            }
+        }
+    }
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM collection_items WHERE collection_id=?1",
+        [id],
+        |r| r.get(0),
+    )?;
+    Ok(Json(json!({ "added": added, "itemCount": count })))
+}
+
+pub async fn remove_collection_item(
+    State(state): State<AppState>,
+    Path((id, item_id)): Path<(i64, i64)>,
+) -> ApiResult<Json<Value>> {
+    let conn = state.db.conn()?;
+    conn.execute(
+        "DELETE FROM collection_items WHERE collection_id=?1 AND item_id=?2",
+        params![id, item_id],
+    )?;
+    Ok(Json(json!({ "ok": true })))
+}

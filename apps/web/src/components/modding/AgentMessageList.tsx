@@ -1,0 +1,307 @@
+import type { RefObject, WheelEvent } from "react";
+import type { AgentStreamStep } from "../../api";
+import { formatTokenCount } from "../../ai-providers";
+import type { AgentAttachment, AgentMessage, AgentThread } from "../../types";
+import { Spinner } from "../ui";
+import { useI18n } from "../../i18n";
+import { useWorkbenchT } from "../../i18n/modules/workbench";
+import {
+  renderAgentMarkdown,
+  renderStepsTimeline,
+  renderThinkingBox,
+  toolCallsToSteps,
+  type OptimisticUserMessage,
+  type QuickPromptItem,
+} from "./agentRenderers";
+
+export type AgentMessageListProps = {
+  messagesBoxRef: RefObject<HTMLDivElement | null>;
+  onScroll: () => void;
+  onWheel: (e: WheelEvent<HTMLDivElement>) => void;
+  showScrollDown: boolean;
+  onJumpToBottom: () => void;
+  configReady: boolean;
+  loadingThreads: boolean;
+  loadingMessages: boolean;
+  isEmpty: boolean;
+  unityConnected: boolean;
+  displayProject: string;
+  skillsCount: number;
+  quickPrompts: QuickPromptItem[];
+  sending: boolean;
+  activeThread: AgentThread | null;
+  activeThreadId: number | null;
+  compactedMsgs: AgentMessage[];
+  activeMsgs: AgentMessage[];
+  compactedBeforeId: number;
+  lastAssistantMsgId: number | null;
+  optimisticUser: OptimisticUserMessage | null;
+  liveThinking: string;
+  liveContent: string;
+  liveSteps: AgentStreamStep[];
+  errorMsg: string;
+  onOpenAiSettings?: () => void;
+  onOpenInspectItem?: (itemId: number) => void;
+  onSendMessage: (prompt: string) => void;
+  onCopyCode: (code: string) => void;
+  onCopyReply: (content: string) => void;
+  onRegenerate: () => void;
+  onPreviewImage: (url: string) => void;
+};
+
+export function AgentMessageList(props: AgentMessageListProps) {
+  const {
+    messagesBoxRef,
+    onScroll,
+    onWheel,
+    showScrollDown,
+    onJumpToBottom,
+    configReady,
+    loadingThreads,
+    loadingMessages,
+    isEmpty,
+    unityConnected,
+    displayProject,
+    skillsCount,
+    quickPrompts,
+    sending,
+    activeThread,
+    activeThreadId,
+    compactedMsgs,
+    activeMsgs,
+    compactedBeforeId,
+    lastAssistantMsgId,
+    optimisticUser,
+    liveThinking,
+    liveContent,
+    liveSteps,
+    errorMsg,
+    onOpenAiSettings,
+    onOpenInspectItem,
+    onSendMessage,
+    onCopyCode,
+    onCopyReply,
+    onRegenerate,
+    onPreviewImage,
+  } = props;
+
+  const { t } = useI18n();
+  const tw = useWorkbenchT();
+
+  const renderMessageAttachments = (atts?: AgentAttachment[]) => {
+    if (!atts || atts.length === 0) return null;
+    return (
+      <div className="agent-msg-attachments">
+        {atts.map((a, idx) =>
+          a.kind === "item" ? (
+            <button
+              key={`item-${a.itemId}-${idx}`}
+              type="button"
+              className="agent-att-item-chip"
+              onClick={() => onOpenInspectItem?.(a.itemId)}
+              title={tw("ag.attItemTitle", { title: a.title })}
+            >
+              {a.coverUrl && <img src={a.coverUrl} alt="" />}
+              <span className="agent-att-item-title">
+                📦 {a.titleZh && a.titleZh !== a.title ? a.titleZh : a.title}
+              </span>
+            </button>
+          ) : (
+            <button
+              key={`img-${idx}`}
+              type="button"
+              className="agent-att-img-thumb"
+              onClick={() => {
+                const url = a.url || a.dataUrl;
+                if (url) onPreviewImage(url);
+              }}
+              title={tw("ag.attImgTitle", { name: a.name })}
+            >
+              <img src={a.url || a.dataUrl} alt={a.name} />
+            </button>
+          ),
+        )}
+      </div>
+    );
+  };
+
+  const renderSingleMessage = (m: AgentMessage) => (
+    <div key={m.id} className={`agent-msg ${m.role}`}>
+      <div className="agent-msg-role">
+        <span>{m.role === "user" ? t("agent.roleUser") : m.role === "assistant" ? t("agent.roleAssistant") : t("agent.roleTool")}</span>
+        {m.role === "assistant" && (m.promptTokens || m.completionTokens) ? (
+          <span
+            className="agent-msg-tok-meta"
+            title={
+              tw("ag.tokMeta", { prompt: m.promptTokens ?? 0, completion: m.completionTokens ?? 0 }) +
+              (m.reasoningTokens ? tw("ag.tokReasoning", { tokens: m.reasoningTokens }) : "")
+            }
+          >
+            {formatTokenCount((m.promptTokens ?? 0) + (m.completionTokens ?? 0))} tok
+          </span>
+        ) : null}
+      </div>
+      {m.role === "user" && renderMessageAttachments(m.attachments)}
+      {m.role === "assistant" && m.thinking && renderThinkingBox(m.thinking, false, true, m.reasoningTokens, t("agent.thinking"))}
+      {m.role === "assistant" && m.toolCalls && m.toolCalls.length > 0 && (
+        renderStepsTimeline(
+          toolCallsToSteps(m.toolCalls, `msg-${m.id}`),
+          t("agent.stepsDone", { count: m.toolCalls.length }),
+          onPreviewImage,
+        )
+      )}
+      <div className="agent-bubble">{renderAgentMarkdown(m.content, onCopyCode, t("common.copy"))}</div>
+      {m.role === "assistant" && (
+        <div className="agent-msg-actions">
+          <button
+            type="button"
+            className="agent-msg-action-btn"
+            onClick={() => onCopyReply(m.content)}
+          >
+            {t("agent.copyReply")}
+          </button>
+          {m.id === lastAssistantMsgId && m.id > compactedBeforeId && !sending && activeThreadId !== null && (
+            <button
+              type="button"
+              className="agent-msg-action-btn"
+              onClick={onRegenerate}
+            >
+              {t("agent.regenerate")}
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+
+  return (
+    <div className="agent-messages-wrap">
+      <div
+        ref={messagesBoxRef}
+        className="agent-messages"
+        onScroll={onScroll}
+        onWheel={onWheel}
+      >
+        {!configReady && !loadingThreads && (
+          <div className="agent-unconfigured-card">
+            <p>{t("agent.unconfiguredHint")}</p>
+            <button
+              type="button"
+              className="btn tiny primary"
+              onClick={() => onOpenAiSettings?.()}
+            >
+              {t("agent.goConfigureApi")}
+            </button>
+          </div>
+        )}
+        {loadingThreads || loadingMessages ? (
+          <div className="empty">
+            <Spinner /> {t("agent.loadingChat")}
+          </div>
+        ) : isEmpty ? (
+          <div className="agent-welcome">
+            <div className="row wrap" style={{ gap: "6px" }}>
+              <span className={"agent-project-badge" + (unityConnected ? " connected" : "")}>
+                📁 {unityConnected ? t("agent.projectTag", { name: displayProject }) : t("agent.noProject")}
+              </span>
+              <span className="agent-project-badge">
+                📚 {t("agent.skills")} · {skillsCount}
+              </span>
+            </div>
+            <div className="agent-welcome-title">{t("agent.emptyTitle")}</div>
+            <div className="hint">
+              {t("agent.emptyHint")}
+            </div>
+            <div className="agent-chips-grid">
+              {quickPrompts.map((q) => (
+                <button
+                  key={q.label}
+                  type="button"
+                  className="agent-chip"
+                  disabled={sending}
+                  onClick={() => onSendMessage(q.prompt)}
+                >
+                  {q.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : (
+          <>
+            {compactedMsgs.length > 0 && (
+              <details className="agent-compacted-banner">
+                <summary>
+                  🗜️ {tw("ag.compactedSummary", { count: compactedMsgs.length })}
+                </summary>
+                {activeThread?.contextSummary && (
+                  <div className="agent-compacted-summary">
+                    <div className="agent-compacted-label">{tw("ag.workingMemory")}</div>
+                    <div className="agent-compacted-text">{activeThread.contextSummary}</div>
+                  </div>
+                )}
+                <details className="agent-compacted-history">
+                  <summary>{tw("ag.expandCompacted", { count: compactedMsgs.length })}</summary>
+                  <div className="agent-compacted-msgs">
+                    {compactedMsgs.map(renderSingleMessage)}
+                  </div>
+                </details>
+              </details>
+            )}
+
+            {activeMsgs.map(renderSingleMessage)}
+
+            {optimisticUser && (
+              <div className="agent-msg user">
+                <div className="agent-msg-role">{t("agent.roleUser")}</div>
+                {renderMessageAttachments(optimisticUser.attachments)}
+                <div className="agent-bubble">{renderAgentMarkdown(optimisticUser.text, onCopyCode, t("common.copy"))}</div>
+              </div>
+            )}
+
+            {sending && (
+              <div className="agent-msg assistant">
+                <div className="agent-msg-role">{t("agent.roleAssistant")}</div>
+                {liveThinking && renderThinkingBox(liveThinking, true, Boolean(liveContent), undefined, t("agent.thinking"))}
+                {liveSteps.length > 0 &&
+                  renderStepsTimeline(
+                    liveSteps,
+                    t("agent.stepsDone", { count: liveSteps.length }),
+                    onPreviewImage,
+                  )}
+                {liveContent ? (
+                  <div className="agent-bubble">{renderAgentMarkdown(liveContent, onCopyCode, t("common.copy"))}</div>
+                ) : !liveThinking && liveSteps.length === 0 ? (
+                  <div className="agent-thinking" role="status">
+                    <span className="agent-dots" aria-hidden="true">
+                      <span />
+                      <span />
+                      <span />
+                    </span>
+                    {t("agent.thinkingNow")}
+                  </div>
+                ) : null}
+              </div>
+            )}
+          </>
+        )}
+
+        {errorMsg && (
+          <div className="err" style={{ fontSize: "12px" }}>
+            {errorMsg}
+          </div>
+        )}
+      </div>
+
+      {showScrollDown && (
+        <button
+          type="button"
+          className="agent-scroll-bottom-btn"
+          onClick={onJumpToBottom}
+          title={t("agent.scrollBottom")}
+        >
+          {t("agent.scrollBottom")}
+        </button>
+      )}
+    </div>
+  );
+}

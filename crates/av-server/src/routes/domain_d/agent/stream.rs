@@ -1,0 +1,2251 @@
+use super::config::{
+    build_openai_endpoint, estimate_tokens, load_agent_config, locale_prompt_rule,
+    record_usage_log, resolve_agent_locale, AgentConfig,
+};
+use super::threads::{save_data_url_image, thread_json};
+use super::tools::{
+    agent_tool_definitions, connect_mcp, execute_agent_tool, tool_display_label, truncate_str,
+};
+use super::super::agent_modding_tools::{self, SystemPromptContext};
+use super::super::agent_skills;
+use super::super::common::{base64_encode, base_name};
+use crate::error::{ApiError, ApiResult};
+use crate::state::AppState;
+use av_core::error::AppError;
+use av_db::repo::now_iso;
+use axum::extract::{Path, State};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::Json;
+use futures_util::StreamExt;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::time::{Duration, Instant};
+
+struct ThinkTagSplitter {
+    in_think: bool,
+    pending: String,
+    trim_next_content_ws: bool,
+}
+
+impl ThinkTagSplitter {
+    fn new() -> Self {
+        Self {
+            in_think: false,
+            pending: String::new(),
+            trim_next_content_ws: false,
+        }
+    }
+
+    fn longest_tag_prefix_suffix(s: &str, tag: &str) -> usize {
+        let max_check = (tag.len() - 1).min(s.len());
+        for len in (1..=max_check).rev() {
+            if s.is_char_boundary(s.len() - len) && s.ends_with(&tag[..len]) {
+                return len;
+            }
+        }
+        0
+    }
+
+    fn push<FT, FC>(&mut self, chunk: &str, mut on_think: FT, mut on_content: FC)
+    where
+        FT: FnMut(&str),
+        FC: FnMut(&str),
+    {
+        self.pending.push_str(chunk);
+        loop {
+            if !self.in_think {
+                if let Some(pos) = self.pending.find("<think>") {
+                    let before = self.pending[..pos].to_string();
+                    self.pending.drain(..pos + "<think>".len());
+                    if !before.is_empty() {
+                        let slice = if self.trim_next_content_ws {
+                            let t = before.trim_start_matches(['\r', '\n']);
+                            if !t.is_empty() {
+                                self.trim_next_content_ws = false;
+                            }
+                            t
+                        } else {
+                            before.as_str()
+                        };
+                        if !slice.is_empty() {
+                            on_content(slice);
+                        }
+                    }
+                    self.in_think = true;
+                    continue;
+                }
+                let keep = Self::longest_tag_prefix_suffix(&self.pending, "<think>");
+                let emit_len = self.pending.len() - keep;
+                if emit_len > 0 {
+                    let out = self.pending[..emit_len].to_string();
+                    self.pending.drain(..emit_len);
+                    let slice = if self.trim_next_content_ws {
+                        let t = out.trim_start_matches(['\r', '\n']);
+                        if !t.is_empty() {
+                            self.trim_next_content_ws = false;
+                        }
+                        t
+                    } else {
+                        out.as_str()
+                    };
+                    if !slice.is_empty() {
+                        on_content(slice);
+                    }
+                }
+                break;
+            } else {
+                if let Some(pos) = self.pending.find("</think>") {
+                    let inside = self.pending[..pos].to_string();
+                    self.pending.drain(..pos + "</think>".len());
+                    if !inside.is_empty() {
+                        on_think(&inside);
+                    }
+                    self.in_think = false;
+                    self.trim_next_content_ws = true;
+                    continue;
+                }
+                let keep = Self::longest_tag_prefix_suffix(&self.pending, "</think>");
+                let emit_len = self.pending.len() - keep;
+                if emit_len > 0 {
+                    let out = self.pending[..emit_len].to_string();
+                    self.pending.drain(..emit_len);
+                    if !out.is_empty() {
+                        on_think(&out);
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    fn flush<FT, FC>(&mut self, mut on_think: FT, mut on_content: FC)
+    where
+        FT: FnMut(&str),
+        FC: FnMut(&str),
+    {
+        if self.pending.is_empty() {
+            return;
+        }
+        let rest = std::mem::take(&mut self.pending);
+        if self.in_think {
+            on_think(&rest);
+        } else {
+            let slice = if self.trim_next_content_ws {
+                rest.trim_start_matches(['\r', '\n'])
+            } else {
+                rest.as_str()
+            };
+            if !slice.is_empty() {
+                on_content(slice);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct TurnUsage {
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    reasoning_tokens: u64,
+    cached_tokens: u64,
+    has_usage: bool,
+    has_reasoning_exact: bool,
+}
+
+fn extract_usage_from_value(val: &Value) -> TurnUsage {
+    let Some(u) = val.get("usage").and_then(|x| x.as_object()) else {
+        return TurnUsage::default();
+    };
+    let prompt_tokens = u.get("prompt_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
+    let completion_tokens = u
+        .get("completion_tokens")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    let reasoning_opt = u
+        .get("completion_tokens_details")
+        .and_then(|d| d.get("reasoning_tokens"))
+        .and_then(|x| x.as_u64())
+        .or_else(|| u.get("reasoning_tokens").and_then(|x| x.as_u64()));
+    let cached_tokens = u
+        .get("prompt_tokens_details")
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(|x| x.as_u64())
+        .or_else(|| u.get("prompt_cache_hit_tokens").and_then(|x| x.as_u64()))
+        .unwrap_or(0);
+    TurnUsage {
+        prompt_tokens,
+        completion_tokens,
+        reasoning_tokens: reasoning_opt.unwrap_or(0),
+        cached_tokens,
+        has_usage: prompt_tokens > 0 || completion_tokens > 0,
+        has_reasoning_exact: reasoning_opt.map(|n| n > 0).unwrap_or(false),
+    }
+}
+
+struct StreamedLlmTurn {
+    thinking: String,
+    content: String,
+    tool_calls: Vec<Value>,
+    usage: TurnUsage,
+}
+
+async fn call_llm_chat_stream<FT, FC>(
+    client: &reqwest::Client,
+    cfg: &AgentConfig,
+    messages: &[Value],
+    tools: Option<&[Value]>,
+    has_images: bool,
+    mut on_thinking: FT,
+    mut on_content: FC,
+) -> Result<StreamedLlmTurn, AppError>
+where
+    FT: FnMut(&str),
+    FC: FnMut(&str),
+{
+    let endpoint = build_openai_endpoint(&cfg.api_base);
+    let build_body = |include_stream_options: bool| {
+        let mut body = json!({
+            "model": cfg.model,
+            "messages": messages,
+            "temperature": 0.3,
+            "stream": true,
+        });
+        if include_stream_options {
+            body["stream_options"] = json!({ "include_usage": true });
+        }
+        if let Some(t) = tools {
+            if !t.is_empty() {
+                body["tools"] = Value::Array(t.to_vec());
+                body["tool_choice"] = json!("auto");
+            }
+        }
+        body
+    };
+
+    let send_once = |include_stream_options: bool| {
+        let mut req = client
+            .post(&endpoint)
+            .timeout(Duration::from_secs(120))
+            .json(&build_body(include_stream_options));
+        let key = cfg.api_key.trim();
+        if !key.is_empty() {
+            req = req.bearer_auth(key);
+        }
+        req.send()
+    };
+
+    let mut resp = send_once(true)
+        .await
+        .map_err(|e| AppError::upstream(format!("AI 接口请求失败：{e}")))?;
+
+    if resp.status() == reqwest::StatusCode::BAD_REQUEST {
+        let err_text = resp.text().await.unwrap_or_default();
+        let low = err_text.to_ascii_lowercase();
+        if low.contains("stream_options") || low.contains("include_usage") {
+            resp = send_once(false)
+                .await
+                .map_err(|e| AppError::upstream(format!("AI 接口请求失败：{e}")))?;
+        } else {
+            let preview = truncate_str(err_text.trim(), 240);
+            if has_images
+                && (low.contains("image")
+                    || low.contains("vision")
+                    || low.contains("multimodal")
+                    || low.contains("unknown variant")
+                    || low.contains("content")
+                    || low.contains("unsupported"))
+            {
+                return Err(AppError::new(
+                    "VISION_UNSUPPORTED",
+                    format!(
+                        "当前模型（{}）不支持图片输入，请点击右上角「⚙ API 设置」切换到支持视觉的模型（如 Gemini 2.5 / GPT-4o / Claude / Qwen-VL）后重试。原始错误：{}",
+                        cfg.model, preview
+                    ),
+                    400,
+                ));
+            }
+            return Err(AppError::new(
+                "UPSTREAM_ERROR",
+                format!("AI 接口返回 HTTP 400：{}", preview),
+                400,
+            ));
+        }
+    }
+
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if !status.is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        let preview = truncate_str(text.trim(), 240);
+        let low = text.to_ascii_lowercase();
+        if has_images
+            && status == reqwest::StatusCode::BAD_REQUEST
+            && (low.contains("image")
+                || low.contains("vision")
+                || low.contains("multimodal")
+                || low.contains("unknown variant")
+                || low.contains("unsupported"))
+        {
+            return Err(AppError::new(
+                "VISION_UNSUPPORTED",
+                format!(
+                    "当前模型（{}）不支持图片输入，请点击右上角「⚙ API 设置」切换到支持视觉的模型（如 Gemini 2.5 / GPT-4o / Claude / Qwen-VL）后重试。原始错误：{}",
+                    cfg.model, preview
+                ),
+                400,
+            ));
+        }
+        return Err(AppError::new(
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                "RATE_LIMITED"
+            } else {
+                "UPSTREAM_ERROR"
+            },
+            format!("AI 接口返回 HTTP {}：{}", status.as_u16(), preview),
+            status.as_u16(),
+        ));
+    }
+
+    // Fallback if a provider ignores stream:true and replies with plain application/json.
+    if content_type.contains("application/json") {
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| AppError::upstream(format!("读取 AI 响应失败：{e}")))?;
+        let val = serde_json::from_str::<Value>(&text)
+            .map_err(|e| AppError::upstream(format!("解析 AI 响应 JSON 失败：{e}")))?;
+        let usage = extract_usage_from_value(&val);
+        let msg = val
+            .pointer("/choices/0/message")
+            .cloned()
+            .ok_or_else(|| AppError::upstream("AI 响应缺少 choices[0].message"))?;
+        let mut thinking = String::new();
+        let mut content = String::new();
+        if let Some(rc) = msg.get("reasoning_content").and_then(|v| v.as_str()) {
+            if !rc.is_empty() {
+                thinking.push_str(rc);
+                on_thinking(rc);
+            }
+        }
+        if let Some(c) = msg.get("content").and_then(|v| v.as_str()) {
+            let mut splitter = ThinkTagSplitter::new();
+            splitter.push(
+                c,
+                |t| {
+                    thinking.push_str(t);
+                    on_thinking(t);
+                },
+                |s| {
+                    content.push_str(s);
+                    on_content(s);
+                },
+            );
+            splitter.flush(
+                |t| {
+                    thinking.push_str(t);
+                    on_thinking(t);
+                },
+                |s| {
+                    content.push_str(s);
+                    on_content(s);
+                },
+            );
+        }
+        let tool_calls = msg
+            .get("tool_calls")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        return Ok(StreamedLlmTurn {
+            thinking,
+            content,
+            tool_calls,
+            usage,
+        });
+    }
+
+    let mut thinking = String::new();
+    let mut content = String::new();
+    let mut splitter = ThinkTagSplitter::new();
+    let mut tc_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+    let mut usage = TurnUsage::default();
+    let mut buf = String::new();
+    let mut byte_stream = resp.bytes_stream();
+
+    while let Some(chunk_res) = byte_stream.next().await {
+        let bytes = chunk_res.map_err(|e| AppError::upstream(format!("AI 流读取失败：{e}")))?;
+        buf.push_str(&String::from_utf8_lossy(&bytes));
+        while let Some(nl) = buf.find('\n') {
+            let line = buf[..nl].trim().to_string();
+            buf.drain(..=nl);
+            if line.is_empty() || line.starts_with(':') {
+                continue;
+            }
+            let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+                continue;
+            };
+            if data == "[DONE]" {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(data) else {
+                continue;
+            };
+            // Parse usage even on final chunk where choices is empty!
+            let frame_usage = extract_usage_from_value(&v);
+            if frame_usage.has_usage || frame_usage.has_reasoning_exact {
+                usage = frame_usage;
+            }
+            let Some(delta) = v.pointer("/choices/0/delta") else {
+                continue;
+            };
+            if let Some(rc) = delta
+                .get("reasoning_content")
+                .or_else(|| delta.get("reasoning"))
+                .and_then(|x| x.as_str())
+            {
+                if !rc.is_empty() {
+                    thinking.push_str(rc);
+                    on_thinking(rc);
+                }
+            }
+            if let Some(c) = delta.get("content").and_then(|x| x.as_str()) {
+                if !c.is_empty() {
+                    splitter.push(
+                        c,
+                        |t| {
+                            thinking.push_str(t);
+                            on_thinking(t);
+                        },
+                        |s| {
+                            content.push_str(s);
+                            on_content(s);
+                        },
+                    );
+                }
+            }
+            if let Some(tcs) = delta.get("tool_calls").and_then(|x| x.as_array()) {
+                for tc in tcs {
+                    let idx = tc.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                    let entry = tc_acc
+                        .entry(idx)
+                        .or_insert_with(|| (String::new(), String::new(), String::new()));
+                    if let Some(id) = tc.get("id").and_then(|x| x.as_str()) {
+                        if !id.is_empty() {
+                            entry.0 = id.to_string();
+                        }
+                    }
+                    if let Some(name) = tc.pointer("/function/name").and_then(|x| x.as_str()) {
+                        entry.1.push_str(name);
+                    }
+                    if let Some(args) = tc.pointer("/function/arguments").and_then(|x| x.as_str()) {
+                        entry.2.push_str(args);
+                    }
+                }
+            }
+        }
+    }
+
+    splitter.flush(
+        |t| {
+            thinking.push_str(t);
+            on_thinking(t);
+        },
+        |s| {
+            content.push_str(s);
+            on_content(s);
+        },
+    );
+
+    let tool_calls: Vec<Value> = tc_acc
+        .into_iter()
+        .filter(|(_, (_, name, _))| !name.is_empty())
+        .map(|(idx, (id, name, arguments))| {
+            let call_id = if id.is_empty() {
+                format!("call_{idx}")
+            } else {
+                id
+            };
+            json!({
+                "id": call_id,
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "arguments": if arguments.is_empty() { "{}".to_string() } else { arguments },
+                }
+            })
+        })
+        .collect();
+
+    Ok(StreamedLlmTurn {
+        thinking,
+        content,
+        tool_calls,
+        usage,
+    })
+}
+
+async fn call_llm_simple(
+    client: &reqwest::Client,
+    cfg: &AgentConfig,
+    messages: &[Value],
+    max_tokens: u32,
+    timeout_secs: u64,
+) -> Result<(String, TurnUsage), AppError> {
+    let endpoint = build_openai_endpoint(&cfg.api_base);
+    let body = json!({
+        "model": cfg.model,
+        "messages": messages,
+        "temperature": 0.2,
+        "max_tokens": max_tokens,
+    });
+    let mut req = client
+        .post(&endpoint)
+        .timeout(Duration::from_secs(timeout_secs))
+        .json(&body);
+    let key = cfg.api_key.trim();
+    if !key.is_empty() {
+        req = req.bearer_auth(key);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| AppError::upstream(format!("AI 请求失败：{e}")))?;
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| AppError::upstream(format!("读取 AI 响应失败：{e}")))?;
+    if !status.is_success() {
+        return Err(AppError::upstream(format!(
+            "AI 接口返回 HTTP {}：{}",
+            status.as_u16(),
+            truncate_str(text.trim(), 200)
+        )));
+    }
+    let val = serde_json::from_str::<Value>(&text)
+        .map_err(|e| AppError::upstream(format!("解析 AI 响应 JSON 失败：{e}")))?;
+    let usage = extract_usage_from_value(&val);
+    let raw_content = val
+        .pointer("/choices/0/message/content")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    // Strip any <think>...</think> wrapper if a reasoning model emits inline tags
+    let mut clean = String::new();
+    let mut splitter = ThinkTagSplitter::new();
+    splitter.push(&raw_content, |_| {}, |s| clean.push_str(s));
+    splitter.flush(|_| {}, |s| clean.push_str(s));
+    Ok((clean.trim().to_string(), usage))
+}
+
+async fn generate_short_title(
+    client: &reqwest::Client,
+    cfg: &AgentConfig,
+    user_text: &str,
+    assistant_reply: &str,
+    locale: &str,
+) -> Option<String> {
+    let (sys_prompt, user_prompt, max_len) = match locale {
+        "en-US" => (
+            "You generate short conversation titles. Output only the concise English title itself.",
+            format!(
+                "Based on this Unity/VRChat modding exchange, write a concise English title (3-7 words, no quotes, no trailing punctuation, no numbering, output only the title):\n\nUser: {}\n\nAssistant summary: {}",
+                truncate_str(user_text, 240),
+                truncate_str(assistant_reply, 360)
+            ),
+            48,
+        ),
+        "ja-JP" => (
+            "会話タイトル生成アシスタントです。短い日本語タイトルのみを出力してください。",
+            format!(
+                "以下の Unity/VRChat 改変の会話から、簡潔な日本語タイトル（6〜16文字、引用符・句点・番号なし、タイトル本文のみ）を作成してください：\n\nユーザー：{}\n\nアシスタント要約：{}",
+                truncate_str(user_text, 240),
+                truncate_str(assistant_reply, 360)
+            ),
+            24,
+        ),
+        _ => (
+            "你是对话标题生成助手，只输出简短中文标题本身。",
+            format!(
+                "请根据下面这轮 Unity/VRChat 改模对话，提炼一个简洁的中文主题标题（6~14字，不要引号、不要句号、不要编号、直接输出标题本身）：\n\n用户：{}\n\n助手摘要：{}",
+                truncate_str(user_text, 240),
+                truncate_str(assistant_reply, 360)
+            ),
+            24,
+        ),
+    };
+    let msgs = vec![
+        json!({ "role": "system", "content": sys_prompt }),
+        json!({ "role": "user", "content": user_prompt }),
+    ];
+    let (raw, _) = call_llm_simple(client, cfg, &msgs, 48, 12).await.ok()?;
+    let first_line = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let cleaned = first_line
+        .trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\'' | '“' | '”' | '‘' | '’' | '《' | '》' | '「' | '」' | '。' | '.' | ':' | '：' | '-' | '*' | '#'
+            )
+        })
+        .trim();
+    if cleaned.chars().count() < 2 {
+        return None;
+    }
+    Some(truncate_str(cleaned, max_len))
+}
+
+pub(super) async fn compact_thread_handler(
+    State(state): State<AppState>,
+    Path(thread_id): Path<i64>,
+    body: Option<Json<Value>>,
+) -> ApiResult<Json<Value>> {
+    let compact_all = body
+        .as_ref()
+        .and_then(|b| b.get("compactAll"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let req_locale = body
+        .as_ref()
+        .and_then(|b| b.get("locale"))
+        .and_then(|v| v.as_str());
+
+    let (cfg, locale, prev_summary, prev_compacted_id, uncompacted) = {
+        let conn = state.db.conn()?;
+        let cfg = load_agent_config(&conn);
+        let locale = resolve_agent_locale(&conn, req_locale);
+        if !cfg.is_ready() {
+            return Err(ApiError(AppError::invalid("尚未配置 AI 模型 API，无法执行上下文压缩")));
+        }
+        let row: Option<(Option<String>, i64)> = conn
+            .query_row(
+                "SELECT context_summary, COALESCE(compacted_before_id, 0) FROM agent_threads WHERE id = ?1",
+                [thread_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((prev_sum, prev_cid)) = row else {
+            return Err(ApiError(AppError::not_found("对话不存在")));
+        };
+        let mut stmt = conn.prepare(
+            "SELECT id, role, content FROM agent_messages WHERE thread_id = ?1 AND id > ?2 ORDER BY id ASC",
+        )?;
+        let rows: Vec<(i64, String, String)> = stmt
+            .query_map(params![thread_id, prev_cid], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+        (cfg, locale, prev_sum.unwrap_or_default(), prev_cid, rows)
+    };
+
+    if uncompacted.len() < 2 {
+        return Err(ApiError(AppError::invalid(
+            "当前未压缩的消息少于 2 条，暂无需压缩",
+        )));
+    }
+
+    let split_idx = if !compact_all && uncompacted.len() >= 4 {
+        uncompacted.len() - 2
+    } else {
+        uncompacted.len()
+    };
+    let to_compact = &uncompacted[..split_idx];
+    let kept = &uncompacted[split_idx..];
+    let new_compacted_before_id = to_compact
+        .last()
+        .map(|(id, _, _)| *id)
+        .unwrap_or(prev_compacted_id);
+
+    let mut transcript = String::new();
+    let (prev_hdr, turn_hdr, user_lbl, asst_lbl, compact_sys) = match locale {
+        "en-US" => (
+            "[Previously compacted context summary]\n",
+            "[Conversation turns to merge and compact]\n",
+            "User",
+            "Assistant",
+            "You are the context compaction engine for the VRChat/Unity modding AI assistant. Distill the conversation history into a concise, structured English working-memory summary (under 700 words) preserving:\n1. Current Unity project, scene, Avatar base, and key configuration state\n2. Identified issues (pink materials, PhysBone limits, Missing Script, Shader/MA components, etc.) with exact object/asset paths\n3. Changes already executed and decisions made by the user\n4. Referenced AssetVault item IDs/names and remaining TODOs\nOutput only the summary body with no preamble.",
+        ),
+        "ja-JP" => (
+            "【これまでの圧縮済みコンテキスト要約】\n",
+            "【今回統合・圧縮する会話ログ】\n",
+            "ユーザー",
+            "AIアシスタント",
+            "あなたは VRChat/Unity 改変 AI アシスタントのコンテキスト圧縮エンジンです。会話履歴を簡潔で構造化された日本語の作業メモリ要約（900文字以内）に整理し、以下を必ず残してください：\n1. 現在の Unity プロジェクト／シーン／Avatar 素体と主要設定状態\n2. 発見された問題（ピンクマテリアル、PhysBone 超過、Missing Script、Shader/MA コンポーネント等）と具体的なオブジェクト／パス名\n3. 実行済みの変更とユーザーの決定事項\n4. 参照された AssetVault アイテム ID・名称と残りの TODO\n挨拶なしで要約本文のみを出力してください。",
+        ),
+        _ => (
+            "【此前已压缩的上下文摘要】\n",
+            "【本次需要合并压缩的对话记录】\n",
+            "用户",
+            "AI助手",
+            "你是 VRChat/Unity 改模 AI 助手的上下文压缩引擎。请将历史对话提炼成精炼、结构化的简体中文工作记忆摘要（不超过 900 字），必须保留：\n1. 当前 Unity 工程/场景/Avatar 素体与核心配置状态\n2. 已发现的问题（如粉红材质、PhysBone 超限、Missing Script、Shader/MA 组件等）及具体物体/路径名\n3. 已经执行过的修改或用户做出的决定\n4. 引用过的 AssetVault 素材 ID/名称与待办事项\n直接输出摘要正文，不要寒暄。",
+        ),
+    };
+    if !prev_summary.trim().is_empty() {
+        transcript.push_str(prev_hdr);
+        transcript.push_str(prev_summary.trim());
+        transcript.push_str("\n\n");
+    }
+    transcript.push_str(turn_hdr);
+    for (_, role, content) in to_compact {
+        let who = if role == "user" { user_lbl } else { asst_lbl };
+        transcript.push_str(&format!("{who}: {}\n\n", truncate_str(content, 1600)));
+    }
+
+    let msgs = vec![
+        json!({
+            "role": "system",
+            "content": compact_sys
+        }),
+        json!({
+            "role": "user",
+            "content": transcript,
+        }),
+    ];
+
+    let client = state.booth.client();
+    let (summary, usage) = call_llm_simple(&client, &cfg, &msgs, 1200, 60).await?;
+    if summary.trim().is_empty() {
+        return Err(ApiError(AppError::upstream("上下文压缩返回了空摘要")));
+    }
+
+    let mut est_after = estimate_tokens(&summary) + 600;
+    for (_, _, c) in kept {
+        est_after += estimate_tokens(c);
+    }
+
+    let updated_thread = {
+        let conn = state.db.conn()?;
+        let now = now_iso();
+        conn.execute(
+            "UPDATE agent_threads SET context_summary = ?1, compacted_before_id = ?2, \
+             last_prompt_tokens = ?3, total_prompt_tokens = COALESCE(total_prompt_tokens,0) + ?4, \
+             total_completion_tokens = COALESCE(total_completion_tokens,0) + ?5, \
+             updated_at = ?6 WHERE id = ?7",
+            params![
+                summary,
+                new_compacted_before_id,
+                est_after as i64,
+                usage.prompt_tokens as i64,
+                usage.completion_tokens as i64,
+                now,
+                thread_id,
+            ],
+        )?;
+        record_usage_log(
+            &conn,
+            Some(thread_id),
+            &cfg,
+            usage.prompt_tokens,
+            usage.completion_tokens,
+            usage.reasoning_tokens,
+            usage.cached_tokens,
+        );
+        thread_json(&conn, thread_id)?.ok_or_else(|| AppError::not_found("对话不存在"))?
+    };
+
+    Ok(Json(json!({
+        "ok": true,
+        "thread": updated_thread,
+        "compactedCount": to_compact.len(),
+        "summary": summary,
+        "estimatedTokensAfter": est_after,
+    })))
+}
+
+fn build_attached_items_context(conn: &Connection, item_ids: &[i64]) -> String {
+    let mut blocks = Vec::new();
+    for &iid in item_ids {
+        let row: Option<(String, String, String, String, String, String)> = conn
+            .query_row(
+                "SELECT COALESCE(i.title,''), COALESCE(i.title_zh,''), COALESCE(i.shop_name,''), \
+                 COALESCE(i.source_url,''), COALESCE(c.name,''), COALESCE(i.description,'') \
+                 FROM items i LEFT JOIN categories c ON c.id = i.cat_id WHERE i.id = ?1",
+                [iid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .ok();
+        let Some((title, title_zh, shop, url, cat, desc)) = row else {
+            continue;
+        };
+        let mut files = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT path, kind FROM assets WHERE item_id = ?1 ORDER BY id ASC LIMIT 8",
+        ) {
+            if let Ok(iter) = stmt.query_map([iid], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                for f in iter.flatten() {
+                    files.push(format!("{} ({})", base_name(&f.0), f.1));
+                }
+            }
+        }
+        let mut b = format!("- 素材 #{iid}：《{title}》");
+        if !title_zh.trim().is_empty() && title_zh.trim() != title.trim() {
+            b.push_str(&format!("（中文译名：{title_zh}）"));
+        }
+        if !cat.trim().is_empty() {
+            b.push_str(&format!(" | 分类：{cat}"));
+        }
+        if !shop.trim().is_empty() {
+            b.push_str(&format!(" | 店铺：{shop}"));
+        }
+        if !url.trim().is_empty() {
+            b.push_str(&format!(" | 链接：{url}"));
+        }
+        if !files.is_empty() {
+            b.push_str(&format!("\n  本地文件：{}", files.join("、")));
+        }
+        if !desc.trim().is_empty() {
+            b.push_str(&format!("\n  商品说明摘录：{}", truncate_str(desc.trim(), 700)));
+        }
+        blocks.push(b);
+    }
+    if blocks.is_empty() {
+        String::new()
+    } else {
+        format!("\n\n【用户本次拖入附带的素材】\n{}", blocks.join("\n"))
+    }
+}
+
+pub(super) async fn chat_in_thread(
+    State(state): State<AppState>,
+    Path(thread_id): Path<i64>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let user_text = body
+        .get("message")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::invalid("message 必填"))?;
+
+    let ctx = body.get("context");
+    let req_locale = body.get("locale").and_then(|v| v.as_str());
+    let ctx_item_id = ctx.and_then(|c| c.get("selectedItemId")).and_then(|v| v.as_i64());
+    let ctx_avatar = ctx.and_then(|c| c.get("avatarName")).and_then(|v| v.as_str()).map(|s| s.to_string());
+    let ctx_project_path = ctx
+        .and_then(|c| c.get("projectPath"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let (cfg, locale, thread_proj_name, history_msgs, user_msg_id, user_msg_at, selected_item_hint) = {
+        let conn = state.db.conn()?;
+        let cfg = load_agent_config(&conn);
+        let locale = resolve_agent_locale(&conn, req_locale);
+        if !cfg.is_ready() {
+            return Err(ApiError(AppError::invalid(
+                "尚未配置 AI 模型接口：请点击右上角「⚙ 配置模型」填写 OpenAI 兼容 API 地址（如 DeepSeek / 硅基流动 / 本地 Ollama）与模型名称。",
+            )));
+        }
+        let thread_row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT project_name, title FROM agent_threads WHERE id = ?1",
+                [thread_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((proj_name, cur_title)) = thread_row else {
+            return Err(ApiError(AppError::not_found("对话不存在")));
+        };
+
+        let mut stmt = conn.prepare(
+            "SELECT role, content FROM agent_messages WHERE thread_id = ?1 ORDER BY id DESC LIMIT 20",
+        )?;
+        let mut hist: Vec<(String, String)> = stmt
+            .query_map([thread_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .filter_map(|r| r.ok())
+            .collect();
+        hist.reverse();
+
+        let now = now_iso();
+        conn.execute(
+            "INSERT INTO agent_messages(thread_id, role, content, tool_calls_json, created_at) VALUES (?1, 'user', ?2, NULL, ?3)",
+            params![thread_id, user_text, now],
+        )?;
+        let uid = conn.last_insert_rowid();
+
+        if cur_title == "新对话" || cur_title.trim().is_empty() {
+            let auto_title = truncate_str(user_text.lines().next().unwrap_or(user_text).trim(), 26);
+            let _ = conn.execute(
+                "UPDATE agent_threads SET title = ?1, updated_at = ?2 WHERE id = ?3",
+                params![auto_title, now, thread_id],
+            );
+        } else {
+            let _ = conn.execute(
+                "UPDATE agent_threads SET updated_at = ?1 WHERE id = ?2",
+                params![now, thread_id],
+            );
+        }
+
+        let item_hint: Option<String> = ctx_item_id.and_then(|iid| {
+            conn.query_row(
+                "SELECT COALESCE(title,''), COALESCE(title_zh,'') FROM items WHERE id=?1",
+                [iid],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .ok()
+            .map(|(t, tz)| {
+                if tz.trim().is_empty() || tz.trim() == t.trim() {
+                    format!("itemId={iid}「{t}」")
+                } else {
+                    format!("itemId={iid}「{t} / {tz}」")
+                }
+            })
+        });
+
+        (cfg, locale, proj_name, hist, uid, now, item_hint)
+    };
+
+    let auto_skill_ids = agent_skills::match_triggered_skills(
+        &state.data_dir,
+        user_text,
+        &[],
+        cfg.allow_unity_write,
+        2,
+    );
+    let system_prompt = agent_modding_tools::build_agent_system_prompt(
+        &state.data_dir,
+        &SystemPromptContext {
+            allow_unity_write: cfg.allow_unity_write,
+            custom_instructions: &cfg.custom_instructions,
+            thread_proj_name: &thread_proj_name,
+            project_path: ctx_project_path.as_deref(),
+            avatar_name: ctx_avatar.as_deref(),
+            selected_item_hint: selected_item_hint.as_deref(),
+            locale,
+            locale_rule: locale_prompt_rule(locale),
+            pinned_skill_ids: &[],
+            auto_skill_ids: &auto_skill_ids,
+            context_summary: "",
+        },
+    );
+
+    let mut llm_messages: Vec<Value> = Vec::with_capacity(history_msgs.len() + 2);
+    llm_messages.push(json!({ "role": "system", "content": system_prompt }));
+    for (r, c) in history_msgs {
+        if r == "user" || r == "assistant" {
+            llm_messages.push(json!({ "role": r, "content": truncate_str(&c, 2500) }));
+        }
+    }
+    llm_messages.push(json!({ "role": "user", "content": user_text }));
+
+    let client = state.booth.client();
+    let tools = agent_tool_definitions(cfg.allow_unity_write);
+    let mut tool_log: Vec<Value> = Vec::new();
+    let mut thinking_all = String::new();
+    let mut final_reply = String::new();
+    let mut use_tools = true;
+
+    for _round in 0..10 {
+        let mut round_thinking = String::new();
+        let mut round_content = String::new();
+        let turn = match call_llm_chat_stream(
+            &client,
+            &cfg,
+            &llm_messages,
+            if use_tools { Some(&tools) } else { None },
+            false,
+            |t| round_thinking.push_str(t),
+            |c| round_content.push_str(c),
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(e)
+                if use_tools
+                    && e.status == 400
+                    && (e.message.to_ascii_lowercase().contains("tool")
+                        || e.message.to_ascii_lowercase().contains("function")) =>
+            {
+                use_tools = false;
+                round_thinking.clear();
+                round_content.clear();
+                call_llm_chat_stream(
+                    &client,
+                    &cfg,
+                    &llm_messages,
+                    None,
+                    false,
+                    |t| round_thinking.push_str(t),
+                    |c| round_content.push_str(c),
+                )
+                .await?
+            }
+            Err(e) => return Err(ApiError(e)),
+        };
+
+        if !turn.thinking.trim().is_empty() {
+            if !thinking_all.is_empty() {
+                thinking_all.push_str("\n\n");
+            }
+            thinking_all.push_str(turn.thinking.trim());
+        }
+
+        if !turn.tool_calls.is_empty() {
+            let mut assistant_msg = json!({
+                "role": "assistant",
+                "content": if turn.content.is_empty() { Value::Null } else { json!(turn.content) },
+                "tool_calls": turn.tool_calls,
+            });
+            if !turn.thinking.trim().is_empty() {
+                assistant_msg["reasoning_content"] = json!(turn.thinking.trim());
+            }
+            llm_messages.push(assistant_msg);
+            for tc in turn.tool_calls {
+                let tc_id = tc
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("call_0")
+                    .to_string();
+                let fn_name = tc
+                    .pointer("/function/name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let raw_args = tc
+                    .pointer("/function/arguments")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("{}");
+                let parsed_args =
+                    serde_json::from_str::<Value>(raw_args).unwrap_or_else(|_| json!({}));
+                let label = tool_display_label(&fn_name, &parsed_args, locale);
+                let t0 = Instant::now();
+                let outcome = execute_agent_tool(
+                    &state,
+                    &cfg,
+                    &fn_name,
+                    &parsed_args,
+                    ctx_project_path.as_deref(),
+                    locale,
+                )
+                .await;
+                let duration_ms = t0.elapsed().as_millis() as u64;
+                let preview = truncate_str(&outcome.result_json.to_string(), 600);
+
+                let mut step_entry = json!({
+                    "name": fn_name,
+                    "label": label,
+                    "args": parsed_args,
+                    "ok": outcome.ok,
+                    "status": if outcome.ok { "done" } else { "error" },
+                    "summary": outcome.summary,
+                    "durationMs": duration_ms,
+                    "preview": preview,
+                });
+                if let Some(ref surl) = outcome.screenshot_url {
+                    step_entry["screenshotUrl"] = json!(surl);
+                }
+                tool_log.push(step_entry);
+
+                let tool_content = truncate_str(&outcome.result_json.to_string(), 6000);
+                llm_messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": tc_id,
+                    "content": tool_content,
+                }));
+            }
+            continue;
+        }
+
+        final_reply = if turn.content.trim().is_empty() {
+            "（AI 返回了空内容）".to_string()
+        } else {
+            turn.content.trim().to_string()
+        };
+        break;
+    }
+
+    if final_reply.is_empty() {
+        llm_messages.push(json!({
+            "role": "user",
+            "content": "工具调用轮次已达上限。请不要再调用工具，直接基于上面已获得的诊断结果，给出清晰的简体中文总结与排查建议。"
+        }));
+        if let Ok(summary_turn) = call_llm_chat_stream(
+            &client,
+            &cfg,
+            &llm_messages,
+            None,
+            false,
+            |_| {},
+            |_| {},
+        )
+        .await
+        {
+            if !summary_turn.thinking.trim().is_empty() {
+                if !thinking_all.is_empty() {
+                    thinking_all.push_str("\n\n");
+                }
+                thinking_all.push_str(summary_turn.thinking.trim());
+            }
+            if !summary_turn.content.trim().is_empty() {
+                final_reply = summary_turn.content.trim().to_string();
+            }
+        }
+    }
+    if final_reply.is_empty() {
+        final_reply = "已执行完多轮工具诊断，但模型未生成最终总结，请再追问一句以继续。".to_string();
+    }
+
+    let thinking_opt = if thinking_all.trim().is_empty() {
+        None
+    } else {
+        Some(thinking_all.trim().to_string())
+    };
+
+    let (assistant_id, assistant_at, updated_thread) = {
+        let conn = state.db.conn()?;
+        let now = now_iso();
+        let tc_json = if tool_log.is_empty() {
+            None
+        } else {
+            Some(Value::Array(tool_log.clone()).to_string())
+        };
+        conn.execute(
+            "INSERT INTO agent_messages(thread_id, role, content, thinking, tool_calls_json, created_at) VALUES (?1, 'assistant', ?2, ?3, ?4, ?5)",
+            params![thread_id, final_reply, thinking_opt, tc_json, now],
+        )?;
+        let aid = conn.last_insert_rowid();
+        let _ = conn.execute(
+            "UPDATE agent_threads SET updated_at = ?1 WHERE id = ?2",
+            params![now, thread_id],
+        );
+        let th = thread_json(&conn, thread_id)?
+            .ok_or_else(|| AppError::internal("读取对话失败"))?;
+        (aid, now, th)
+    };
+
+    Ok(Json(json!({
+        "ok": true,
+        "thread": updated_thread,
+        "userMessage": {
+            "id": user_msg_id,
+            "threadId": thread_id,
+            "role": "user",
+            "content": user_text,
+            "thinking": Value::Null,
+            "toolCalls": [],
+            "createdAt": user_msg_at,
+        },
+        "assistantMessage": {
+            "id": assistant_id,
+            "threadId": thread_id,
+            "role": "assistant",
+            "content": final_reply,
+            "thinking": thinking_opt,
+            "toolCalls": tool_log,
+            "createdAt": assistant_at,
+        },
+    })))
+}
+
+fn sse_json(event_name: &str, payload: &Value) -> Result<Event, Infallible> {
+    Ok(Event::default()
+        .event(event_name)
+        .data(payload.to_string()))
+}
+
+pub(super) async fn chat_in_thread_stream(
+    State(state): State<AppState>,
+    Path(thread_id): Path<i64>,
+    Json(body): Json<Value>,
+) -> Result<Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let regenerate = body
+        .get("regenerate")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let raw_message = body
+        .get("message")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+
+    let raw_attachments: Vec<Value> = body
+        .get("attachments")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let skill_ids: Vec<String> = body
+        .get("skillIds")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if !regenerate && raw_message.is_empty() && raw_attachments.is_empty() {
+        return Err(ApiError(AppError::invalid("请输入问题或附带素材/图片")));
+    }
+    let mut user_text = if raw_message.is_empty() {
+        "请帮我查看并分析我附带的素材或图片。".to_string()
+    } else {
+        raw_message
+    };
+
+    // Process attachments: persist pasted images to disk, keep dataUrls for this LLM turn, collect itemIds.
+    let mut stored_attachments: Vec<Value> = Vec::new();
+    let mut turn_image_data_urls: Vec<String> = Vec::new();
+    let mut attached_item_ids: Vec<i64> = Vec::new();
+    if !regenerate {
+        for att in raw_attachments.into_iter().take(8) {
+            let kind = att.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+            if kind == "image" {
+                let data_url = att
+                    .get("dataUrl")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if data_url.is_empty() {
+                    continue;
+                }
+                let name = att
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("image.png")
+                    .trim()
+                    .to_string();
+                let (filename, mime) = save_data_url_image(&state.data_dir, data_url)?;
+                stored_attachments.push(json!({
+                    "kind": "image",
+                    "name": name,
+                    "mime": mime,
+                    "filename": filename,
+                    "url": format!("/api/agent/attachments/{filename}"),
+                }));
+                turn_image_data_urls.push(data_url.to_string());
+            } else if kind == "item" {
+                if let Some(iid) = att.get("itemId").and_then(|v| v.as_i64()) {
+                    if iid > 0 && !attached_item_ids.contains(&iid) {
+                        attached_item_ids.push(iid);
+                        stored_attachments.push(json!({
+                            "kind": "item",
+                            "itemId": iid,
+                            "title": att.get("title").and_then(|v| v.as_str()).unwrap_or(""),
+                            "titleZh": att.get("titleZh").and_then(|v| v.as_str()),
+                            "coverUrl": att.get("coverUrl").and_then(|v| v.as_str()),
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    let ctx = body.get("context");
+    let req_locale = body.get("locale").and_then(|v| v.as_str());
+    let ctx_item_id = ctx.and_then(|c| c.get("selectedItemId")).and_then(|v| v.as_i64());
+    let ctx_avatar = ctx
+        .and_then(|c| c.get("avatarName"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let ctx_project_path = ctx
+        .and_then(|c| c.get("projectPath"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let (
+        cfg,
+        locale,
+        thread_proj_name,
+        title_locked,
+        prior_assistant_count,
+        context_summary,
+        history_msgs,
+        user_msg_id,
+        user_msg_at,
+        initial_thread,
+        selected_item_hint,
+        attached_items_context,
+    ) = {
+        let conn = state.db.conn()?;
+        let cfg = load_agent_config(&conn);
+        let locale = resolve_agent_locale(&conn, req_locale);
+        if !cfg.is_ready() {
+            return Err(ApiError(AppError::invalid(
+                "尚未配置 AI 模型 API：请前往「设置 → AI 模型与多厂商 API」选择厂商并填写 API Key。",
+            )));
+        }
+        let thread_row: Option<(String, String, i64, Option<String>, i64)> = conn
+            .query_row(
+                "SELECT project_name, title, COALESCE(title_locked, 0), context_summary, COALESCE(compacted_before_id, 0) \
+                 FROM agent_threads WHERE id = ?1",
+                [thread_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        let Some((proj_name, cur_title, t_locked, ctx_summary, compacted_before_id)) = thread_row else {
+            return Err(ApiError(AppError::not_found("对话不存在")));
+        };
+
+        let (uid, u_created, hist) = if regenerate {
+            let last_user: Option<(i64, String, Option<String>, String)> = conn
+                .query_row(
+                    "SELECT id, content, attachments_json, created_at FROM agent_messages \
+                     WHERE thread_id = ?1 AND role = 'user' ORDER BY id DESC LIMIT 1",
+                    [thread_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            let Some((last_uid, last_content, last_att_raw, last_at)) = last_user else {
+                return Err(ApiError(AppError::invalid("当前对话暂无可重新生成的提问")));
+            };
+            if compacted_before_id > 0 && last_uid <= compacted_before_id {
+                return Err(ApiError(AppError::invalid("上一条提问已被压缩归档，请发送新消息继续对话")));
+            }
+            // Note: Do NOT delete prior assistant messages here; delete them atomically right before
+            // inserting the newly generated reply so failures/aborts never destroy the old answer.
+            user_text = last_content;
+            if let Some(ar) = last_att_raw.as_deref() {
+                if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(ar) {
+                    for a in arr {
+                        let k = a.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                        if k == "item" {
+                            if let Some(iid) = a.get("itemId").and_then(|v| v.as_i64()) {
+                                if iid > 0 && !attached_item_ids.contains(&iid) {
+                                    attached_item_ids.push(iid);
+                                }
+                            }
+                        } else if k == "image" {
+                            if let Some(fname) = a.get("filename").and_then(|v| v.as_str()) {
+                                let mime = a
+                                    .get("mime")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("image/png");
+                                let fpath = state.data_dir.join("agent-attachments").join(fname);
+                                if let Ok(bytes) = std::fs::read(&fpath) {
+                                    turn_image_data_urls.push(format!(
+                                        "data:{mime};base64,{}",
+                                        base64_encode(&bytes)
+                                    ));
+                                }
+                            }
+                        }
+                        stored_attachments.push(a);
+                    }
+                }
+            }
+            let mut stmt = conn.prepare(
+                "SELECT role, content, attachments_json FROM agent_messages \
+                 WHERE thread_id = ?1 AND id > ?2 AND id < ?3 ORDER BY id DESC LIMIT 30",
+            )?;
+            let mut h: Vec<(String, String, Option<String>)> = stmt
+                .query_map(params![thread_id, compacted_before_id, last_uid], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .filter_map(|r| r.ok())
+                .collect();
+            h.reverse();
+            (last_uid, last_at, h)
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT role, content, attachments_json FROM agent_messages \
+                 WHERE thread_id = ?1 AND id > ?2 ORDER BY id DESC LIMIT 30",
+            )?;
+            let mut h: Vec<(String, String, Option<String>)> = stmt
+                .query_map(params![thread_id, compacted_before_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .filter_map(|r| r.ok())
+                .collect();
+            h.reverse();
+
+            let att_json = if stored_attachments.is_empty() {
+                None
+            } else {
+                Some(Value::Array(stored_attachments.clone()).to_string())
+            };
+            let now = now_iso();
+            conn.execute(
+                "INSERT INTO agent_messages(thread_id, role, content, thinking, tool_calls_json, attachments_json, created_at) \
+                 VALUES (?1, 'user', ?2, NULL, NULL, ?3, ?4)",
+                params![thread_id, user_text, att_json, now],
+            )?;
+            let new_uid = conn.last_insert_rowid();
+            if t_locked == 0 && (cur_title == "新对话" || cur_title.trim().is_empty()) {
+                let auto_title =
+                    truncate_str(user_text.lines().next().unwrap_or(&user_text).trim(), 24);
+                let _ = conn.execute(
+                    "UPDATE agent_threads SET title = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![auto_title, now, thread_id],
+                );
+            } else {
+                let _ = conn.execute(
+                    "UPDATE agent_threads SET updated_at = ?1 WHERE id = ?2",
+                    params![now, thread_id],
+                );
+            }
+            (new_uid, now, h)
+        };
+
+        let prior_asst_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM agent_messages WHERE thread_id = ?1 AND role = 'assistant'",
+                [thread_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+
+        let th = thread_json(&conn, thread_id)?
+            .ok_or_else(|| AppError::not_found("对话不存在"))?;
+
+        let item_hint: Option<String> = ctx_item_id.and_then(|iid| {
+            conn.query_row(
+                "SELECT COALESCE(title,''), COALESCE(title_zh,'') FROM items WHERE id=?1",
+                [iid],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .ok()
+            .map(|(t, tz)| {
+                if tz.trim().is_empty() || tz.trim() == t.trim() {
+                    format!("itemId={iid}「{t}」")
+                } else {
+                    format!("itemId={iid}「{t} / {tz}」")
+                }
+            })
+        });
+
+        let attached_ctx = build_attached_items_context(&conn, &attached_item_ids);
+
+        (
+            cfg,
+            locale,
+            proj_name,
+            t_locked != 0,
+            prior_asst_cnt,
+            ctx_summary.unwrap_or_default(),
+            hist,
+            uid,
+            u_created,
+            th,
+            item_hint,
+            attached_ctx,
+        )
+    };
+    let has_images = !turn_image_data_urls.is_empty();
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(128);
+
+    tokio::spawn(async move {
+        let user_msg_json = json!({
+            "id": user_msg_id,
+            "threadId": thread_id,
+            "role": "user",
+            "content": user_text,
+            "thinking": Value::Null,
+            "toolCalls": [],
+            "attachments": stored_attachments,
+            "createdAt": user_msg_at,
+        });
+        if tx
+            .send(sse_json(
+                "start",
+                &json!({ "thread": initial_thread, "userMessage": user_msg_json }),
+            ))
+            .await
+            .is_err()
+        {
+            return;
+        }
+
+        let trigger_probe = format!(
+            "{}\n{}\n{}",
+            user_text,
+            selected_item_hint.as_deref().unwrap_or(""),
+            attached_items_context
+        );
+        let auto_skill_ids = agent_skills::match_triggered_skills(
+            &state.data_dir,
+            &trigger_probe,
+            &skill_ids,
+            cfg.allow_unity_write,
+            2,
+        );
+        let system_prompt = agent_modding_tools::build_agent_system_prompt(
+            &state.data_dir,
+            &SystemPromptContext {
+                allow_unity_write: cfg.allow_unity_write,
+                custom_instructions: &cfg.custom_instructions,
+                thread_proj_name: &thread_proj_name,
+                project_path: ctx_project_path.as_deref(),
+                avatar_name: ctx_avatar.as_deref(),
+                selected_item_hint: selected_item_hint.as_deref(),
+                locale,
+                locale_rule: locale_prompt_rule(locale),
+                pinned_skill_ids: &skill_ids,
+                auto_skill_ids: &auto_skill_ids,
+                context_summary: &context_summary,
+            },
+        );
+
+        let mut llm_messages: Vec<Value> = Vec::with_capacity(history_msgs.len() + 2);
+        llm_messages.push(json!({ "role": "system", "content": system_prompt }));
+        for (r, c, att_raw) in history_msgs {
+            if r == "user" || r == "assistant" {
+                let mut msg_txt = truncate_str(&c, 2500);
+                if r == "user" {
+                    if let Some(ar) = att_raw.as_deref() {
+                        if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(ar) {
+                            let notes: Vec<String> = arr
+                                .iter()
+                                .filter_map(|a| match a.get("kind").and_then(|k| k.as_str()) {
+                                    Some("item") => Some(format!(
+                                        "[附带素材 #{} 《{}》]",
+                                        a.get("itemId").and_then(|v| v.as_i64()).unwrap_or(0),
+                                        a.get("title").and_then(|v| v.as_str()).unwrap_or("")
+                                    )),
+                                    Some("image") => Some(format!(
+                                        "[附带历史图片：{}]",
+                                        a.get("name").and_then(|v| v.as_str()).unwrap_or("image")
+                                    )),
+                                    _ => None,
+                                })
+                                .collect();
+                            if !notes.is_empty() {
+                                msg_txt.push_str(&format!("\n{}", notes.join(" ")));
+                            }
+                        }
+                    }
+                }
+                llm_messages.push(json!({ "role": r, "content": msg_txt }));
+            }
+        }
+
+        let enriched_user_text = format!("{user_text}{attached_items_context}");
+        if has_images {
+            let mut parts = vec![json!({ "type": "text", "text": enriched_user_text })];
+            for data_url in &turn_image_data_urls {
+                parts.push(json!({
+                    "type": "image_url",
+                    "image_url": { "url": data_url }
+                }));
+            }
+            llm_messages.push(json!({ "role": "user", "content": parts }));
+        } else {
+            llm_messages.push(json!({ "role": "user", "content": enriched_user_text }));
+        }
+
+        let client = state.booth.client();
+        let tools = agent_tool_definitions(cfg.allow_unity_write);
+        let mut tool_log: Vec<Value> = Vec::new();
+        let mut thinking_all = String::new();
+        let mut final_reply = String::new();
+        let mut use_tools = true;
+        let mut step_seq = 0usize;
+
+        let mut last_prompt_tokens: u64 = 0;
+        let mut sum_prompt_tokens: u64 = 0;
+        let mut sum_completion_tokens: u64 = 0;
+        let mut sum_reasoning_tokens: u64 = 0;
+        let mut sum_cached_tokens: u64 = 0;
+        let mut any_reasoning_exact = false;
+
+        let accumulate_usage = |u: &TurnUsage,
+                                last_p: &mut u64,
+                                sum_p: &mut u64,
+                                sum_c: &mut u64,
+                                sum_r: &mut u64,
+                                sum_ca: &mut u64,
+                                any_rx: &mut bool| {
+            if u.prompt_tokens > 0 {
+                *last_p = u.prompt_tokens;
+                *sum_p += u.prompt_tokens;
+            }
+            *sum_c += u.completion_tokens;
+            *sum_r += u.reasoning_tokens;
+            *sum_ca += u.cached_tokens;
+            if u.has_reasoning_exact {
+                *any_rx = true;
+            }
+        };
+
+        let mut round_has_tool_images = false;
+        let mut snapshot_taken_this_turn = false;
+        for round in 0..10 {
+            if tx.is_closed() {
+                return;
+            }
+            step_seq += 1;
+            let llm_step_id = format!("llm-{step_seq}");
+            let llm_label = if round == 0 {
+                format!("第 {} 步 · 分析问题与规划思路", round + 1)
+            } else {
+                format!("第 {} 步 · 汇总工具结果并推理", round + 1)
+            };
+            let _ = tx
+                .send(sse_json(
+                    "step",
+                    &json!({
+                        "id": llm_step_id,
+                        "kind": "llm",
+                        "label": llm_label,
+                        "status": "running",
+                    }),
+                ))
+                .await;
+
+            let round_start = Instant::now();
+            let tx_think = tx.clone();
+            let tx_content = tx.clone();
+            let mut need_think_sep = !thinking_all.is_empty();
+            let call_res = call_llm_chat_stream(
+                &client,
+                &cfg,
+                &llm_messages,
+                if use_tools { Some(&tools) } else { None },
+                has_images || round_has_tool_images,
+                |t| {
+                    if need_think_sep && !t.trim().is_empty() {
+                        need_think_sep = false;
+                        let _ = tx_think.try_send(sse_json("thinking", &json!({ "delta": "\n\n" })));
+                    }
+                    let _ = tx_think.try_send(sse_json("thinking", &json!({ "delta": t })));
+                },
+                |c| {
+                    let _ = tx_content.try_send(sse_json("content", &json!({ "delta": c })));
+                },
+            )
+            .await;
+
+            let turn = match call_res {
+                Ok(v) => v,
+                Err(e) if round_has_tool_images && !has_images && e.code == "VISION_UNSUPPORTED" => {
+                    // Graceful fallback for text-only models after capture_unity_viewport:
+                    // strip tool-captured image_url parts and retry as text-only so the user still sees the thumbnail.
+                    round_has_tool_images = false;
+                    for msg in &mut llm_messages {
+                        if let Some(arr) = msg.get("content").and_then(|v| v.as_array()) {
+                            let text_only: Vec<String> = arr
+                                .iter()
+                                .filter_map(|p| p.get("text").and_then(|t| t.as_str()).map(String::from))
+                                .collect();
+                            if !text_only.is_empty() {
+                                msg["content"] = json!(format!(
+                                    "{} (注：当前模型不支持视觉输入，截图已展示给用户查看)",
+                                    text_only.join("\n")
+                                ));
+                            }
+                        }
+                    }
+                    let tx_t2 = tx.clone();
+                    let tx_c2 = tx.clone();
+                    match call_llm_chat_stream(
+                        &client,
+                        &cfg,
+                        &llm_messages,
+                        if use_tools { Some(&tools) } else { None },
+                        false,
+                        |t| {
+                            let _ = tx_t2.try_send(sse_json("thinking", &json!({ "delta": t })));
+                        },
+                        |c| {
+                            let _ = tx_c2.try_send(sse_json("content", &json!({ "delta": c })));
+                        },
+                    )
+                    .await
+                    {
+                        Ok(v) => v,
+                        Err(err2) => {
+                            let _ = tx
+                                .send(sse_json(
+                                    "step",
+                                    &json!({
+                                        "id": llm_step_id,
+                                        "kind": "llm",
+                                        "label": llm_label,
+                                        "status": "error",
+                                        "summary": err2.message,
+                                        "durationMs": round_start.elapsed().as_millis() as u64,
+                                    }),
+                                ))
+                                .await;
+                            let _ = tx
+                                .send(sse_json("error", &json!({ "message": err2.message })))
+                                .await;
+                            return;
+                        }
+                    }
+                }
+                Err(e)
+                    if use_tools
+                        && e.status == 400
+                        && e.code != "VISION_UNSUPPORTED"
+                        && (e.message.to_ascii_lowercase().contains("tool")
+                            || e.message.to_ascii_lowercase().contains("function")) =>
+                {
+                    use_tools = false;
+                    let tx_t2 = tx.clone();
+                    let tx_c2 = tx.clone();
+                    match call_llm_chat_stream(
+                        &client,
+                        &cfg,
+                        &llm_messages,
+                        None,
+                        has_images || round_has_tool_images,
+                        |t| {
+                            let _ = tx_t2.try_send(sse_json("thinking", &json!({ "delta": t })));
+                        },
+                        |c| {
+                            let _ = tx_c2.try_send(sse_json("content", &json!({ "delta": c })));
+                        },
+                    )
+                    .await
+                    {
+                        Ok(v) => v,
+                        Err(err2) => {
+                            let _ = tx
+                                .send(sse_json(
+                                    "step",
+                                    &json!({
+                                        "id": llm_step_id,
+                                        "kind": "llm",
+                                        "label": llm_label,
+                                        "status": "error",
+                                        "summary": err2.message,
+                                        "durationMs": round_start.elapsed().as_millis() as u64,
+                                    }),
+                                ))
+                                .await;
+                            let _ = tx
+                                .send(sse_json("error", &json!({ "message": err2.message })))
+                                .await;
+                            return;
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = tx
+                        .send(sse_json(
+                            "step",
+                            &json!({
+                                "id": llm_step_id,
+                                "kind": "llm",
+                                "label": llm_label,
+                                "status": "error",
+                                "summary": e.message,
+                                "durationMs": round_start.elapsed().as_millis() as u64,
+                            }),
+                        ))
+                        .await;
+                    let _ = tx
+                        .send(sse_json("error", &json!({ "message": e.message })))
+                        .await;
+                    return;
+                }
+            };
+
+            accumulate_usage(
+                &turn.usage,
+                &mut last_prompt_tokens,
+                &mut sum_prompt_tokens,
+                &mut sum_completion_tokens,
+                &mut sum_reasoning_tokens,
+                &mut sum_cached_tokens,
+                &mut any_reasoning_exact,
+            );
+
+            let round_ms = round_start.elapsed().as_millis() as u64;
+            if !turn.thinking.trim().is_empty() {
+                if !thinking_all.is_empty() {
+                    thinking_all.push_str("\n\n");
+                }
+                thinking_all.push_str(turn.thinking.trim());
+            }
+
+            let round_summary = if !turn.tool_calls.is_empty() {
+                format!("决定调用 {} 个工具继续排查", turn.tool_calls.len())
+            } else {
+                "已生成回答".to_string()
+            };
+            let _ = tx
+                .send(sse_json(
+                    "step",
+                    &json!({
+                        "id": llm_step_id,
+                        "kind": "llm",
+                        "label": llm_label,
+                        "status": "done",
+                        "summary": round_summary,
+                        "durationMs": round_ms,
+                    }),
+                ))
+                .await;
+
+            if !turn.tool_calls.is_empty() {
+                let mut assistant_msg = json!({
+                    "role": "assistant",
+                    "content": if turn.content.is_empty() { Value::Null } else { json!(turn.content) },
+                    "tool_calls": turn.tool_calls,
+                });
+                if !turn.thinking.trim().is_empty() {
+                    assistant_msg["reasoning_content"] = json!(turn.thinking.trim());
+                }
+                llm_messages.push(assistant_msg);
+                let mut pending_vision_shots: Vec<(String, String)> = Vec::new();
+                for tc in turn.tool_calls {
+                    if tx.is_closed() {
+                        return;
+                    }
+                    step_seq += 1;
+                    let tool_step_id = format!("tool-{step_seq}");
+                    let tc_id = tc
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("call_0")
+                        .to_string();
+                    let fn_name = tc
+                        .pointer("/function/name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let raw_args = tc
+                        .pointer("/function/arguments")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("{}");
+                    let parsed_args =
+                        serde_json::from_str::<Value>(raw_args).unwrap_or_else(|_| json!({}));
+                    let label = tool_display_label(&fn_name, &parsed_args, locale);
+
+                    let _ = tx
+                        .send(sse_json(
+                            "step",
+                            &json!({
+                                "id": tool_step_id,
+                                "kind": "tool",
+                                "name": fn_name,
+                                "label": label,
+                                "args": parsed_args,
+                                "status": "running",
+                            }),
+                        ))
+                        .await;
+
+                    // Auto-snapshot with Time Machine before the first Unity write tool in this turn
+                    if cfg.allow_unity_write
+                        && cfg.auto_snapshot
+                        && !snapshot_taken_this_turn
+                        && agent_modding_tools::is_unity_write_tool(&fn_name)
+                    {
+                        snapshot_taken_this_turn = true;
+                        let snap_project_path = match ctx_project_path.clone() {
+                            Some(p) if !p.trim().is_empty() => Some(p),
+                            _ => match connect_mcp(&state).await {
+                                Ok(mut m) => m.editor_info().await.ok().map(|i| i.project_path),
+                                Err(_) => None,
+                            },
+                        };
+                        if let Some(ref spp) = snap_project_path.filter(|s| !s.trim().is_empty()) {
+                            step_seq += 1;
+                            let snap_step_id = format!("tool-snap-{step_seq}");
+                            let snap_label = match locale {
+                                "en-US" => "Auto-create Time Machine safety snapshot",
+                                "ja-JP" => "タイムマシン安全スナップショットを自動作成",
+                                _ => "自动创建时间机器安全快照（防改炸）",
+                            };
+                            let _ = tx
+                                .send(sse_json(
+                                    "step",
+                                    &json!({
+                                        "id": snap_step_id,
+                                        "kind": "tool",
+                                        "name": "auto_time_machine_snapshot",
+                                        "label": snap_label,
+                                        "status": "running",
+                                    }),
+                                ))
+                                .await;
+                            let ts_short = chrono::Local::now().format("%m-%d %H:%M").to_string();
+                            let snap_name = format!("AI 修改前 · {ts_short}");
+                            let snap_note = format!("Auto snapshot before AI tool `{fn_name}`");
+                            let t_snap = Instant::now();
+                            let snap_res = crate::routes::domain_b::timeline::create_ai_prewrite_snapshot(
+                                &state,
+                                spp,
+                                &snap_name,
+                                &snap_note,
+                            )
+                            .await;
+                            let snap_ms = t_snap.elapsed().as_millis() as u64;
+                            let (snap_ok, snap_summary, snap_preview) = match snap_res {
+                                Ok(val) => {
+                                    let files = val.get("files").and_then(|v| v.as_u64()).unwrap_or(0);
+                                    let sum = match locale {
+                                        "en-US" => format!("Saved snapshot \"{snap_name}\" ({files} files)"),
+                                        "ja-JP" => format!("スナップショット「{snap_name}」を保存（{files} ファイル）"),
+                                        _ => format!("已拍时间机器快照「{snap_name}」（{files} 个文件）"),
+                                    };
+                                    (true, sum, val.to_string())
+                                }
+                                Err(err_msg) => {
+                                    let sum = match locale {
+                                        "en-US" => format!("Skipped auto-snapshot: {err_msg}"),
+                                        "ja-JP" => format!("自動スナップショットをスキップ: {err_msg}"),
+                                        _ => format!("跳过自动快照：{err_msg}"),
+                                    };
+                                    (false, sum, err_msg)
+                                }
+                            };
+                            let snap_rec = json!({
+                                "id": snap_step_id,
+                                "kind": "tool",
+                                "name": "auto_time_machine_snapshot",
+                                "label": snap_label,
+                                "ok": snap_ok,
+                                "status": if snap_ok { "done" } else { "error" },
+                                "summary": snap_summary,
+                                "durationMs": snap_ms,
+                                "preview": truncate_str(&snap_preview, 400),
+                            });
+                            let _ = tx.send(sse_json("step", &snap_rec)).await;
+                            tool_log.push(snap_rec);
+                        }
+                    }
+
+                    let t0 = Instant::now();
+                    let outcome = execute_agent_tool(
+                        &state,
+                        &cfg,
+                        &fn_name,
+                        &parsed_args,
+                        ctx_project_path.as_deref(),
+                        locale,
+                    )
+                    .await;
+                    let duration_ms = t0.elapsed().as_millis() as u64;
+                    let preview = truncate_str(&outcome.result_json.to_string(), 600);
+
+                    let mut step_record = json!({
+                        "id": tool_step_id,
+                        "kind": "tool",
+                        "name": fn_name,
+                        "label": label,
+                        "args": parsed_args,
+                        "ok": outcome.ok,
+                        "status": if outcome.ok { "done" } else { "error" },
+                        "summary": outcome.summary,
+                        "durationMs": duration_ms,
+                        "preview": preview,
+                    });
+                    if let Some(ref surl) = outcome.screenshot_url {
+                        step_record["screenshotUrl"] = json!(surl);
+                    }
+                    if let Some(vdata) = outcome.vision_data_url {
+                        pending_vision_shots.push((outcome.summary.clone(), vdata));
+                    }
+                    let _ = tx.send(sse_json("step", &step_record)).await;
+                    tool_log.push(step_record);
+
+                    let tool_content = truncate_str(&outcome.result_json.to_string(), 6000);
+                    llm_messages.push(json!({
+                        "role": "tool",
+                        "tool_call_id": tc_id,
+                        "content": tool_content,
+                    }));
+                }
+                if !pending_vision_shots.is_empty() {
+                    round_has_tool_images = true;
+                    let mut parts = vec![json!({
+                        "type": "text",
+                        "text": "以下是刚才从 Unity 编辑器实时拍摄的 Avatar 视口图，请结合画面检查穿模、粉红材质、明暗色差或穿戴效果："
+                    })];
+                    for (_desc, data_url) in pending_vision_shots.into_iter().take(2) {
+                        parts.push(json!({
+                            "type": "image_url",
+                            "image_url": { "url": data_url }
+                        }));
+                    }
+                    llm_messages.push(json!({ "role": "user", "content": parts }));
+                }
+                continue;
+            }
+
+            final_reply = if turn.content.trim().is_empty() {
+                "（AI 返回了空内容）".to_string()
+            } else {
+                turn.content.trim().to_string()
+            };
+            break;
+        }
+
+        if final_reply.is_empty() && !tx.is_closed() {
+            step_seq += 1;
+            let sum_step_id = format!("llm-summary-{step_seq}");
+            let sum_label = "汇总已获取结果并生成最终结论";
+            let _ = tx
+                .send(sse_json(
+                    "step",
+                    &json!({
+                        "id": sum_step_id,
+                        "kind": "llm",
+                        "label": sum_label,
+                        "status": "running",
+                    }),
+                ))
+                .await;
+            llm_messages.push(json!({
+                "role": "user",
+                "content": "工具调用轮次已达上限。请不要再调用工具，直接基于上面已获得的诊断结果，给出清晰的简体中文总结与排查建议。"
+            }));
+            let t_sum = Instant::now();
+            let tx_t = tx.clone();
+            let tx_c = tx.clone();
+            let mut need_sep = !thinking_all.is_empty();
+            match call_llm_chat_stream(
+                &client,
+                &cfg,
+                &llm_messages,
+                None,
+                has_images || round_has_tool_images,
+                |t| {
+                    if need_sep && !t.trim().is_empty() {
+                        need_sep = false;
+                        let _ = tx_t.try_send(sse_json("thinking", &json!({ "delta": "\n\n" })));
+                    }
+                    let _ = tx_t.try_send(sse_json("thinking", &json!({ "delta": t })));
+                },
+                |c| {
+                    let _ = tx_c.try_send(sse_json("content", &json!({ "delta": c })));
+                },
+            )
+            .await
+            {
+                Ok(sum_turn) => {
+                    accumulate_usage(
+                        &sum_turn.usage,
+                        &mut last_prompt_tokens,
+                        &mut sum_prompt_tokens,
+                        &mut sum_completion_tokens,
+                        &mut sum_reasoning_tokens,
+                        &mut sum_cached_tokens,
+                        &mut any_reasoning_exact,
+                    );
+                    if !sum_turn.thinking.trim().is_empty() {
+                        if !thinking_all.is_empty() {
+                            thinking_all.push_str("\n\n");
+                        }
+                        thinking_all.push_str(sum_turn.thinking.trim());
+                    }
+                    if !sum_turn.content.trim().is_empty() {
+                        final_reply = sum_turn.content.trim().to_string();
+                    }
+                    let _ = tx
+                        .send(sse_json(
+                            "step",
+                            &json!({
+                                "id": sum_step_id,
+                                "kind": "llm",
+                                "label": sum_label,
+                                "status": "done",
+                                "summary": "已输出最终总结",
+                                "durationMs": t_sum.elapsed().as_millis() as u64,
+                            }),
+                        ))
+                        .await;
+                }
+                Err(e) => {
+                    let _ = tx
+                        .send(sse_json(
+                            "step",
+                            &json!({
+                                "id": sum_step_id,
+                                "kind": "llm",
+                                "label": sum_label,
+                                "status": "error",
+                                "summary": e.message,
+                                "durationMs": t_sum.elapsed().as_millis() as u64,
+                            }),
+                        ))
+                        .await;
+                }
+            }
+        }
+
+        if final_reply.is_empty() {
+            final_reply = "已执行完多轮工具诊断，但模型未生成最终总结，请再追问一句以继续。".to_string();
+        }
+        let thinking_opt = if thinking_all.trim().is_empty() {
+            None
+        } else {
+            Some(thinking_all.trim().to_string())
+        };
+
+        // Fallback token estimates when upstream omits usage or reasoning_tokens
+        if last_prompt_tokens == 0 {
+            let mut est = 0u64;
+            for m in &llm_messages {
+                if let Some(s) = m.get("content").and_then(|v| v.as_str()) {
+                    est += estimate_tokens(s);
+                } else if let Some(arr) = m.get("content").and_then(|v| v.as_array()) {
+                    for part in arr {
+                        if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+                            est += estimate_tokens(t);
+                        } else if part.get("type").and_then(|v| v.as_str()) == Some("image_url") {
+                            est += 1024;
+                        }
+                    }
+                }
+            }
+            last_prompt_tokens = est;
+            if sum_prompt_tokens == 0 {
+                sum_prompt_tokens = est;
+            }
+        }
+        if sum_reasoning_tokens == 0 && thinking_opt.is_some() {
+            sum_reasoning_tokens = estimate_tokens(thinking_opt.as_deref().unwrap_or(""));
+        }
+        if sum_completion_tokens == 0 {
+            sum_completion_tokens = estimate_tokens(&final_reply) + sum_reasoning_tokens;
+        }
+        let next_context_tokens = last_prompt_tokens + estimate_tokens(&final_reply);
+
+        let usage_json = json!({
+            "promptTokens": sum_prompt_tokens,
+            "completionTokens": sum_completion_tokens,
+            "reasoningTokens": sum_reasoning_tokens,
+            "reasoningExact": any_reasoning_exact,
+            "cachedTokens": sum_cached_tokens,
+            "totalTokens": sum_prompt_tokens + sum_completion_tokens,
+        });
+        let _ = tx.send(sse_json("usage", &usage_json)).await;
+
+        let saved = state.db.conn().and_then(|conn| {
+            let now = now_iso();
+            let tc_json = if tool_log.is_empty() {
+                None
+            } else {
+                Some(Value::Array(tool_log.clone()).to_string())
+            };
+            if regenerate {
+                let _ = conn.execute(
+                    "DELETE FROM agent_messages WHERE thread_id = ?1 AND id > ?2",
+                    params![thread_id, user_msg_id],
+                );
+            }
+            conn.execute(
+                "INSERT INTO agent_messages(thread_id, role, content, thinking, tool_calls_json, prompt_tokens, completion_tokens, reasoning_tokens, created_at) \
+                 VALUES (?1, 'assistant', ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    thread_id,
+                    final_reply,
+                    thinking_opt,
+                    tc_json,
+                    sum_prompt_tokens as i64,
+                    sum_completion_tokens as i64,
+                    sum_reasoning_tokens as i64,
+                    now
+                ],
+            )
+            .map_err(|e| AppError::internal(e.to_string()))?;
+            let aid = conn.last_insert_rowid();
+            let _ = conn.execute(
+                "UPDATE agent_threads SET updated_at = ?1, last_prompt_tokens = ?2, \
+                 total_prompt_tokens = COALESCE(total_prompt_tokens, 0) + ?3, \
+                 total_completion_tokens = COALESCE(total_completion_tokens, 0) + ?4, \
+                 total_reasoning_tokens = COALESCE(total_reasoning_tokens, 0) + ?5 \
+                 WHERE id = ?6",
+                params![
+                    now,
+                    next_context_tokens as i64,
+                    sum_prompt_tokens as i64,
+                    sum_completion_tokens as i64,
+                    sum_reasoning_tokens as i64,
+                    thread_id
+                ],
+            );
+            record_usage_log(
+                &conn,
+                Some(thread_id),
+                &cfg,
+                sum_prompt_tokens,
+                sum_completion_tokens,
+                sum_reasoning_tokens,
+                sum_cached_tokens,
+            );
+            let th = thread_json(&conn, thread_id)?
+                .ok_or_else(|| AppError::internal("读取对话失败"))?;
+            Ok((aid, now, th))
+        });
+
+        match saved {
+            Ok((assistant_id, assistant_at, updated_thread)) => {
+                let _ = tx
+                    .send(sse_json(
+                        "done",
+                        &json!({
+                            "thread": updated_thread,
+                            "usage": usage_json,
+                            "assistantMessage": {
+                                "id": assistant_id,
+                                "threadId": thread_id,
+                                "role": "assistant",
+                                "content": final_reply,
+                                "thinking": thinking_opt,
+                                "toolCalls": tool_log,
+                                "promptTokens": sum_prompt_tokens,
+                                "completionTokens": sum_completion_tokens,
+                                "reasoningTokens": sum_reasoning_tokens,
+                                "createdAt": assistant_at,
+                            },
+                        }),
+                    ))
+                    .await;
+
+                // Auto-name the thread after the first assistant reply if user hasn't manually renamed it.
+                if !title_locked && prior_assistant_count == 0 && !tx.is_closed() {
+                    if let Some(auto_title) =
+                        generate_short_title(&client, &cfg, &user_text, &final_reply, locale).await
+                    {
+                        if let Ok(conn) = state.db.conn() {
+                            let still_unlocked: bool = conn
+                                .query_row(
+                                    "SELECT COALESCE(title_locked, 0) FROM agent_threads WHERE id = ?1",
+                                    [thread_id],
+                                    |r| r.get::<_, i64>(0),
+                                )
+                                .map(|v| v == 0)
+                                .unwrap_or(false);
+                            if still_unlocked {
+                                let _ = conn.execute(
+                                    "UPDATE agent_threads SET title = ?1 WHERE id = ?2",
+                                    params![auto_title, thread_id],
+                                );
+                                if let Ok(Some(titled_thread)) = thread_json(&conn, thread_id) {
+                                    let _ = tx
+                                        .send(sse_json("title", &json!({ "thread": titled_thread })))
+                                        .await;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = tx
+                    .send(sse_json("error", &json!({ "message": e.message })))
+                    .await;
+            }
+        }
+    });
+
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|ev| (ev, rx))
+    });
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}

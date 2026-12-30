@@ -58,7 +58,7 @@ test("no unexpected hardcoded or unicode-escaped CJK UI strings outside i18n/moc
   // Intentional non-UI data/matching allowlist (facet values, AI provider presets, backend error map, smoke-test exports).
   const ALLOWLIST = new Set([
     "ai-providers.ts",
-    "api.ts",
+    "api/http.ts",
     "components/ArchiveView.tsx",
     "components/AvatarWorkbench.tsx",
     "components/CategoryEditor.tsx",
