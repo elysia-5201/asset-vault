@@ -6,6 +6,7 @@ import {
   useState,
 } from "react";
 import {
+  clearAgentGoal,
   createAgentThread,
   deleteAgentSkill,
   deleteAgentThread,
@@ -17,6 +18,7 @@ import {
   listAgentThreads,
   renameAgentThread,
   saveAgentSkill,
+  updateAgentGoal,
   updateSettings,
 } from "../api";
 import {
@@ -45,6 +47,7 @@ import {
   type ModdingAgentPanelProps,
 } from "./modding/agentRenderers";
 import { useAgentStream } from "./modding/useAgentStream";
+import { AgentGoalBar } from "./modding/AgentGoalBar";
 import { AgentMessageList } from "./modding/AgentMessageList";
 import { AgentComposer } from "./modding/AgentComposer";
 
@@ -101,6 +104,7 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deletingThread, setDeletingThread] = useState(false);
   const [creatingThread, setCreatingThread] = useState(false);
+  const [goalBusy, setGoalBusy] = useState(false);
 
   // Skills drawer & pinned skills
   const [skills, setSkills] = useState<AgentSkill[]>([]);
@@ -165,6 +169,10 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
     pendingAskUser,
     interactionBusy,
     lastPrunedTokens,
+    queuedFollowups,
+    pendingSteers,
+    runInputMode,
+    setRunInputMode,
     messagesBoxRef,
     showScrollDown,
     lastAssistantMsgId,
@@ -172,6 +180,8 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
     handleMessagesScroll,
     handleMessagesWheel,
     abortAndResetStream,
+    attachActiveRun,
+    removeQueuedFollowup,
     stopStreaming,
     handleCompactThread,
     sendMessage,
@@ -313,6 +323,7 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
           setThreads((prev) => prev.map((t) => (t.id === res.thread.id ? res.thread : t)));
         }
         jumpToBottom();
+        void attachActiveRun(threadId);
       } catch (e) {
         if (loadGenRef.current !== gen) return;
         setErrorMsg(tw("ag.loadMsgErr", { err: describeError(e) }));
@@ -323,7 +334,7 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
         }
       }
     },
-    [jumpToBottom],
+    [jumpToBottom, attachActiveRun, tw],
   );
 
   // Automatically switch thread history whenever projectPath changes
@@ -391,11 +402,48 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
   }, [configRefreshKey, projectPath, projectName, refreshQuota, loadAgentSettings]);
 
   const handleSelectThread = async (threadId: number) => {
-    if (sending) return;
+    abortAndResetStream();
     setActiveThreadId(threadId);
     const gen = ++loadGenRef.current;
     await loadThreadMessages(threadId, gen);
     void refreshQuota(threadId, false);
+  };
+
+  const handleToggleGoalPause = async () => {
+    if (!activeThread || !activeThread.goal || goalBusy) return;
+    const currentGoal = activeThread.goal;
+    const nextPhase = currentGoal.phase === "active" ? "paused" : "active";
+    setGoalBusy(true);
+    try {
+      const res = await updateAgentGoal(activeThread.id, {
+        ...currentGoal,
+        phase: nextPhase,
+      });
+      setThreads((prev) =>
+        prev.map((t) => (t.id === res.thread.id ? { ...res.thread, goal: res.goal } : t)),
+      );
+      onToast("info", tw(nextPhase === "paused" ? "ag.goalPausedToast" : "ag.goalResumedToast"));
+    } catch (e) {
+      onToast("bad", tw("ag.goalUpdateErr", { err: describeError(e) }));
+    } finally {
+      setGoalBusy(false);
+    }
+  };
+
+  const handleClearGoal = async () => {
+    if (!activeThread || !activeThread.goal || goalBusy) return;
+    setGoalBusy(true);
+    try {
+      const res = await clearAgentGoal(activeThread.id);
+      setThreads((prev) =>
+        prev.map((t) => (t.id === res.thread.id ? { ...res.thread, goal: null } : t)),
+      );
+      onToast("info", tw("ag.goalClearedToast"));
+    } catch (e) {
+      onToast("bad", tw("ag.goalUpdateErr", { err: describeError(e) }));
+    } finally {
+      setGoalBusy(false);
+    }
   };
 
   const handleNewThread = async () => {
@@ -801,7 +849,7 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
               <select
                 className="agent-thread-select"
                 aria-label={tw("ag.selectThreadAria")}
-                disabled={loadingThreads || sending || threads.length === 0}
+                disabled={loadingThreads || threads.length === 0}
                 value={activeThreadId ?? ""}
                 onChange={(e) => {
                   const id = Number(e.target.value);
@@ -1171,6 +1219,16 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
         </div>
       )}
 
+      {/* Sticky collapsible goal bar */}
+      {activeThread?.goal && (
+        <AgentGoalBar
+          goal={activeThread.goal}
+          busy={goalBusy}
+          onTogglePause={() => void handleToggleGoalPause()}
+          onClearGoal={() => void handleClearGoal()}
+        />
+      )}
+
       {/* Message list container */}
       <AgentMessageList
         messagesBoxRef={messagesBoxRef}
@@ -1254,6 +1312,11 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
         onTogglePinSkill={togglePinSkill}
         pendingAttachments={pendingAttachments}
         setPendingAttachments={setPendingAttachments}
+        queuedFollowups={queuedFollowups}
+        pendingSteers={pendingSteers}
+        runInputMode={runInputMode}
+        onChangeRunInputMode={setRunInputMode}
+        onRemoveQueued={(id) => void removeQueuedFollowup(id)}
         input={input}
         setInput={setInput}
         textareaRef={textareaRef}

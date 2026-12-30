@@ -7,14 +7,19 @@ mod tools;
 
 use self::config::{get_quota_handler, test_connection};
 use self::mcp::{mcp_info_handler, mcp_rpc_handler};
-use self::runtime::{cancel_run_handler, resolve_interaction_handler};
+use self::runtime::{
+    attach_run_stream_handler, cancel_run_handler, delete_followup_handler,
+    enqueue_followup_handler, get_run_status_handler, resolve_interaction_handler,
+    steer_run_handler,
+};
 use self::stream::{chat_in_thread, chat_in_thread_stream, compact_thread_handler};
 use self::threads::{
-    create_thread, delete_skill_handler, delete_thread, get_attachment_handler, list_messages,
-    list_skills_handler, list_threads, rename_thread, save_skill_handler,
+    create_thread, delete_skill_handler, delete_thread, delete_thread_goal,
+    get_attachment_handler, list_messages, list_skills_handler, list_threads, put_thread_goal,
+    rename_thread, save_skill_handler,
 };
 use crate::state::AppState;
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use axum::Router;
 
 pub fn router() -> Router<AppState> {
@@ -40,6 +45,24 @@ pub fn router() -> Router<AppState> {
             "/api/agent/threads/{id}/compact",
             post(compact_thread_handler),
         )
+        .route(
+            "/api/agent/threads/{id}/goal",
+            put(put_thread_goal).delete(delete_thread_goal),
+        )
+        .route("/api/agent/threads/{id}/run", get(get_run_status_handler))
+        .route(
+            "/api/agent/threads/{id}/stream",
+            get(attach_run_stream_handler),
+        )
+        .route("/api/agent/threads/{id}/steer", post(steer_run_handler))
+        .route(
+            "/api/agent/threads/{id}/queue",
+            post(enqueue_followup_handler),
+        )
+        .route(
+            "/api/agent/threads/{id}/queue/{qid}",
+            delete(delete_followup_handler),
+        )
         .route("/api/agent/threads/{id}/chat", post(chat_in_thread))
         .route(
             "/api/agent/threads/{id}/chat/stream",
@@ -62,7 +85,9 @@ mod tests {
         AgentRuntimeHub, ApprovalDecision, AskUserAnswer, InteractionResponse,
     };
     use super::stream::prune_old_tool_results;
+    use super::threads::{normalize_goal_value, parse_goal_max_rounds, thread_json};
     use super::tools::tool_display_label;
+    use rusqlite::{params, Connection};
     use serde_json::json;
 
     #[test]
@@ -248,5 +273,153 @@ mod tests {
         cancel_rx.changed().await.unwrap();
         assert!(*cancel_rx.borrow());
         assert!(rx5.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_active_agent_run_ring_buffer_subscribe_from_replay_and_live() {
+        let hub = AgentRuntimeHub::new();
+        let run = hub.start_run(11);
+
+        let s1 = run.emit("start", &json!({ "step": 1 }));
+        let s2 = run.emit("content", &json!({ "delta": "hello" }));
+        let s3 = run.emit("content", &json!({ "delta": " world" }));
+        assert_eq!((s1, s2, s3), (1, 2, 3));
+        assert_eq!(run.last_seq(), 3);
+
+        // Subscribe after seq=1 -> must replay seq 2 and 3, then receive live seq 4 and 5
+        let (replayed, mut rx, already_finished) = run.subscribe_from(1);
+        assert!(!already_finished);
+        assert_eq!(replayed.len(), 2);
+        assert_eq!(replayed[0].seq, 2);
+        assert_eq!(replayed[1].seq, 3);
+
+        let s4 = run.emit("done", &json!({ "ok": true }));
+        let s5 = run.emit("run_end", &json!({ "reason": "completed" }));
+        run.mark_finished();
+        assert_eq!((s4, s5), (4, 5));
+
+        let live1 = rx.recv().await.unwrap();
+        let live2 = rx.recv().await.unwrap();
+        assert_eq!(live1.seq, 4);
+        assert_eq!(live1.event, "done");
+        assert_eq!(live2.seq, 5);
+        assert_eq!(live2.event, "run_end");
+
+        // Post-finish reconnect still replays final events and reports already_finished = true
+        let (tail, _rx2, finished_flag) = run.subscribe_from(3);
+        assert!(finished_flag);
+        assert_eq!(tail.len(), 2);
+        assert_eq!(tail[0].seq, 4);
+        assert_eq!(tail[1].seq, 5);
+        assert!(hub.get_run(11).is_some());
+    }
+
+    #[test]
+    fn test_active_agent_run_steer_and_followup_queues() {
+        let hub = AgentRuntimeHub::new();
+        let run = hub.start_run(22);
+
+        // Steer queue: push, list, drain
+        let st1 = run.push_steer("先不要改发型".to_string(), vec![]);
+        let st2 = run.push_steer("只修裙子穿模".to_string(), vec![json!({"kind":"item","itemId":5})]);
+        assert_eq!(run.list_steers().len(), 2);
+        assert_eq!(run.snapshot_status()["pendingSteers"].as_array().unwrap().len(), 2);
+
+        let drained = run.drain_steers();
+        assert_eq!(drained.len(), 2);
+        assert_eq!(drained[0].id, st1.id);
+        assert_eq!(drained[1].id, st2.id);
+        assert!(run.drain_steers().is_empty());
+
+        // Followup queue: push, remove, pop
+        let (f1, list1) = run.push_followup("下一步检查 PhysBone".to_string(), vec![]);
+        assert_eq!(list1.len(), 1);
+        let (f2, list2) = run.push_followup("最后拍一张正面图".to_string(), vec![]);
+        assert_eq!(list2.len(), 2);
+        let (f3, list3) = run.push_followup("多余项".to_string(), vec![]);
+        assert_eq!(list3.len(), 3);
+
+        let (removed, after_rm) = run.remove_followup(&f3.id);
+        assert!(removed);
+        assert_eq!(after_rm.len(), 2);
+        let (removed_again, _) = run.remove_followup(&f3.id);
+        assert!(!removed_again);
+
+        let (popped1, rem1) = run.pop_followup().unwrap();
+        assert_eq!(popped1.id, f1.id);
+        assert_eq!(rem1, 1);
+        let (popped2, rem2) = run.pop_followup().unwrap();
+        assert_eq!(popped2.id, f2.id);
+        assert_eq!(rem2, 0);
+        assert!(run.pop_followup().is_none());
+    }
+
+    #[test]
+    fn test_normalize_goal_value_and_db_persistence_across_compaction() {
+        // Clamping maxGoalRounds to 6..=16 and normalizing phase/status
+        let low = normalize_goal_value(&json!({
+            "objective": "修复 Manuka 穿模",
+            "phase": "unknown_phase",
+            "maxGoalRounds": 2,
+            "steps": [
+                { "id": "s1", "title": "检查 BlendShape", "status": "completed", "note": "ok" },
+                { "title": "应用 ShapeChanger", "status": "in-progress" }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(low["phase"], "active");
+        assert_eq!(low["maxGoalRounds"], 6);
+        assert_eq!(low["steps"][0]["status"], "done");
+        assert_eq!(low["steps"][1]["id"], "s2");
+        assert_eq!(low["steps"][1]["status"], "in_progress");
+        assert!(low["updatedAt"].as_str().is_some_and(|s| !s.is_empty()));
+
+        let high = normalize_goal_value(&json!({
+            "objective": "全量体检",
+            "phase": "complete",
+            "maxGoalRounds": 99,
+            "steps": []
+        }))
+        .unwrap();
+        assert_eq!(high["phase"], "complete");
+        assert_eq!(high["maxGoalRounds"], 16);
+        assert_eq!(parse_goal_max_rounds(Some(&low.to_string())), Some(6));
+        assert_eq!(parse_goal_max_rounds(Some(&high.to_string())), None);
+
+        // Verify DB migration + thread_json returns goal + compaction UPDATE preserves goal_json
+        let conn = Connection::open_in_memory().unwrap();
+        av_db::migrate::migrate(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO agent_threads(project_key, project_name, title, goal_json, created_at, updated_at) \
+             VALUES ('__global__', 'Test', 'Goal Thread', ?1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            params![low.to_string()],
+        )
+        .unwrap();
+        let tid = conn.last_insert_rowid();
+
+        let th_before = thread_json(&conn, tid).unwrap().unwrap();
+        assert_eq!(th_before["goal"]["objective"], "修复 Manuka 穿模");
+        assert_eq!(th_before["goal"]["maxGoalRounds"], 6);
+
+        // Simulate the exact SQL update performed by perform_thread_compaction
+        conn.execute(
+            "UPDATE agent_threads SET context_summary = ?1, compacted_before_id = ?2, \
+             last_prompt_tokens = ?3, total_prompt_tokens = COALESCE(total_prompt_tokens,0) + ?4, \
+             total_completion_tokens = COALESCE(total_completion_tokens,0) + ?5, \
+             updated_at = ?6 WHERE id = ?7",
+            params!["compacted summary", 10i64, 500i64, 100i64, 50i64, "2026-01-02T00:00:00Z", tid],
+        )
+        .unwrap();
+
+        let th_after = thread_json(&conn, tid).unwrap().unwrap();
+        assert_eq!(th_after["contextSummary"], "compacted summary");
+        assert_eq!(th_after["goal"]["objective"], "修复 Manuka 穿模");
+        assert_eq!(th_after["goal"]["steps"].as_array().unwrap().len(), 2);
+
+        // Localized update_goal display label
+        let empty = json!({});
+        assert_eq!(tool_display_label("update_goal", &empty, "zh-CN"), "更新任务目标与进度");
+        assert_eq!(tool_display_label("update_goal", &empty, "en-US"), "Update task goal & checklist");
+        assert_eq!(tool_display_label("update_goal", &empty, "ja-JP"), "タスク目標と進捗を更新");
     }
 }

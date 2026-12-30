@@ -3603,3 +3603,269 @@ body.mod-dragging-cursor, body.mod-dragging-cursor * { cursor: grabbing !importa
   color: var(--fg);
   font-size: 12px;
 }
+
+/* ---------- Wave B: Agent Goal Bar, Queue Chips & Steer Toggle ---------- */
+.agent-goal-bar {
+  flex: none;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-panel);
+  padding: 7px 12px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.agent-goal-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.agent-goal-summary-btn {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  text-align: left;
+  cursor: pointer;
+}
+.agent-goal-badge {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  border: 1px solid var(--line);
+  background: var(--surface-pill);
+  color: var(--fg-dim);
+}
+.agent-goal-badge.phase-active {
+  border-color: rgba(104, 164, 255, 0.55);
+  background: rgba(104, 164, 255, 0.14);
+  color: #8cc0ff;
+}
+.agent-goal-badge.phase-paused {
+  border-color: rgba(235, 176, 56, 0.55);
+  background: rgba(235, 176, 56, 0.14);
+  color: #f3c86b;
+}
+.agent-goal-badge.phase-blocked {
+  border-color: rgba(242, 108, 108, 0.55);
+  background: rgba(242, 108, 108, 0.14);
+  color: #ff9494;
+}
+.agent-goal-badge.phase-complete {
+  border-color: rgba(60, 208, 128, 0.55);
+  background: rgba(60, 208, 128, 0.14);
+  color: #6ce3a3;
+}
+.agent-goal-objective {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.agent-goal-objective.full {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  line-height: 1.4;
+}
+.agent-goal-count {
+  flex: none;
+  font-size: 11px;
+  font-family: var(--mono);
+  color: var(--fg-dim);
+}
+.agent-goal-chevron {
+  flex: none;
+  font-size: 11px;
+  color: var(--fg-mute);
+}
+.agent-goal-actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.agent-goal-progress {
+  width: 100%;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--surface-inset);
+  overflow: hidden;
+}
+.agent-goal-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 0.2s ease;
+}
+.agent-goal-progress-fill.phase-paused {
+  background: #ebaf38;
+}
+.agent-goal-progress-fill.phase-blocked {
+  background: #f26c6c;
+}
+.agent-goal-progress-fill.phase-complete {
+  background: #3cd080;
+}
+.agent-goal-steps {
+  list-style: none;
+  margin: 2px 0 2px;
+  padding: 6px 0 0;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+.agent-goal-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--fg);
+}
+.agent-goal-step.status-done,
+.agent-goal-step.status-skipped {
+  color: var(--fg-dim);
+}
+.agent-goal-step-icon {
+  flex: none;
+  width: 15px;
+  text-align: center;
+  font-size: 11px;
+  margin-top: 1px;
+}
+.agent-goal-step-icon.status-done { color: #5ce09a; }
+.agent-goal-step-icon.status-in_progress { color: #8cc0ff; }
+.agent-goal-step-icon.status-blocked { color: #ff8e8e; }
+.agent-goal-step-icon.status-skipped { color: var(--fg-mute); }
+.agent-goal-step-icon.status-pending { color: var(--fg-mute); }
+.agent-goal-step-body {
+  flex: 1;
+  min-width: 0;
+}
+.agent-goal-step-title {
+  word-break: break-word;
+}
+.agent-goal-step-note {
+  font-size: 10.5px;
+  color: var(--fg-mute);
+  margin-top: 1px;
+  word-break: break-word;
+}
+
+.agent-queue-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.agent-queue-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface-pill);
+  color: var(--fg);
+  font-size: 11px;
+}
+.agent-queue-chip.is-steer {
+  border-color: rgba(235, 176, 56, 0.55);
+  background: rgba(235, 176, 56, 0.12);
+}
+.agent-queue-chip-tag {
+  flex: none;
+  font-weight: 600;
+  font-size: 10.5px;
+  color: var(--accent);
+}
+.agent-queue-chip.is-steer .agent-queue-chip-tag {
+  color: #f3c86b;
+}
+.agent-queue-chip-text {
+  min-width: 0;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-dim);
+}
+.agent-queue-chip-rm {
+  flex: none;
+  border: 0;
+  background: transparent;
+  color: var(--fg-mute);
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 13px;
+  line-height: 1;
+}
+.agent-queue-chip-rm:hover {
+  color: var(--fg);
+}
+
+.agent-steer-toggle {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.agent-steer-toggle-btn {
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface-inset);
+  color: var(--fg-dim);
+  font-size: 11px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+}
+.agent-steer-toggle-btn:hover {
+  border-color: var(--line-hi);
+  color: var(--fg);
+}
+.agent-steer-toggle-btn.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--fg);
+}
+.agent-steer-toggle-btn.is-steer.active {
+  border-color: rgba(235, 176, 56, 0.7);
+  background: rgba(235, 176, 56, 0.16);
+  color: #f5cf7b;
+}
+.agent-steer-toggle-hint {
+  font-size: 10.5px;
+  color: var(--fg-mute);
+  margin-left: 2px;
+}
+.agent-inflight-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.agent-steer-submit {
+  border-color: rgba(235, 176, 56, 0.65);
+  background: rgba(235, 176, 56, 0.18);
+  color: #f5cf7b;
+}
+.agent-steer-submit:hover:not(:disabled) {
+  background: rgba(235, 176, 56, 0.28);
+}

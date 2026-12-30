@@ -69,6 +69,8 @@ const COLUMN_MIGRATIONS: &[(&str, &str, &str)] = &[
     ("agent_threads", "total_prompt_tokens", "INTEGER NOT NULL DEFAULT 0"),
     ("agent_threads", "total_completion_tokens", "INTEGER NOT NULL DEFAULT 0"),
     ("agent_threads", "total_reasoning_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("agent_threads", "goal_json", "TEXT"),
+    ("agent_threads", "last_context_breakdown_json", "TEXT"),
 ];
 
 pub fn migrate(conn: &Connection) -> AppResult<()> {
@@ -109,6 +111,8 @@ pub fn migrate(conn: &Connection) -> AppResult<()> {
           total_prompt_tokens INTEGER NOT NULL DEFAULT 0,
           total_completion_tokens INTEGER NOT NULL DEFAULT 0,
           total_reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+          goal_json TEXT,
+          last_context_breakdown_json TEXT,
           created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL
         );

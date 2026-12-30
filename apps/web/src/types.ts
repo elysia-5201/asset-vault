@@ -1386,6 +1386,38 @@ export interface AgentToolCallRecord {
   preview?: string;
   screenshotUrl?: string;
 }
+export type AgentGoalPhase = "active" | "paused" | "blocked" | "complete";
+export type AgentGoalStepStatus = "pending" | "in_progress" | "done" | "skipped" | "blocked";
+export interface AgentGoalStep {
+  id: string;
+  title: string;
+  status: AgentGoalStepStatus;
+  note?: string;
+}
+export interface AgentGoal {
+  objective: string;
+  phase: AgentGoalPhase;
+  steps: AgentGoalStep[];
+  maxGoalRounds: number;
+  updatedAt: string;
+}
+export interface AgentQueuedItem {
+  id: string;
+  message: string;
+  createdAt: string;
+}
+export interface AgentRunStatus {
+  active: boolean;
+  runId?: string;
+  lastSeq: number;
+  finished: boolean;
+  pendingInteraction?:
+    | { kind: "approval"; payload: AgentApprovalRequest }
+    | { kind: "ask_user"; payload: AgentAskUserRequest }
+    | null;
+  queuedFollowups: AgentQueuedItem[];
+  pendingSteers: AgentQueuedItem[];
+}
 export interface AgentThread {
   id: number;
   projectKey: string;
@@ -1399,6 +1431,7 @@ export interface AgentThread {
   totalCompletionTokens?: number;
   totalReasoningTokens?: number;
   messageCount?: number;
+  goal?: AgentGoal | null;
   createdAt: string;
   updatedAt: string;
 }

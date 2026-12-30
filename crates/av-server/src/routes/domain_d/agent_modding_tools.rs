@@ -20,6 +20,7 @@ pub struct SystemPromptContext<'a> {
     pub pinned_skill_ids: &'a [String],
     pub auto_skill_ids: &'a [String],
     pub context_summary: &'a str,
+    pub goal_json: Option<&'a str>,
 }
 
 pub fn is_unity_write_tool(name: &str) -> bool {
@@ -130,6 +131,69 @@ pub fn build_agent_system_prompt(data_dir: &StdPath, ctx: &SystemPromptContext<'
         };
         sys_lines.push(sum_hdr.to_string());
         sys_lines.push(ctx.context_summary.trim().to_string());
+    }
+
+    if let Some(raw_goal) = ctx.goal_json.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(goal) = serde_json::from_str::<Value>(raw_goal) {
+            let phase = goal
+                .get("phase")
+                .and_then(|v| v.as_str())
+                .unwrap_or("active");
+            if phase != "complete" {
+                let objective = goal
+                    .get("objective")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if !objective.is_empty() {
+                    sys_lines.push(String::new());
+                    sys_lines.push("## Active Goal State".to_string());
+                    sys_lines.push(format!("- Objective: {objective}"));
+                    sys_lines.push(format!("- Phase: {phase}"));
+                    if let Some(steps) = goal.get("steps").and_then(|v| v.as_array()) {
+                        if !steps.is_empty() {
+                            sys_lines.push("- Steps:".to_string());
+                            for (idx, step) in steps.iter().enumerate() {
+                                let sid = step.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                                let title =
+                                    step.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                                let status = step
+                                    .get("status")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("pending");
+                                let note = step
+                                    .get("note")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .trim();
+                                if note.is_empty() {
+                                    sys_lines.push(format!(
+                                        "  {}. [{}] {}: {}",
+                                        idx + 1,
+                                        status,
+                                        sid,
+                                        title
+                                    ));
+                                } else {
+                                    sys_lines.push(format!(
+                                        "  {}. [{}] {}: {} ({})",
+                                        idx + 1,
+                                        status,
+                                        sid,
+                                        title,
+                                        note
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    sys_lines.push(
+                        "- Call `update_goal` to keep step statuses and phase up to date as you make progress, and set `phase` to `\"complete\"` when finished."
+                            .to_string(),
+                    );
+                }
+            }
+        }
     }
 
     sys_lines.join("\n")
@@ -2499,6 +2563,7 @@ mod tests {
                 pinned_skill_ids: &[],
                 auto_skill_ids: &["vrc-outfit-fitting-clipping".to_string()],
                 context_summary: "",
+                goal_json: None,
             },
         );
         assert!(prompt.contains("先查证、零编造"));

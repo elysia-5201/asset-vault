@@ -1,21 +1,47 @@
+use super::stream::stream_from_run;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use av_core::error::AppError;
-use axum::extract::{Path, State};
+use av_db::repo::now_iso;
+use axum::extract::{Path, Query, State};
+use axum::http::HeaderMap;
+use axum::response::sse::{Event, Sse};
 use axum::Json;
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, oneshot, watch};
 
 const MAX_BUFFERED_EVENTS: usize = 512;
+const FINISHED_RUN_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
 pub struct BufferedSseEvent {
     pub seq: u64,
     pub event: String,
     pub data: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SteerItem {
+    pub id: String,
+    pub message: String,
+    pub attachments: Vec<Value>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueuedFollowup {
+    pub id: String,
+    pub message: String,
+    pub attachments: Vec<Value>,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,11 +67,13 @@ enum PendingInteraction {
     Approval {
         id: String,
         payload: Value,
+        request_seq: u64,
         tx: oneshot::Sender<ApprovalDecision>,
     },
     AskUser {
         id: String,
         payload: Value,
+        request_seq: u64,
         tx: oneshot::Sender<AskUserAnswer>,
     },
 }
@@ -57,9 +85,37 @@ impl PendingInteraction {
         }
     }
 
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Approval { .. } => "approval",
+            Self::AskUser { .. } => "ask_user",
+        }
+    }
+
+    fn event_name(&self) -> &'static str {
+        match self {
+            Self::Approval { .. } => "approval_request",
+            Self::AskUser { .. } => "ask_user_request",
+        }
+    }
+
     fn payload(&self) -> &Value {
         match self {
             Self::Approval { payload, .. } | Self::AskUser { payload, .. } => payload,
+        }
+    }
+
+    fn request_seq(&self) -> u64 {
+        match self {
+            Self::Approval { request_seq, .. } | Self::AskUser { request_seq, .. } => *request_seq,
+        }
+    }
+
+    fn set_request_seq(&mut self, seq: u64) {
+        match self {
+            Self::Approval { request_seq, .. } | Self::AskUser { request_seq, .. } => {
+                *request_seq = seq;
+            }
         }
     }
 }
@@ -71,14 +127,17 @@ pub struct ActiveAgentRun {
     events: Mutex<VecDeque<BufferedSseEvent>>,
     broadcast: broadcast::Sender<BufferedSseEvent>,
     finished: AtomicBool,
+    finished_at: Mutex<Option<Instant>>,
     cancel_tx: watch::Sender<bool>,
     pending_interaction: Mutex<Option<PendingInteraction>>,
     session_approved_tools: Mutex<HashSet<String>>,
+    steer_queue: Mutex<VecDeque<SteerItem>>,
+    followup_queue: Mutex<VecDeque<QueuedFollowup>>,
 }
 
 impl ActiveAgentRun {
     pub fn new(thread_id: i64) -> Self {
-        let (broadcast, _) = broadcast::channel(256);
+        let (broadcast, _) = broadcast::channel(512);
         let (cancel_tx, _) = watch::channel(false);
         Self {
             run_id: uuid::Uuid::new_v4().to_string(),
@@ -87,31 +146,76 @@ impl ActiveAgentRun {
             events: Mutex::new(VecDeque::with_capacity(64)),
             broadcast,
             finished: AtomicBool::new(false),
+            finished_at: Mutex::new(None),
             cancel_tx,
             pending_interaction: Mutex::new(None),
             session_approved_tools: Mutex::new(HashSet::new()),
+            steer_queue: Mutex::new(VecDeque::new()),
+            followup_queue: Mutex::new(VecDeque::new()),
         }
     }
 
     pub fn emit(&self, event: &str, data: &Value) -> u64 {
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let item = BufferedSseEvent {
-            seq,
-            event: event.to_string(),
-            data: data.to_string(),
-        };
         if let Ok(mut buf) = self.events.lock() {
+            let seq = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
+            let item = BufferedSseEvent {
+                seq,
+                event: event.to_string(),
+                data: data.to_string(),
+            };
             if buf.len() >= MAX_BUFFERED_EVENTS {
                 buf.pop_front();
             }
             buf.push_back(item.clone());
+            let _ = self.broadcast.send(item);
+            seq
+        } else {
+            let seq = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
+            let _ = self.broadcast.send(BufferedSseEvent {
+                seq,
+                event: event.to_string(),
+                data: data.to_string(),
+            });
+            seq
         }
-        let _ = self.broadcast.send(item);
-        seq
+    }
+
+    pub fn subscribe_from(
+        &self,
+        after_seq: u64,
+    ) -> (
+        Vec<BufferedSseEvent>,
+        broadcast::Receiver<BufferedSseEvent>,
+        bool,
+    ) {
+        let guard = self.events.lock();
+        let replayed = match &guard {
+            Ok(buf) => buf
+                .iter()
+                .filter(|ev| ev.seq > after_seq)
+                .cloned()
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        let rx = self.broadcast.subscribe();
+        let already_finished = self.finished.load(Ordering::Acquire);
+        drop(guard);
+        (replayed, rx, already_finished)
+    }
+
+    pub fn last_seq(&self) -> u64 {
+        self.seq.load(Ordering::Acquire)
     }
 
     pub fn mark_finished(&self) {
+        let _events_guard = self.events.lock();
         self.finished.store(true, Ordering::Release);
+        if let Ok(mut ts) = self.finished_at.lock() {
+            if ts.is_none() {
+                *ts = Some(Instant::now());
+            }
+        }
+        drop(_events_guard);
         if let Ok(mut pending) = self.pending_interaction.lock() {
             *pending = None;
         }
@@ -119,6 +223,13 @@ impl ActiveAgentRun {
 
     pub fn is_finished(&self) -> bool {
         self.finished.load(Ordering::Acquire)
+    }
+
+    pub fn finished_elapsed(&self) -> Option<Duration> {
+        self.finished_at
+            .lock()
+            .ok()
+            .and_then(|g| g.map(|t| t.elapsed()))
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -151,31 +262,52 @@ impl ActiveAgentRun {
 
     pub fn request_approval(
         &self,
-        payload: Value,
+        mut payload: Value,
     ) -> (String, oneshot::Receiver<ApprovalDecision>) {
         let id = uuid::Uuid::new_v4().to_string();
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("interactionId".to_string(), json!(id));
+        }
         let (tx, rx) = oneshot::channel();
         if let Ok(mut pending) = self.pending_interaction.lock() {
             *pending = Some(PendingInteraction::Approval {
                 id: id.clone(),
                 payload,
+                request_seq: 0,
                 tx,
             });
         }
         (id, rx)
     }
 
-    pub fn request_ask_user(&self, payload: Value) -> (String, oneshot::Receiver<AskUserAnswer>) {
+    pub fn request_ask_user(
+        &self,
+        mut payload: Value,
+    ) -> (String, oneshot::Receiver<AskUserAnswer>) {
         let id = uuid::Uuid::new_v4().to_string();
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("interactionId".to_string(), json!(id));
+        }
         let (tx, rx) = oneshot::channel();
         if let Ok(mut pending) = self.pending_interaction.lock() {
             *pending = Some(PendingInteraction::AskUser {
                 id: id.clone(),
                 payload,
+                request_seq: 0,
                 tx,
             });
         }
         (id, rx)
+    }
+
+    pub fn set_interaction_seq(&self, id: &str, seq: u64) {
+        if let Ok(mut pending) = self.pending_interaction.lock() {
+            if let Some(p) = pending.as_mut() {
+                if p.id() == id {
+                    p.set_request_seq(seq);
+                }
+            }
+        }
     }
 
     pub fn clear_interaction(&self, id: &str) {
@@ -186,11 +318,123 @@ impl ActiveAgentRun {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn pending_interaction_payload(&self) -> Option<(String, Value)> {
         self.pending_interaction
             .lock()
             .ok()
             .and_then(|g| g.as_ref().map(|p| (p.id().to_string(), p.payload().clone())))
+    }
+
+    pub fn pending_interaction_for_replay(&self, after_seq: u64) -> Option<(&'static str, Value)> {
+        self.pending_interaction.lock().ok().and_then(|g| {
+            let p = g.as_ref()?;
+            let req_seq = p.request_seq();
+            if req_seq > 0 && req_seq <= after_seq {
+                Some((p.event_name(), p.payload().clone()))
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn push_steer(&self, message: String, attachments: Vec<Value>) -> SteerItem {
+        let item = SteerItem {
+            id: uuid::Uuid::new_v4().to_string(),
+            message,
+            attachments,
+            created_at: now_iso(),
+        };
+        if let Ok(mut q) = self.steer_queue.lock() {
+            q.push_back(item.clone());
+        }
+        item
+    }
+
+    pub fn drain_steers(&self) -> Vec<SteerItem> {
+        self.steer_queue
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn list_steers(&self) -> Vec<SteerItem> {
+        self.steer_queue
+            .lock()
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn push_followup(
+        &self,
+        message: String,
+        attachments: Vec<Value>,
+    ) -> (QueuedFollowup, Vec<QueuedFollowup>) {
+        let item = QueuedFollowup {
+            id: uuid::Uuid::new_v4().to_string(),
+            message,
+            attachments,
+            created_at: now_iso(),
+        };
+        let list = if let Ok(mut q) = self.followup_queue.lock() {
+            q.push_back(item.clone());
+            q.iter().cloned().collect()
+        } else {
+            vec![item.clone()]
+        };
+        (item, list)
+    }
+
+    pub fn remove_followup(&self, qid: &str) -> (bool, Vec<QueuedFollowup>) {
+        if let Ok(mut q) = self.followup_queue.lock() {
+            let before = q.len();
+            q.retain(|item| item.id != qid);
+            let removed = q.len() < before;
+            let list = q.iter().cloned().collect();
+            (removed, list)
+        } else {
+            (false, Vec::new())
+        }
+    }
+
+    pub fn pop_followup(&self) -> Option<(QueuedFollowup, usize)> {
+        let mut q = self.followup_queue.lock().ok()?;
+        let item = q.pop_front()?;
+        let remaining = q.len();
+        Some((item, remaining))
+    }
+
+    pub fn list_followups(&self) -> Vec<QueuedFollowup> {
+        self.followup_queue
+            .lock()
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn snapshot_status(&self) -> Value {
+        let finished = self.is_finished();
+        let pending_interaction = self
+            .pending_interaction
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.as_ref().map(|p| {
+                    json!({
+                        "kind": p.kind(),
+                        "payload": p.payload().clone(),
+                    })
+                })
+            })
+            .unwrap_or(Value::Null);
+        json!({
+            "active": !finished,
+            "runId": self.run_id,
+            "lastSeq": self.last_seq(),
+            "finished": finished,
+            "pendingInteraction": pending_interaction,
+            "queuedFollowups": self.list_followups(),
+            "pendingSteers": self.list_steers(),
+        })
     }
 
     pub fn resolve_interaction(
@@ -260,6 +504,16 @@ impl AgentRuntimeHub {
         }
     }
 
+    fn prune_stale_locked(runs: &mut HashMap<i64, Arc<ActiveAgentRun>>) {
+        runs.retain(|_, run| {
+            !run.is_finished()
+                || run
+                    .finished_elapsed()
+                    .map(|elapsed| elapsed <= FINISHED_RUN_TTL)
+                    .unwrap_or(true)
+        });
+    }
+
     pub fn try_lock_compaction(&self, thread_id: i64) -> Option<CompactionGuard> {
         let mut set = self.compacting.lock().ok()?;
         if set.contains(&thread_id) {
@@ -275,6 +529,7 @@ impl AgentRuntimeHub {
     pub fn start_run(&self, thread_id: i64) -> Arc<ActiveAgentRun> {
         let new_run = Arc::new(ActiveAgentRun::new(thread_id));
         if let Ok(mut runs) = self.runs.lock() {
+            Self::prune_stale_locked(&mut runs);
             if let Some(stale) = runs.insert(thread_id, Arc::clone(&new_run)) {
                 stale.cancel();
             }
@@ -283,7 +538,9 @@ impl AgentRuntimeHub {
     }
 
     pub fn get_run(&self, thread_id: i64) -> Option<Arc<ActiveAgentRun>> {
-        self.runs.lock().ok()?.get(&thread_id).cloned()
+        let mut runs = self.runs.lock().ok()?;
+        Self::prune_stale_locked(&mut runs);
+        runs.get(&thread_id).cloned()
     }
 
     pub fn cancel_run(&self, thread_id: i64) -> bool {
@@ -308,6 +565,143 @@ impl AgentRuntimeHub {
             .ok_or_else(|| AppError::not_found("当前对话没有运行中的任务"))?;
         run.resolve_interaction(interaction_id, response)
     }
+}
+
+pub(super) async fn get_run_status_handler(
+    State(state): State<AppState>,
+    Path(thread_id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    if let Some(run) = state.agent_runtime.get_run(thread_id) {
+        Ok(Json(run.snapshot_status()))
+    } else {
+        Ok(Json(json!({
+            "active": false,
+            "runId": Value::Null,
+            "lastSeq": 0,
+            "finished": true,
+            "pendingInteraction": Value::Null,
+            "queuedFollowups": [],
+            "pendingSteers": [],
+        })))
+    }
+}
+
+pub(super) async fn attach_run_stream_handler(
+    State(state): State<AppState>,
+    Path(thread_id): Path<i64>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Result<Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let run = state
+        .agent_runtime
+        .get_run(thread_id)
+        .ok_or_else(|| ApiError(AppError::not_found("当前对话没有可重连的运行任务")))?;
+    let after_seq = q
+        .get("after")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .or_else(|| {
+            headers
+                .get("last-event-id")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+        })
+        .unwrap_or(0);
+    Ok(stream_from_run(run, after_seq))
+}
+
+pub(super) async fn steer_run_handler(
+    State(state): State<AppState>,
+    Path(thread_id): Path<i64>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let run = state
+        .agent_runtime
+        .get_run(thread_id)
+        .filter(|r| !r.is_finished())
+        .ok_or_else(|| ApiError(AppError::conflict("当前对话没有运行中的任务")))?;
+
+    let message = body
+        .get("message")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let attachments: Vec<Value> = body
+        .get("attachments")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if message.is_empty() && attachments.is_empty() {
+        return Err(ApiError(AppError::invalid("纠偏内容不能为空")));
+    }
+
+    let item = run.push_steer(message, attachments);
+    let pending_steers = run.list_steers();
+    run.emit(
+        "steer_queued",
+        &json!({
+            "steer": item,
+            "pendingSteers": pending_steers,
+        }),
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "steer": item,
+        "pendingSteers": pending_steers,
+    })))
+}
+
+pub(super) async fn enqueue_followup_handler(
+    State(state): State<AppState>,
+    Path(thread_id): Path<i64>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let run = state
+        .agent_runtime
+        .get_run(thread_id)
+        .filter(|r| !r.is_finished())
+        .ok_or_else(|| ApiError(AppError::conflict("当前对话没有运行中的任务")))?;
+
+    let message = body
+        .get("message")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let attachments: Vec<Value> = body
+        .get("attachments")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if message.is_empty() && attachments.is_empty() {
+        return Err(ApiError(AppError::invalid("排队消息不能为空")));
+    }
+
+    let (item, list) = run.push_followup(message, attachments);
+    run.emit("queue_updated", &json!({ "queuedFollowups": list }));
+    Ok(Json(json!({
+        "ok": true,
+        "item": item,
+        "queuedFollowups": list,
+    })))
+}
+
+pub(super) async fn delete_followup_handler(
+    State(state): State<AppState>,
+    Path((thread_id, qid)): Path<(i64, String)>,
+) -> ApiResult<Json<Value>> {
+    let run = state
+        .agent_runtime
+        .get_run(thread_id)
+        .ok_or_else(|| ApiError(AppError::not_found("当前对话没有运行中的任务")))?;
+    let (removed, list) = run.remove_followup(&qid);
+    if !removed {
+        return Err(ApiError(AppError::not_found("排队消息不存在或已开始执行")));
+    }
+    run.emit("queue_updated", &json!({ "queuedFollowups": list }));
+    Ok(Json(json!({
+        "ok": true,
+        "removed": true,
+        "queuedFollowups": list,
+    })))
 }
 
 pub(super) async fn resolve_interaction_handler(

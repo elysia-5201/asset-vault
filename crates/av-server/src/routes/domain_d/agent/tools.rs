@@ -137,6 +137,46 @@ pub(super) fn agent_tool_definitions(allow_unity_write: bool) -> Vec<Value> {
                 }
             }
         }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "update_goal",
+                "description": "创建或更新当前多步改模任务的持久化目标与步骤进度清单（在开始复杂任务、步骤状态变更、受阻或全部完成时调用）。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "objective": { "type": "string", "description": "当前任务的总体目标" },
+                        "phase": {
+                            "type": "string",
+                            "enum": ["active", "paused", "blocked", "complete"],
+                            "description": "任务阶段：active / paused / blocked / complete"
+                        },
+                        "steps": {
+                            "type": "array",
+                            "description": "有序步骤清单",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "id": { "type": "string" },
+                                    "title": { "type": "string" },
+                                    "status": {
+                                        "type": "string",
+                                        "enum": ["pending", "in_progress", "done", "skipped", "blocked"]
+                                    },
+                                    "note": { "type": "string" }
+                                },
+                                "required": ["id", "title", "status"]
+                            }
+                        },
+                        "maxGoalRounds": {
+                            "type": "integer",
+                            "description": "可选：允许的最大工具调用轮次（6-16，默认 14）"
+                        }
+                    },
+                    "required": ["objective", "phase", "steps"]
+                }
+            }
+        }),
     ];
 
     tools.extend(agent_modding_tools::extra_tool_definitions(allow_unity_write));
@@ -270,6 +310,10 @@ pub(super) fn tool_display_label(name: &str, args: &Value, locale: &str) -> Stri
         ("en-US", "ask_user") => "Ask user to choose".to_string(),
         ("ja-JP", "ask_user") => "ユーザーに選択を確認".to_string(),
         (_, "ask_user") => "向用户确认选项".to_string(),
+
+        ("en-US", "update_goal") => "Update task goal & checklist".to_string(),
+        ("ja-JP", "update_goal") => "タスク目標と進捗を更新".to_string(),
+        (_, "update_goal") => "更新任务目标与进度".to_string(),
 
         ("en-US", other) => format!("Call tool {other}"),
         ("ja-JP", other) => format!("ツール {other} を呼び出し"),

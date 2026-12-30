@@ -13,7 +13,12 @@ import {
   compactAgentThread,
   createAgentThread,
   describeError,
+  getAgentRunStatus,
+  queueAgentFollowup,
+  reconnectAgentStream,
+  removeAgentQueuedFollowup,
   respondAgentInteraction,
+  steerAgentRun,
   streamAgentChat,
   type AgentStreamStep,
 } from "../../api";
@@ -22,7 +27,9 @@ import type {
   AgentApprovalRequest,
   AgentAskUserRequest,
   AgentAttachment,
+  AgentGoal,
   AgentMessage,
+  AgentQueuedItem,
   AgentThread,
 } from "../../types";
 import { useI18n } from "../../i18n";
@@ -87,6 +94,9 @@ export function useAgentStream(params: UseAgentStreamParams) {
   const [pendingAskUser, setPendingAskUser] = useState<AgentAskUserRequest | null>(null);
   const [interactionBusy, setInteractionBusy] = useState(false);
   const [lastPrunedTokens, setLastPrunedTokens] = useState(0);
+  const [queuedFollowups, setQueuedFollowups] = useState<AgentQueuedItem[]>([]);
+  const [pendingSteers, setPendingSteers] = useState<AgentQueuedItem[]>([]);
+  const [runInputMode, setRunInputMode] = useState<"queue" | "steer">("queue");
 
   // Smart sticky auto-scroll state
   const messagesBoxRef = useRef<HTMLDivElement | null>(null);
@@ -94,9 +104,12 @@ export function useAgentStream(params: UseAgentStreamParams) {
   const [showScrollDown, setShowScrollDown] = useState(false);
   const streamAbortRef = useRef<AbortController | null>(null);
   const activeStreamThreadIdRef = useRef<number | null>(null);
+  const lastEventSeqRef = useRef(0);
+  const attachGenRef = useRef(0);
 
   useEffect(() => {
     return () => {
+      // Detached unmount: only abort client SSE reader, never cancel the backend run.
       streamAbortRef.current?.abort();
     };
   }, []);
@@ -155,9 +168,12 @@ export function useAgentStream(params: UseAgentStreamParams) {
   ]);
 
   const abortAndResetStream = useCallback(() => {
+    attachGenRef.current += 1;
+    // Detached reset: only abort client SSE reader, never call cancelAgentRun.
     streamAbortRef.current?.abort();
     streamAbortRef.current = null;
     activeStreamThreadIdRef.current = null;
+    lastEventSeqRef.current = 0;
     setSending(false);
     setOptimisticUser(null);
     setLiveThinking("");
@@ -167,6 +183,8 @@ export function useAgentStream(params: UseAgentStreamParams) {
     setPendingAskUser(null);
     setInteractionBusy(false);
     setLastPrunedTokens(0);
+    setQueuedFollowups([]);
+    setPendingSteers([]);
   }, []);
 
   const stopStreaming = useCallback(() => {
@@ -177,6 +195,8 @@ export function useAgentStream(params: UseAgentStreamParams) {
     setPendingApproval(null);
     setPendingAskUser(null);
     setInteractionBusy(false);
+    setQueuedFollowups([]);
+    setPendingSteers([]);
     streamAbortRef.current?.abort();
   }, [activeThreadId]);
 
@@ -244,11 +264,17 @@ export function useAgentStream(params: UseAgentStreamParams) {
     }
   };
 
-  const buildStreamHandlers = (state: {
+  const buildStreamHandlers = useCallback((state: {
     onUserReceived?: () => void;
     onFinished?: () => void;
+    onRunEnded?: () => void;
     onStreamErr?: (msg: string) => void;
   }) => ({
+    onEventSeq: (seq: number) => {
+      if (seq > lastEventSeqRef.current) {
+        lastEventSeqRef.current = seq;
+      }
+    },
     onStart: (data: { thread: AgentThread; userMessage?: AgentMessage }) => {
       state.onUserReceived?.();
       setOptimisticUser(null);
@@ -321,6 +347,27 @@ export function useAgentStream(params: UseAgentStreamParams) {
         setLastPrunedTokens(data.totalPrunedSaved);
       }
     },
+    onGoalUpdated: (data: { thread: AgentThread; goal: AgentGoal | null }) => {
+      setThreads((prev) =>
+        prev.map((t) => (t.id === data.thread.id ? { ...data.thread, goal: data.goal } : t)),
+      );
+    },
+    onSteerQueued: (item: AgentQueuedItem) => {
+      setPendingSteers((prev) => (prev.some((s) => s.id === item.id) ? prev : [...prev, item]));
+    },
+    onSteerApplied: (data: { id: string; message: string; userMessage?: AgentMessage }) => {
+      setPendingSteers((prev) => prev.filter((s) => s.id !== data.id));
+      if (data.userMessage) {
+        const um = data.userMessage;
+        setMessages((prev) => (prev.some((m) => m.id === um.id) ? prev : [...prev, um]));
+      }
+    },
+    onQueueUpdated: (data: { queuedFollowups: AgentQueuedItem[] }) => {
+      setQueuedFollowups(data.queuedFollowups ?? []);
+    },
+    onQueueDequeued: (data: { id: string; message: string; remainingCount: number }) => {
+      setQueuedFollowups((prev) => prev.filter((q) => q.id !== data.id));
+    },
     onDone: (data: { thread: AgentThread; assistantMessage: AgentMessage }) => {
       state.onFinished?.();
       setOptimisticUser(null);
@@ -341,17 +388,161 @@ export function useAgentStream(params: UseAgentStreamParams) {
       });
       void refreshQuota(data.thread.id, supportsLiveBalance);
     },
+    onRunEnd: () => {
+      state.onRunEnded?.();
+      setOptimisticUser(null);
+      setLiveThinking("");
+      setLiveContent("");
+      setLiveSteps([]);
+      setPendingApproval(null);
+      setPendingAskUser(null);
+      setInteractionBusy(false);
+      setPendingSteers([]);
+      setSending(false);
+    },
     onError: (msg: string) => {
       state.onStreamErr?.(msg);
       setErrorMsg(msg);
       onToast("bad", tw("ag.genErr", { err: msg }));
     },
-  });
+  }), [setMessages, setThreads, setCtxWarnDismissed, onToast, tw, refreshQuota, supportsLiveBalance, setErrorMsg]);
+
+  const attachActiveRun = useCallback(async (threadId: number) => {
+    const gen = ++attachGenRef.current;
+    // Detach any prior client SSE reader without cancelling backend runs.
+    streamAbortRef.current?.abort();
+    streamAbortRef.current = null;
+    activeStreamThreadIdRef.current = null;
+    lastEventSeqRef.current = 0;
+
+    let status;
+    try {
+      status = await getAgentRunStatus(threadId);
+    } catch {
+      return;
+    }
+    if (attachGenRef.current !== gen) return;
+
+    setQueuedFollowups(status.queuedFollowups ?? []);
+    setPendingSteers(status.pendingSteers ?? []);
+
+    if (!status.active) {
+      setSending(false);
+      setPendingApproval(null);
+      setPendingAskUser(null);
+      return;
+    }
+
+    if (status.pendingInteraction?.kind === "approval") {
+      setPendingApproval(status.pendingInteraction.payload);
+      setPendingAskUser(null);
+    } else if (status.pendingInteraction?.kind === "ask_user") {
+      setPendingAskUser(status.pendingInteraction.payload);
+      setPendingApproval(null);
+    } else {
+      setPendingApproval(null);
+      setPendingAskUser(null);
+    }
+
+    setErrorMsg("");
+    setSending(true);
+    setOptimisticUser(null);
+    setLiveThinking("");
+    setLiveContent("");
+    setLiveSteps([]);
+
+    const ctl = new AbortController();
+    streamAbortRef.current = ctl;
+    activeStreamThreadIdRef.current = threadId;
+
+    try {
+      await reconnectAgentStream(
+        threadId,
+        0,
+        buildStreamHandlers({}),
+        ctl.signal,
+      );
+    } catch (e) {
+      if (!ctl.signal.aborted) {
+        const msg = describeError(e);
+        setErrorMsg(msg);
+        onToast("bad", tw("ag.sendErr", { err: msg }));
+      }
+    } finally {
+      if (streamAbortRef.current === ctl) {
+        streamAbortRef.current = null;
+        activeStreamThreadIdRef.current = null;
+        setPendingApproval(null);
+        setPendingAskUser(null);
+        setInteractionBusy(false);
+        setPendingSteers([]);
+        setSending(false);
+      }
+    }
+  }, [buildStreamHandlers, onToast, setErrorMsg, tw]);
+
+  const removeQueuedFollowup = useCallback(async (qid: string) => {
+    const tid = activeStreamThreadIdRef.current ?? activeThreadId;
+    if (!tid) return;
+    try {
+      const res = await removeAgentQueuedFollowup(tid, qid);
+      setQueuedFollowups(res.queuedFollowups ?? []);
+    } catch (e) {
+      onToast("bad", tw("ag.queueErr", { err: describeError(e) }));
+    }
+  }, [activeThreadId, onToast, tw]);
 
   const sendMessage = async (rawText: string, overrideAttachments?: AgentAttachment[]) => {
     const text = rawText.trim();
     const atts = overrideAttachments ?? pendingAttachments;
-    if ((!text && atts.length === 0) || sending) return;
+    if (!text && atts.length === 0) return;
+
+    // In-flight submission: route to Steer or Queue instead of blocking
+    if (sending) {
+      const tid = activeStreamThreadIdRef.current ?? activeThreadId;
+      if (!tid) return;
+      const explicitSteer = text.startsWith("/steer ") || text === "/steer";
+      const isSteer = runInputMode === "steer" || explicitSteer;
+      const payloadText = explicitSteer ? text.slice(6).trim() : text;
+      if (!payloadText && atts.length === 0) return;
+
+      setInput("");
+      if (!overrideAttachments) {
+        setPendingAttachments([]);
+      }
+      if (isSteer) {
+        try {
+          const res = await steerAgentRun(tid, {
+            message: payloadText,
+            attachments: atts.length > 0 ? atts : undefined,
+          });
+          if (res.steer) {
+            setPendingSteers((prev) =>
+              prev.some((s) => s.id === res.steer.id) ? prev : [...prev, res.steer],
+            );
+          }
+          onToast("info", tw("ag.steerSent"));
+        } catch (e) {
+          setInput(text);
+          if (!overrideAttachments && atts.length) setPendingAttachments(atts);
+          onToast("bad", tw("ag.steerErr", { err: describeError(e) }));
+        }
+      } else {
+        try {
+          const res = await queueAgentFollowup(tid, {
+            message: payloadText,
+            attachments: atts.length > 0 ? atts : undefined,
+          });
+          setQueuedFollowups(res.queuedFollowups ?? []);
+          onToast("info", tw("ag.queueAdded"));
+        } catch (e) {
+          setInput(text);
+          if (!overrideAttachments && atts.length) setPendingAttachments(atts);
+          onToast("bad", tw("ag.queueErr", { err: describeError(e) }));
+        }
+      }
+      return;
+    }
 
     // Built-in slash command: /compact
     if (text === "/compact" || text === "/compact all") {
@@ -394,6 +585,7 @@ export function useAgentStream(params: UseAgentStreamParams) {
       }
 
       activeStreamThreadIdRef.current = threadId;
+      lastEventSeqRef.current = 0;
 
       await streamAgentChat(
         threadId,
@@ -456,12 +648,13 @@ export function useAgentStream(params: UseAgentStreamParams) {
     } finally {
       if (streamAbortRef.current === ctl) {
         streamAbortRef.current = null;
+        activeStreamThreadIdRef.current = null;
+        setPendingApproval(null);
+        setPendingAskUser(null);
+        setInteractionBusy(false);
+        setPendingSteers([]);
+        setSending(false);
       }
-      activeStreamThreadIdRef.current = null;
-      setPendingApproval(null);
-      setPendingAskUser(null);
-      setInteractionBusy(false);
-      setSending(false);
     }
   };
 
@@ -559,6 +752,10 @@ export function useAgentStream(params: UseAgentStreamParams) {
     pendingAskUser,
     interactionBusy,
     lastPrunedTokens,
+    queuedFollowups,
+    pendingSteers,
+    runInputMode,
+    setRunInputMode,
     messagesBoxRef,
     showScrollDown,
     lastAssistantMsgId,
@@ -566,6 +763,8 @@ export function useAgentStream(params: UseAgentStreamParams) {
     handleMessagesScroll,
     handleMessagesWheel,
     abortAndResetStream,
+    attachActiveRun,
+    removeQueuedFollowup,
     stopStreaming,
     handleCompactThread,
     sendMessage,

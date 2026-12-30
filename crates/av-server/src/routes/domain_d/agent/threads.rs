@@ -89,6 +89,112 @@ pub(super) fn save_data_url_image(
     Ok((filename, mime))
 }
 
+pub(super) fn normalize_goal_value(raw: &Value) -> Result<Value, AppError> {
+    let Some(obj) = raw.as_object() else {
+        return Err(AppError::invalid("goal 必须为 JSON 对象"));
+    };
+    let objective = obj
+        .get("objective")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::invalid("goal.objective 必填"))?;
+
+    let phase = match obj
+        .get("phase")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("active") => "active",
+        Some("paused") => "paused",
+        Some("blocked") => "blocked",
+        Some("complete" | "completed" | "done") => "complete",
+        _ => "active",
+    };
+
+    let mut steps_out: Vec<Value> = Vec::new();
+    if let Some(steps) = obj.get("steps").and_then(|v| v.as_array()) {
+        for (idx, step) in steps.iter().take(32).enumerate() {
+            let Some(so) = step.as_object() else {
+                continue;
+            };
+            let title = so
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if title.is_empty() {
+                continue;
+            }
+            let sid = so
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("s{}", idx + 1));
+            let status = match so
+                .get("status")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("pending") => "pending",
+                Some("in_progress" | "in-progress" | "running") => "in_progress",
+                Some("done" | "complete" | "completed") => "done",
+                Some("skipped") => "skipped",
+                Some("blocked") => "blocked",
+                _ => "pending",
+            };
+            let note = so
+                .get("note")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            steps_out.push(json!({
+                "id": sid,
+                "title": title,
+                "status": status,
+                "note": note,
+            }));
+        }
+    }
+
+    let max_goal_rounds = obj
+        .get("maxGoalRounds")
+        .or_else(|| obj.get("max_goal_rounds"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(14)
+        .clamp(6, 16);
+
+    Ok(json!({
+        "objective": objective,
+        "phase": phase,
+        "steps": steps_out,
+        "maxGoalRounds": max_goal_rounds,
+        "updatedAt": now_iso(),
+    }))
+}
+
+pub(super) fn parse_goal_max_rounds(goal_json: Option<&str>) -> Option<usize> {
+    let raw = goal_json?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let val = serde_json::from_str::<Value>(raw).ok()?;
+    let phase = val.get("phase").and_then(|v| v.as_str()).unwrap_or("active");
+    if phase == "complete" {
+        return None;
+    }
+    let rounds = val
+        .get("maxGoalRounds")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(14)
+        .clamp(6, 16);
+    Some(rounds as usize)
+}
+
 pub(super) fn thread_json(conn: &Connection, id: i64) -> Result<Option<Value>, AppError> {
     let row = conn
         .query_row(
@@ -96,10 +202,16 @@ pub(super) fn thread_json(conn: &Connection, id: i64) -> Result<Option<Value>, A
              (SELECT COUNT(*) FROM agent_messages m WHERE m.thread_id = t.id) AS msg_cnt, \
              COALESCE(t.title_locked, 0), t.context_summary, COALESCE(t.compacted_before_id, 0), \
              COALESCE(t.last_prompt_tokens, 0), COALESCE(t.total_prompt_tokens, 0), \
-             COALESCE(t.total_completion_tokens, 0), COALESCE(t.total_reasoning_tokens, 0) \
+             COALESCE(t.total_completion_tokens, 0), COALESCE(t.total_reasoning_tokens, 0), \
+             t.goal_json \
              FROM agent_threads t WHERE t.id = ?1",
             [id],
             |r| {
+                let goal_raw: Option<String> = r.get(14)?;
+                let goal = goal_raw
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .unwrap_or(Value::Null);
                 Ok(json!({
                     "id": r.get::<_, i64>(0)?,
                     "projectKey": r.get::<_, String>(1)?,
@@ -115,6 +227,7 @@ pub(super) fn thread_json(conn: &Connection, id: i64) -> Result<Option<Value>, A
                     "totalPromptTokens": r.get::<_, i64>(11)?,
                     "totalCompletionTokens": r.get::<_, i64>(12)?,
                     "totalReasoningTokens": r.get::<_, i64>(13)?,
+                    "goal": goal,
                 }))
             },
         )
@@ -148,11 +261,17 @@ pub(super) async fn list_threads(
          (SELECT COUNT(*) FROM agent_messages m WHERE m.thread_id = t.id) AS msg_cnt, \
          COALESCE(t.title_locked, 0), t.context_summary, COALESCE(t.compacted_before_id, 0), \
          COALESCE(t.last_prompt_tokens, 0), COALESCE(t.total_prompt_tokens, 0), \
-         COALESCE(t.total_completion_tokens, 0), COALESCE(t.total_reasoning_tokens, 0) \
+         COALESCE(t.total_completion_tokens, 0), COALESCE(t.total_reasoning_tokens, 0), \
+         t.goal_json \
          FROM agent_threads t WHERE t.project_key = ?1 ORDER BY t.updated_at DESC, t.id DESC LIMIT 100",
     )?;
     let threads: Vec<Value> = stmt
         .query_map([&project_key], |r| {
+            let goal_raw: Option<String> = r.get(14)?;
+            let goal = goal_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .unwrap_or(Value::Null);
             Ok(json!({
                 "id": r.get::<_, i64>(0)?,
                 "projectKey": r.get::<_, String>(1)?,
@@ -168,6 +287,7 @@ pub(super) async fn list_threads(
                 "totalPromptTokens": r.get::<_, i64>(11)?,
                 "totalCompletionTokens": r.get::<_, i64>(12)?,
                 "totalReasoningTokens": r.get::<_, i64>(13)?,
+                "goal": goal,
             }))
         })?
         .filter_map(|r| r.ok())
@@ -257,6 +377,51 @@ pub(super) async fn delete_thread(
         return Err(ApiError(AppError::not_found("对话不存在")));
     }
     Ok(Json(json!({ "ok": true })))
+}
+
+pub(super) async fn put_thread_goal(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let raw = body.get("goal").filter(|v| v.is_object()).unwrap_or(&body);
+    let normalized = normalize_goal_value(raw)?;
+    let goal_str = normalized.to_string();
+    let conn = state.db.conn()?;
+    let changed = conn.execute(
+        "UPDATE agent_threads SET goal_json = ?1, updated_at = ?2 WHERE id = ?3",
+        params![goal_str, now_iso(), id],
+    )?;
+    if changed == 0 {
+        return Err(ApiError(AppError::not_found("对话不存在")));
+    }
+    let thread = thread_json(&conn, id)?
+        .ok_or_else(|| AppError::not_found("对话不存在"))?;
+    Ok(Json(json!({
+        "ok": true,
+        "thread": thread,
+        "goal": normalized,
+    })))
+}
+
+pub(super) async fn delete_thread_goal(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    let conn = state.db.conn()?;
+    let changed = conn.execute(
+        "UPDATE agent_threads SET goal_json = NULL, updated_at = ?1 WHERE id = ?2",
+        params![now_iso(), id],
+    )?;
+    if changed == 0 {
+        return Err(ApiError(AppError::not_found("对话不存在")));
+    }
+    let thread = thread_json(&conn, id)?
+        .ok_or_else(|| AppError::not_found("对话不存在"))?;
+    Ok(Json(json!({
+        "ok": true,
+        "thread": thread,
+    })))
 }
 
 pub(super) async fn list_messages(

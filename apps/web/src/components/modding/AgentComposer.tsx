@@ -16,6 +16,7 @@ import {
 } from "../../ai-providers";
 import type {
   AgentAttachment,
+  AgentQueuedItem,
   AgentQuotaResponse,
   AgentSkill,
   AgentThread,
@@ -59,6 +60,11 @@ export type AgentComposerProps = {
   onTogglePinSkill: (id: string) => void;
   pendingAttachments: AgentAttachment[];
   setPendingAttachments: Dispatch<SetStateAction<AgentAttachment[]>>;
+  queuedFollowups: AgentQueuedItem[];
+  pendingSteers: AgentQueuedItem[];
+  runInputMode: "queue" | "steer";
+  onChangeRunInputMode: (mode: "queue" | "steer") => void;
+  onRemoveQueued: (id: string) => void;
   input: string;
   setInput: Dispatch<SetStateAction<string>>;
   textareaRef: RefObject<HTMLTextAreaElement | null>;
@@ -98,6 +104,11 @@ export function AgentComposer(props: AgentComposerProps) {
     onTogglePinSkill,
     pendingAttachments,
     setPendingAttachments,
+    queuedFollowups,
+    pendingSteers,
+    runInputMode,
+    onChangeRunInputMode,
+    onRemoveQueued,
     input,
     setInput,
     textareaRef,
@@ -444,6 +455,57 @@ export function AgentComposer(props: AgentComposerProps) {
           </div>
         )}
 
+        {(pendingSteers.length > 0 || queuedFollowups.length > 0) && (
+          <div className="agent-queue-bar">
+            {pendingSteers.map((st) => (
+              <div key={`steer-${st.id}`} className="agent-queue-chip is-steer" title={st.message}>
+                <span className="agent-queue-chip-tag">⚡ {tw("ag.steerBadge")}</span>
+                <span className="agent-queue-chip-text">{st.message}</span>
+              </div>
+            ))}
+            {queuedFollowups.map((item, idx) => (
+              <div key={`queue-${item.id}`} className="agent-queue-chip" title={item.message}>
+                <span className="agent-queue-chip-tag">{tw("ag.queueBadge", { index: idx + 1 })}</span>
+                <span className="agent-queue-chip-text">{item.message}</span>
+                <button
+                  type="button"
+                  className="agent-queue-chip-rm"
+                  onClick={() => onRemoveQueued(item.id)}
+                  aria-label={tw("ag.queueRemoveAria")}
+                >
+                  ×
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {sending && (
+          <div className="agent-steer-toggle" role="group" aria-label={tw("ag.modeQueue")}>
+            <button
+              type="button"
+              className={"agent-steer-toggle-btn" + (runInputMode === "queue" ? " active" : "")}
+              aria-pressed={runInputMode === "queue"}
+              onClick={() => onChangeRunInputMode("queue")}
+              title={tw("ag.modeQueueHint")}
+            >
+              {tw("ag.modeQueue")}
+            </button>
+            <button
+              type="button"
+              className={"agent-steer-toggle-btn is-steer" + (runInputMode === "steer" ? " active" : "")}
+              aria-pressed={runInputMode === "steer"}
+              onClick={() => onChangeRunInputMode("steer")}
+              title={tw("ag.modeSteerHint")}
+            >
+              ⚡ {tw("ag.modeSteer")}
+            </button>
+            <span className="agent-steer-toggle-hint">
+              {runInputMode === "steer" ? tw("ag.modeSteerHint") : tw("ag.modeQueueHint")}
+            </span>
+          </div>
+        )}
+
         <div className="agent-input-row">
           <input
             ref={fileInputRef}
@@ -460,7 +522,6 @@ export function AgentComposer(props: AgentComposerProps) {
           <button
             type="button"
             className="btn ghost agent-attach-btn"
-            disabled={sending}
             onClick={() => fileInputRef.current?.click()}
             title={t("agent.attachImage")}
           >
@@ -470,21 +531,36 @@ export function AgentComposer(props: AgentComposerProps) {
             ref={textareaRef}
             className="agent-textarea"
             rows={2}
-            placeholder={t("agent.inputPlaceholder")}
+            placeholder={
+              sending
+                ? runInputMode === "steer"
+                  ? tw("ag.steerPlaceholder")
+                  : tw("ag.queuePlaceholder")
+                : t("agent.inputPlaceholder")
+            }
             value={input}
-            disabled={sending}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}
           />
           {sending ? (
-            <button
-              type="button"
-              className="btn danger agent-send-btn agent-stop-btn"
-              onClick={onStopStreaming}
-            >
-              {t("agent.stop")}
-            </button>
+            <div className="agent-inflight-actions">
+              <button
+                type="button"
+                className={"btn agent-send-btn" + (runInputMode === "steer" ? " agent-steer-submit" : " primary")}
+                disabled={!input.trim() && pendingAttachments.length === 0}
+                onClick={() => onSendMessage(input)}
+              >
+                {runInputMode === "steer" ? `⚡ ${tw("ag.modeSteer")}` : tw("ag.modeQueue")}
+              </button>
+              <button
+                type="button"
+                className="btn danger agent-send-btn agent-stop-btn"
+                onClick={onStopStreaming}
+              >
+                {t("agent.stop")}
+              </button>
+            </div>
           ) : (
             <button
               type="button"
