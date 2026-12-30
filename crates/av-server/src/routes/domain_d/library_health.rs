@@ -696,11 +696,10 @@ fn ensure_root_for_path(conn: &Connection, path: &FsPath) -> ApiResult<i64> {
         .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
         .flatten()
     {
-        if pathnorm::is_sub_path(&r.1, &p_norm) {
-            if best.map(|(_, l)| r.1.len() > l).unwrap_or(true) {
+        if pathnorm::is_sub_path(&r.1, &p_norm)
+            && best.map(|(_, l)| r.1.len() > l).unwrap_or(true) {
                 best = Some((r.0, r.1.len()));
             }
-        }
     }
     if let Some((id, _)) = best {
         return Ok(id);
@@ -802,9 +801,9 @@ fn relocate_asset_inner(
         FsPath::new(&cand.1).to_path_buf()
     } else {
         let np = checked_absolute_path(new_path_str.unwrap_or(""))?;
-        let canon = std::fs::canonicalize(&np)
-            .map_err(|_| AppError::conflict("新位置的文件不存在或不可读取。"))?;
-        canon
+        
+        std::fs::canonicalize(&np)
+            .map_err(|_| AppError::conflict("新位置的文件不存在或不可读取。"))?
     };
 
     let (actual_sha, actual_bytes) = sha256_file(&target_path)

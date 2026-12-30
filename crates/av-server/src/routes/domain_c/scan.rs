@@ -949,7 +949,7 @@ async fn list_preview_items(
                 ch.split(',').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect()
             };
             if !changes.is_empty() {
-                let ph = std::iter::repeat("?").take(changes.len()).collect::<Vec<_>>().join(",");
+                let ph = std::iter::repeat_n("?", changes.len()).collect::<Vec<_>>().join(",");
                 conds.push(format!("change IN ({ph})"));
                 for c in changes {
                     vals.push(rusqlite::types::Value::Text(c));
@@ -1316,7 +1316,7 @@ fn set_decisions_by_change(conn: &Connection, preview_id: i64, changes: &[&str],
     if valid_changes.is_empty() {
         return Ok(0);
     }
-    let ph = std::iter::repeat("?").take(valid_changes.len()).collect::<Vec<_>>().join(",");
+    let ph = std::iter::repeat_n("?", valid_changes.len()).collect::<Vec<_>>().join(",");
     let guard = if decision == "accept" {
         format!(" AND NOT ({SCAN_OWNER_PENDING_SQL})")
     } else {

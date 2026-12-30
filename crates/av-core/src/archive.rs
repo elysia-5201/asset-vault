@@ -667,8 +667,8 @@ pub fn extract_archive_entry_to_file(
 
     let first = extract_with_bsdtar_once(archive_path, entry_path, dest_path, max_bytes);
     match first {
-        Ok(n) => return Ok(n),
-        Err((e, _)) if e.code == "TOO_LARGE" => return Err(e),
+        Ok(n) => Ok(n),
+        Err((e, _)) if e.code == "TOO_LARGE" => Err(e),
         Err((last_err, _)) => {
             let norm_slash = entry_path.replace('\\', "/");
             let mut candidates: Vec<String> = Vec::new();

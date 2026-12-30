@@ -16,6 +16,8 @@ fn main() {
                 "open_directory",
                 "open_external_url",
                 "set_always_on_top",
+                "install_app_update",
+                "set_tray_locale",
             ]),
         ),
     )

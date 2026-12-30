@@ -129,7 +129,7 @@ async fn ext_status(
 
     let lookup: ApiResult<HashMap<String, bool>> = (|| {
         let conn = state.db.conn()?;
-        let placeholders = std::iter::repeat("?").take(ids.len()).collect::<Vec<_>>().join(",");
+        let placeholders = std::iter::repeat_n("?", ids.len()).collect::<Vec<_>>().join(",");
         let sql = format!(
             "SELECT i.source_item_id, \
                     MAX(CASE WHEN a.status = 'present' THEN 1 ELSE 0 END) AS has_local \

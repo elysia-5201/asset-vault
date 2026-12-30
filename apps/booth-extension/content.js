@@ -58,8 +58,8 @@
     const summary = target.closest(".item-card__summary");
     if (!summary) return null;
     let row = target;
-    while (row.parentElement !== summary) row = row.parentElement;
-    return row;
+    while (row && row.parentElement !== summary) row = row.parentElement;
+    return row && row !== summary ? row : null;
   }
 
   async function query(itemIds) {

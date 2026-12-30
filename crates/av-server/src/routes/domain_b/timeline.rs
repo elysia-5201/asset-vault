@@ -1901,7 +1901,7 @@ async fn start_job(
     };
 
     {
-        let mut tj = state.timeline_jobs.lock().unwrap();
+        let mut tj = state.timeline_jobs.lock().unwrap_or_else(|e| e.into_inner());
         tj.insert(job_id.clone(), job_val.clone());
     }
 

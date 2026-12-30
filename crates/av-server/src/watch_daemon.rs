@@ -84,7 +84,7 @@ pub fn is_watchable_archive(path: &Path) -> bool {
 
 fn within_max_depth(root: &Path, candidate: &Path) -> bool {
     let Ok(rel) = candidate.strip_prefix(root) else {
-        return true;
+        return false;
     };
     // depth 0 = file directly in root (1 component); depth 3 = 4 components
     rel.components().count() <= MAX_DEPTH + 1
@@ -105,8 +105,8 @@ async fn wait_for_stable_file(
         if *shutdown_rx.borrow() {
             return false;
         }
-        match std::fs::metadata(path) {
-            Ok(meta) if meta.is_file() => {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
                 let len = meta.len();
                 let modified = meta.modified().ok();
                 if len > 0 {
@@ -154,15 +154,20 @@ pub fn enqueue_watched_file(db: &DbPool, path: &Path) -> Option<i64> {
     let conn = db.conn().ok()?;
 
     // Skip if already present in library assets (assets table uses `status`, not `presence`).
-    let existing_asset: Option<i64> = conn
+    let existing_asset: Option<i64> = match conn
         .query_row(
             "SELECT id FROM assets WHERE path_norm = ?1 AND status <> 'trashed' LIMIT 1",
             [&path_norm],
             |r| r.get(0),
         )
         .optional()
-        .ok()
-        .flatten();
+    {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!("watch_daemon dedup query failed for {path_norm}: {e}");
+            return None;
+        }
+    };
     if existing_asset.is_some() {
         return None;
     }

@@ -695,7 +695,7 @@ fn save_media_image(
         };
     }
     let safe_ext = detected_ext
-        .or_else(|| if ext.is_empty() { None } else { Some(ext) })
+        .or(if ext.is_empty() { None } else { Some(ext) })
         .unwrap_or("png");
     let item_dir = media_dir.join(item_id.to_string());
     std::fs::create_dir_all(&item_dir)?;
@@ -1282,17 +1282,7 @@ fn drive_root_of(p: &StdPath) -> Option<std::path::PathBuf> {
 
 fn is_full_abs_path(path_s: &str) -> bool {
     let p = StdPath::new(path_s);
-    if !p.is_absolute() {
-        return false;
-    }
-    #[cfg(windows)]
-    {
-        matches!(p.components().next(), Some(std::path::Component::Prefix(_)))
-    }
-    #[cfg(not(windows))]
-    {
-        true
-    }
+    p.is_absolute()
 }
 
 fn is_within_root(path: &StdPath, root: &StdPath, allow_eq: bool) -> bool {

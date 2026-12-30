@@ -416,7 +416,8 @@ pub async fn put_lexicon(
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
-    let id_re = Regex::new(r"^[a-z0-9-]{1,64}$").unwrap();
+    static ID_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let id_re = ID_RE.get_or_init(|| Regex::new(r"^[a-z0-9-]{1,64}$").unwrap());
     if !id_re.is_match(&id) {
         return Err(ApiError(AppError::invalid("词库条目需要简短 ID、显示名称和 2–24 个词")));
     }

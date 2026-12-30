@@ -53,6 +53,13 @@ fn content_type_for(p: &str) -> String {
             | "xml"
             | "html"
             | "htm"
+            | "xhtml"
+            | "xht"
+            | "svg"
+            | "svgz"
+            | "mhtml"
+            | "js"
+            | "mjs"
             | "csv"
             | "log"
             | "cs"
@@ -89,6 +96,35 @@ fn content_type_for(p: &str) -> String {
         .first_raw()
         .unwrap_or("application/octet-stream")
         .to_string()
+}
+
+fn entry_bytes_response(ct: String, buf: Vec<u8>) -> Response {
+    let is_safe_raster = matches!(
+        ct.as_str(),
+        "image/png" | "image/webp" | "image/jpeg" | "image/gif" | "image/bmp"
+    );
+    if is_safe_raster {
+        (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, ct),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+            ],
+            buf,
+        )
+            .into_response()
+    } else {
+        (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, ct),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+                (header::CONTENT_DISPOSITION, "attachment".to_string()),
+            ],
+            buf,
+        )
+            .into_response()
+    }
 }
 
 fn unity_asset_type(asset_path: &str) -> &'static str {
@@ -667,10 +703,10 @@ pub async fn get_asset_entry(
             .ok_or_else(|| {
                 AppError::not_found(format!(
                     "包里没有这个文件（guid {} 缺少 asset 条目）",
-                    &g.chars().take(8).collect::<String>()
+                    g.chars().take(8).collect::<String>()
                 ))
             })?;
-        return Ok((StatusCode::OK, [(header::CONTENT_TYPE, ct)], buf).into_response());
+        return Ok(entry_bytes_response(ct, buf));
     }
 
     if is_archive_container(container) {
@@ -683,20 +719,20 @@ pub async fn get_asset_entry(
             if nested.to_ascii_lowercase().ends_with(".unitypackage") {
                 let buf = read_nested_unitypackage_entry(&nested_file, entry_path, guid_param)?
                     .ok_or_else(|| AppError::not_found(format!("内层 unitypackage 未找到文件：{entry_path}")))?;
-                return Ok((StatusCode::OK, [(header::CONTENT_TYPE, ct)], buf).into_response());
+                return Ok(entry_bytes_response(ct, buf));
             }
             let td = tempfile::tempdir()?;
             let dest = td.path().join("entry.bin");
             extract_archive_entry_to_file(&nested_file, entry_path, &dest, 16 * 1024 * 1024)?;
             let buf = std::fs::read(&dest)?;
-            return Ok((StatusCode::OK, [(header::CONTENT_TYPE, ct)], buf).into_response());
+            return Ok(entry_bytes_response(ct, buf));
         }
 
         if let Some(pkg_entry) = package_param {
             let upkg_file = ensure_cached_nested_entry(&state, id, StdPath::new(file_path), pkg_entry, 512 * 1024 * 1024)?;
             let buf = read_nested_unitypackage_entry(&upkg_file, entry_path, guid_param)?
                 .ok_or_else(|| AppError::not_found(format!("包里没有这个文件：{entry_path}")))?;
-            return Ok((StatusCode::OK, [(header::CONTENT_TYPE, ct)], buf).into_response());
+            return Ok(entry_bytes_response(ct, buf));
         }
 
         let td = tempfile::tempdir()?;
@@ -704,7 +740,7 @@ pub async fn get_asset_entry(
         match extract_archive_entry_to_file(StdPath::new(file_path), entry_path, &dest, 16 * 1024 * 1024) {
             Ok(_) => {
                 let buf = std::fs::read(&dest)?;
-                return Ok((StatusCode::OK, [(header::CONTENT_TYPE, ct)], buf).into_response());
+                return Ok(entry_bytes_response(ct, buf));
             }
             Err(first_err) if first_err.code == "NOT_FOUND" => {
                 // Fallback: entry may belong to a .unitypackage embedded inside this archive.
@@ -716,7 +752,7 @@ pub async fn get_asset_entry(
                     {
                         if let Ok(upkg_file) = ensure_cached_nested_entry(&state, id, StdPath::new(file_path), &e.entry_path, 512 * 1024 * 1024) {
                             if let Ok(Some(buf)) = read_nested_unitypackage_entry(&upkg_file, entry_path, guid_param) {
-                                return Ok((StatusCode::OK, [(header::CONTENT_TYPE, ct)], buf).into_response());
+                                return Ok(entry_bytes_response(ct, buf));
                             }
                         }
                     }

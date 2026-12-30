@@ -1013,7 +1013,7 @@ async fn post_inventory_recheck(
     for chunk in records.chunks(100) {
         let files: Vec<Value> = chunk.iter().map(|(_, _, f)| f.clone()).collect();
         let checked = check_unity_locations(&state, &path, &files).await?;
-        for ((iid, title, f), row) in chunk.iter().zip(checked.into_iter()) {
+        for ((iid, title, f), row) in chunk.iter().zip(checked) {
             let st = row
                 .get("state")
                 .and_then(|v| v.as_str())
@@ -1127,7 +1127,7 @@ async fn get_unity_status(
 
 fn base64_decode_utf8(input: &str) -> Option<String> {
     let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if clean.len() % 4 != 0 || clean.len() > 22_000 {
+    if !clean.len().is_multiple_of(4) || clean.len() > 22_000 {
         return None;
     }
     let val = |b: u8| -> Option<u8> {
@@ -1267,11 +1267,9 @@ fn lookup_guid_sources(
     }
     for (item_id, asset_id, title, site, surl, sid, pkg_path, status) in ref_rows.into_iter().take(60) {
         let k = asset_id.to_string();
-        if !by_key.contains_key(&k) {
+        by_key.entry(k).or_insert_with(|| {
             let booth_url = booth_canonical_url(&site, surl.as_deref(), sid.as_deref());
-            by_key.insert(
-                k,
-                json!({
+            json!({
                     "itemId": item_id,
                     "assetId": asset_id,
                     "title": title,
@@ -1281,9 +1279,8 @@ fn lookup_guid_sources(
                     "packageAssetPath": null,
                     "status": status,
                     "evidence": "project_reference",
-                }),
-            );
-        }
+                })
+        });
     }
 
     // 3) Verified/partial import_run_items locations in this project
@@ -3423,8 +3420,16 @@ async fn post_unity_send_files(
         p
     };
     let target_folder_clone = target_folder.clone();
+    let project_assets_root = std::path::PathBuf::from(&project_root).join("Assets");
     let written_paths: Vec<String> = tokio::task::spawn_blocking(move || -> Result<Vec<String>, AppError> {
+        let assets_canon = std::fs::canonicalize(&project_assets_root)
+            .map_err(|e| AppError::invalid(format!("Unity 工程 Assets 目录不可用：{e}")))?;
         std::fs::create_dir_all(&target_dir_fs)?;
+        let target_canon = std::fs::canonicalize(&target_dir_fs)
+            .map_err(|e| AppError::invalid(format!("目标目录不可访问：{e}")))?;
+        if !target_canon.starts_with(&assets_canon) {
+            return Err(AppError::invalid("目标目录解析后超出 Unity 工程 Assets 目录范围，已拦截"));
+        }
         let mut out_asset_paths: Vec<String> = Vec::new();
         let src_path = FsPath::new(&asset_path);
 

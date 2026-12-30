@@ -3,7 +3,7 @@ use rusqlite::Connection;
 use std::collections::HashSet;
 
 pub const SCHEMA_VERSION: i64 = 14;
-pub const SCHEMA_SQL: &str = include_str!("../../../apps/server/src/db/schema.sql");
+pub const SCHEMA_SQL: &str = include_str!("schema.sql");
 
 fn table_columns(conn: &Connection, table: &str) -> AppResult<HashSet<String>> {
     let mut stmt = conn
@@ -13,10 +13,8 @@ fn table_columns(conn: &Connection, table: &str) -> AppResult<HashSet<String>> {
         .query_map([], |row| row.get::<_, String>(1))
         .map_err(|e| AppError::internal(format!("table_info query: {e}")))?;
     let mut set = HashSet::new();
-    for r in rows {
-        if let Ok(name) = r {
-            set.insert(name);
-        }
+    for name in rows.flatten() {
+        set.insert(name);
     }
     Ok(set)
 }
@@ -74,6 +72,18 @@ const COLUMN_MIGRATIONS: &[(&str, &str, &str)] = &[
 ];
 
 pub fn migrate(conn: &Connection) -> AppResult<()> {
+    if !table_columns(conn, "schema_meta")?.is_empty() {
+        let existing: Option<String> = conn
+            .query_row("SELECT value FROM schema_meta WHERE key = 'version'", [], |r| r.get(0))
+            .ok();
+        if let Some(ver) = existing.and_then(|s| s.trim().parse::<i64>().ok()) {
+            if ver > SCHEMA_VERSION {
+                return Err(AppError::internal(format!(
+                    "Database schema version {ver} is newer than supported version {SCHEMA_VERSION}; please upgrade AssetVault"
+                )));
+            }
+        }
+    }
     for &(table, col, ddl) in COLUMN_MIGRATIONS {
         let cols = table_columns(conn, table)?;
         if cols.is_empty() || cols.contains(col) {

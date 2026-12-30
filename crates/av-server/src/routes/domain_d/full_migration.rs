@@ -289,7 +289,15 @@ fn strip_prefix_case_insensitive(base: &FsPath, full: &FsPath) -> Option<PathBuf
     if let Some(rest) = full_low.strip_prefix(&base_low) {
         if rest.starts_with('/') {
             let orig_rest = &full_norm[base_norm.len() + 1..];
-            if !orig_rest.is_empty() && !orig_rest.contains("..") {
+            let has_unsafe_comp = std::path::Path::new(orig_rest).components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            });
+            if !orig_rest.is_empty() && !has_unsafe_comp {
                 return Some(PathBuf::from(orig_rest));
             }
         }
@@ -326,8 +334,27 @@ async fn post_full_migration_plan(
         return Err(ApiError(AppError::invalid("所选源库目录不存在")));
     };
 
-    let src_norm = pathnorm::path_key(&source_path);
-    let dst_norm = pathnorm::path_key(&dest_str);
+    let canonical_or_ancestor = |p: &std::path::Path| -> String {
+        if let Ok(c) = std::fs::canonicalize(p) {
+            return pathnorm::path_key(&c.to_string_lossy());
+        }
+        let mut cur = p.to_path_buf();
+        let mut tail = Vec::new();
+        while !cur.exists() {
+            let Some(name) = cur.file_name() else { break };
+            tail.push(name.to_os_string());
+            if !cur.pop() {
+                break;
+            }
+        }
+        let mut base = std::fs::canonicalize(&cur).unwrap_or(cur);
+        for seg in tail.into_iter().rev() {
+            base.push(seg);
+        }
+        pathnorm::path_key(&base.to_string_lossy())
+    };
+    let src_norm = canonical_or_ancestor(std::path::Path::new(&source_path));
+    let dst_norm = canonical_or_ancestor(&dest_pb);
     if src_norm == dst_norm
         || pathnorm::is_sub_path(&src_norm, &dst_norm)
         || pathnorm::is_sub_path(&dst_norm, &src_norm)
@@ -760,7 +787,7 @@ fn run_full_migration_blocking(
                                 rel_path: asset.rel_path.clone(),
                                 reason: format!(
                                     "目标同名文件校验不一致（可能已损坏或不是同一文件）：源={}({}) vs 目标={}({})，已拒绝覆盖",
-                                    &src_sha[..12], src_len, &dst_sha[..12], dst_len
+                                    src_sha.get(..12).unwrap_or(&src_sha), src_len, dst_sha.get(..12).unwrap_or(&dst_sha), dst_len
                                 ),
                                 corrupted: true,
                             });
@@ -780,7 +807,7 @@ fn run_full_migration_blocking(
                                     rel_path: asset.rel_path.clone(),
                                     reason: format!(
                                         "文件与数据库历史 SHA-256 不一致（源文件可能已损坏）：库={} vs 实际={}",
-                                        &db_sha[..12], &dst_sha[..12]
+                                        db_sha.get(..12).unwrap_or(db_sha), dst_sha.get(..12).unwrap_or(&dst_sha)
                                     ),
                                     corrupted: true,
                                 });
@@ -871,7 +898,7 @@ fn run_full_migration_blocking(
                         rel_path: asset.rel_path.clone(),
                         reason: format!(
                             "复制后回读校验不一致（写入损坏！已清除损坏副本并保留原文件）：源={}({}) vs 目标={}({})",
-                            &src_sha[..12], src_len, &dst_sha[..12], dst_len
+                            src_sha.get(..12).unwrap_or(&src_sha), src_len, dst_sha.get(..12).unwrap_or(&dst_sha), dst_len
                         ),
                         corrupted: true,
                     });
@@ -893,7 +920,7 @@ fn run_full_migration_blocking(
                             rel_path: asset.rel_path.clone(),
                             reason: format!(
                                 "源文件与数据库原始 SHA-256 不一致（源文件可能已损坏，已中止该文件迁移）：库={} vs 实际={}",
-                                &db_sha[..12], &dst_sha[..12]
+                                db_sha.get(..12).unwrap_or(db_sha), dst_sha.get(..12).unwrap_or(&dst_sha)
                             ),
                             corrupted: true,
                         });
@@ -980,8 +1007,25 @@ fn run_full_migration_blocking(
         // Only delete source file if user explicitly enabled delete_source AND verification + DB commit both succeeded
         let mut deleted_src = false;
         if delete_source && dst_pb.exists() {
-            if std::fs::remove_file(src_pb).is_ok() {
-                deleted_src = true;
+            let src_is_symlink = std::fs::symlink_metadata(src_pb)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(true);
+            let dst_is_symlink = std::fs::symlink_metadata(dst_pb)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(true);
+            let same_underlying = match (std::fs::canonicalize(src_pb), std::fs::canonicalize(dst_pb)) {
+                (Ok(sc), Ok(dc)) => sc == dc,
+                _ => true,
+            };
+            if !src_is_symlink && !dst_is_symlink && !same_underlying {
+                if std::fs::remove_file(src_pb).is_ok() {
+                    deleted_src = true;
+                }
+            } else {
+                tracing::warn!(
+                    "full_migration: skipped deleting source {} because source/dest share underlying file or involve symlinks",
+                    src_pb.display()
+                );
             }
         }
 

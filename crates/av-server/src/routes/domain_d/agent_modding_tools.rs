@@ -713,7 +713,9 @@ fn decode_text_bytes(bytes: &[u8]) -> String {
     // Check UTF-16 LE BOM
     if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
         let u16s: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         return String::from_utf16_lossy(&u16s);
@@ -777,7 +779,7 @@ pub async fn execute_extra_tool(
                     vision_data_url: None,
                 });
             }
-            let db_res = state.db.conn().map_err(AppError::from).and_then(|conn| {
+            let db_res = state.db.conn().and_then(|conn| {
                 let mut stmt = conn
                     .prepare(
                         "SELECT a.id, a.path, e.entry_path FROM assets a \
@@ -822,7 +824,7 @@ pub async fn execute_extra_tool(
                     }
                 }
             }
-            candidates.sort_by(|a, b| b.0.cmp(&a.0));
+            candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
 
             let Some((_, archive_path, entry_path)) = candidates.first().cloned() else {
                 let msg = match locale {

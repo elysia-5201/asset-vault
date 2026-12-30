@@ -93,6 +93,60 @@ pub fn migrate_plaintext_secrets_to_dpapi(db: &DbPool) -> usize {
     migrated
 }
 
+/// Prune expired drag-staging directories and enforce a 1.5 GiB LRU cap on `staging/preview-cache`.
+pub fn prune_transient_caches(data_dir: &Path) {
+    // 1. Clean expired drag-staging/<uuid> directories older than 10 minutes
+    let drag_dir = data_dir.join("drag-staging");
+    if let Ok(rd) = std::fs::read_dir(&drag_dir) {
+        let cutoff = std::time::SystemTime::now()
+            .checked_sub(Duration::from_secs(600))
+            .unwrap_or(std::time::UNIX_EPOCH);
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if let Ok(meta) = std::fs::symlink_metadata(&p) {
+                let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                if mtime < cutoff {
+                    if meta.is_dir() {
+                        let _ = std::fs::remove_dir_all(&p);
+                    } else {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Enforce 1.5 GiB LRU cap on staging/preview-cache
+    const MAX_PREVIEW_CACHE_BYTES: u64 = 1536 * 1024 * 1024;
+    let preview_dir = data_dir.join("staging").join("preview-cache");
+    if let Ok(rd) = std::fs::read_dir(&preview_dir) {
+        let mut files: Vec<(std::path::PathBuf, u64, std::time::SystemTime)> = Vec::new();
+        let mut total: u64 = 0;
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if let Ok(meta) = std::fs::symlink_metadata(&p) {
+                if meta.is_file() {
+                    let sz = meta.len();
+                    let mt = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                    total = total.saturating_add(sz);
+                    files.push((p, sz, mt));
+                }
+            }
+        }
+        if total > MAX_PREVIEW_CACHE_BYTES {
+            files.sort_by_key(|(_, _, mt)| *mt);
+            for (p, sz, _) in files {
+                if total <= MAX_PREVIEW_CACHE_BYTES {
+                    break;
+                }
+                if std::fs::remove_file(&p).is_ok() {
+                    total = total.saturating_sub(sz);
+                }
+            }
+        }
+    }
+}
+
 pub fn maybe_run_scheduled_backup(db: &DbPool, data_dir: &Path) -> Option<Value> {
     let interval_days: i64 = av_db::repo::get_setting(db, "auto_backup_interval_days")
         .ok()
@@ -128,8 +182,10 @@ pub fn spawn_maintenance_daemon(
     tokio::spawn(async move {
         // Immediate startup quick-check & plaintext secret DPAPI migration.
         let db_init = state.db.clone();
+        let dir_init = state.data_dir.clone();
         let health = tokio::task::spawn_blocking(move || {
             let _ = migrate_plaintext_secrets_to_dpapi(&db_init);
+            prune_transient_caches(&dir_init);
             run_db_quick_check(&db_init)
         })
         .await
@@ -175,7 +231,11 @@ pub fn spawn_maintenance_daemon(
                 }
                 _ = tick.tick() => {
                     let db = state.db.clone();
-                    if let Ok(h) = tokio::task::spawn_blocking(move || run_db_quick_check(&db)).await {
+                    let dir_tick = state.data_dir.clone();
+                    if let Ok(h) = tokio::task::spawn_blocking(move || {
+                        prune_transient_caches(&dir_tick);
+                        run_db_quick_check(&db)
+                    }).await {
                         if let Ok(mut guard) = state.db_health.lock() {
                             *guard = Some(h);
                         }

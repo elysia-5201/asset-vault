@@ -18,6 +18,8 @@ pub fn is_sensitive_setting_key(key: &str) -> bool {
         || key.ends_with("_token")
         || key.ends_with("_cookie")
         || key.ends_with("_secret")
+        || key.ends_with("_password")
+        || key.ends_with("_passwd")
 }
 
 pub fn is_protected_secret(stored: &str) -> bool {
@@ -28,6 +30,7 @@ pub fn dpapi_supported() -> bool {
     cfg!(target_os = "windows")
 }
 
+#[cfg(target_os = "windows")]
 fn b64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
@@ -52,9 +55,10 @@ fn b64_encode(input: &[u8]) -> String {
     out
 }
 
+#[cfg(target_os = "windows")]
 fn b64_decode(input: &str) -> Option<Vec<u8>> {
     let bytes = input.as_bytes();
-    if bytes.len() % 4 != 0 {
+    if !bytes.len().is_multiple_of(4) {
         return None;
     }
     fn val(b: u8) -> Option<u8> {
@@ -68,7 +72,7 @@ fn b64_decode(input: &str) -> Option<Vec<u8>> {
         }
     }
     let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-    for chunk in bytes.chunks_exact(4) {
+    for chunk in bytes.as_chunks::<4>().0 {
         let c0 = val(chunk[0])?;
         let c1 = val(chunk[1])?;
         out.push((c0 << 2) | (c1 >> 4));
@@ -225,7 +229,7 @@ pub fn unprotect_secret(stored: &str) -> String {
             }
         }
         tracing::warn!("DPAPI CryptUnprotectData failed for stored secret");
-        return String::new();
+        String::new()
     }
     #[cfg(not(target_os = "windows"))]
     {

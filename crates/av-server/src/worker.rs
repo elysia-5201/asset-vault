@@ -47,6 +47,21 @@ struct ClaimedJob {
     kind: String,
     item_id: Option<i64>,
     payload: Value,
+    lease_token: i64,
+}
+
+fn recover_orphaned_jobs(db: &av_db::pool::DbPool) {
+    let Ok(conn) = db.conn() else { return };
+    let t = now_iso();
+    if let Ok(n) = conn.execute(
+        "UPDATE jobs SET state = 'queued', holder = NULL, lease_until = NULL, heartbeat_at = ?1 \
+         WHERE state = 'resolving' AND holder = ?2",
+        params![t, WORKER_HOLDER],
+    ) {
+        if n > 0 {
+            tracing::warn!("Recovered {n} orphaned resolving job(s) back to queued on worker startup");
+        }
+    }
 }
 
 /// Spawn the lightweight background worker (FTS5 indexer + queued jobs runner).
@@ -59,6 +74,8 @@ pub fn spawn_worker(state: AppState, shutdown_rx: watch::Receiver<bool>) -> Join
 
     tokio::spawn(async move {
         tracing::info!("AssetVault background worker started");
+        let db_recover = job_state.db.clone();
+        let _ = tokio::task::spawn_blocking(move || recover_orphaned_jobs(&db_recover)).await;
         tokio::join!(
             run_search_loop(search_state, search_rx),
             run_job_loop(job_state, job_rx),
@@ -172,15 +189,16 @@ async fn run_job_loop(state: AppState, mut shutdown_rx: watch::Receiver<bool>) {
         };
 
         let job_id = job.id;
+        let job_lease = job.lease_token;
         let job_kind = job.kind.clone();
         let outcome = execute_job(&state, &job, &shutdown_rx).await;
 
         let db_done = state.db.clone();
         let _ = tokio::task::spawn_blocking(move || match outcome {
-            Ok(detail) => finish_job_done(&db_done, job_id, &detail),
+            Ok(detail) => finish_job_done(&db_done, job_id, job_lease, &detail),
             Err(err_msg) => {
                 tracing::warn!("job #{job_id} ({job_kind}) failed: {err_msg}");
-                finish_job_failed(&db_done, job_id, &err_msg);
+                finish_job_failed(&db_done, job_id, job_lease, &err_msg);
             }
         })
         .await;
@@ -204,17 +222,22 @@ fn claim_specific_job(db: &av_db::pool::DbPool, target_id: i64) -> Option<Claime
         .flatten();
     let (id, kind, item_id, payload_str) = row?;
     let t = now_iso();
+    let lease_until = (chrono::Utc::now() + chrono::Duration::minutes(10))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let changed = conn
         .execute(
             "UPDATE jobs SET state = 'resolving', started_at = COALESCE(started_at, ?1), \
-             heartbeat_at = ?1, holder = ?2, lease_token = lease_token + 1, attempts = attempts + 1 \
-             WHERE id = ?3 AND state = 'queued'",
-            params![t, WORKER_HOLDER, id],
+             heartbeat_at = ?1, lease_until = ?2, holder = ?3, lease_token = lease_token + 1, attempts = attempts + 1 \
+             WHERE id = ?4 AND state = 'queued'",
+            params![t, lease_until, WORKER_HOLDER, id],
         )
         .ok()?;
     if changed != 1 {
         return None;
     }
+    let lease_token: i64 = conn
+        .query_row("SELECT lease_token FROM jobs WHERE id = ?1", [id], |r| r.get(0))
+        .ok()?;
     let _ = conn.execute(
         "INSERT INTO job_events(job_id, at, from_state, to_state, event, detail) \
          VALUES (?1, ?2, 'queued', 'resolving', 'start', NULL)",
@@ -229,6 +252,7 @@ fn claim_specific_job(db: &av_db::pool::DbPool, target_id: i64) -> Option<Claime
         kind,
         item_id,
         payload,
+        lease_token,
     })
 }
 
@@ -241,15 +265,16 @@ pub async fn run_job_by_id(state: &AppState, job_id: i64) -> Result<bool, String
     let Some(job) = claimed else {
         return Ok(false);
     };
+    let job_lease = job.lease_token;
     let (_tx, rx) = watch::channel(false);
     let outcome = execute_job(state, &job, &rx).await;
     let db_done = state.db.clone();
     let job_kind = job.kind.clone();
     tokio::task::spawn_blocking(move || match outcome {
-        Ok(detail) => finish_job_done(&db_done, job_id, &detail),
+        Ok(detail) => finish_job_done(&db_done, job_id, job_lease, &detail),
         Err(err_msg) => {
             tracing::warn!("job #{job_id} ({job_kind}) failed: {err_msg}");
-            finish_job_failed(&db_done, job_id, &err_msg);
+            finish_job_failed(&db_done, job_id, job_lease, &err_msg);
         }
     })
     .await
@@ -271,17 +296,22 @@ fn claim_next_job(db: &av_db::pool::DbPool) -> Option<ClaimedJob> {
         .flatten();
     let (id, kind, item_id, payload_str) = row?;
     let t = now_iso();
+    let lease_until = (chrono::Utc::now() + chrono::Duration::minutes(10))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let changed = conn
         .execute(
             "UPDATE jobs SET state = 'resolving', started_at = COALESCE(started_at, ?1), \
-             heartbeat_at = ?1, holder = ?2, lease_token = lease_token + 1, attempts = attempts + 1 \
-             WHERE id = ?3 AND state = 'queued'",
-            params![t, WORKER_HOLDER, id],
+             heartbeat_at = ?1, lease_until = ?2, holder = ?3, lease_token = lease_token + 1, attempts = attempts + 1 \
+             WHERE id = ?4 AND state = 'queued'",
+            params![t, lease_until, WORKER_HOLDER, id],
         )
         .ok()?;
     if changed != 1 {
         return None;
     }
+    let lease_token: i64 = conn
+        .query_row("SELECT lease_token FROM jobs WHERE id = ?1", [id], |r| r.get(0))
+        .ok()?;
     let _ = conn.execute(
         "INSERT INTO job_events(job_id, at, from_state, to_state, event, detail) \
          VALUES (?1, ?2, 'queued', 'resolving', 'start', NULL)",
@@ -296,38 +326,47 @@ fn claim_next_job(db: &av_db::pool::DbPool) -> Option<ClaimedJob> {
         kind,
         item_id,
         payload,
+        lease_token,
     })
 }
 
-fn finish_job_done(db: &av_db::pool::DbPool, job_id: i64, detail: &Value) {
+fn finish_job_done(db: &av_db::pool::DbPool, job_id: i64, lease_token: i64, detail: &Value) {
     let Ok(conn) = db.conn() else { return };
     let t = now_iso();
     let detail_str = detail.to_string();
-    let _ = conn.execute(
-        "UPDATE jobs SET state = 'done', finished_at = ?1, heartbeat_at = ?1, \
-         error = NULL, holder = NULL, lease_until = NULL WHERE id = ?2",
-        params![t, job_id],
-    );
-    let _ = conn.execute(
-        "INSERT INTO job_events(job_id, at, from_state, to_state, event, detail) \
-         VALUES (?1, ?2, 'resolving', 'done', 'succeed', ?3)",
-        params![job_id, t, detail_str],
-    );
+    let changed = conn
+        .execute(
+            "UPDATE jobs SET state = 'done', finished_at = ?1, heartbeat_at = ?1, \
+             error = NULL, holder = NULL, lease_until = NULL WHERE id = ?2 AND state = 'resolving' AND lease_token = ?3",
+            params![t, job_id, lease_token],
+        )
+        .unwrap_or(0);
+    if changed == 1 {
+        let _ = conn.execute(
+            "INSERT INTO job_events(job_id, at, from_state, to_state, event, detail) \
+             VALUES (?1, ?2, 'resolving', 'done', 'succeed', ?3)",
+            params![job_id, t, detail_str],
+        );
+    }
 }
 
-fn finish_job_failed(db: &av_db::pool::DbPool, job_id: i64, err_msg: &str) {
+fn finish_job_failed(db: &av_db::pool::DbPool, job_id: i64, lease_token: i64, err_msg: &str) {
     let Ok(conn) = db.conn() else { return };
     let t = now_iso();
-    let _ = conn.execute(
-        "UPDATE jobs SET state = 'failed', finished_at = ?1, heartbeat_at = ?1, \
-         error = ?2, holder = NULL, lease_until = NULL WHERE id = ?3",
-        params![t, err_msg, job_id],
-    );
-    let _ = conn.execute(
-        "INSERT INTO job_events(job_id, at, from_state, to_state, event, detail) \
-         VALUES (?1, ?2, 'resolving', 'failed', 'fail', ?3)",
-        params![job_id, t, err_msg],
-    );
+    let changed = conn
+        .execute(
+            "UPDATE jobs SET state = 'failed', finished_at = ?1, heartbeat_at = ?1, \
+             error = ?2, holder = NULL, lease_until = NULL WHERE id = ?3 AND state = 'resolving' AND lease_token = ?4",
+            params![t, err_msg, job_id, lease_token],
+        )
+        .unwrap_or(0);
+    if changed == 1 {
+        let _ = conn.execute(
+            "INSERT INTO job_events(job_id, at, from_state, to_state, event, detail) \
+             VALUES (?1, ?2, 'resolving', 'failed', 'fail', ?3)",
+            params![job_id, t, err_msg],
+        );
+    }
 }
 
 async fn execute_job(
@@ -762,7 +801,7 @@ async fn handle_translate_library_job(
         match batch_res {
             Ok(zh_list) => {
                 consecutive_errors = 0;
-                for (row, zh) in slice.iter().zip(zh_list.into_iter()) {
+                for (row, zh) in slice.iter().zip(zh_list) {
                     let (iid, _, desc, cur_tz, cur_dz) = row;
                     let next_tz = if zh.trim().is_empty() {
                         skipped += 1;
@@ -1567,8 +1606,7 @@ fn cleanup_stale_asset_units(conn: &Connection, asset_id: i64, keep_rel_paths: &
         let _ = conn.execute("DELETE FROM asset_units WHERE asset_id = ?1", [asset_id]);
         return;
     }
-    let ph = std::iter::repeat("?")
-        .take(keep_rel_paths.len())
+    let ph = std::iter::repeat_n("?", keep_rel_paths.len())
         .collect::<Vec<_>>()
         .join(",");
     let sql = format!("DELETE FROM asset_units WHERE asset_id = ? AND rel_path NOT IN ({ph})");
@@ -2504,7 +2542,7 @@ return string.Join(System.Environment.NewLine, lines.ToArray());"
     };
     let verification_scope: Option<&str> = if scopes.is_empty() {
         None
-    } else if scopes.iter().any(|&s| s == "sampled") {
+    } else if scopes.contains(&"sampled") {
         Some("sampled")
     } else {
         Some("all")

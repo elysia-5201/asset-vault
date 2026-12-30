@@ -408,6 +408,46 @@ async fn translate_openai_chunk(
     Ok(content.trim().to_string())
 }
 
+/// Returns true if the URL is safe for an AI / translation API endpoint:
+/// HTTPS for any host, or HTTP for loopback and private/local LAN hosts
+/// (e.g. local or LAN Ollama / vLLM / LM Studio servers).
+pub fn is_allowed_api_endpoint(parsed: &url::Url) -> bool {
+    match parsed.scheme() {
+        "https" => true,
+        "http" => {
+            let raw_host = parsed.host_str().unwrap_or("").trim();
+            let host = raw_host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_ascii_lowercase();
+            if host == "localhost"
+                || host.ends_with(".local")
+                || host.ends_with(".lan")
+                || host.ends_with(".internal")
+            {
+                return true;
+            }
+            if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+                return match ip {
+                    std::net::IpAddr::V4(v4) => {
+                        let oct = v4.octets();
+                        let is_cgnat = oct[0] == 100 && (64..=127).contains(&oct[1]);
+                        v4.is_loopback() || v4.is_private() || v4.is_link_local() || is_cgnat
+                    }
+                    std::net::IpAddr::V6(v6) => {
+                        let seg0 = v6.segments()[0];
+                        let is_ula = (seg0 & 0xfe00) == 0xfc00;
+                        let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+                        v6.is_loopback() || is_ula || is_link_local
+                    }
+                };
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 pub async fn translate_text(
     client: &reqwest::Client,
     cfg: &TranslateConfig,
@@ -419,8 +459,18 @@ pub async fn translate_text(
         return Ok(String::new());
     }
 
+    if trimmed.chars().count() > 200_000 {
+        return Err(AppError::invalid("待翻译文本超过最大长度限制（200,000 字符）"));
+    }
     let use_openai =
         cfg.provider.eq_ignore_ascii_case("openai") && !cfg.api_base.trim().is_empty();
+    if use_openai {
+        let ep = build_openai_endpoint(&cfg.api_base);
+        let parsed = url::Url::parse(&ep).map_err(|_| AppError::invalid("翻译 API 地址格式无效"))?;
+        if !is_allowed_api_endpoint(&parsed) {
+            return Err(AppError::invalid("公网翻译 API 必须使用 HTTPS（仅本机与局域网地址允许 HTTP）"));
+        }
+    }
 
     let chunks = if use_openai {
         split_into_chunks(trimmed, OPENAI_CHUNK_MAX_CHARS)
@@ -575,5 +625,23 @@ mod tests {
             build_openai_endpoint("https://open.bigmodel.cn/api/paas/v4"),
             "https://open.bigmodel.cn/api/paas/v4/chat/completions"
         );
+    }
+
+    #[test]
+    fn test_is_allowed_api_endpoint() {
+        let ok = |s: &str| is_allowed_api_endpoint(&url::Url::parse(s).unwrap());
+        assert!(ok("https://api.openai.com/v1/chat/completions"));
+        assert!(ok("https://api.deepseek.com/v1/chat/completions"));
+        assert!(ok("http://127.0.0.1:11434/v1/chat/completions"));
+        assert!(ok("http://localhost:11434/v1/chat/completions"));
+        assert!(ok("http://[::1]:11434/v1/chat/completions"));
+        assert!(ok("http://192.168.1.50:11434/v1/chat/completions"));
+        assert!(ok("http://10.0.0.5:8000/v1/chat/completions"));
+        assert!(ok("http://172.16.5.10:8000/v1/chat/completions"));
+        assert!(ok("http://100.88.1.2:11434/v1/chat/completions"));
+        assert!(ok("http://ollama.local:11434/v1/chat/completions"));
+        assert!(!ok("http://api.openai.com/v1/chat/completions"));
+        assert!(!ok("http://8.8.8.8:8080/v1/chat/completions"));
+        assert!(!ok("file:///C:/Windows/System32/drivers/etc/hosts"));
     }
 }
