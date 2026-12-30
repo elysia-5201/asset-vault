@@ -31,6 +31,7 @@ pub fn is_unity_write_tool(name: &str) -> bool {
             | "unity_modify_blendshapes"
             | "unity_fix_materials"
             | "unity_setup_modular_avatar"
+            | "unity_backup_avatar_in_scene"
     )
 }
 
@@ -57,9 +58,9 @@ pub fn build_agent_system_prompt(data_dir: &StdPath, ctx: &SystemPromptContext<'
     let write_policy = if !ctx.allow_unity_write {
         "只读诊断模式（只能读取与分析，不能修改 Unity；请给出清晰分步操作指南，或在需要自动修改时提醒用户点击顶部「允许修改 Unity」开关）"
     } else if ctx.require_write_approval {
-        "需审批写入模式（Approve：每次调用 Unity 写入工具 execute_unity_csharp / unity_modify_blendshapes / unity_fix_materials / unity_setup_modular_avatar 时都会暂停并等待用户在界面审批确认；优先调用专用安全工具，所有修改必须配合 Undo，改完后必须复检）"
+        "需审批写入模式（Approve：每次调用 Unity 写入工具 execute_unity_csharp / unity_backup_avatar_in_scene / unity_modify_blendshapes / unity_fix_materials / unity_setup_modular_avatar 时都会暂停并等待用户在界面审批确认；优先调用专用安全工具，所有修改必须配合 Undo，改完后必须复检）"
     } else {
-        "已开启（自动写入模式 Auto：允许直接修改 Unity 场景/资产；优先调用专用安全工具 unity_modify_blendshapes / unity_fix_materials / unity_setup_modular_avatar，仅在专用工具无法覆盖时才用 execute_unity_csharp；所有修改必须配合 Undo，改完后必须复检）"
+        "已开启（自动写入模式 Auto：允许直接修改 Unity 场景/资产；优先调用专用安全工具 unity_backup_avatar_in_scene / unity_modify_blendshapes / unity_fix_materials / unity_setup_modular_avatar，仅在专用工具无法覆盖时才用 execute_unity_csharp；所有修改必须配合 Undo，改完后必须复检）"
     };
 
     let mut sys_lines = vec![
@@ -83,6 +84,14 @@ pub fn build_agent_system_prompt(data_dir: &StdPath, ctx: &SystemPromptContext<'
         "   - 思考过程保持精炼（2~5 行关键判断，不重复啰嗦）；非原生推理模型可将简短思路置于 `<think>...</think>`。".to_string(),
         "   - 正式回复结构清晰：先给 **诊断结论（引用实测路径/数值）**，再给 **修复方案或已执行变更**，最后给 **下一步验证建议（如 Gesture Manager 进 Play 实测）**；保留 Unity/VRChat 专有名词（lilToon、BlendShape、PhysBone、Modular Avatar、Prefab、Write Defaults）。".to_string(),
     ];
+
+    if ctx.allow_unity_write {
+        sys_lines.push("7. **场景级 Avatar 备份 SOP（配合 Time Machine）**：".to_string());
+        sys_lines.push("   - 在执行一批破坏性 Unity 场景写入操作前，**先调用一次 `unity_backup_avatar_in_scene`** 在当前场景内创建隐藏时间戳备份副本（例如 `{AvatarName}(yyyyMMddHHmmss)`），与文件级 Time Machine 快照互补。".to_string());
+        sys_lines.push("   - 若该工具返回 `MULTIPLE_ACTIVE_AVATARS`，必须**暂停所有写入操作**，并调用 `ask_user` 列出检测到的活跃 Avatar 名称，让用户确认要备份/修改的目标后再继续。".to_string());
+        sys_lines.push("8. **写入后强制结构化变更日志（Mandatory Post-Write Structured Changelog）**：".to_string());
+        sys_lines.push("   - 只要本轮有任何 Unity 写入工具成功执行，最终回复**必须**按时间顺序附带一份结构化变更日志，逐条写明：(1) **变更内容与精确对象/资源/场景路径**；(2) **受影响模块/文件**；(3) **修改目的**；(4) **潜在副作用**（如 Performance Rank、Expression Menu/Parameters 额度、其他 Prefab/Scene 共享资产影响）；(5) **精确回滚步骤**（引用隐藏场景备份名称或 Time Machine 快照，以及 Ctrl+Z 撤销方式）。".to_string());
+    }
 
     let mut ctx_lines = Vec::new();
     if !ctx.thread_proj_name.is_empty() {
@@ -580,6 +589,26 @@ pub fn extra_tool_definitions(allow_unity_write: bool) -> Vec<Value> {
                 }
             }
         }));
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "unity_backup_avatar_in_scene",
+                "description": "在当前打开的 Unity 场景内为活跃 Avatar 创建一个隐藏的时间戳备份副本（例如 AvatarName(yyyyMMddHHmmss)，自带 Undo 并标记场景脏），用于在一批破坏性场景写入前提供快速回滚点（与文件级 Time Machine 快照互补）。若检测到多个活跃 Avatar 且未指定 targetAvatarName，将返回 MULTIPLE_ACTIVE_AVATARS 供你向用户确认。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "targetAvatarName": {
+                            "type": "string",
+                            "description": "可选：仅当当前场景存在多个活跃 Avatar 时需要指定，精确匹配根节点名称"
+                        },
+                        "reason": {
+                            "type": "string",
+                            "description": "可选：简述创建此次场景备份的原因"
+                        }
+                    }
+                }
+            }
+        }));
     }
 
     tools
@@ -692,6 +721,27 @@ pub fn extra_tool_display_label(name: &str, args: &Value, locale: &str) -> Optio
                 "en-US" => format!("Configure Modular Avatar ({action})"),
                 "ja-JP" => format!("Modular Avatar を構成（{action}）"),
                 _ => format!("配置 Modular Avatar 组件（{action}）"),
+            }
+        }
+        (loc, "unity_backup_avatar_in_scene") => {
+            let target = args
+                .get("targetAvatarName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            match (loc, target.is_empty()) {
+                ("en-US", true) => "Back up active Avatar in scene".to_string(),
+                ("en-US", false) => {
+                    format!("Back up Avatar \"{}\" in scene", truncate_str(target, 24))
+                }
+                ("ja-JP", true) => "シーン内のアクティブな Avatar をバックアップ".to_string(),
+                ("ja-JP", false) => {
+                    format!("シーン内の Avatar「{}」をバックアップ", truncate_str(target, 24))
+                }
+                (_, true) => "在当前场景创建 Avatar 隐藏备份副本".to_string(),
+                (_, false) => {
+                    format!("在当前场景备份 Avatar「{}」", truncate_str(target, 24))
+                }
             }
         }
         _ => return None,
@@ -2528,8 +2578,9 @@ mod tests {
         let ro = extra_tool_definitions(false);
         let rw = extra_tool_definitions(true);
         assert_eq!(ro.len(), 7);
-        assert_eq!(rw.len(), 10);
+        assert_eq!(rw.len(), 11);
         assert!(is_unity_write_tool("unity_modify_blendshapes"));
+        assert!(is_unity_write_tool("unity_backup_avatar_in_scene"));
         assert!(is_unity_write_tool("execute_unity_csharp"));
         assert!(!is_unity_write_tool("inspect_unity_physbones"));
 
@@ -2540,6 +2591,39 @@ mod tests {
                 assert!(lbl.is_some(), "missing label for {name} in {loc}");
             }
         }
+    }
+
+    #[test]
+    fn unity_backup_avatar_in_scene_is_gated_and_labeled() {
+        let ro_names: Vec<&str> = extra_tool_definitions(false)
+            .into_iter()
+            .filter_map(|t| t.pointer("/function/name").and_then(|v| v.as_str()).map(ToString::to_string))
+            .collect::<Vec<_>>()
+            .leak()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let rw = extra_tool_definitions(true);
+        assert!(!ro_names.contains(&"unity_backup_avatar_in_scene"));
+        assert!(rw
+            .iter()
+            .any(|t| t.pointer("/function/name").and_then(|v| v.as_str()) == Some("unity_backup_avatar_in_scene")));
+        assert!(is_unity_write_tool("unity_backup_avatar_in_scene"));
+
+        let zh = extra_tool_display_label("unity_backup_avatar_in_scene", &json!({}), "zh-CN").unwrap();
+        let en = extra_tool_display_label("unity_backup_avatar_in_scene", &json!({}), "en-US").unwrap();
+        let ja = extra_tool_display_label("unity_backup_avatar_in_scene", &json!({}), "ja-JP").unwrap();
+        assert!(zh.contains("备份"));
+        assert!(en.contains("Back up"));
+        assert!(ja.contains("バックアップ"));
+
+        let zh_named = extra_tool_display_label(
+            "unity_backup_avatar_in_scene",
+            &json!({ "targetAvatarName": "Manuka" }),
+            "zh-CN",
+        )
+        .unwrap();
+        assert!(zh_named.contains("Manuka"));
     }
 
     #[test]
@@ -2573,9 +2657,32 @@ mod tests {
         assert!(prompt.contains("先查证、零编造"));
         assert!(prompt.contains("非破坏性优先"));
         assert!(prompt.contains("read_item_readme"));
+        assert!(prompt.contains("unity_backup_avatar_in_scene"));
+        assert!(prompt.contains("MULTIPLE_ACTIVE_AVATARS"));
+        assert!(prompt.contains("写入后强制结构化变更日志"));
         assert!(prompt.contains("vrc-outfit-fitting-clipping"));
         assert!(prompt.contains("常用素体 Manuka"));
         assert!(prompt.contains("ManukaProject"));
+
+        let ro_prompt = build_agent_system_prompt(
+            &dir,
+            &SystemPromptContext {
+                allow_unity_write: false,
+                require_write_approval: false,
+                custom_instructions: "",
+                thread_proj_name: "ManukaProject",
+                project_path: Some("E:/vrc/manuka"),
+                avatar_name: Some("Manuka"),
+                selected_item_hint: None,
+                locale: "zh-CN",
+                locale_rule: None,
+                pinned_skill_ids: &[],
+                auto_skill_ids: &[],
+                context_summary: "",
+                goal_json: None,
+            },
+        );
+        assert!(!ro_prompt.contains("写入后强制结构化变更日志"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

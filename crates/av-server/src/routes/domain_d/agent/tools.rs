@@ -321,14 +321,38 @@ pub(super) fn tool_display_label(name: &str, args: &Value, locale: &str) -> Stri
     }
 }
 
-pub(super) async fn connect_mcp(state: &AppState) -> Result<UnityMcpClient, AppError> {
+const MCP_READ_TIMEOUT_MS: u64 = 25_000;
+const MCP_WRITE_TIMEOUT_MS: u64 = 130_000;
+
+fn is_heavy_mcp_tool(name: &str) -> bool {
+    agent_modding_tools::is_unity_write_tool(name)
+        || matches!(
+            name,
+            "inspect_unity_avatar"
+                | "inspect_unity_blendshapes"
+                | "inspect_unity_materials"
+                | "audit_avatar_setup"
+                | "inspect_unity_hierarchy"
+                | "inspect_unity_physbones"
+                | "capture_unity_viewport"
+        )
+}
+
+pub(super) async fn connect_mcp_with_timeout(
+    state: &AppState,
+    timeout_ms: u64,
+) -> Result<UnityMcpClient, AppError> {
     let plan = unity_endpoint_plan(&state.db);
-    let mut mcp = UnityMcpClient::new(plan.urls, 15_000);
+    let mut mcp = UnityMcpClient::new(plan.urls, timeout_ms);
     if let Err(_first_err) = mcp.connect().await {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         mcp.connect().await?;
     }
     Ok(mcp)
+}
+
+pub(super) async fn connect_mcp(state: &AppState) -> Result<UnityMcpClient, AppError> {
+    connect_mcp_with_timeout(state, MCP_READ_TIMEOUT_MS).await
 }
 
 pub(super) async fn execute_agent_tool(
@@ -339,6 +363,11 @@ pub(super) async fn execute_agent_tool(
     ctx_project_path: Option<&str>,
     locale: &str,
 ) -> ExtraToolOutcome {
+    let mcp_timeout_ms = if is_heavy_mcp_tool(tool_name) {
+        MCP_WRITE_TIMEOUT_MS
+    } else {
+        MCP_READ_TIMEOUT_MS
+    };
     if let Some(outcome) = agent_modding_tools::execute_extra_tool(
         state,
         cfg.allow_unity_write,
@@ -346,7 +375,7 @@ pub(super) async fn execute_agent_tool(
         args,
         ctx_project_path,
         locale,
-        connect_mcp(state),
+        connect_mcp_with_timeout(state, mcp_timeout_ms),
     )
     .await
     {
@@ -513,7 +542,7 @@ return sb.ToString();
                 .unwrap_or("")
                 .trim();
             let root_b64 = base64_encode(root_name.as_bytes());
-            let mut mcp = match connect_mcp(state).await {
+            let mut mcp = match connect_mcp_with_timeout(state, MCP_WRITE_TIMEOUT_MS).await {
                 Ok(m) => m,
                 Err(e) => {
                     return (
@@ -986,7 +1015,7 @@ return sb.ToString();
                     }),
                 );
             }
-            let mut mcp = match connect_mcp(state).await {
+            let mut mcp = match connect_mcp_with_timeout(state, MCP_WRITE_TIMEOUT_MS).await {
                 Ok(m) => m,
                 Err(e) => {
                     return (
@@ -1033,6 +1062,330 @@ return sb.ToString();
                         _ => format!("Unity C# 执行失败：{}", e.message),
                     };
                     (false, msg, json!({ "error": e.message }))
+                }
+            }
+        }
+
+        "unity_backup_avatar_in_scene" => {
+            if !cfg.allow_unity_write {
+                let (summary, err) = match locale {
+                    "en-US" => (
+                        "Blocked scene backup: \"Allow Unity Writes\" is currently disabled",
+                        "Read-only safety mode: \"Allow Unity Writes\" is disabled. Enable it in the header before backing up the scene avatar.",
+                    ),
+                    "ja-JP" => (
+                        "バックアップをブロック：「Unity 変更を許可」が無効です",
+                        "読み取り専用モードです。「Unity 変更を許可」を有効にしてから実行してください。",
+                    ),
+                    _ => (
+                        "已拦截备份：当前未开启「允许修改 Unity」",
+                        "只读安全模式：用户未开启「允许修改 Unity」。",
+                    ),
+                };
+                return (false, summary.to_string(), json!({ "error": err }));
+            }
+            let Some(target_project_path) = ctx_project_path
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+            else {
+                let msg = match locale {
+                    "en-US" => "Blocked backup: a bound Unity project path is required",
+                    "ja-JP" => "バックアップをブロック：紐付け済みの Unity プロジェクトパスが必要です",
+                    _ => "已拦截备份：必须先绑定目标 Unity 工程路径后才能执行场景备份",
+                };
+                return (false, msg.to_string(), json!({ "error": "NO_UNITY_PROJECT" }));
+            };
+
+            let target_avatar_name = args
+                .get("targetAvatarName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let reason = args
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let target_b64 = base64_encode(target_avatar_name.as_bytes());
+
+            let mut mcp = match connect_mcp_with_timeout(state, MCP_WRITE_TIMEOUT_MS).await {
+                Ok(m) => m,
+                Err(e) => {
+                    return (
+                        false,
+                        mcp_err_msg(&e.message),
+                        json!({ "error": e.message }),
+                    );
+                }
+            };
+
+            let body = format!(
+                r#"
+var targetName = System.Text.Encoding.UTF8.GetString(System.Convert.FromBase64String("{target_b64}")).Trim();
+var scene = UnityEngine.SceneManagement.SceneManager.GetActiveScene();
+var scenePath = scene.path ?? "";
+var backupSuffixRx = new System.Text.RegularExpressions.Regex(@"\(\d{{14}}\)(?:_\d+)?$");
+
+System.Type vrcDescType = null;
+foreach (var asm in System.AppDomain.CurrentDomain.GetAssemblies()) {{
+    var t = asm.GetType("VRC.SDK3.Avatars.Components.VRCAvatarDescriptor");
+    if (t != null && t.FullName == "VRC.SDK3.Avatars.Components.VRCAvatarDescriptor") {{
+        vrcDescType = t;
+        break;
+    }}
+}}
+
+var activeAvatars = new System.Collections.Generic.List<GameObject>();
+foreach (var r in scene.GetRootGameObjects()) {{
+    if (!r.activeSelf || !r.activeInHierarchy) continue;
+    if (backupSuffixRx.IsMatch(r.name)) continue;
+    bool isAvatar = false;
+    if (vrcDescType != null) {{
+        if (r.GetComponent(vrcDescType) != null) isAvatar = true;
+    }} else {{
+        if (r.GetComponent<Animator>() != null) isAvatar = true;
+    }}
+    if (isAvatar) activeAvatars.Add(r);
+}}
+
+if (activeAvatars.Count == 0) {{
+    return "ERR_NO_ACTIVE_AVATAR|" + System.Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(scenePath));
+}}
+
+GameObject targetGo = null;
+if (!string.IsNullOrEmpty(targetName)) {{
+    foreach (var go in activeAvatars) {{
+        if (string.Equals(go.name, targetName, System.StringComparison.Ordinal)) {{
+            targetGo = go;
+            break;
+        }}
+    }}
+}}
+
+if (targetGo == null) {{
+    if (activeAvatars.Count == 1 && string.IsNullOrEmpty(targetName)) {{
+        targetGo = activeAvatars[0];
+    }} else if (!string.IsNullOrEmpty(targetName)) {{
+        var names = new System.Collections.Generic.List<string>();
+        foreach (var go in activeAvatars) {{
+            names.Add(System.Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(go.name)));
+        }}
+        return "ERR_AVATAR_NOT_FOUND|" + System.Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(scenePath)) + "|" + string.Join(",", names);
+    }} else {{
+        var names = new System.Collections.Generic.List<string>();
+        foreach (var go in activeAvatars) {{
+            names.Add(System.Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(go.name)));
+        }}
+        return "ERR_MULTIPLE_ACTIVE_AVATARS|" + System.Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(scenePath)) + "|" + string.Join(",", names);
+    }}
+}}
+
+var origName = targetGo.name;
+var ts = System.DateTime.Now.ToString("yyyyMMddHHmmss");
+var baseBackupName = origName + "(" + ts + ")";
+var existingNames = new System.Collections.Generic.HashSet<string>(System.StringComparer.OrdinalIgnoreCase);
+foreach (var root in scene.GetRootGameObjects()) {{
+    existingNames.Add(root.name);
+}}
+var backupName = baseBackupName;
+var suffix = 2;
+while (existingNames.Contains(backupName)) {{
+    backupName = baseBackupName + "_" + suffix;
+    suffix++;
+}}
+var backupGo = UnityEngine.Object.Instantiate(targetGo);
+backupGo.name = backupName;
+Undo.RegisterCreatedObjectUndo(backupGo, "AssetVault Backup Avatar In Scene");
+backupGo.SetActive(false);
+UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(scene);
+
+return "OK|"
+    + System.Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(origName)) + "|"
+    + System.Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(backupName)) + "|"
+    + System.Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(scenePath));
+"#
+            );
+
+            let guarded = format!("{}\n{body}", unity_project_guard(&target_project_path));
+            let decode_b64 = |s: &str| -> String {
+                use std::iter::Iterator;
+                let bytes: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+                let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+                let mut vals = [0u8; 4];
+                let mut n = 0usize;
+                let mut pad = 0usize;
+                for b in bytes {
+                    let v = match b {
+                        b'A'..=b'Z' => b - b'A',
+                        b'a'..=b'z' => b - b'a' + 26,
+                        b'0'..=b'9' => b - b'0' + 52,
+                        b'+' => 62,
+                        b'/' => 63,
+                        b'=' => {
+                            pad += 1;
+                            0
+                        }
+                        _ => return String::new(),
+                    };
+                    vals[n] = v;
+                    n += 1;
+                    if n == 4 {
+                        out.push((vals[0] << 2) | (vals[1] >> 4));
+                        if pad < 2 {
+                            out.push((vals[1] << 4) | (vals[2] >> 2));
+                        }
+                        if pad == 0 {
+                            out.push((vals[2] << 6) | vals[3]);
+                        }
+                        n = 0;
+                        pad = 0;
+                    }
+                }
+                String::from_utf8_lossy(&out).into_owned()
+            };
+
+            match mcp.csharp(&guarded).await {
+                Ok(out) if out.trim() == "PROJECT_MISMATCH" => {
+                    let msg = match locale {
+                        "en-US" => "Blocked backup: open Unity project does not match this thread's bound project",
+                        "ja-JP" => "バックアップをブロック：現在開いている Unity プロジェクトがこのスレッドの紐付け先と一致しません",
+                        _ => "已拦截备份：当前打开的 Unity 工程与对话绑定的工程不一致",
+                    };
+                    (false, msg.to_string(), json!({ "error": "PROJECT_MISMATCH" }))
+                }
+                Ok(out) if out.trim().starts_with("ERR_NO_ACTIVE_AVATAR|") => {
+                    let scene_path = out
+                        .trim()
+                        .split('|')
+                        .nth(1)
+                        .map(decode_b64)
+                        .unwrap_or_default();
+                    let msg = match locale {
+                        "en-US" => "No active Avatar found in the current open scene",
+                        "ja-JP" => "現在のシーン内にアクティブな Avatar が見つかりません",
+                        _ => "当前打开的场景中未检测到活跃 Avatar",
+                    };
+                    (
+                        false,
+                        msg.to_string(),
+                        json!({
+                            "ok": false,
+                            "error": "NO_ACTIVE_AVATAR",
+                            "scenePath": scene_path,
+                        }),
+                    )
+                }
+                Ok(out) if out.trim().starts_with("ERR_MULTIPLE_ACTIVE_AVATARS|") => {
+                    let parts: Vec<&str> = out.trim().split('|').collect();
+                    let scene_path = parts.get(1).copied().map(decode_b64).unwrap_or_default();
+                    let active_avatars: Vec<String> = parts
+                        .get(2)
+                        .copied()
+                        .unwrap_or("")
+                        .split(',')
+                        .filter(|s| !s.is_empty())
+                        .map(decode_b64)
+                        .collect();
+                    let msg = match locale {
+                        "en-US" => format!(
+                            "Multiple active Avatars found ({}); pause writes and ask the user which one to back up",
+                            active_avatars.join(", ")
+                        ),
+                        "ja-JP" => format!(
+                            "複数のアクティブな Avatar が見つかりました（{}）。書き込みを一時停止し、ユーザーにバックアップ対象を確認してください",
+                            active_avatars.join(", ")
+                        ),
+                        _ => format!(
+                            "检测到多个活跃 Avatar（{}），请暂停写入并使用 ask_user 向用户确认目标",
+                            active_avatars.join("、")
+                        ),
+                    };
+                    (
+                        false,
+                        msg,
+                        json!({
+                            "ok": false,
+                            "error": "MULTIPLE_ACTIVE_AVATARS",
+                            "scenePath": scene_path,
+                            "activeAvatars": active_avatars,
+                        }),
+                    )
+                }
+                Ok(out) if out.trim().starts_with("ERR_AVATAR_NOT_FOUND|") => {
+                    let parts: Vec<&str> = out.trim().split('|').collect();
+                    let scene_path = parts.get(1).copied().map(decode_b64).unwrap_or_default();
+                    let active_avatars: Vec<String> = parts
+                        .get(2)
+                        .copied()
+                        .unwrap_or("")
+                        .split(',')
+                        .filter(|s| !s.is_empty())
+                        .map(decode_b64)
+                        .collect();
+                    let msg = match locale {
+                        "en-US" => format!(
+                            "Active Avatar \"{target_avatar_name}\" not found in current scene (available: {})",
+                            active_avatars.join(", ")
+                        ),
+                        "ja-JP" => format!(
+                            "現在のシーン内に指定されたアクティブな Avatar「{target_avatar_name}」が見つかりません（候補：{}）",
+                            active_avatars.join(", ")
+                        ),
+                        _ => format!(
+                            "当前场景中未找到名为「{target_avatar_name}」的活跃 Avatar（可用：{}）",
+                            active_avatars.join("、")
+                        ),
+                    };
+                    (
+                        false,
+                        msg.clone(),
+                        json!({
+                            "ok": false,
+                            "errorCode": "AVATAR_NOT_FOUND",
+                            "targetAvatarName": target_avatar_name,
+                            "activeAvatars": active_avatars,
+                            "scenePath": scene_path,
+                            "message": msg,
+                        }),
+                    )
+                }
+                Ok(out) if out.trim().starts_with("OK|") => {
+                    let parts: Vec<&str> = out.trim().split('|').collect();
+                    let original_name = parts.get(1).copied().map(decode_b64).unwrap_or_default();
+                    let backup_name = parts.get(2).copied().map(decode_b64).unwrap_or_default();
+                    let scene_path = parts.get(3).copied().map(decode_b64).unwrap_or_default();
+                    let msg = match locale {
+                        "en-US" => format!("Created hidden scene backup \"{backup_name}\" for \"{original_name}\""),
+                        "ja-JP" => format!("「{original_name}」の非表示バックアップ「{backup_name}」をシーン内に作成しました"),
+                        _ => format!("已在场景内创建隐藏备份「{backup_name}」（原对象：{original_name}，支持 Ctrl+Z 撤销）"),
+                    };
+                    let mut payload = json!({
+                        "ok": true,
+                        "originalName": original_name,
+                        "backupName": backup_name,
+                        "scenePath": scene_path,
+                    });
+                    if !reason.is_empty() {
+                        payload["reason"] = json!(reason);
+                    }
+                    (true, msg, payload)
+                }
+                Ok(out) => {
+                    let msg = match locale {
+                        "en-US" => format!("Unexpected scene backup output: {}", truncate_str(&out, 120)),
+                        "ja-JP" => format!("シーンバックアップの応答が不正です: {}", truncate_str(&out, 120)),
+                        _ => format!("场景备份返回异常结果：{}", truncate_str(&out, 120)),
+                    };
+                    (false, msg, json!({ "ok": false, "error": truncate_str(&out, 500) }))
+                }
+                Err(e) => {
+                    let msg = match locale {
+                        "en-US" => format!("Scene avatar backup failed: {}", e.message),
+                        "ja-JP" => format!("シーン内 Avatar バックアップに失敗: {}", e.message),
+                        _ => format!("场景 Avatar 备份失败：{}", e.message),
+                    };
+                    (false, msg, json!({ "ok": false, "error": e.message }))
                 }
             }
         }

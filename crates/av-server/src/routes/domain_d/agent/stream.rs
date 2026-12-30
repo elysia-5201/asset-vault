@@ -1,8 +1,14 @@
+use super::compaction::{perform_thread_compaction, prune_old_tool_results};
+use super::prompt_optimizer::call_llm_simple;
+pub(super) use super::sse::stream_from_run;
+use super::xray::{
+    compute_context_breakdown_with_user_idx, estimate_goal_section_tokens, estimate_messages_tokens,
+};
 use super::config::{
     build_openai_endpoint, estimate_tokens, infer_model_context_window, load_agent_config,
     locale_prompt_rule, record_usage_log, resolve_agent_locale, AgentConfig, UnityWritePolicy,
 };
-use super::runtime::{ActiveAgentRun, ApprovalDecision, BufferedSseEvent, QueuedFollowup};
+use super::runtime::{ActiveAgentRun, ApprovalDecision, QueuedFollowup};
 use super::threads::{
     normalize_goal_value, parse_goal_max_rounds, save_data_url_image, thread_json,
 };
@@ -17,7 +23,7 @@ use crate::state::AppState;
 use av_core::error::AppError;
 use av_db::repo::now_iso;
 use axum::extract::{Path, State};
-use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::sse::{Event, Sse};
 use axum::Json;
 use futures_util::StreamExt;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -27,14 +33,14 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-struct ThinkTagSplitter {
+pub(super) struct ThinkTagSplitter {
     in_think: bool,
     pending: String,
     trim_next_content_ws: bool,
 }
 
 impl ThinkTagSplitter {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             in_think: false,
             pending: String::new(),
@@ -52,7 +58,7 @@ impl ThinkTagSplitter {
         0
     }
 
-    fn push<FT, FC>(&mut self, chunk: &str, mut on_think: FT, mut on_content: FC)
+    pub(super) fn push<FT, FC>(&mut self, chunk: &str, mut on_think: FT, mut on_content: FC)
     where
         FT: FnMut(&str),
         FC: FnMut(&str),
@@ -124,7 +130,7 @@ impl ThinkTagSplitter {
         }
     }
 
-    fn flush<FT, FC>(&mut self, mut on_think: FT, mut on_content: FC)
+    pub(super) fn flush<FT, FC>(&mut self, mut on_think: FT, mut on_content: FC)
     where
         FT: FnMut(&str),
         FC: FnMut(&str),
@@ -149,16 +155,30 @@ impl ThinkTagSplitter {
 }
 
 #[derive(Debug, Clone, Default)]
-struct TurnUsage {
-    prompt_tokens: u64,
-    completion_tokens: u64,
-    reasoning_tokens: u64,
-    cached_tokens: u64,
-    has_usage: bool,
-    has_reasoning_exact: bool,
+pub(super) struct TurnUsage {
+    pub(super) prompt_tokens: u64,
+    pub(super) completion_tokens: u64,
+    pub(super) reasoning_tokens: u64,
+    pub(super) cached_tokens: u64,
+    pub(super) has_usage: bool,
+    pub(super) has_reasoning_exact: bool,
 }
 
-fn extract_usage_from_value(val: &Value) -> TurnUsage {
+async fn wait_cancelled(cancel_rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *cancel_rx.borrow() {
+        return;
+    }
+    loop {
+        if cancel_rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+        if *cancel_rx.borrow() {
+            return;
+        }
+    }
+}
+
+pub(super) fn extract_usage_from_value(val: &Value) -> TurnUsage {
     let Some(u) = val.get("usage").and_then(|x| x.as_object()) else {
         return TurnUsage::default();
     };
@@ -503,68 +523,6 @@ where
     })
 }
 
-async fn call_llm_simple(
-    client: &reqwest::Client,
-    cfg: &AgentConfig,
-    messages: &[Value],
-    max_tokens: u32,
-    timeout_secs: u64,
-) -> Result<(String, TurnUsage), AppError> {
-    let endpoint = build_openai_endpoint(&cfg.api_base);
-    let parsed_ep = url::Url::parse(&endpoint)
-        .map_err(|_| AppError::invalid("无效的 AI API Base URL"))?;
-    if !av_core::translate::is_allowed_api_endpoint(&parsed_ep) {
-        return Err(AppError::invalid(
-            "AI API 仅支持 HTTPS 协议（或本机回环地址 http://127.0.0.1 / localhost）",
-        ));
-    }
-    let body = json!({
-        "model": cfg.model,
-        "messages": messages,
-        "temperature": 0.2,
-        "max_tokens": max_tokens,
-    });
-    let mut req = client
-        .post(&endpoint)
-        .timeout(Duration::from_secs(timeout_secs))
-        .json(&body);
-    let key = cfg.api_key.trim();
-    if !key.is_empty() {
-        req = req.bearer_auth(key);
-    }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| AppError::upstream(format!("AI 请求失败：{e}")))?;
-    let status = resp.status();
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| AppError::upstream(format!("读取 AI 响应失败：{e}")))?;
-    if !status.is_success() {
-        return Err(AppError::upstream(format!(
-            "AI 接口返回 HTTP {}：{}",
-            status.as_u16(),
-            truncate_str(text.trim(), 200)
-        )));
-    }
-    let val = serde_json::from_str::<Value>(&text)
-        .map_err(|e| AppError::upstream(format!("解析 AI 响应 JSON 失败：{e}")))?;
-    let usage = extract_usage_from_value(&val);
-    let raw_content = val
-        .pointer("/choices/0/message/content")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    // Strip any <think>...</think> wrapper if a reasoning model emits inline tags
-    let mut clean = String::new();
-    let mut splitter = ThinkTagSplitter::new();
-    splitter.push(&raw_content, |_| {}, |s| clean.push_str(s));
-    splitter.flush(|_| {}, |s| clean.push_str(s));
-    Ok((clean.trim().to_string(), usage))
-}
-
 async fn generate_short_title(
     client: &reqwest::Client,
     cfg: &AgentConfig,
@@ -623,678 +581,6 @@ async fn generate_short_title(
         return None;
     }
     Some(truncate_str(cleaned, max_len))
-}
-
-const PRUNE_MARKER: &str = "[...已裁剪较早工具输出：";
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct PruneReport {
-    pub pruned_count: usize,
-    pub tokens_saved: u64,
-}
-
-pub(super) fn prune_old_tool_results(
-    llm_messages: &mut [Value],
-    keep_recent_tool_rounds: usize,
-) -> PruneReport {
-    let mut tool_groups: Vec<Vec<usize>> = Vec::new();
-    let mut in_tool_group = false;
-    for (idx, msg) in llm_messages.iter().enumerate() {
-        let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
-        if role == "tool" {
-            if !in_tool_group {
-                tool_groups.push(vec![idx]);
-                in_tool_group = true;
-            } else if let Some(last) = tool_groups.last_mut() {
-                last.push(idx);
-            }
-        } else {
-            in_tool_group = false;
-        }
-    }
-
-    if tool_groups.len() <= keep_recent_tool_rounds {
-        return PruneReport::default();
-    }
-
-    let cutoff = tool_groups.len() - keep_recent_tool_rounds;
-    let mut report = PruneReport::default();
-    for group in &tool_groups[..cutoff] {
-        for &idx in group {
-            let Some(content) = llm_messages[idx].get("content").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            if content.contains(PRUNE_MARKER) {
-                continue;
-            }
-            let char_len = content.chars().count();
-            if char_len <= 300 {
-                continue;
-            }
-            let before_tokens = estimate_tokens(content);
-            let preview = truncate_str(content, 260);
-            let replacement = format!(
-                "{preview}\n\n{PRUNE_MARKER}原长 {char_len} 字符 / 约 {before_tokens} tokens，如需完整内容可重新调用对应只读工具]"
-            );
-            let after_tokens = estimate_tokens(&replacement);
-            llm_messages[idx]["content"] = Value::String(replacement);
-            report.pruned_count += 1;
-            report.tokens_saved += before_tokens.saturating_sub(after_tokens);
-        }
-    }
-    report
-}
-
-fn estimate_messages_tokens(llm_messages: &[Value]) -> u64 {
-    let mut est = 0u64;
-    for m in llm_messages {
-        if let Some(s) = m.get("content").and_then(|v| v.as_str()) {
-            est += estimate_tokens(s);
-        } else if let Some(arr) = m.get("content").and_then(|v| v.as_array()) {
-            for part in arr {
-                if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
-                    est += estimate_tokens(t);
-                } else if part.get("type").and_then(|v| v.as_str()) == Some("image_url") {
-                    est += 1024;
-                }
-            }
-        }
-        if let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_array()) {
-            for tc in tcs {
-                if let Some(args) = tc.pointer("/function/arguments").and_then(|v| v.as_str()) {
-                    est += estimate_tokens(args);
-                }
-            }
-        }
-    }
-    est
-}
-
-fn estimate_message_text_tokens(msg: &Value) -> u64 {
-    if let Some(s) = msg.get("content").and_then(|v| v.as_str()) {
-        estimate_tokens(s)
-    } else if let Some(arr) = msg.get("content").and_then(|v| v.as_array()) {
-        let mut sum = 0u64;
-        for part in arr {
-            if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
-                sum += estimate_tokens(t);
-            } else if part.get("type").and_then(|v| v.as_str()) == Some("image_url") {
-                sum += 1024;
-            }
-        }
-        sum
-    } else {
-        0
-    }
-}
-
-fn estimate_goal_section_tokens(goal_json: Option<&str>) -> u64 {
-    let Some(raw_goal) = goal_json.map(str::trim).filter(|s| !s.is_empty()) else {
-        return 0;
-    };
-    let Ok(goal) = serde_json::from_str::<Value>(raw_goal) else {
-        return 0;
-    };
-    let phase = goal
-        .get("phase")
-        .and_then(|v| v.as_str())
-        .unwrap_or("active");
-    if phase == "complete" {
-        return 0;
-    }
-    let objective = goal
-        .get("objective")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
-    if objective.is_empty() {
-        return 0;
-    }
-    let mut lines = vec![
-        "## Active Goal State".to_string(),
-        format!("- Objective: {objective}"),
-        format!("- Phase: {phase}"),
-    ];
-    if let Some(steps) = goal.get("steps").and_then(|v| v.as_array()) {
-        if !steps.is_empty() {
-            lines.push("- Steps:".to_string());
-            for (idx, step) in steps.iter().enumerate() {
-                let sid = step.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                let title = step.get("title").and_then(|v| v.as_str()).unwrap_or("");
-                let status = step
-                    .get("status")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("pending");
-                let note = step
-                    .get("note")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim();
-                if note.is_empty() {
-                    lines.push(format!("  {}. [{}] {}: {}", idx + 1, status, sid, title));
-                } else {
-                    lines.push(format!(
-                        "  {}. [{}] {}: {} ({})",
-                        idx + 1,
-                        status,
-                        sid,
-                        title,
-                        note
-                    ));
-                }
-            }
-        }
-    }
-    lines.push(
-        "- Call `update_goal` to keep step statuses and phase up to date as you make progress, and set `phase` to `\"complete\"` when finished."
-            .to_string(),
-    );
-    estimate_tokens(&lines.join("\n"))
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn compute_context_breakdown(
-    llm_messages: &[Value],
-    goal_tokens: u64,
-    attachments_tokens: u64,
-    pruned_saved: u64,
-) -> Value {
-    let rest_start = if llm_messages
-        .first()
-        .is_some_and(|first| first.get("role").and_then(|v| v.as_str()) == Some("system"))
-    {
-        1
-    } else {
-        0
-    };
-    let last_user_idx = llm_messages[rest_start..]
-        .iter()
-        .rposition(|m| m.get("role").and_then(|v| v.as_str()) == Some("user"))
-        .map(|i| rest_start + i);
-    compute_context_breakdown_with_user_idx(
-        llm_messages,
-        goal_tokens,
-        attachments_tokens,
-        pruned_saved,
-        last_user_idx,
-    )
-}
-
-pub(super) fn compute_context_breakdown_with_user_idx(
-    llm_messages: &[Value],
-    goal_tokens: u64,
-    attachments_tokens: u64,
-    pruned_saved: u64,
-    enriched_user_idx: Option<usize>,
-) -> Value {
-    let mut system_and_skills = 0u64;
-    let mut tool_outputs = 0u64;
-    let mut history = 0u64;
-
-    let rest_start = if let Some(first) = llm_messages.first() {
-        if first.get("role").and_then(|v| v.as_str()) == Some("system") {
-            system_and_skills = estimate_message_text_tokens(first).saturating_sub(goal_tokens);
-            1
-        } else {
-            0
-        }
-    } else {
-        0
-    };
-
-    for (idx, m) in llm_messages.iter().enumerate().skip(rest_start) {
-        let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("");
-        match role {
-            "tool" => {
-                tool_outputs += estimate_message_text_tokens(m);
-            }
-            "assistant" => {
-                history += estimate_message_text_tokens(m);
-                if let Some(tcs) = m.get("tool_calls").and_then(|v| v.as_array()) {
-                    for tc in tcs {
-                        if let Some(args) =
-                            tc.pointer("/function/arguments").and_then(|v| v.as_str())
-                        {
-                            tool_outputs += estimate_tokens(args);
-                        }
-                    }
-                }
-            }
-            "user" => {
-                let mut t = estimate_message_text_tokens(m);
-                if Some(idx) == enriched_user_idx {
-                    t = t.saturating_sub(attachments_tokens);
-                }
-                history += t;
-            }
-            _ => {}
-        }
-    }
-
-    let total_estimated =
-        system_and_skills + goal_tokens + attachments_tokens + tool_outputs + history;
-
-    json!({
-        "systemAndSkills": system_and_skills,
-        "goal": goal_tokens,
-        "attachmentsAndReadme": attachments_tokens,
-        "toolOutputs": tool_outputs,
-        "history": history,
-        "prunedSaved": pruned_saved,
-        "totalEstimated": total_estimated,
-    })
-}
-
-pub(super) async fn optimize_prompt_handler(
-    State(state): State<AppState>,
-    Json(body): Json<Value>,
-) -> ApiResult<Json<Value>> {
-    let draft = body
-        .get("draft")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .unwrap_or("")
-        .to_string();
-    if draft.is_empty() {
-        return Err(ApiError(AppError::invalid("请输入需要优化的提示词草稿")));
-    }
-    if draft.chars().count() > 4_000 {
-        return Err(ApiError(AppError::invalid("草稿长度不能超过 4000 字符")));
-    }
-
-    let req_locale = body
-        .get("locale")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-    let ctx = body.get("context");
-    let selected_item_id = ctx
-        .and_then(|c| c.get("selectedItemId"))
-        .and_then(|v| v.as_i64())
-        .filter(|&id| id > 0);
-    let avatar_name = ctx
-        .and_then(|c| c.get("avatarName"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| truncate_str(s, 256));
-    let project_path = ctx
-        .and_then(|c| c.get("projectPath"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| truncate_str(s, 512));
-    let project_name = ctx
-        .and_then(|c| c.get("projectName"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| truncate_str(s, 256));
-
-    let mut attached_ids: Vec<i64> = Vec::new();
-    if let Some(arr) = ctx
-        .and_then(|c| c.get("attachedItemIds"))
-        .and_then(|v| v.as_array())
-    {
-        for v in arr {
-            if attached_ids.len() >= 4 {
-                break;
-            }
-            if let Some(id) = v.as_i64().filter(|&id| id > 0) {
-                if !attached_ids.contains(&id) {
-                    attached_ids.push(id);
-                }
-            }
-        }
-    }
-
-    let (cfg, locale, selected_title, attached_titles) = state
-        .db_blocking(move |conn| {
-            let cfg = load_agent_config(conn);
-            let locale = resolve_agent_locale(conn, req_locale.as_deref());
-            if !cfg.is_ready() {
-                return Err(AppError::invalid(
-                    "尚未配置 AI 模型 API：请前往「设置 → AI 模型与多厂商 API」选择厂商并填写 API Key。",
-                ));
-            }
-            let lookup_title = |id: i64| -> Option<(i64, String)> {
-                conn.query_row(
-                    "SELECT COALESCE(NULLIF(title_zh,''), title) FROM items WHERE id = ?1",
-                    [id],
-                    |r| r.get::<_, String>(0),
-                )
-                .ok()
-                .map(|t| t.trim().to_string())
-                .filter(|t| !t.is_empty())
-                .map(|t| (id, t))
-            };
-            let sel = selected_item_id.and_then(lookup_title);
-            let mut att = Vec::new();
-            for id in attached_ids {
-                if let Some(pair) = lookup_title(id) {
-                    att.push(pair);
-                }
-            }
-            Ok((cfg, locale, sel, att))
-        })
-        .await?;
-
-    let sys_prompt = match locale {
-        "en-US" => "You are a VRChat / Unity Avatar modding prompt engineer. Rewrite the user's rough modding draft into a clear, actionable prompt for an AI modding agent. Include: (1) a clear objective, (2) a recommended read-first inspection order (e.g., inspect hierarchy, BlendShapes, materials, or Modular Avatar components before modifying), (3) key constraints (prefer non-destructive / Modular Avatar workflows and preserve existing toggles/expressions where relevant), and (4) explicit ambiguity items to confirm if any details are missing. Output ONLY the optimized prompt text with no preamble, explanation, or markdown code fences.",
-        "ja-JP" => "あなたは VRChat / Unity アバター改変のプロンプト最適化アシスタントです。ユーザーのラフな改変メモを、AI 改変エージェント向けの明確で実行しやすいプロンプトに書き換えてください。次の要素を含めてください：(1) 明確な目的、(2) 変更前の推奨調査手順（例：Hierarchy・BlendShape・マテリアル・Modular Avatar コンポーネントの確認）、(3) 制約条件（非破壊／Modular Avatar を優先し、既存のトグルや表情を維持する等）、(4) 不明点がある場合は確認すべき事項。前置きや解説、Markdown のコードフェンスは一切付けず、最適化後のプロンプト本文のみを出力してください。",
-        _ => "你是 VRChat / Unity 模型改模提示词优化助手。请把用户简短模糊的改模草稿改写为清晰、可执行、面向 AI 改模助手的完整提示词，包含：(1) 明确目标；(2) 推荐的先读后改排查顺序（例如修改前先检查层级结构、BlendShape、材质或 Modular Avatar 组件）；(3) 关键约束（优先非破坏性 / Modular Avatar 方案、保留现有服装开关与表情等）；(4) 若存在信息缺失，列出需要提前确认的歧义项。只输出优化后的提示词正文，不要任何开场白、解释或 Markdown 代码块围栏。",
-    };
-
-    let mut ctx_lines: Vec<String> = Vec::new();
-    if let Some(av) = avatar_name {
-        ctx_lines.push(format!("- Avatar: {av}"));
-    }
-    if let Some(pn) = project_name {
-        if let Some(pp) = project_path {
-            ctx_lines.push(format!("- Unity Project: {pn} ({pp})"));
-        } else {
-            ctx_lines.push(format!("- Unity Project: {pn}"));
-        }
-    } else if let Some(pp) = project_path {
-        ctx_lines.push(format!("- Unity Project: {pp}"));
-    }
-    if let Some((id, title)) = selected_title {
-        ctx_lines.push(format!("- Selected Item: #{id} {title}"));
-    }
-    if !attached_titles.is_empty() {
-        let joined = attached_titles
-            .iter()
-            .map(|(id, t)| format!("#{id} {t}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        ctx_lines.push(format!("- Attached Items: {joined}"));
-    }
-
-    let user_prompt = if ctx_lines.is_empty() {
-        format!("Draft:\n{draft}")
-    } else {
-        format!("Context:\n{}\n\nDraft:\n{draft}", ctx_lines.join("\n"))
-    };
-
-    let msgs = vec![
-        json!({ "role": "system", "content": sys_prompt }),
-        json!({ "role": "user", "content": user_prompt }),
-    ];
-
-    let client = state.booth.client();
-    let (raw_optimized, usage) = call_llm_simple(&client, &cfg, &msgs, 1200, 45).await?;
-    let optimized = raw_optimized
-        .trim()
-        .strip_prefix("```")
-        .and_then(|s| s.split_once('\n').map(|(_, rest)| rest))
-        .and_then(|s| s.trim_end().strip_suffix("```"))
-        .map(str::trim)
-        .unwrap_or_else(|| raw_optimized.trim())
-        .to_string();
-
-    let usage_for_log = usage.clone();
-    state
-        .db_blocking(move |conn| {
-            record_usage_log(
-                conn,
-                None,
-                &cfg,
-                usage_for_log.prompt_tokens,
-                usage_for_log.completion_tokens,
-                usage_for_log.reasoning_tokens,
-                usage_for_log.cached_tokens,
-            );
-            Ok(())
-        })
-        .await?;
-
-    Ok(Json(json!({
-        "ok": true,
-        "optimizedPrompt": optimized,
-        "usage": {
-            "promptTokens": usage.prompt_tokens,
-            "completionTokens": usage.completion_tokens,
-            "reasoningTokens": usage.reasoning_tokens,
-            "cachedTokens": usage.cached_tokens,
-        }
-    })))
-}
-
-pub(super) struct CompactionOutcome {
-    pub thread: Value,
-    pub compacted_count: usize,
-    pub summary: String,
-    pub estimated_tokens_after: u64,
-}
-
-const MAX_COMPACT_TRANSCRIPT_CHARS: usize = 24_000;
-
-pub(super) async fn perform_thread_compaction(
-    state: &AppState,
-    thread_id: i64,
-    compact_all: bool,
-    req_locale: Option<&str>,
-    keep_from_id: Option<i64>,
-) -> Result<CompactionOutcome, AppError> {
-    let _lock = state
-        .agent_runtime
-        .try_lock_compaction(thread_id)
-        .ok_or_else(|| AppError::conflict("该对话正在执行上下文压缩，请稍候"))?;
-
-    let req_locale_owned = req_locale.map(str::to_string);
-    let (cfg, locale, prev_summary, prev_compacted_id, uncompacted) = state
-        .db_blocking(move |conn| {
-            let cfg = load_agent_config(conn);
-            let locale = resolve_agent_locale(conn, req_locale_owned.as_deref());
-            if !cfg.is_ready() {
-                return Err(AppError::invalid("尚未配置 AI 模型 API，无法执行上下文压缩"));
-            }
-            let row: Option<(Option<String>, i64)> = conn
-                .query_row(
-                    "SELECT context_summary, COALESCE(compacted_before_id, 0) FROM agent_threads WHERE id = ?1",
-                    [thread_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()
-                .map_err(|e| AppError::internal(e.to_string()))?;
-            let Some((prev_sum, prev_cid)) = row else {
-                return Err(AppError::not_found("对话不存在"));
-            };
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, role, content FROM agent_messages WHERE thread_id = ?1 AND id > ?2 ORDER BY id ASC",
-                )
-                .map_err(|e| AppError::internal(e.to_string()))?;
-            let rows: Vec<(i64, String, String)> = stmt
-                .query_map(params![thread_id, prev_cid], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                })
-                .map_err(|e| AppError::internal(e.to_string()))?
-                .filter_map(|r| r.ok())
-                .collect();
-            Ok((cfg, locale, prev_sum.unwrap_or_default(), prev_cid, rows))
-        })
-        .await?;
-
-    if uncompacted.len() < 2 {
-        return Err(AppError::invalid(
-            "当前未压缩的消息少于 2 条，暂无需压缩",
-        ));
-    }
-
-    let mut split_idx = if !compact_all && uncompacted.len() >= 4 {
-        uncompacted.len() - 2
-    } else {
-        uncompacted.len()
-    };
-    if let Some(kid) = keep_from_id {
-        let keep_idx = uncompacted
-            .iter()
-            .position(|(id, _, _)| *id >= kid)
-            .unwrap_or(uncompacted.len());
-        split_idx = split_idx.min(keep_idx);
-    }
-    if split_idx == 0 {
-        return Err(AppError::invalid(
-            "当前没有可安全压缩的历史消息（已保留本轮活跃消息）",
-        ));
-    }
-    let to_compact = &uncompacted[..split_idx];
-    let kept = &uncompacted[split_idx..];
-    let new_compacted_before_id = to_compact
-        .last()
-        .map(|(id, _, _)| *id)
-        .unwrap_or(prev_compacted_id);
-
-    let mut transcript = String::new();
-    let (prev_hdr, turn_hdr, user_lbl, asst_lbl, compact_sys) = match locale {
-        "en-US" => (
-            "[Previously compacted context summary]\n",
-            "[Conversation turns to merge and compact]\n",
-            "User",
-            "Assistant",
-            "You are the context compaction engine for the VRChat/Unity modding AI assistant. Distill the conversation history into a concise, structured English working-memory summary (under 700 words) preserving:\n1. Current Unity project, scene, Avatar base, and key configuration state\n2. Identified issues (pink materials, PhysBone limits, Missing Script, Shader/MA components, etc.) with exact object/asset paths\n3. Changes already executed and decisions made by the user\n4. Referenced AssetVault item IDs/names and remaining TODOs\nOutput only the summary body with no preamble.",
-        ),
-        "ja-JP" => (
-            "【これまでの圧縮済みコンテキスト要約】\n",
-            "【今回統合・圧縮する会話ログ】\n",
-            "ユーザー",
-            "AIアシスタント",
-            "あなたは VRChat/Unity 改変 AI アシスタントのコンテキスト圧縮エンジンです。会話履歴を簡潔で構造化された日本語の作業メモリ要約（900文字以内）に整理し、以下を必ず残してください：\n1. 現在の Unity プロジェクト／シーン／Avatar 素体と主要設定状態\n2. 発見された問題（ピンクマテリアル、PhysBone 超過、Missing Script、Shader/MA コンポーネント等）と具体的なオブジェクト／パス名\n3. 実行済みの変更とユーザーの決定事項\n4. 参照された AssetVault アイテム ID・名称と残りの TODO\n挨拶なしで要約本文のみを出力してください。",
-        ),
-        _ => (
-            "【此前已压缩的上下文摘要】\n",
-            "【本次需要合并压缩的对话记录】\n",
-            "用户",
-            "AI助手",
-            "你是 VRChat/Unity 改模 AI 助手的上下文压缩引擎。请将历史对话提炼成精炼、结构化的简体中文工作记忆摘要（不超过 900 字），必须保留：\n1. 当前 Unity 工程/场景/Avatar 素体与核心配置状态\n2. 已发现的问题（如粉红材质、PhysBone 超限、Missing Script、Shader/MA 组件等）及具体物体/路径名\n3. 已经执行过的修改或用户做出的决定\n4. 引用过的 AssetVault 素材 ID/名称与待办事项\n直接输出摘要正文，不要寒暄。",
-        ),
-    };
-    if !prev_summary.trim().is_empty() {
-        transcript.push_str(prev_hdr);
-        transcript.push_str(prev_summary.trim());
-        transcript.push_str("\n\n");
-    }
-    transcript.push_str(turn_hdr);
-
-    let remaining_budget = MAX_COMPACT_TRANSCRIPT_CHARS
-        .saturating_sub(transcript.chars().count())
-        .saturating_sub(120);
-    let mut selected_entries: Vec<String> = Vec::new();
-    let mut used_chars = 0usize;
-    let mut omitted_count = 0usize;
-    for (_, role, content) in to_compact.iter().rev() {
-        let who = if role == "user" { user_lbl } else { asst_lbl };
-        let entry = format!("{who}: {}\n\n", truncate_str(content, 1600));
-        let entry_chars = entry.chars().count();
-        if used_chars + entry_chars > remaining_budget && !selected_entries.is_empty() {
-            omitted_count += 1;
-            continue;
-        }
-        used_chars += entry_chars;
-        selected_entries.push(entry);
-    }
-    selected_entries.reverse();
-    if omitted_count > 0 {
-        transcript.push_str(&match locale {
-            "en-US" => format!("[Note: {omitted_count} older message(s) omitted due to compaction budget]\n\n"),
-            "ja-JP" => format!("【注：{omitted_count} 件の古いメッセージは予算上限のため省略】\n\n"),
-            _ => format!("【注：因压缩长度上限，已省略更早的 {omitted_count} 条消息】\n\n"),
-        });
-    }
-    for entry in selected_entries {
-        transcript.push_str(&entry);
-    }
-
-    let msgs = vec![
-        json!({
-            "role": "system",
-            "content": compact_sys
-        }),
-        json!({
-            "role": "user",
-            "content": transcript,
-        }),
-    ];
-
-    let client = state.booth.client();
-    let (summary, usage) = call_llm_simple(&client, &cfg, &msgs, 1200, 60).await?;
-    if summary.trim().is_empty() {
-        return Err(AppError::upstream("上下文压缩返回了空摘要"));
-    }
-
-    let mut est_after = estimate_tokens(&summary) + 600;
-    for (_, _, c) in kept {
-        est_after += estimate_tokens(c);
-    }
-
-    let summary_for_db = summary.clone();
-    let cfg_for_db = cfg.clone();
-    let usage_for_db = usage.clone();
-    let updated_thread = state
-        .db_blocking(move |conn| {
-            let now = now_iso();
-            conn.execute(
-                "UPDATE agent_threads SET context_summary = ?1, compacted_before_id = ?2, \
-                 last_prompt_tokens = ?3, total_prompt_tokens = COALESCE(total_prompt_tokens,0) + ?4, \
-                 total_completion_tokens = COALESCE(total_completion_tokens,0) + ?5, \
-                 updated_at = ?6 WHERE id = ?7",
-                params![
-                    summary_for_db,
-                    new_compacted_before_id,
-                    est_after as i64,
-                    usage_for_db.prompt_tokens as i64,
-                    usage_for_db.completion_tokens as i64,
-                    now,
-                    thread_id,
-                ],
-            )
-            .map_err(|e| AppError::internal(e.to_string()))?;
-            record_usage_log(
-                conn,
-                Some(thread_id),
-                &cfg_for_db,
-                usage_for_db.prompt_tokens,
-                usage_for_db.completion_tokens,
-                usage_for_db.reasoning_tokens,
-                usage_for_db.cached_tokens,
-            );
-            thread_json(conn, thread_id)?.ok_or_else(|| AppError::not_found("对话不存在"))
-        })
-        .await?;
-
-    Ok(CompactionOutcome {
-        thread: updated_thread,
-        compacted_count: to_compact.len(),
-        summary,
-        estimated_tokens_after: est_after,
-    })
-}
-
-pub(super) async fn compact_thread_handler(
-    State(state): State<AppState>,
-    Path(thread_id): Path<i64>,
-    body: Option<Json<Value>>,
-) -> ApiResult<Json<Value>> {
-    let compact_all = body
-        .as_ref()
-        .and_then(|b| b.get("compactAll"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let req_locale = body
-        .as_ref()
-        .and_then(|b| b.get("locale"))
-        .and_then(|v| v.as_str());
-
-    let outcome =
-        perform_thread_compaction(&state, thread_id, compact_all, req_locale, None).await?;
-
-    Ok(Json(json!({
-        "ok": true,
-        "thread": outcome.thread,
-        "compactedCount": outcome.compacted_count,
-        "summary": outcome.summary,
-        "estimatedTokensAfter": outcome.estimated_tokens_after,
-    })))
 }
 
 fn build_attached_items_context(conn: &Connection, item_ids: &[i64]) -> String {
@@ -1839,118 +1125,6 @@ fn process_raw_attachments(
         }
     }
     Ok((stored_attachments, turn_image_data_urls, attached_item_ids))
-}
-
-pub(super) fn stream_from_run(
-    run: Arc<ActiveAgentRun>,
-    after_seq: u64,
-) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
-    let (replayed, rx, already_finished) = run.subscribe_from(after_seq);
-    let pending_replay = if !already_finished && after_seq > 0 {
-        run.pending_interaction_for_replay_with_seq(after_seq)
-            .filter(|(seq, _, _)| !replayed.iter().any(|ev| ev.seq == *seq))
-    } else {
-        None
-    };
-
-    struct StreamState {
-        run: Arc<ActiveAgentRun>,
-        replayed: std::collections::VecDeque<BufferedSseEvent>,
-        pending_replay: Option<(u64, &'static str, Value)>,
-        rx: tokio::sync::broadcast::Receiver<BufferedSseEvent>,
-        last_sent_seq: u64,
-        done: bool,
-        already_finished: bool,
-    }
-
-    let init = StreamState {
-        run,
-        replayed: replayed.into_iter().collect(),
-        pending_replay,
-        rx,
-        last_sent_seq: after_seq,
-        done: false,
-        already_finished,
-    };
-
-    let stream = futures_util::stream::unfold(init, |mut st| async move {
-        if let Some(ev) = st.replayed.pop_front() {
-            if ev.seq > st.last_sent_seq {
-                st.last_sent_seq = ev.seq;
-            }
-            if ev.event == "run_end" {
-                st.done = true;
-            }
-            let sse_ev = Event::default()
-                .id(ev.seq.to_string())
-                .event(ev.event)
-                .data(ev.data);
-            return Some((Ok(sse_ev), st));
-        }
-
-        if let Some((seq, ev_name, payload)) = st.pending_replay.take() {
-            if !st.done {
-                if seq > st.last_sent_seq {
-                    st.last_sent_seq = seq;
-                }
-                // Omit `id` when replaying an interaction evicted before `last_sent_seq` so client seq-dedup keeps it.
-                let sse_ev = if seq >= st.last_sent_seq {
-                    Event::default()
-                        .id(seq.to_string())
-                        .event(ev_name)
-                        .data(payload.to_string())
-                } else {
-                    Event::default()
-                        .event(ev_name)
-                        .data(payload.to_string())
-                };
-                return Some((Ok(sse_ev), st));
-            }
-        }
-
-        if st.done || st.already_finished {
-            return None;
-        }
-
-        loop {
-            match st.rx.recv().await {
-                Ok(ev) => {
-                    if ev.seq <= st.last_sent_seq {
-                        continue;
-                    }
-                    st.last_sent_seq = ev.seq;
-                    if ev.event == "run_end" {
-                        st.done = true;
-                    }
-                    let sse_ev = Event::default()
-                        .id(ev.seq.to_string())
-                        .event(ev.event)
-                        .data(ev.data);
-                    return Some((Ok(sse_ev), st));
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                    let (replayed, new_rx, finished) = st.run.subscribe_from(st.last_sent_seq);
-                    st.rx = new_rx;
-                    st.replayed.extend(replayed);
-                    if finished {
-                        st.already_finished = true;
-                    } else if st.pending_replay.is_none() {
-                        st.pending_replay = st
-                            .run
-                            .pending_interaction_for_replay_with_seq(st.last_sent_seq)
-                            .filter(|(seq, _, _)| !st.replayed.iter().any(|ev| ev.seq == *seq));
-                    }
-                    let sse_ev = Event::default()
-                        .event("resync")
-                        .data(json!({ "skipped": skipped }).to_string());
-                    return Some((Ok(sse_ev), st));
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
-            }
-        }
-    });
-
-    Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
 pub(super) async fn chat_in_thread_stream(
@@ -2645,16 +1819,22 @@ pub(super) async fn chat_in_thread_stream(
                     },
                 );
                 let call_res = tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut cancel_rx) => None,
                     res = call_fut => Some(res),
-                    _ = async {
-                        while !*cancel_rx.borrow() {
-                            if cancel_rx.changed().await.is_err() {
-                                break;
-                            }
-                        }
-                    } => None,
                 };
                 let Some(call_res) = call_res else {
+                    run_bg.emit(
+                        "step",
+                        &json!({
+                            "id": llm_step_id,
+                            "kind": "llm",
+                            "label": llm_label,
+                            "status": "error",
+                            "summary": "已由用户取消",
+                            "durationMs": round_start.elapsed().as_millis() as u64,
+                        }),
+                    );
                     break;
                 };
 
@@ -2684,7 +1864,7 @@ pub(super) async fn chat_in_thread_stream(
                         }
                         let rt2 = Arc::clone(&run_bg);
                         let rc2 = Arc::clone(&run_bg);
-                        match call_llm_chat_stream(
+                        let retry_fut = call_llm_chat_stream(
                             &client,
                             &cfg,
                             &llm_messages,
@@ -2696,9 +1876,26 @@ pub(super) async fn chat_in_thread_stream(
                             |c| {
                                 rc2.emit("content", &json!({ "delta": c }));
                             },
-                        )
-                        .await
-                        {
+                        );
+                        let Some(retry_res) = (tokio::select! {
+                            biased;
+                            _ = wait_cancelled(&mut cancel_rx) => None,
+                            res = retry_fut => Some(res),
+                        }) else {
+                            run_bg.emit(
+                                "step",
+                                &json!({
+                                    "id": llm_step_id,
+                                    "kind": "llm",
+                                    "label": llm_label,
+                                    "status": "error",
+                                    "summary": "已由用户取消",
+                                    "durationMs": round_start.elapsed().as_millis() as u64,
+                                }),
+                            );
+                            break;
+                        };
+                        match retry_res {
                             Ok(v) => v,
                             Err(err2) => {
                                 run_bg.emit(
@@ -2728,7 +1925,7 @@ pub(super) async fn chat_in_thread_stream(
                         use_tools = false;
                         let rt2 = Arc::clone(&run_bg);
                         let rc2 = Arc::clone(&run_bg);
-                        match call_llm_chat_stream(
+                        let retry_fut = call_llm_chat_stream(
                             &client,
                             &cfg,
                             &llm_messages,
@@ -2740,9 +1937,26 @@ pub(super) async fn chat_in_thread_stream(
                             |c| {
                                 rc2.emit("content", &json!({ "delta": c }));
                             },
-                        )
-                        .await
-                        {
+                        );
+                        let Some(retry_res) = (tokio::select! {
+                            biased;
+                            _ = wait_cancelled(&mut cancel_rx) => None,
+                            res = retry_fut => Some(res),
+                        }) else {
+                            run_bg.emit(
+                                "step",
+                                &json!({
+                                    "id": llm_step_id,
+                                    "kind": "llm",
+                                    "label": llm_label,
+                                    "status": "error",
+                                    "summary": "已由用户取消",
+                                    "durationMs": round_start.elapsed().as_millis() as u64,
+                                }),
+                            );
+                            break;
+                        };
+                        match retry_res {
                             Ok(v) => v,
                             Err(err2) => {
                                 run_bg.emit(
@@ -3405,15 +2619,41 @@ pub(super) async fn chat_in_thread_stream(
                             )
                         } else {
                             let t0 = Instant::now();
-                            let outcome = execute_agent_tool(
+                            let tool_fut = execute_agent_tool(
                                 &state,
                                 &cfg,
                                 &fn_name,
                                 &parsed_args,
                                 ctx_project_path.as_deref(),
                                 locale,
-                            )
-                            .await;
+                            );
+                            let Some(outcome) = (tokio::select! {
+                                biased;
+                                _ = wait_cancelled(&mut cancel_rx) => None,
+                                res = tool_fut => Some(res),
+                            }) else {
+                                run_bg.emit(
+                                    "step",
+                                    &json!({
+                                        "id": tool_step_id,
+                                        "kind": "tool",
+                                        "name": fn_name,
+                                        "label": label,
+                                        "args": parsed_args,
+                                        "ok": false,
+                                        "status": "error",
+                                        "summary": "已由用户取消",
+                                        "durationMs": t0.elapsed().as_millis() as u64,
+                                    }),
+                                );
+                                let cancel_payload = json!({
+                                    "threadId": thread_id,
+                                    "runId": run_bg.run_id,
+                                });
+                                run_bg.emit("cancelled", &cancel_payload);
+                                run_guard.reason = "cancelled";
+                                return;
+                            };
                             let duration_ms = t0.elapsed().as_millis() as u64;
                             (
                                 outcome.ok,
@@ -3534,7 +2774,7 @@ pub(super) async fn chat_in_thread_stream(
                 let rt = Arc::clone(&run_bg);
                 let rc = Arc::clone(&run_bg);
                 let mut need_sep = !thinking_all.is_empty();
-                match call_llm_chat_stream(
+                let sum_fut = call_llm_chat_stream(
                     &client,
                     &cfg,
                     &llm_messages,
@@ -3550,9 +2790,32 @@ pub(super) async fn chat_in_thread_stream(
                     |c| {
                         rc.emit("content", &json!({ "delta": c }));
                     },
-                )
-                .await
-                {
+                );
+                let Some(sum_res) = (tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut cancel_rx) => None,
+                    res = sum_fut => Some(res),
+                }) else {
+                    run_bg.emit(
+                        "step",
+                        &json!({
+                            "id": sum_step_id,
+                            "kind": "llm",
+                            "label": sum_label,
+                            "status": "error",
+                            "summary": "已由用户取消",
+                            "durationMs": t_sum.elapsed().as_millis() as u64,
+                        }),
+                    );
+                    let cancel_payload = json!({
+                        "threadId": thread_id,
+                        "runId": run_bg.run_id,
+                    });
+                    run_bg.emit("cancelled", &cancel_payload);
+                    run_guard.reason = "cancelled";
+                    return;
+                };
+                match sum_res {
                     Ok(sum_turn) => {
                         accumulate_usage(
                             &sum_turn.usage,

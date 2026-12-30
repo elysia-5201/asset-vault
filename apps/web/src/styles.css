@@ -2614,6 +2614,38 @@ body.mod-dragging-cursor, body.mod-dragging-cursor * { cursor: grabbing !importa
   gap: 8px;
   opacity: 0.78;
 }
+.agent-compacted-history-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px;
+  border: 1px dashed var(--line-hi);
+  border-radius: 9px;
+  background: var(--surface-inset);
+  opacity: 0.78;
+}
+.agent-compacted-divider {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 12px;
+  border: 1px dashed var(--line-hi);
+  border-radius: 999px;
+  background: var(--surface-inset);
+  color: var(--fg-dim);
+  font-size: 11.5px;
+  font-weight: 550;
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.agent-compacted-divider:hover {
+  background: var(--bg-panel);
+  border-color: var(--accent);
+  color: var(--fg);
+}
 
 /* Status bar (context meter + compact + quota) */
 .agent-status-bar {

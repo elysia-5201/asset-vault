@@ -1,20 +1,24 @@
+mod compaction;
 pub mod config;
 mod mcp;
+mod prompt_optimizer;
 pub mod runtime;
+mod sse;
 mod stream;
 mod threads;
 mod tools;
+mod xray;
 
+use self::compaction::compact_thread_handler;
 use self::config::{get_quota_handler, test_connection};
 use self::mcp::{mcp_info_handler, mcp_rpc_handler};
+use self::prompt_optimizer::optimize_prompt_handler;
 use self::runtime::{
     attach_run_stream_handler, cancel_run_handler, delete_followup_handler,
     enqueue_followup_handler, get_run_status_handler, resolve_interaction_handler,
     steer_run_handler,
 };
-use self::stream::{
-    chat_in_thread, chat_in_thread_stream, compact_thread_handler, optimize_prompt_handler,
-};
+use self::stream::{chat_in_thread, chat_in_thread_stream};
 use self::threads::{
     create_thread, delete_skill_handler, delete_thread, delete_thread_goal,
     get_attachment_handler, list_messages, list_skills_handler, list_threads, put_thread_goal,
@@ -81,15 +85,16 @@ pub fn router() -> Router<AppState> {
 
 #[cfg(test)]
 mod tests {
+    use super::compaction::prune_old_tool_results;
     use super::config::{
         infer_model_context_window, locale_prompt_rule, normalize_agent_locale, UnityWritePolicy,
     };
     use super::runtime::{
         AgentRuntimeHub, ApprovalDecision, AskUserAnswer, InteractionResponse,
     };
-    use super::stream::{compute_context_breakdown, prune_old_tool_results};
     use super::threads::{normalize_goal_value, parse_goal_max_rounds, thread_json};
     use super::tools::tool_display_label;
+    use super::xray::compute_context_breakdown;
     use rusqlite::{params, Connection};
     use serde_json::json;
 
@@ -504,5 +509,263 @@ mod tests {
         assert_eq!(th_after["contextBreakdown"]["goal"], goal_tokens);
         assert_eq!(th_after["contextBreakdown"]["prunedSaved"], pruned_saved);
         assert_eq!(th_after["contextBreakdown"]["totalEstimated"], total);
+    }
+
+    #[test]
+    fn test_try_start_run_rejects_duplicate_and_remove_run_cancels() {
+        let hub = AgentRuntimeHub::new();
+        let run1 = hub
+            .try_start_run(101)
+            .expect("first try_start_run should succeed");
+        assert!(!run1.is_cancelled());
+
+        // Duplicate start while unfinished must be rejected
+        assert!(hub.try_start_run(101).is_none());
+
+        // remove_run must cancel and remove the active run
+        assert!(hub.remove_run(101));
+        assert!(run1.is_cancelled());
+        assert!(hub.get_run(101).is_none());
+
+        // Removing again returns false
+        assert!(!hub.remove_run(101));
+
+        // After removal, try_start_run succeeds again with a fresh run
+        let run2 = hub
+            .try_start_run(101)
+            .expect("try_start_run after remove_run should succeed");
+        assert_ne!(run1.run_id, run2.run_id);
+        assert!(!run2.is_cancelled());
+    }
+
+    #[test]
+    fn test_try_finish_if_idle_and_queue_rejects_after_finish() {
+        let hub = AgentRuntimeHub::new();
+        let run = hub.try_start_run(202).unwrap();
+
+        // Queued followup prevents finishing
+        let (_f, _flist) = run
+            .try_push_followup("check physbones".to_string(), vec![])
+            .expect("followup push before finish should succeed");
+        assert!(!run.try_finish_if_idle());
+
+        // Drain followup; now queued steer still prevents finishing
+        assert!(run.pop_followup().is_some());
+        let _s = run
+            .try_push_steer("pause after read".to_string(), vec![])
+            .expect("steer push before finish should succeed");
+        assert!(!run.try_finish_if_idle());
+
+        // Once both queues are drained, try_finish_if_idle succeeds
+        let drained = run.drain_steers();
+        assert_eq!(drained.len(), 1);
+        assert!(run.try_finish_if_idle());
+
+        // After finish, both steer and followup pushes are rejected with "run_finished"
+        assert_eq!(
+            run.try_push_steer("too late".to_string(), vec![]).unwrap_err(),
+            "run_finished"
+        );
+        assert_eq!(
+            run.try_push_followup("too late".to_string(), vec![])
+                .unwrap_err(),
+            "run_finished"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_emit_interaction_sets_seq_atomically_and_validates_ask_user() {
+        let hub = AgentRuntimeHub::new();
+        let run = hub.try_start_run(303).unwrap();
+
+        // 1. emit_approval_request assigns seq > 0 atomically and is replayable from seq=0
+        let approval_id = "appr-1".to_string();
+        let (appr_seq, appr_rx) =
+            run.emit_approval_request(approval_id.clone(), json!({ "toolName": "ma_setup" }));
+        assert!(appr_seq > 0);
+        let replay_appr = run
+            .pending_interaction_for_replay_with_seq(0)
+            .expect("approval interaction should be replayable from seq=0");
+        assert_eq!(replay_appr.0, appr_seq);
+        assert_eq!(replay_appr.1, "approval_request");
+        assert_eq!(replay_appr.2["interactionId"], approval_id);
+
+        hub.resolve_interaction(
+            303,
+            &approval_id,
+            InteractionResponse::Approval(ApprovalDecision::ApproveOnce),
+        )
+        .unwrap();
+        assert_eq!(appr_rx.await.unwrap(), ApprovalDecision::ApproveOnce);
+
+        // 2. emit_ask_user_request assigns seq > 0 atomically and is replayable from seq=0
+        let ask_id = "ask-1".to_string();
+        let (ask_seq, ask_rx) = run.emit_ask_user_request(
+            ask_id.clone(),
+            json!({
+                "question": "Select one option",
+                "multiSelect": false,
+                "allowCustom": false,
+                "options": [
+                    { "id": "opt_a", "label": "A" },
+                    { "id": "opt_b", "label": "B" }
+                ]
+            }),
+        );
+        assert!(ask_seq > appr_seq);
+        let replay_ask = run
+            .pending_interaction_for_replay_with_seq(0)
+            .expect("ask_user interaction should be replayable from seq=0");
+        assert_eq!(replay_ask.0, ask_seq);
+        assert_eq!(replay_ask.1, "ask_user_request");
+        assert_eq!(replay_ask.2["interactionId"], ask_id);
+
+        // Reject multi-select when multiSelect: false
+        assert!(hub
+            .resolve_interaction(
+                303,
+                &ask_id,
+                InteractionResponse::AskUser(AskUserAnswer {
+                    selected_ids: vec!["opt_a".to_string(), "opt_b".to_string()],
+                    custom_text: None,
+                }),
+            )
+            .is_err());
+
+        // Reject customText when allowCustom: false
+        assert!(hub
+            .resolve_interaction(
+                303,
+                &ask_id,
+                InteractionResponse::AskUser(AskUserAnswer {
+                    selected_ids: vec!["opt_a".to_string()],
+                    custom_text: Some("custom answer".to_string()),
+                }),
+            )
+            .is_err());
+
+        // Reject unknown option ID
+        assert!(hub
+            .resolve_interaction(
+                303,
+                &ask_id,
+                InteractionResponse::AskUser(AskUserAnswer {
+                    selected_ids: vec!["opt_unknown".to_string()],
+                    custom_text: None,
+                }),
+            )
+            .is_err());
+
+        // Reject empty answer
+        assert!(hub
+            .resolve_interaction(
+                303,
+                &ask_id,
+                InteractionResponse::AskUser(AskUserAnswer {
+                    selected_ids: vec![],
+                    custom_text: Some("   ".to_string()),
+                }),
+            )
+            .is_err());
+
+        // PendingInteraction must have been restored on every validation failure,
+        // so a subsequent valid answer still succeeds.
+        assert!(run.pending_interaction_payload().is_some());
+        hub.resolve_interaction(
+            303,
+            &ask_id,
+            InteractionResponse::AskUser(AskUserAnswer {
+                selected_ids: vec!["opt_b".to_string()],
+                custom_text: None,
+            }),
+        )
+        .expect("valid answer after validation failures should succeed");
+
+        let ans = ask_rx.await.unwrap();
+        assert_eq!(ans.selected_ids, vec!["opt_b".to_string()]);
+        assert!(ans.custom_text.is_none());
+    }
+
+    #[test]
+    fn test_goal_revision_cas_and_migration_v15() {
+        let conn = Connection::open_in_memory().unwrap();
+        av_db::migrate::migrate(&conn).unwrap();
+
+        assert_eq!(av_db::migrate::SCHEMA_VERSION, 15);
+        let schema_ver: String = conn
+            .query_row(
+                "SELECT value FROM schema_meta WHERE key = 'version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(schema_ver, "15");
+
+        let has_goal_rev_col: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('agent_threads') WHERE name = 'goal_revision'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_goal_rev_col, 1);
+
+        conn.execute(
+            "INSERT INTO agent_threads(project_key, project_name, title, created_at, updated_at) \
+             VALUES ('__global__', 'Test', 'CAS Thread', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let tid = conn.last_insert_rowid();
+
+        let initial_rev: i64 = conn
+            .query_row(
+                "SELECT goal_revision FROM agent_threads WHERE id = ?1",
+                [tid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(initial_rev, 0);
+
+        // Matching revision succeeds and increments goal_revision
+        let goal_v1 = json!({ "objective": "step 1", "phase": "active", "steps": [] }).to_string();
+        let updated = conn
+            .execute(
+                "UPDATE agent_threads SET goal_json = ?1, goal_revision = goal_revision + 1 \
+                 WHERE id = ?2 AND goal_revision = ?3",
+                params![goal_v1, tid, initial_rev],
+            )
+            .unwrap();
+        assert_eq!(updated, 1);
+
+        let rev_after: i64 = conn
+            .query_row(
+                "SELECT goal_revision FROM agent_threads WHERE id = ?1",
+                [tid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rev_after, 1);
+
+        // Stale revision affects 0 rows
+        let goal_stale = json!({ "objective": "stale", "phase": "active", "steps": [] }).to_string();
+        let stale_updated = conn
+            .execute(
+                "UPDATE agent_threads SET goal_json = ?1, goal_revision = goal_revision + 1 \
+                 WHERE id = ?2 AND goal_revision = ?3",
+                params![goal_stale, tid, initial_rev],
+            )
+            .unwrap();
+        assert_eq!(stale_updated, 0);
+
+        // Stored goal remains v1
+        let stored_goal: String = conn
+            .query_row(
+                "SELECT goal_json FROM agent_threads WHERE id = ?1",
+                [tid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_goal, goal_v1);
     }
 }

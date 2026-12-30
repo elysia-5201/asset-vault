@@ -124,12 +124,18 @@ export function cancelAgentRun(threadId: number): Promise<{ ok: boolean; cancell
 export function updateAgentGoal(
   threadId: number,
   goal: Partial<AgentGoal> & { objective: string },
-): Promise<{ ok: boolean; thread: AgentThread; goal: AgentGoal }> {
-  return request("PUT", `/agent/threads/${threadId}/goal`, goal);
+  expectedRevision?: number,
+): Promise<{ ok: boolean; thread: AgentThread; goal: AgentGoal; goalRevision?: number }> {
+  const payload = expectedRevision !== undefined ? { ...goal, expectedRevision } : goal;
+  return request("PUT", `/agent/threads/${threadId}/goal`, payload);
 }
 
-export function clearAgentGoal(threadId: number): Promise<{ ok: boolean; thread: AgentThread }> {
-  return request("DELETE", `/agent/threads/${threadId}/goal`);
+export function clearAgentGoal(
+  threadId: number,
+  expectedRevision?: number,
+): Promise<{ ok: boolean; thread: AgentThread; goalRevision?: number }> {
+  const qs = expectedRevision !== undefined ? queryString({ expectedRevision }) : "";
+  return request("DELETE", `/agent/threads/${threadId}/goal${qs}`);
 }
 
 export function getAgentRunStatus(threadId: number): Promise<AgentRunStatus> {

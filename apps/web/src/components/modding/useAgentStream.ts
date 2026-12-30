@@ -822,6 +822,7 @@ export function useAgentStream(params: UseAgentStreamParams) {
     let receivedUserMessage = false;
     let receivedDone = false;
     let streamErrorText = "";
+    let keepActiveRun = false;
     let threadId = activeThreadId;
 
     try {
@@ -900,7 +901,19 @@ export function useAgentStream(params: UseAgentStreamParams) {
                 setMessages(msgRes.messages);
                 setQueuedFollowups(latestStatus.queuedFollowups ?? []);
                 setPendingSteers(latestStatus.pendingSteers ?? []);
-                if (!latestStatus.active) {
+                if (latestStatus.active) {
+                  keepActiveRun = true;
+                  if (latestStatus.pendingInteraction?.kind === "approval") {
+                    setPendingApproval(latestStatus.pendingInteraction.payload);
+                    setPendingAskUser(null);
+                  } else if (latestStatus.pendingInteraction?.kind === "ask_user") {
+                    setPendingAskUser(latestStatus.pendingInteraction.payload);
+                    setPendingApproval(null);
+                  } else {
+                    setPendingApproval(null);
+                    setPendingAskUser(null);
+                  }
+                } else {
                   setOptimisticUser(null);
                   setLiveThinking("");
                   setLiveContent("");
@@ -916,7 +929,7 @@ export function useAgentStream(params: UseAgentStreamParams) {
               // ignore transient sync errors
             }
           }
-          if ((!receivedDone || streamErrorText) && streamAbortRef.current === ctl) {
+          if ((!receivedDone || streamErrorText) && streamAbortRef.current === ctl && !keepActiveRun) {
             setOptimisticUser(null);
             setLiveThinking("");
             setLiveContent("");
@@ -953,7 +966,7 @@ export function useAgentStream(params: UseAgentStreamParams) {
         }
       }
     } finally {
-      if (streamAbortRef.current === ctl) {
+      if (!keepActiveRun && streamAbortRef.current === ctl) {
         streamAbortRef.current = null;
         activeStreamThreadIdRef.current = null;
         setPendingApproval(null);
@@ -990,12 +1003,14 @@ export function useAgentStream(params: UseAgentStreamParams) {
     streamAbortRef.current = ctl;
     let receivedDone = false;
     let streamErrorText = "";
+    let keepActiveRun = false;
+    const threadId = activeThreadId;
 
     try {
-      activeStreamThreadIdRef.current = activeThreadId;
+      activeStreamThreadIdRef.current = threadId;
       lastEventSeqRef.current = 0;
       await streamAgentChat(
-        activeThreadId,
+        threadId,
         {
           regenerate: true,
           skillIds: pinnedSkillIds,
@@ -1008,7 +1023,7 @@ export function useAgentStream(params: UseAgentStreamParams) {
           },
         },
         buildStreamHandlers({
-          threadId: activeThreadId,
+          threadId,
           onFinished: () => { receivedDone = true; },
           onStreamErr: (msg) => { streamErrorText = msg; },
         }),
@@ -1023,6 +1038,78 @@ export function useAgentStream(params: UseAgentStreamParams) {
         setMessages(prevMessages);
       }
     } catch (e) {
+      if (
+        !ctl.signal.aborted
+        && !receivedDone
+        && !streamErrorText
+        && streamAbortRef.current === ctl
+        && activeStreamThreadIdRef.current === threadId
+      ) {
+        const { reconnected, lastError } = await reconnectWithBackoff(threadId, ctl, {
+          onFinished: () => { receivedDone = true; },
+          onStreamErr: (msg) => { streamErrorText = msg; },
+          isDone: () => receivedDone,
+          hasStreamErr: () => Boolean(streamErrorText),
+        });
+        if (reconnected) {
+          let syncedFromServer = false;
+          if (!receivedDone && activeStreamThreadIdRef.current === threadId) {
+            const gen = attachGenRef.current;
+            try {
+              const [latestStatus, msgRes] = await Promise.all([
+                getAgentRunStatus(threadId),
+                getAgentMessages(threadId),
+              ]);
+              if (activeStreamThreadIdRef.current === threadId && attachGenRef.current === gen) {
+                setMessages(msgRes.messages);
+                syncedFromServer = true;
+                setQueuedFollowups(latestStatus.queuedFollowups ?? []);
+                setPendingSteers(latestStatus.pendingSteers ?? []);
+                if (latestStatus.active) {
+                  keepActiveRun = true;
+                  if (latestStatus.pendingInteraction?.kind === "approval") {
+                    setPendingApproval(latestStatus.pendingInteraction.payload);
+                    setPendingAskUser(null);
+                  } else if (latestStatus.pendingInteraction?.kind === "ask_user") {
+                    setPendingAskUser(latestStatus.pendingInteraction.payload);
+                    setPendingApproval(null);
+                  } else {
+                    setPendingApproval(null);
+                    setPendingAskUser(null);
+                  }
+                } else {
+                  setOptimisticUser(null);
+                  setLiveThinking("");
+                  setLiveContent("");
+                  setLiveSteps([]);
+                  setPendingApproval(null);
+                  setPendingAskUser(null);
+                  interactionBusyRef.current = false;
+                  setInteractionBusy(false);
+                  setSending(false);
+                }
+              }
+            } catch {
+              // ignore transient sync errors
+            }
+          }
+          if ((!receivedDone || streamErrorText) && streamAbortRef.current === ctl && !keepActiveRun) {
+            setOptimisticUser(null);
+            setLiveThinking("");
+            setLiveContent("");
+            setLiveSteps([]);
+            if (!receivedDone && !syncedFromServer) {
+              setMessages(prevMessages);
+              const msg = streamErrorText || "Stream interrupted";
+              setErrorMsg(msg);
+              onToast("bad", tw("ag.sendErr", { err: msg }));
+            }
+          }
+          return;
+        }
+        e = lastError ?? e;
+      }
+
       if (streamAbortRef.current === ctl) {
         setOptimisticUser(null);
         setLiveThinking("");
@@ -1040,7 +1127,7 @@ export function useAgentStream(params: UseAgentStreamParams) {
         }
       }
     } finally {
-      if (streamAbortRef.current === ctl) {
+      if (!keepActiveRun && streamAbortRef.current === ctl) {
         streamAbortRef.current = null;
         activeStreamThreadIdRef.current = null;
         setPendingApproval(null);

@@ -6,6 +6,7 @@ import {
   useState,
 } from "react";
 import {
+  ApiError,
   clearAgentGoal,
   createAgentThread,
   deleteAgentSkill,
@@ -423,21 +424,39 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
 
   const handleToggleGoalPause = async () => {
     if (!activeThread || !activeThread.goal || goalBusy || goalBusyRef.current) return;
+    const reqThreadId = activeThread.id;
     const currentGoal = activeThread.goal;
     const nextPhase = currentGoal.phase === "active" ? "paused" : "active";
+    const expectedRevision = activeThread.goalRevision;
     goalBusyRef.current = true;
     setGoalBusy(true);
     try {
-      const res = await updateAgentGoal(activeThread.id, {
-        ...currentGoal,
-        phase: nextPhase,
-      });
+      const res = await updateAgentGoal(
+        reqThreadId,
+        {
+          ...currentGoal,
+          phase: nextPhase,
+        },
+        expectedRevision,
+      );
       setThreads((prev) =>
-        prev.map((t) => (t.id === res.thread.id ? { ...res.thread, goal: res.goal } : t)),
+        prev.map((t) => (
+          t.id === res.thread.id
+            ? { ...res.thread, goal: res.goal, goalRevision: res.goalRevision ?? res.thread.goalRevision }
+            : t
+        )),
       );
       onToast("info", tw(nextPhase === "paused" ? "ag.goalPausedToast" : "ag.goalResumedToast"));
     } catch (e) {
-      onToast("bad", tw("ag.goalUpdateErr", { err: describeError(e) }));
+      if (e instanceof ApiError && e.status === 409) {
+        if (activeThreadIdRef.current === reqThreadId) {
+          const gen = ++loadGenRef.current;
+          await loadThreadMessages(reqThreadId, gen);
+          onToast("info", tw("ag.goalConflictRefreshed"));
+        }
+      } else {
+        onToast("bad", tw("ag.goalUpdateErr", { err: describeError(e) }));
+      }
     } finally {
       goalBusyRef.current = false;
       setGoalBusy(false);
@@ -446,16 +465,30 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
 
   const handleClearGoal = async () => {
     if (!activeThread || !activeThread.goal || goalBusy || goalBusyRef.current) return;
+    const reqThreadId = activeThread.id;
+    const expectedRevision = activeThread.goalRevision;
     goalBusyRef.current = true;
     setGoalBusy(true);
     try {
-      const res = await clearAgentGoal(activeThread.id);
+      const res = await clearAgentGoal(reqThreadId, expectedRevision);
       setThreads((prev) =>
-        prev.map((t) => (t.id === res.thread.id ? { ...res.thread, goal: null } : t)),
+        prev.map((t) => (
+          t.id === res.thread.id
+            ? { ...res.thread, goal: null, goalRevision: res.goalRevision ?? res.thread.goalRevision }
+            : t
+        )),
       );
       onToast("info", tw("ag.goalClearedToast"));
     } catch (e) {
-      onToast("bad", tw("ag.goalUpdateErr", { err: describeError(e) }));
+      if (e instanceof ApiError && e.status === 409) {
+        if (activeThreadIdRef.current === reqThreadId) {
+          const gen = ++loadGenRef.current;
+          await loadThreadMessages(reqThreadId, gen);
+          onToast("info", tw("ag.goalConflictRefreshed"));
+        }
+      } else {
+        onToast("bad", tw("ag.goalUpdateErr", { err: describeError(e) }));
+      }
     } finally {
       goalBusyRef.current = false;
       setGoalBusy(false);
@@ -1270,6 +1303,7 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
         compactedMsgs={compactedMsgs}
         activeMsgs={activeMsgs}
         compactedBeforeId={compactedBeforeId}
+        contextSummary={activeThread?.contextSummary}
         lastAssistantMsgId={lastAssistantMsgId}
         optimisticUser={optimisticUser}
         liveThinking={liveThinking}

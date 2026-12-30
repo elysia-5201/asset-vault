@@ -1,4 +1,4 @@
-import type { RefObject, WheelEvent } from "react";
+import { useEffect, useState, type RefObject, type WheelEvent } from "react";
 import type { AgentStreamStep } from "../../api";
 import { formatTokenCount } from "../../ai-providers";
 import type {
@@ -41,6 +41,7 @@ export type AgentMessageListProps = {
   compactedMsgs: AgentMessage[];
   activeMsgs: AgentMessage[];
   compactedBeforeId: number;
+  contextSummary?: string | null;
   lastAssistantMsgId: number | null;
   optimisticUser: OptimisticUserMessage | null;
   liveThinking: string;
@@ -83,6 +84,7 @@ export function AgentMessageList(props: AgentMessageListProps) {
     compactedMsgs,
     activeMsgs,
     compactedBeforeId,
+    contextSummary,
     lastAssistantMsgId,
     optimisticUser,
     liveThinking,
@@ -106,6 +108,13 @@ export function AgentMessageList(props: AgentMessageListProps) {
 
   const { t } = useI18n();
   const tw = useWorkbenchT();
+  const [compactedExpanded, setCompactedExpanded] = useState(false);
+
+  useEffect(() => {
+    setCompactedExpanded(false);
+  }, [activeThreadId]);
+
+  const effectiveContextSummary = contextSummary ?? activeThread?.contextSummary ?? null;
 
   const renderMessageAttachments = (atts?: AgentAttachment[]) => {
     if (!atts || atts.length === 0) return null;
@@ -247,29 +256,43 @@ export function AgentMessageList(props: AgentMessageListProps) {
           </div>
         ) : (
           <>
-            {compactedMsgs.length > 0 ? (
-              <details className="agent-compacted-banner">
-                <summary>
-                  <span>🗜️ {tw("ag.compactedSummary", { count: compactedMsgs.length })}</span>
+            {compactedBeforeId > 0 && compactedMsgs.length > 0 ? (
+              <>
+                {compactedExpanded && (
+                  <div className="agent-compacted-history-panel">
+                    {compactedMsgs.map(renderSingleMessage)}
+                  </div>
+                )}
+                <button
+                  type="button"
+                  className="agent-compacted-divider"
+                  aria-expanded={compactedExpanded}
+                  onClick={() => setCompactedExpanded((v) => !v)}
+                >
+                  <span>
+                    {compactedExpanded ? "▴" : "▾"}{" "}
+                    {compactedExpanded
+                      ? tw("ag.compactedHistoryHide")
+                      : tw("ag.compactedHistoryShow", { count: compactedMsgs.length })}
+                  </span>
                   {lastPrunedTokens > 0 && (
                     <span className="agent-pruned-tag">
                       ✂ {tw("ag.prunedBadge", { tokens: formatTokenCount(lastPrunedTokens) })}
                     </span>
                   )}
-                </summary>
-                {activeThread?.contextSummary && (
-                  <div className="agent-compacted-summary">
-                    <div className="agent-compacted-label">{tw("ag.workingMemory")}</div>
-                    <div className="agent-compacted-text">{activeThread.contextSummary}</div>
-                  </div>
+                </button>
+                {effectiveContextSummary && (
+                  <details className="agent-compacted-banner">
+                    <summary>
+                      <span>🗜️ {tw("ag.compactedSummary", { count: compactedMsgs.length })}</span>
+                    </summary>
+                    <div className="agent-compacted-summary">
+                      <div className="agent-compacted-label">{tw("ag.workingMemory")}</div>
+                      <div className="agent-compacted-text">{effectiveContextSummary}</div>
+                    </div>
+                  </details>
                 )}
-                <details className="agent-compacted-history">
-                  <summary>{tw("ag.expandCompacted", { count: compactedMsgs.length })}</summary>
-                  <div className="agent-compacted-msgs">
-                    {compactedMsgs.map(renderSingleMessage)}
-                  </div>
-                </details>
-              </details>
+              </>
             ) : lastPrunedTokens > 0 ? (
               <div className="agent-compacted-banner agent-pruned-banner">
                 <span>✂ {tw("ag.prunedBadge", { tokens: formatTokenCount(lastPrunedTokens) })}</span>

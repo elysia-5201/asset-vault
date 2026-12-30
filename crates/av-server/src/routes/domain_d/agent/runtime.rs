@@ -294,7 +294,7 @@ impl ActiveAgentRun {
     }
 
     pub fn cancel(&self) {
-        let _ = self.cancel_tx.send(true);
+        self.cancel_tx.send_replace(true);
         if let Ok(mut pending) = self.pending_interaction.lock() {
             *pending = None;
         }
