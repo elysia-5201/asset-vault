@@ -864,6 +864,7 @@ pub(super) async fn steer_run_handler(
     if message.is_empty() && attachments.is_empty() {
         return Err(ApiError(AppError::invalid("纠偏内容不能为空")));
     }
+    validate_raw_attachments(&attachments)?;
 
     let item = run
         .try_push_steer(message, attachments)

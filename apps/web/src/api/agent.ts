@@ -176,7 +176,7 @@ export function optimizeAgentPrompt(
 
 export interface AgentStreamStep {
   id: string;
-  kind: "llm" | "tool";
+  kind: "llm" | "tool" | "status";
   name?: string;
   label: string;
   status: "running" | "done" | "error";

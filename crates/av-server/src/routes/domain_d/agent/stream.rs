@@ -1848,6 +1848,7 @@ pub(super) fn stream_from_run(
     let (replayed, rx, already_finished) = run.subscribe_from(after_seq);
     let pending_replay = if !already_finished && after_seq > 0 {
         run.pending_interaction_for_replay_with_seq(after_seq)
+            .filter(|(seq, _, _)| !replayed.iter().any(|ev| ev.seq == *seq))
     } else {
         None
     };
@@ -1892,10 +1893,17 @@ pub(super) fn stream_from_run(
                 if seq > st.last_sent_seq {
                     st.last_sent_seq = seq;
                 }
-                let sse_ev = Event::default()
-                    .id(seq.to_string())
-                    .event(ev_name)
-                    .data(payload.to_string());
+                // Omit `id` when replaying an interaction evicted before `last_sent_seq` so client seq-dedup keeps it.
+                let sse_ev = if seq >= st.last_sent_seq {
+                    Event::default()
+                        .id(seq.to_string())
+                        .event(ev_name)
+                        .data(payload.to_string())
+                } else {
+                    Event::default()
+                        .event(ev_name)
+                        .data(payload.to_string())
+                };
                 return Some((Ok(sse_ev), st));
             }
         }
@@ -1929,7 +1937,8 @@ pub(super) fn stream_from_run(
                     } else if st.pending_replay.is_none() {
                         st.pending_replay = st
                             .run
-                            .pending_interaction_for_replay_with_seq(st.last_sent_seq);
+                            .pending_interaction_for_replay_with_seq(st.last_sent_seq)
+                            .filter(|(seq, _, _)| !st.replayed.iter().any(|ev| ev.seq == *seq));
                     }
                     let sse_ev = Event::default()
                         .event("resync")
@@ -2424,10 +2433,18 @@ pub(super) async fn chat_in_thread_stream(
                 // Drain mid-run user steer corrections before each LLM round.
                 let steers = run_bg.drain_steers();
                 for steer in steers {
-                    let steer_att_json = if steer.attachments.is_empty() {
+                    let (steer_stored, steer_images, _steer_item_ids) =
+                        match process_raw_attachments(&state.data_dir, steer.attachments) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                tracing::warn!("Ignoring malformed steer attachments: {}", e.message);
+                                (Vec::new(), Vec::new(), Vec::new())
+                            }
+                        };
+                    let steer_att_json = if steer_stored.is_empty() {
                         None
                     } else {
-                        Some(Value::Array(steer.attachments.clone()).to_string())
+                        Some(Value::Array(steer_stored.clone()).to_string())
                     };
                     let steer_now = now_iso();
                     let steer_msg_id = state
@@ -2456,7 +2473,7 @@ pub(super) async fn chat_in_thread_stream(
                         "content": steer.message,
                         "thinking": Value::Null,
                         "toolCalls": [],
-                        "attachments": steer.attachments,
+                        "attachments": steer_stored,
                         "createdAt": steer_now,
                     });
                     run_bg.emit(
@@ -2467,10 +2484,26 @@ pub(super) async fn chat_in_thread_stream(
                             "userMessage": steer_user_msg,
                         }),
                     );
-                    llm_messages.push(json!({
-                        "role": "user",
-                        "content": format!("[用户中途纠偏] {}", steer.message),
-                    }));
+                    if steer_images.is_empty() {
+                        llm_messages.push(json!({
+                            "role": "user",
+                            "content": format!("[用户中途纠偏] {}", steer.message),
+                        }));
+                    } else {
+                        round_has_tool_images = true;
+                        attachments_tokens += (steer_images.len() as u64) * 1024;
+                        let mut parts = vec![json!({
+                            "type": "text",
+                            "text": format!("[用户中途纠偏] {}", steer.message)
+                        })];
+                        for data_url in steer_images {
+                            parts.push(json!({
+                                "type": "image_url",
+                                "image_url": { "url": data_url }
+                            }));
+                        }
+                        llm_messages.push(json!({ "role": "user", "content": parts }));
+                    }
                 }
 
                 // Stage 1: prune older tool results (>2 rounds ago, >300 chars) in-place.

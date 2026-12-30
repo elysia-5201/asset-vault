@@ -1442,6 +1442,7 @@ export interface AgentThread {
   totalReasoningTokens?: number;
   messageCount?: number;
   goal?: AgentGoal | null;
+  goalRevision?: number;
   contextBreakdown?: AgentContextBreakdown | null;
   createdAt: string;
   updatedAt: string;
