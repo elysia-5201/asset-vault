@@ -28,6 +28,7 @@ pub fn dpapi_supported() -> bool {
     cfg!(target_os = "windows")
 }
 
+#[cfg(target_os = "windows")]
 fn b64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
@@ -52,6 +53,7 @@ fn b64_encode(input: &[u8]) -> String {
     out
 }
 
+#[cfg(target_os = "windows")]
 fn b64_decode(input: &str) -> Option<Vec<u8>> {
     let bytes = input.as_bytes();
     if bytes.len() % 4 != 0 {

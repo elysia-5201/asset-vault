@@ -58,7 +58,7 @@ fn is_supported_proxy_scheme(raw: &str) -> bool {
         || lower.starts_with("socks5h://")
 }
 
-#[cfg(any(windows, test))]
+#[cfg(target_os = "windows")]
 fn parse_windows_proxy_server(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {

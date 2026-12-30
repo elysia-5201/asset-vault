@@ -1,3 +1,4 @@
+#[cfg(target_os = "windows")]
 use av_core::secret::{is_protected_secret, DPAPI_PREFIX};
 use av_db::pool::DbPool;
 use av_server::maintenance_daemon::{
@@ -289,10 +290,10 @@ fn dpapi_secret_storage_migration_and_db_maintenance() {
     );
 
     // 2. Startup migration encrypts sensitive rows with DPAPI while leaving non-sensitive intact.
-    let migrated = migrate_plaintext_secrets_to_dpapi(&db);
+    let _migrated = migrate_plaintext_secrets_to_dpapi(&db);
     #[cfg(target_os = "windows")]
     {
-        assert_eq!(migrated, 1);
+        assert_eq!(_migrated, 1);
         let raw_in_db: String = db
             .conn()
             .unwrap()

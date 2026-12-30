@@ -29,6 +29,7 @@
     "allow-register-protocol",
     "allow-open-directory",
     "allow-open-external-url",
-    "allow-set-always-on-top"
+    "allow-set-always-on-top",
+    "allow-install-app-update"
   ]
 }

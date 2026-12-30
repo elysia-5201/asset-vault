@@ -423,21 +423,45 @@ fn open_external_url(app: AppHandle, url: String) -> Result<bool, String> {
     open_http_url_in_browser(&app, &url)
 }
 
-fn is_allowed_update_url(raw: &str) -> Result<url::Url, String> {
+const DEFAULT_UPDATE_REPO: &str = "elysia-5201/asset-vault";
+
+fn normalize_update_repo(raw: Option<&str>) -> String {
+    if let Some(val) = raw {
+        let trimmed = val.trim().trim_matches('/');
+        let mut parts = trimmed.split('/');
+        if let (Some(owner), Some(repo), None) = (parts.next(), parts.next(), parts.next()) {
+            let valid = |s: &str| {
+                !s.is_empty()
+                    && s.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            };
+            if valid(owner) && valid(repo) {
+                return format!("{owner}/{repo}");
+            }
+        }
+    }
+    DEFAULT_UPDATE_REPO.to_string()
+}
+
+fn is_allowed_update_url(raw: &str, allowed_repo: &str) -> Result<url::Url, String> {
     let parsed = url::Url::parse(raw.trim()).map_err(|e| format!("Invalid update URL: {e}"))?;
     if parsed.scheme() != "https" {
         return Err("Update URL must use HTTPS".to_string());
     }
-    let host = parsed
-        .host_str()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let host_ok = host == "github.com"
-        || host == "api.github.com"
-        || host == "githubusercontent.com"
-        || host.ends_with(".githubusercontent.com");
-    if !host_ok {
-        return Err(format!("Disallowed update host: {host}"));
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let repo_lower = normalize_update_repo(Some(allowed_repo)).to_ascii_lowercase();
+    let path_lower = parsed.path().to_ascii_lowercase();
+    if path_lower.split('/').any(|seg| seg == "..") {
+        return Err("Invalid update URL path".to_string());
+    }
+    let allowed = (host == "github.com"
+        && path_lower.starts_with(&format!("/{repo_lower}/releases/download/")))
+        || (host == "api.github.com"
+            && path_lower.starts_with(&format!("/repos/{repo_lower}/releases/assets/")));
+    if !allowed {
+        return Err(format!(
+            "Disallowed update URL (expected release asset under {repo_lower}): {host}"
+        ));
     }
     Ok(parsed)
 }
@@ -456,7 +480,11 @@ async fn install_app_update(
     }
     #[cfg(target_os = "windows")]
     {
-        let url = is_allowed_update_url(&download_url)?;
+        let configured_repo = av_db::repo::get_setting(&state.server_state.db, "update_repo")
+            .ok()
+            .flatten();
+        let allowed_repo = normalize_update_repo(configured_repo.as_deref());
+        let url = is_allowed_update_url(&download_url, &allowed_repo)?;
         if let Some(ref name) = asset_name {
             if !name.to_ascii_lowercase().ends_with(".zip") {
                 return Err("Only portable .zip release packages support automatic installation".to_string());
