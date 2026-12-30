@@ -114,7 +114,10 @@ pub async fn start_server(opts: StartOptions) -> AppResult<ServerHandle> {
 
     let router = routes::build_router(state.clone())
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
-        .layer(axum_mw::from_fn(middleware::loopback_api_guard));
+        .layer(axum_mw::from_fn_with_state(
+            state.clone(),
+            middleware::loopback_api_guard,
+        ));
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let worker_handle = worker::spawn_worker(state.clone(), shutdown_rx.clone());

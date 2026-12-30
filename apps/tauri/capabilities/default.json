@@ -5,8 +5,16 @@
   "windows": ["main"],
   "remote": {
     "urls": [
-      "http://127.0.0.1:*",
-      "http://localhost:*"
+      "http://127.0.0.1:7317",
+      "http://127.0.0.1:7318",
+      "http://127.0.0.1:7319",
+      "http://127.0.0.1:7320",
+      "http://127.0.0.1:7321",
+      "http://localhost:7317",
+      "http://localhost:7318",
+      "http://localhost:7319",
+      "http://localhost:7320",
+      "http://localhost:7321"
     ]
   },
   "permissions": [

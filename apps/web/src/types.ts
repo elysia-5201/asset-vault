@@ -597,6 +597,8 @@ export interface UpdateCheckResponse {
   url?: string;
   /** 便携包直链（GitHub Release asset browser_download_url） */
   downloadUrl?: string | null;
+  /** 便携包 SHA-256 校验文件直链（同 Release 下的 .sha256 资产） */
+  sha256Url?: string | null;
   /** Release body 前 2000 字 */
   notes?: string;
   /** 便携包文件名（挑不到就是 null） */

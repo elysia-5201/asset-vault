@@ -68,7 +68,7 @@ fn no_store_err(err: ApiError) -> Response {
 }
 
 async fn ext_ping(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(e) = authorize_booth_extension(&headers, false) {
+    if let Err(e) = authorize_booth_extension(&state, &headers, false) {
         return no_store_err(e);
     }
     let res: ApiResult<(i64, i64)> = (|| {
@@ -100,7 +100,7 @@ async fn ext_status(
     headers: HeaderMap,
     body: Option<Json<Value>>,
 ) -> Response {
-    if let Err(e) = authorize_booth_extension(&headers, false) {
+    if let Err(e) = authorize_booth_extension(&state, &headers, true) {
         return no_store_err(e);
     }
     let raw_ids = body
@@ -176,7 +176,7 @@ async fn ext_inbox(
     headers: HeaderMap,
     body: Option<Json<Value>>,
 ) -> Response {
-    if let Err(e) = authorize_booth_extension(&headers, true) {
+    if let Err(e) = authorize_booth_extension(&state, &headers, true) {
         return no_store_err(e);
     }
     let val = body.map(|Json(v)| v).unwrap_or(Value::Null);
@@ -245,7 +245,7 @@ async fn ext_open(
     headers: HeaderMap,
     body: Option<Json<Value>>,
 ) -> Response {
-    if let Err(e) = authorize_booth_extension(&headers, true) {
+    if let Err(e) = authorize_booth_extension(&state, &headers, true) {
         return no_store_err(e);
     }
     let item_id = body

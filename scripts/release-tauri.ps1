@@ -10,8 +10,8 @@ param(
   [switch]$SkipTests,
   [switch]$DeployLocal,
   [switch]$Zip,
-  [string]$LocalDistDir = "D:\CODE\asset\asset-vault\dist-tauri",
-  [string]$LocalExtDir = "D:\CODE\asset\asset-vault\AssetVault-BOOTH-Chrome-Edge"
+  [string]$LocalDistDir = $env:ASSETVAULT_LOCAL_DIST_DIR,
+  [string]$LocalExtDir = $env:ASSETVAULT_LOCAL_EXT_DIR
 )
 
 $ErrorActionPreference = "Stop"
@@ -23,7 +23,15 @@ if (Test-Path "$env:USERPROFILE\.cargo\bin") {
 }
 
 $CargoToml = Get-Content (Join-Path $RepoRoot "Cargo.toml") -Raw
-$Version = if ($CargoToml -match 'version\s*=\s*"([^"]+)"') { $Matches[1] } else { "0.8.0" }
+if (-not ($CargoToml -match 'version\s*=\s*"([^"]+)"')) {
+  throw "Could not parse workspace version from Cargo.toml"
+}
+$Version = $Matches[1]
+$PkgJson = Get-Content (Join-Path $RepoRoot "package.json") -Raw | ConvertFrom-Json
+$TauriConf = Get-Content (Join-Path $RepoRoot "apps\tauri\tauri.conf.json") -Raw | ConvertFrom-Json
+if ($PkgJson.version -ne $Version -or $TauriConf.version -ne $Version) {
+  throw "Version mismatch detected: Cargo.toml=$Version, package.json=$($PkgJson.version), tauri.conf.json=$($TauriConf.version)"
+}
 Write-Host "=== AssetVault v$Version Tauri Release Pipeline ===" -ForegroundColor Cyan
 
 Write-Host "[1/5] TypeScript typecheck..." -ForegroundColor Yellow
@@ -68,19 +76,30 @@ foreach ($doc in @("README.md", "README.en.md", "README.ja.md")) {
 }
 
 if ($Zip) {
-  $ZipPath = Join-Path $StageRoot "AssetVault-v$Version-win-x64.zip"
+  $ZipName = "AssetVault-v$Version-win-x64.zip"
+  $ZipPath = Join-Path $StageRoot $ZipName
+  $ShaPath = "$ZipPath.sha256"
   if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
+  if (Test-Path $ShaPath) { Remove-Item -Force $ShaPath }
   Compress-Archive -Path (Join-Path $StageDir "*") -DestinationPath $ZipPath -CompressionLevel Optimal
+  $ZipHash = (Get-FileHash -Algorithm SHA256 -Path $ZipPath).Hash.ToLowerInvariant()
+  Set-Content -Path $ShaPath -Value "$ZipHash  $ZipName" -NoNewline -Encoding ascii
   $ZipSizeMB = [Math]::Round((Get-Item $ZipPath).Length / 1MB, 2)
   Write-Host "Created archive: $ZipPath ($ZipSizeMB MB)" -ForegroundColor Green
+  Write-Host "Created SHA-256: $ShaPath ($ZipHash)" -ForegroundColor Green
 }
 
 if ($DeployLocal) {
-  Write-Host "Hot-deploying to $LocalDistDir and $LocalExtDir..." -ForegroundColor Cyan
+  if ([string]::IsNullOrWhiteSpace($LocalDistDir)) {
+    throw "Pass -LocalDistDir or set ASSETVAULT_LOCAL_DIST_DIR when using -DeployLocal"
+  }
+  Write-Host "Hot-deploying to $LocalDistDir..." -ForegroundColor Cyan
   robocopy (Join-Path $RepoRoot "apps\web\dist") (Join-Path $LocalDistDir "web-dist") /MIR /NFL /NDL /NJH /NJS /NC /NS | Out-Null
   if ($LASTEXITCODE -ge 8) { throw "robocopy local web-dist failed ($LASTEXITCODE)" }
-  robocopy (Join-Path $RepoRoot "apps\booth-extension") $LocalExtDir /MIR /NFL /NDL /NJH /NJS /NC /NS | Out-Null
-  if ($LASTEXITCODE -ge 8) { throw "robocopy local extension failed ($LASTEXITCODE)" }
+  if (-not [string]::IsNullOrWhiteSpace($LocalExtDir)) {
+    robocopy (Join-Path $RepoRoot "apps\booth-extension") $LocalExtDir /MIR /NFL /NDL /NJH /NJS /NC /NS | Out-Null
+    if ($LASTEXITCODE -ge 8) { throw "robocopy local extension failed ($LASTEXITCODE)" }
+  }
 
   $TargetExe = Join-Path $LocalDistDir "AssetVault.exe"
   $Procs = Get-CimInstance Win32_Process -Filter "Name='AssetVault.exe'" | Where-Object { $_.ExecutablePath -eq $TargetExe }
@@ -94,8 +113,20 @@ if ($DeployLocal) {
     CurrentDirectory = $LocalDistDir
   }
   Start-Sleep -Seconds 2
-  $Health = Invoke-RestMethod http://127.0.0.1:7317/api/health
-  Write-Host ("LOCAL_DEPLOY_OK PID=" + $Res.ProcessId + " ok=" + $Health.ok) -ForegroundColor Green
+  $Health = $null
+  $BoundPort = $null
+  foreach ($port in @(7317, 7318, 7319, 7320, 7321)) {
+    try {
+      $cand = Invoke-RestMethod "http://127.0.0.1:$port/api/health" -TimeoutSec 2
+      if ($cand.ok -eq $true) {
+        $Health = $cand
+        $BoundPort = $port
+        break
+      }
+    } catch {}
+  }
+  if (-not $Health) { throw "Deployed AssetVault failed health check across ports 7317-7321" }
+  Write-Host ("LOCAL_DEPLOY_OK PID=" + $Res.ProcessId + " port=" + $BoundPort + " ver=" + $Health.version + " ok=" + $Health.ok) -ForegroundColor Green
 }
 
 Write-Host "=== Release pipeline completed successfully ===" -ForegroundColor Green

@@ -389,7 +389,7 @@ export default function App() {
     const dlUrl = updateInfo?.downloadUrl;
     if (!fn || !dlUrl || updateInstalling) return;
     setUpdateInstalling(true);
-    fn(dlUrl, updateInfo?.assetName ?? null)
+    fn(dlUrl, updateInfo?.assetName ?? null, updateInfo?.sha256Url ?? null)
       .then(() => {
         toast("ok", tCore("app.updateRestarting"));
       })

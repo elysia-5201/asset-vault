@@ -49,6 +49,48 @@ pub fn list_zip_entries(path: &Path) -> AppResult<Vec<ArchiveEntryInfo>> {
     Ok(out)
 }
 
+fn is_zip_symlink(unix_mode: Option<u32>) -> bool {
+    unix_mode.is_some_and(|m| (m & 0o170000) == 0o120000)
+}
+
+fn is_7z_symlink(has_windows_attributes: bool, windows_attributes: u32) -> bool {
+    if !has_windows_attributes {
+        return false;
+    }
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    let is_win_reparse = (windows_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    let is_unix_symlink = ((windows_attributes >> 16) & 0o170000) == 0o120000;
+    is_win_reparse || is_unix_symlink
+}
+
+fn ensure_safe_dest_under(dest_dir: &Path, rel_norm: &str) -> AppResult<std::path::PathBuf> {
+    if rel_norm.is_empty() || has_path_traversal(rel_norm) {
+        return Err(AppError::invalid("压缩包内包含不安全路径，已拒绝解压"));
+    }
+    let rel_path = Path::new(rel_norm);
+    if !rel_path
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err(AppError::invalid("压缩包内包含非相对路径条目，已拒绝解压"));
+    }
+    let root_canon = fs::canonicalize(dest_dir)?;
+    let dest = dest_dir.join(rel_path);
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+        let parent_canon = fs::canonicalize(parent)?;
+        if !parent_canon.starts_with(&root_canon) {
+            return Err(AppError::invalid("目标解压目录越界或包含外部符号链接，已拒绝"));
+        }
+    }
+    if let Ok(meta) = fs::symlink_metadata(&dest) {
+        if meta.file_type().is_symlink() {
+            return Err(AppError::invalid("目标路径为符号链接，已拒绝覆盖"));
+        }
+    }
+    Ok(dest)
+}
+
 /// Stream a single entry out of a `.zip` archive directly to a destination file with a byte cap.
 pub fn extract_zip_entry_to_file(
     archive_path: &Path,
@@ -73,6 +115,9 @@ pub fn extract_zip_entry_to_file(
     let mut entry = zip
         .by_index(idx)
         .map_err(|e| AppError::invalid(format!("zip entry: {e}")))?;
+    if is_zip_symlink(entry.unix_mode()) {
+        return Err(AppError::invalid("压缩包内包含符号链接条目，已拒绝解压"));
+    }
     if entry.size() > max_bytes {
         return Err(AppError::new("TOO_LARGE", "包内文件超过大小限制", 413));
     }
@@ -164,6 +209,12 @@ pub fn extract_rar_entry_to_file(
             let _ = header
                 .extract_to(dest_path)
                 .map_err(|e| AppError::invalid(format!("解压 RAR 包内文件失败: {e}")))?;
+            if let Ok(meta) = fs::symlink_metadata(dest_path) {
+                if meta.file_type().is_symlink() {
+                    let _ = fs::remove_file(dest_path);
+                    return Err(AppError::invalid("RAR 压缩包内包含符号链接条目，已拒绝解压"));
+                }
+            }
             let actual = fs::metadata(dest_path).map(|m| m.len()).unwrap_or(0);
             if actual > max_bytes {
                 let _ = fs::remove_file(dest_path);
@@ -217,13 +268,21 @@ fn extract_rar_to_dir(
                 .map_err(|e| AppError::invalid(format!("跳过 RAR 条目失败: {e}")))?;
             continue;
         }
-        let dest = dest_dir.join(&norm);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        let Ok(dest) = ensure_safe_dest_under(dest_dir, &norm) else {
+            cursor = header
+                .skip()
+                .map_err(|e| AppError::invalid(format!("跳过 RAR 条目失败: {e}")))?;
+            continue;
+        };
         cursor = header
             .extract_to(&dest)
             .map_err(|e| AppError::invalid(format!("解压 RAR 条目失败: {e}")))?;
+        if let Ok(meta) = fs::symlink_metadata(&dest) {
+            if meta.file_type().is_symlink() {
+                let _ = fs::remove_file(&dest);
+                continue;
+            }
+        }
         let actual = fs::metadata(&dest).map(|m| m.len()).unwrap_or(declared_size);
         if actual > remaining {
             let _ = fs::remove_file(&dest);
@@ -275,6 +334,10 @@ pub fn extract_7z_entry_to_file(
             return Ok(sevenz_rust2::EntryDecision::Continue);
         }
         if norm_entry_key(&entry.name) == target_key {
+            if is_7z_symlink(entry.has_windows_attributes, entry.windows_attributes) {
+                app_err = Some(AppError::invalid("7z 压缩包内包含符号链接条目，已拒绝解压"));
+                return Ok(sevenz_rust2::EntryDecision::Stop);
+            }
             if entry.size > max_bytes {
                 app_err = Some(AppError::new("TOO_LARGE", "包内文件超过大小限制", 413));
                 return Ok(sevenz_rust2::EntryDecision::Stop);
@@ -335,7 +398,10 @@ fn extract_7z_to_dir(
 
     reader
         .for_each_entries_with_decision(|entry, stream| {
-            if entry.is_directory || entry.is_anti_item {
+            if entry.is_directory
+                || entry.is_anti_item
+                || is_7z_symlink(entry.has_windows_attributes, entry.windows_attributes)
+            {
                 return Ok(sevenz_rust2::EntryDecision::Continue);
             }
             let norm = entry
@@ -343,9 +409,9 @@ fn extract_7z_to_dir(
                 .replace('\\', "/")
                 .trim_start_matches('/')
                 .to_string();
-            if norm.is_empty() || has_path_traversal(&norm) {
+            let Ok(dest) = ensure_safe_dest_under(dest_dir, &norm) else {
                 return Ok(sevenz_rust2::EntryDecision::Continue);
-            }
+            };
             if !prefix.is_empty() && !norm.starts_with(prefix) {
                 return Ok(sevenz_rust2::EntryDecision::Continue);
             }
@@ -356,10 +422,6 @@ fn extract_7z_to_dir(
             let cap = remaining.min(256 * 1024 * 1024);
             if entry.size > cap {
                 return Ok(sevenz_rust2::EntryDecision::Continue);
-            }
-            let dest = dest_dir.join(&norm);
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent)?;
             }
             let mut out = File::create(&dest)?;
             let mut limited = stream.take(cap.saturating_add(1));
@@ -499,15 +561,20 @@ fn list_bsdtar_entries(path: &Path) -> AppResult<Vec<ArchiveEntryInfo>> {
         if norm.is_empty() {
             continue;
         }
-        let (v_is_dir, bytes) = verbose_lines
+        let (v_is_dir, is_link, bytes) = verbose_lines
             .get(idx)
             .map(|vline| {
                 let cols: Vec<&str> = vline.split_whitespace().collect();
-                let is_d = cols.first().is_some_and(|c| c.starts_with('d'));
+                let first = cols.first().copied().unwrap_or("");
+                let is_d = first.starts_with('d');
+                let is_l = first.starts_with('l') || first.starts_with('h');
                 let sz = cols.get(4).and_then(|c| c.parse::<u64>().ok()).unwrap_or(0);
-                (is_d, sz)
+                (is_d, is_l, sz)
             })
-            .unwrap_or((false, 0));
+            .unwrap_or((false, false, 0));
+        if is_link {
+            continue;
+        }
         out.push(ArchiveEntryInfo {
             is_dir: norm.ends_with('/') || v_is_dir,
             entry_path: norm,
@@ -547,11 +614,20 @@ fn extract_with_bsdtar_once(
     dest_path: &Path,
     max_bytes: u64,
 ) -> Result<u64, (AppError, String)> {
+    let norm_check = entry_arg.replace('\\', "/");
+    if entry_arg.is_empty() || has_path_traversal(&norm_check) {
+        return Err((
+            AppError::invalid("压缩包内包含不安全路径，已拒绝解压"),
+            String::new(),
+        ));
+    }
     if let Some(parent) = dest_path.parent() {
         fs::create_dir_all(parent).map_err(|e| (AppError::from(e), String::new()))?;
     }
+    // Use `-q` (--fast-read) so bsdtar stops after the first matching entry and never concatenates
+    // multiple files onto stdout even if a filename contains glob characters like `[` or `*`.
     let mut child = tar_cmd()
-        .arg("-xOf")
+        .arg("-xqOf")
         .arg(archive_path)
         .arg("--")
         .arg(entry_arg)
@@ -712,30 +788,6 @@ fn has_path_traversal(norm_path: &str) -> bool {
     false
 }
 
-fn dir_file_stats(dir: &Path) -> (usize, u64) {
-    let mut files = 0usize;
-    let mut bytes = 0u64;
-    let Ok(rd) = fs::read_dir(dir) else {
-        return (0, 0);
-    };
-    for ent in rd.flatten() {
-        let p = ent.path();
-        if let Ok(ft) = ent.file_type() {
-            if ft.is_dir() {
-                let (cf, cb) = dir_file_stats(&p);
-                files += cf;
-                bytes = bytes.saturating_add(cb);
-            } else if ft.is_file() {
-                files += 1;
-                if let Ok(m) = ent.metadata() {
-                    bytes = bytes.saturating_add(m.len());
-                }
-            }
-        }
-    }
-    (files, bytes)
-}
-
 /// Extract archive entries (optionally filtered by `entry_prefix`) into `dest_dir` with a total byte cap.
 pub fn extract_archive_to_dir(
     archive_path: &Path,
@@ -760,8 +812,6 @@ pub fn extract_archive_to_dir(
     }
 
     let entries = list_archive_entries(archive_path)?;
-    let mut all_safe = true;
-    let mut total_declared: u64 = 0;
     let mut eligible: Vec<(String, String, u64)> = Vec::new();
     for e in entries {
         let norm = e
@@ -769,47 +819,13 @@ pub fn extract_archive_to_dir(
             .replace('\\', "/")
             .trim_start_matches('/')
             .to_string();
-        if has_path_traversal(&norm) {
-            all_safe = false;
+        if has_path_traversal(&norm) || e.is_dir || norm.is_empty() {
             continue;
         }
-        if e.is_dir || norm.is_empty() {
-            continue;
-        }
-        total_declared = total_declared.saturating_add(e.bytes);
         if !prefix.is_empty() && !norm.starts_with(&prefix) {
             continue;
         }
         eligible.push((e.entry_path, norm, e.bytes));
-    }
-
-    // Fast path for full .rar/.7z extraction when entry count is large and all paths are safe.
-    if prefix.is_empty()
-        && !is_zip_path(archive_path)
-        && all_safe
-        && eligible.len() > 20
-        && total_declared <= max_total_bytes
-    {
-        if let Ok(status) = tar_cmd()
-            .arg("-xf")
-            .arg(archive_path)
-            .arg("-C")
-            .arg(dest_dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-        {
-            if status.success() {
-                let (files, bytes) = dir_file_stats(dest_dir);
-                if bytes > max_total_bytes {
-                    let _ = fs::remove_dir_all(dest_dir);
-                    let _ = fs::create_dir_all(dest_dir);
-                    return Err(AppError::new("TOO_LARGE", "解压总大小超过限制", 413));
-                }
-                return Ok((files, bytes));
-            }
-        }
     }
 
     let mut extracted = 0usize;
@@ -819,7 +835,9 @@ pub fn extract_archive_to_dir(
         if remaining == 0 {
             break;
         }
-        let dest = dest_dir.join(&norm);
+        let Ok(dest) = ensure_safe_dest_under(dest_dir, &norm) else {
+            continue;
+        };
         let per_file_cap = remaining.min(256 * 1024 * 1024);
         match extract_archive_entry_to_file(archive_path, &raw_path, &dest, per_file_cap) {
             Ok(n) => {

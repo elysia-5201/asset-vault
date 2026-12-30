@@ -1174,6 +1174,21 @@ async fn update_check(
         .and_then(|a| a.get("browser_download_url"))
         .and_then(|v| v.as_str())
         .filter(|s| s.starts_with("https://"));
+    let sha256_url = asset
+        .and_then(|a| a.get("name").and_then(|v| v.as_str()))
+        .and_then(|name| {
+            let target = format!("{name}.sha256").to_ascii_lowercase();
+            assets.and_then(|arr| {
+                arr.iter().find(|a| {
+                    a.get("name")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|n| n.to_ascii_lowercase() == target)
+                })
+            })
+        })
+        .and_then(|a| a.get("browser_download_url"))
+        .and_then(|v| v.as_str())
+        .filter(|s| s.starts_with("https://"));
     let payload = json!({
         "ok": true,
         "current": current,
@@ -1182,6 +1197,7 @@ async fn update_check(
         "publishedAt": rel.get("published_at").and_then(|v| v.as_str()),
         "url": html_url,
         "downloadUrl": download_url,
+        "sha256Url": sha256_url,
         "notes": notes,
         "assetName": asset.and_then(|a| a.get("name")).and_then(|v| v.as_str()),
         "assetSize": asset.and_then(|a| a.get("size")).and_then(|v| v.as_i64()),

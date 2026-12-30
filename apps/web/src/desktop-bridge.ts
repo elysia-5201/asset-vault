@@ -1,37 +1,27 @@
 /**
  * Tauri 2 desktop bridge adapter.
- * When running inside Tauri 2 (withGlobalTauri: true), populates `window.assetVaultDesktop`
- * with the same contract as Electron's `preload.cjs`, plus optional Tauri desktop prefs methods.
+ * Uses the official `@tauri-apps/api` modules (so `withGlobalTauri` can stay `false`)
+ * and populates `window.assetVaultDesktop` when running inside the Tauri 2 WebView.
+ * Degrades cleanly to a no-op in regular browsers ("Low Memory" browser mode).
  */
 
+import { invoke, isTauri } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import type { DesktopPrefs } from "./file-intake";
 
-type TauriGlobal = {
-  core?: { invoke: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T> };
-  event?: {
-    listen: <T = unknown>(
-      event: string,
-      handler: (ev: { payload: T }) => void,
-    ) => Promise<() => void>;
-  };
-};
-
-function getTauri(): TauriGlobal | null {
-  if (typeof window === "undefined") return null;
-  const g = (window as unknown as { __TAURI__?: TauriGlobal }).__TAURI__;
-  return g && typeof g.core?.invoke === "function" ? g : null;
-}
-
 export function isTauriRuntime(): boolean {
-  return getTauri() !== null;
+  if (typeof window === "undefined") return false;
+  try {
+    return isTauri();
+  } catch {
+    return false;
+  }
 }
 
 export function installTauriDesktopBridge(): void {
   if (typeof window === "undefined") return;
   if (window.assetVaultDesktop) return;
-  const tauri = getTauri();
-  if (!tauri?.core?.invoke) return;
-  const invoke = tauri.core.invoke;
+  if (!isTauriRuntime()) return;
 
   window.assetVaultDesktop = {
     // WebView2 delivers dropped file paths asynchronously via Tauri's `tauri://drag-drop` event
@@ -59,10 +49,11 @@ export function installTauriDesktopBridge(): void {
     openDirectory: (path: string) => invoke<boolean>("open_directory", { path }),
     setAlwaysOnTop: (enabled: boolean) => invoke<boolean>("set_always_on_top", { enabled }),
     setTrayLocale: (locale: string) => invoke<boolean>("set_tray_locale", { locale }),
-    installAppUpdate: (downloadUrl: string, assetName?: string | null) =>
+    installAppUpdate: (downloadUrl: string, assetName?: string | null, sha256Url?: string | null) =>
       invoke<{ ok: boolean; restarting?: boolean }>("install_app_update", {
         downloadUrl,
         assetName: assetName ?? null,
+        sha256Url: sha256Url ?? null,
       }),
   };
 
@@ -95,8 +86,7 @@ export function subscribeTauriFileDrop(opts: {
   onHot: (hot: boolean) => void;
   onPaths: (paths: string[]) => void;
 }): () => void {
-  const tauri = getTauri();
-  if (!tauri?.event?.listen) return () => {};
+  if (!isTauriRuntime()) return () => {};
   let disposed = false;
   const unsubs: Array<() => void> = [];
   const register = (unsub: () => void) => {
@@ -108,13 +98,13 @@ export function subscribeTauriFileDrop(opts: {
   };
   const add = async () => {
     try {
-      register(await tauri.event!.listen("tauri://drag-enter", () => {
+      register(await listen("tauri://drag-enter", () => {
         if (!opts.isBlocked()) opts.onHot(true);
       }));
-      register(await tauri.event!.listen("tauri://drag-leave", () => {
+      register(await listen("tauri://drag-leave", () => {
         opts.onHot(false);
       }));
-      register(await tauri.event!.listen<{ paths?: string[] }>("tauri://drag-drop", (ev) => {
+      register(await listen<{ paths?: string[] }>("tauri://drag-drop", (ev) => {
         opts.onHot(false);
         if (opts.isBlocked()) return;
         const paths = Array.isArray(ev.payload?.paths) ? ev.payload.paths.filter((p) => typeof p === "string" && p.trim()) : [];
@@ -136,11 +126,10 @@ export function subscribeTauriFileDrop(opts: {
 export function subscribeTauriTrayAction(
   onAction: (action: "modding" | "scan") => void,
 ): () => void {
-  const tauri = getTauri();
-  if (!tauri?.event?.listen) return () => {};
+  if (!isTauriRuntime()) return () => {};
   let disposed = false;
   let unsub: (() => void) | null = null;
-  void tauri.event.listen<string>("av:tray-action", (ev) => {
+  void listen<string>("av:tray-action", (ev) => {
     if (ev.payload === "modding" || ev.payload === "scan") {
       onAction(ev.payload);
     }

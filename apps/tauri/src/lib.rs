@@ -466,16 +466,26 @@ fn is_allowed_update_url(raw: &str, allowed_repo: &str) -> Result<url::Url, Stri
     Ok(parsed)
 }
 
+fn parse_sha256_manifest(raw: &str) -> Option<String> {
+    let token = raw.split_whitespace().next()?.trim();
+    if token.len() == 64 && token.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(token.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
 #[tauri::command]
 async fn install_app_update(
     app: AppHandle,
     state: State<'_, DesktopState>,
     download_url: String,
     asset_name: Option<String>,
+    sha256_url: Option<String>,
 ) -> Result<Value, String> {
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (app, state, download_url, asset_name);
+        let _ = (app, state, download_url, asset_name, sha256_url);
         return Err("In-app auto-update is currently supported on Windows only".to_string());
     }
     #[cfg(target_os = "windows")]
@@ -492,6 +502,20 @@ async fn install_app_update(
         } else if !url.path().to_ascii_lowercase().ends_with(".zip") {
             return Err("Only portable .zip release packages support automatic installation".to_string());
         }
+
+        let resolved_sha_url = if let Some(raw_sha) = sha256_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let parsed_sha = is_allowed_update_url(raw_sha, &allowed_repo)?;
+            if !parsed_sha.path().to_ascii_lowercase().ends_with(".sha256")
+                && parsed_sha.host_str() == Some("github.com")
+            {
+                return Err("Invalid update checksum URL (expected .sha256 asset)".to_string());
+            }
+            parsed_sha
+        } else if url.host_str() == Some("github.com") {
+            is_allowed_update_url(&format!("{}.sha256", url.as_str()), &allowed_repo)?
+        } else {
+            return Err("Missing .sha256 checksum URL for automatic update; please download manually from GitHub Releases".to_string());
+        };
 
         let current_exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let exe_dir = current_exe
@@ -551,6 +575,43 @@ async fn install_app_update(
             let _ = std::fs::remove_dir_all(&update_root);
             return Err("Downloaded update archive exceeds maximum allowed size".to_string());
         }
+
+        // Verify SHA-256 digest against the sibling .sha256 release asset before touching disk/extracting.
+        let sha_resp = match client.get(resolved_sha_url.as_str()).send().await {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => {
+                let code = r.status().as_u16();
+                let _ = std::fs::remove_dir_all(&update_root);
+                return Err(format!(
+                    "Update checksum (.sha256) unavailable (HTTP {code}); please download manually from GitHub Releases"
+                ));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&update_root);
+                return Err(format!("Failed to download update checksum (.sha256): {e}"));
+            }
+        };
+        let sha_text = match sha_resp.text().await {
+            Ok(t) if t.len() <= 4096 => t,
+            _ => {
+                let _ = std::fs::remove_dir_all(&update_root);
+                return Err("Update checksum file is invalid or oversized".to_string());
+            }
+        };
+        let Some(expected_sha) = parse_sha256_manifest(&sha_text) else {
+            let _ = std::fs::remove_dir_all(&update_root);
+            return Err("Failed to parse SHA-256 digest from release checksum file".to_string());
+        };
+        let actual_sha = av_server::routes::domain_d::common::sha256_bytes(&bytes);
+        if actual_sha != expected_sha {
+            let _ = std::fs::remove_dir_all(&update_root);
+            return Err(format!(
+                "Update archive SHA-256 mismatch (expected {}, got {}); aborted installation",
+                &expected_sha[..12],
+                &actual_sha[..12]
+            ));
+        }
+
         if let Err(e) = tokio::fs::write(&zip_path, &bytes).await {
             let _ = std::fs::remove_dir_all(&update_root);
             return Err(e.to_string());

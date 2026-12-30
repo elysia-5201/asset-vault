@@ -26,6 +26,17 @@ jobs:
       - name: Install web dependencies
         run: npm ci
 
+      - name: Verify Git tag matches workspace version (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $cargo = Get-Content Cargo.toml -Raw
+          if (-not ($cargo -match 'version\s*=\s*"([^"]+)"')) { throw "Missing version in Cargo.toml" }
+          $expectedTag = "v$($Matches[1])"
+          if ($env:GITHUB_REF_NAME -ne $expectedTag) {
+            throw "Tag mismatch: git tag '$env:GITHUB_REF_NAME' != expected '$expectedTag'"
+          }
+
       - name: Verify, build, and package portable zip
         shell: pwsh
         run: pwsh -NoProfile -File scripts/release-tauri.ps1 -Zip
@@ -33,12 +44,16 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: AssetVault-win-x64-portable
-          path: dist-release/AssetVault-v*-win-x64.zip
+          path: |
+            dist-release/AssetVault-v*-win-x64.zip
+            dist-release/AssetVault-v*-win-x64.zip.sha256
           if-no-files-found: error
 
       - name: Publish GitHub Release (tags only)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist-release/AssetVault-v*-win-x64.zip
+          files: |
+            dist-release/AssetVault-v*-win-x64.zip
+            dist-release/AssetVault-v*-win-x64.zip.sha256
           generate_release_notes: true
