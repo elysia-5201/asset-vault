@@ -4,7 +4,7 @@ use super::config::{
 };
 use super::threads::{save_data_url_image, thread_json};
 use super::tools::{
-    agent_tool_definitions, connect_mcp, execute_agent_tool, tool_display_label, truncate_str,
+    agent_tool_definitions, execute_agent_tool, tool_display_label, truncate_str,
 };
 use super::super::agent_modding_tools::{self, SystemPromptContext};
 use super::super::agent_skills;
@@ -1857,15 +1857,12 @@ pub(super) async fn chat_in_thread_stream(
                         && !snapshot_taken_this_turn
                         && agent_modding_tools::is_unity_write_tool(&fn_name)
                     {
-                        snapshot_taken_this_turn = true;
-                        let snap_project_path = match ctx_project_path.clone() {
-                            Some(p) if !p.trim().is_empty() => Some(p),
-                            _ => match connect_mcp(&state).await {
-                                Ok(mut m) => m.editor_info().await.ok().map(|i| i.project_path),
-                                Err(_) => None,
-                            },
-                        };
-                        if let Some(ref spp) = snap_project_path.filter(|s| !s.trim().is_empty()) {
+                        if let Some(spp) = ctx_project_path
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            snapshot_taken_this_turn = true;
                             step_seq += 1;
                             let snap_step_id = format!("tool-snap-{step_seq}");
                             let snap_label = match locale {

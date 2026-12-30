@@ -176,5 +176,8 @@
   },
   "errInvalidId": {
     "message": "Invalid item ID"
+  },
+  "errForbidden": {
+    "message": "Extension access denied — check desktop settings"
   }
 }

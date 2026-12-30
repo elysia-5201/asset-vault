@@ -294,6 +294,7 @@
             if (reply?.error === "offline") { connState = "offline"; renderConnectionPill(); }
             button.disabled = false;
             button.textContent = reply?.error === "invalid-request" ? t("errCannotAdd", undefined, "无法添加此商品")
+              : reply?.error === "forbidden" ? t("errForbidden", undefined, "扩展访问被拒绝，请检查桌面端设置")
               : reply?.error === "trashed" ? t("errTrashed", undefined, "该商品已在 AssetVault 回收站，请先恢复")
                 : reply?.error === "server-error" ? t("errServerError", undefined, "AssetVault 服务异常，请稍后重试")
                   : t("errUnavailableRetry", undefined, "AssetVault 不可用，点击重试");
@@ -326,6 +327,7 @@
           else if (reply?.error === "offline") { connState = "offline"; renderConnectionPill(); }
           button.disabled = false;
           button.textContent = reply?.ok ? t("msgOpened", undefined, "已在 AssetVault 中打开")
+            : reply?.error === "forbidden" ? t("errForbidden", undefined, "扩展访问被拒绝，请检查桌面端设置")
             : reply?.error === "not-found" ? t("errNotFound", undefined, "库中未找到该商品")
               : reply?.error === "invalid-request" ? t("errInvalidId", undefined, "无效的商品编号")
                 : reply?.error === "server-error" ? t("errServerError", undefined, "AssetVault 服务异常，请稍后重试")

@@ -176,5 +176,8 @@
   },
   "errInvalidId": {
     "message": "无效的商品编号"
+  },
+  "errForbidden": {
+    "message": "扩展访问被拒绝，请检查桌面端设置"
   }
 }
