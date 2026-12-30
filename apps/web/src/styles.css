@@ -1490,7 +1490,7 @@ body.mod-resizing-col {
 .mod-card.on { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft), var(--shadow-sm); background: var(--bg-panel); }
 body.mod-dragging-cursor, body.mod-dragging-cursor * { cursor: grabbing !important; user-select: none !important; }
 .mod-card-thumb {
-  position: relative; width: 68px; height: 82px; border-radius: 8px; overflow: hidden;
+  position: relative; width: 72px; height: 96px; align-self: center; border-radius: 8px; overflow: hidden;
   flex: none; background: var(--surface-media); border: 1px solid var(--line-soft);
 }
 .mod-card-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
@@ -1499,19 +1499,21 @@ body.mod-dragging-cursor, body.mod-dragging-cursor * { cursor: grabbing !importa
   font-size: 10px; font-weight: 600; background: rgba(12, 24, 18, 0.86); color: #7ef0b0;
   border: 1px solid rgba(60, 208, 128, 0.45);
 }
-.mod-card-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+.mod-card-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
 .mod-card-title {
-  font-size: 12.5px; font-weight: 600; line-height: 1.35;
+  font-size: 12.5px; font-weight: 600; line-height: 1.32;
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
   overflow-wrap: anywhere;
 }
 .mod-card-title-zh {
-  font-size: 11px; color: var(--fg-mute); line-height: 1.28;
+  font-size: 11px; color: var(--fg-mute); line-height: 1.25;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  margin-top: -2px;
+  margin-top: -1px;
 }
-.mod-card-meta { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
-.mod-card-actions { display: flex; align-items: center; gap: 4px; margin-top: auto; flex-wrap: wrap; }
+.mod-card-meta { display: flex; align-items: center; gap: 5px; flex-wrap: nowrap; min-width: 0; overflow: hidden; }
+.mod-card-meta .badge { flex: none; max-width: 55%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mod-card-meta .hint { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mod-card-actions { display: flex; align-items: center; gap: 4px; margin-top: auto; flex-wrap: nowrap; }
 
 .mod-right {
   min-width: 0; min-height: 0; display: flex; flex-direction: column;

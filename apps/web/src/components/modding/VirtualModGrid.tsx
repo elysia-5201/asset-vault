@@ -7,7 +7,7 @@ import { VIRTUAL_MOD_GRID_THRESHOLD } from "./moddingWorkspaceUtils";
 
 const MOD_GRID_MIN_COL = 230;
 const MOD_GRID_GAP = 10;
-const MOD_GRID_ROW_HEIGHT = 176;
+const MOD_GRID_ROW_HEIGHT = 124;
 const MOD_GRID_OVERSCAN_ROWS = 3;
 
 export function VirtualModGrid({ items, render }: {
