@@ -79,11 +79,10 @@ pub fn strip_date_tokens(name: &str) -> String {
             let y: i32 = caps.get(1).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
             let m: u32 = caps.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
             let d: u32 = caps.get(3).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
-            if (1900..=2099).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d) {
-                if chrono::NaiveDate::from_ymd_opt(y, m, d).is_some() {
+            if (1900..=2099).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d)
+                && chrono::NaiveDate::from_ymd_opt(y, m, d).is_some() {
                     return " ".to_string();
                 }
-            }
             caps.get(0).map(|x| x.as_str().to_string()).unwrap_or_default()
         })
         .into_owned()
@@ -143,7 +142,7 @@ pub fn parse_version_key(name: &str) -> Option<String> {
 }
 
 pub fn parse_version_parts(v: &str) -> Option<(Vec<u64>, Option<(u8, u64)>)> {
-    let s = v.trim().trim_start_matches(|c: char| c == 'v' || c == 'V');
+    let s = v.trim().trim_start_matches(['v', 'V']);
     if s.is_empty() {
         return None;
     }

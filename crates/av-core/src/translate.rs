@@ -419,8 +419,20 @@ pub async fn translate_text(
         return Ok(String::new());
     }
 
+    if trimmed.chars().count() > 200_000 {
+        return Err(AppError::invalid("待翻译文本超过最大长度限制（200,000 字符）"));
+    }
     let use_openai =
         cfg.provider.eq_ignore_ascii_case("openai") && !cfg.api_base.trim().is_empty();
+    if use_openai {
+        let ep = build_openai_endpoint(&cfg.api_base);
+        let parsed = url::Url::parse(&ep).map_err(|_| AppError::invalid("翻译 API 地址格式无效"))?;
+        let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+        let is_loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]");
+        if parsed.scheme() != "https" && !(parsed.scheme() == "http" && is_loopback) {
+            return Err(AppError::invalid("远程翻译 API 必须使用 HTTPS（仅本机回环允许 HTTP）"));
+        }
+    }
 
     let chunks = if use_openai {
         split_into_chunks(trimmed, OPENAI_CHUNK_MAX_CHARS)

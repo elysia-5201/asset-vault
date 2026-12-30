@@ -99,23 +99,29 @@ export function subscribeTauriFileDrop(opts: {
   if (!tauri?.event?.listen) return () => {};
   let disposed = false;
   const unsubs: Array<() => void> = [];
-  const add = async () => {
-    const u1 = await tauri.event!.listen("tauri://drag-enter", () => {
-      if (!opts.isBlocked()) opts.onHot(true);
-    });
-    const u2 = await tauri.event!.listen("tauri://drag-leave", () => {
-      opts.onHot(false);
-    });
-    const u3 = await tauri.event!.listen<{ paths?: string[] }>("tauri://drag-drop", (ev) => {
-      opts.onHot(false);
-      if (opts.isBlocked()) return;
-      const paths = Array.isArray(ev.payload?.paths) ? ev.payload.paths.filter((p) => typeof p === "string" && p.trim()) : [];
-      if (paths.length) opts.onPaths(paths);
-    });
+  const register = (unsub: () => void) => {
     if (disposed) {
-      u1(); u2(); u3();
+      try { unsub(); } catch { /* ignore */ }
     } else {
-      unsubs.push(u1, u2, u3);
+      unsubs.push(unsub);
+    }
+  };
+  const add = async () => {
+    try {
+      register(await tauri.event!.listen("tauri://drag-enter", () => {
+        if (!opts.isBlocked()) opts.onHot(true);
+      }));
+      register(await tauri.event!.listen("tauri://drag-leave", () => {
+        opts.onHot(false);
+      }));
+      register(await tauri.event!.listen<{ paths?: string[] }>("tauri://drag-drop", (ev) => {
+        opts.onHot(false);
+        if (opts.isBlocked()) return;
+        const paths = Array.isArray(ev.payload?.paths) ? ev.payload.paths.filter((p) => typeof p === "string" && p.trim()) : [];
+        if (paths.length) opts.onPaths(paths);
+      }));
+    } catch {
+      /* ignore partial listener setup failure; earlier listeners remain tracked in unsubs */
     }
   };
   void add();

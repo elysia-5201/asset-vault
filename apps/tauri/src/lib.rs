@@ -527,12 +527,19 @@ async fn install_app_update(
         if !resp.status().is_success() {
             return Err(format!("Update download failed (HTTP {})", resp.status().as_u16()));
         }
+        const MAX_UPDATE_ZIP_BYTES: u64 = 256 * 1024 * 1024;
+        if resp.content_length().is_some_and(|n| n > MAX_UPDATE_ZIP_BYTES) {
+            return Err("Downloaded update archive exceeds maximum allowed size".to_string());
+        }
         let bytes = resp
             .bytes()
             .await
             .map_err(|e| format!("Failed to read update payload: {e}"))?;
         if bytes.len() < 1024 * 100 {
             return Err("Downloaded update archive is unexpectedly small".to_string());
+        }
+        if (bytes.len() as u64) > MAX_UPDATE_ZIP_BYTES {
+            return Err("Downloaded update archive exceeds maximum allowed size".to_string());
         }
         tokio::fs::write(&zip_path, &bytes)
             .await
@@ -543,8 +550,10 @@ async fn install_app_update(
         let staged_for_extract = staged_dir.clone();
         tokio::task::spawn_blocking(move || -> Result<(), String> {
             let file = std::fs::File::open(&zip_for_extract).map_err(|e| e.to_string())?;
+            const MAX_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
             let mut archive = zip::ZipArchive::new(file)
                 .map_err(|e| format!("Invalid update zip archive: {e}"))?;
+            let mut total_written: u64 = 0;
             for i in 0..archive.len() {
                 let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
                 let Some(rel_path) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
@@ -558,7 +567,13 @@ async fn install_app_update(
                         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                     }
                     let mut out_file = std::fs::File::create(&out_path).map_err(|e| e.to_string())?;
-                    std::io::copy(&mut entry, &mut out_file).map_err(|e| e.to_string())?;
+                    let remaining = MAX_EXTRACTED_BYTES.saturating_sub(total_written);
+                    let mut limited = std::io::Read::take(&mut entry, remaining.saturating_add(1));
+                    let written = std::io::copy(&mut limited, &mut out_file).map_err(|e| e.to_string())?;
+                    total_written = total_written.saturating_add(written);
+                    if total_written > MAX_EXTRACTED_BYTES {
+                        return Err("Extracted update archive exceeds maximum allowed size".to_string());
+                    }
                 }
             }
             if !staged_for_extract.join("AssetVault.exe").is_file()
@@ -600,7 +615,10 @@ async fn install_app_update(
             exe_path = ps_escape(&current_exe),
             root = ps_escape(&update_root),
         );
-        tokio::fs::write(&script_path, script_body)
+        // Prepend UTF-8 BOM so Windows PowerShell 5.1 decodes CJK paths correctly.
+        let mut script_bytes = vec![0xEF, 0xBB, 0xBF];
+        script_bytes.extend_from_slice(script_body.as_bytes());
+        tokio::fs::write(&script_path, script_bytes)
             .await
             .map_err(|e| e.to_string())?;
 
@@ -699,7 +717,7 @@ fn open_or_focus_main_window_with_action(app: &AppHandle, server_url: &str, acti
                 let _ = open_http_url_in_browser(&app_for_nav, url.as_str());
                 return false;
             }
-            true
+            false
         })
         .additional_browser_args(
             "--js-flags=--max-old-space-size=128 --disable-features=BackForwardCache --disable-background-networking --disable-component-update --disable-sync",
@@ -855,10 +873,13 @@ fn register_protocol() -> Result<Value, String> {
 }
 
 #[tauri::command]
-fn open_directory(state: State<'_, DesktopState>, path: String) -> Result<Value, String> {
+fn open_directory(state: State<'_, DesktopState>, path: String) -> Result<bool, String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return Err("目录路径不能为空".to_string());
+    }
+    if trimmed.starts_with(r"\\") || trimmed.to_ascii_uppercase().starts_with(r"\\?\UNC\") {
+        return Err("不支持打开网络 UNC 路径".to_string());
     }
     let pb = PathBuf::from(trimmed);
     let norm = av_core::pathnorm::normalize_path(trimmed);
@@ -887,7 +908,7 @@ fn open_directory(state: State<'_, DesktopState>, path: String) -> Result<Value,
             .spawn()
             .map_err(|e| e.to_string())?;
     }
-    Ok(json!({ "ok": true }))
+    Ok(true)
 }
 
 fn current_ui_locale_from_app(app: &AppHandle) -> &'static str {
@@ -1055,7 +1076,7 @@ async fn extract_archive_and_open(
     req: ArchiveExtractReq,
 ) -> Result<Value, String> {
     let url = format!("{}/api/assets/{}/extract-temp", state.server_url, req.asset_id);
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(60)).build().unwrap_or_else(|_| reqwest::Client::new());
     let resp = client
         .post(&url)
         .json(&json!({ "entryPrefix": req.entry_prefix, "nested": req.nested }))
@@ -1144,7 +1165,15 @@ async fn prepare_archive_drag(
 
     if let Ok(mut map) = state.server_state.drag_tokens.lock() {
         let now = Instant::now();
-        map.retain(|_, v| now.duration_since(v.created_at) < Duration::from_secs(120));
+        map.retain(|_, v| {
+            let keep = now.duration_since(v.created_at) < Duration::from_secs(120);
+            if !keep {
+                if let Some(parent) = v.path.parent() {
+                    let _ = std::fs::remove_dir_all(parent);
+                }
+            }
+            keep
+        });
         map.insert(
             token.clone(),
             av_server::state::StagedToken {

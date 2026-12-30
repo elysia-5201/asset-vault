@@ -18,6 +18,8 @@ pub fn is_sensitive_setting_key(key: &str) -> bool {
         || key.ends_with("_token")
         || key.ends_with("_cookie")
         || key.ends_with("_secret")
+        || key.ends_with("_password")
+        || key.ends_with("_passwd")
 }
 
 pub fn is_protected_secret(stored: &str) -> bool {

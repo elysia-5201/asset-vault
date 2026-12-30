@@ -659,7 +659,7 @@ export function ModdingWorkspace(props: {
       }
     };
     void poll();
-    const timer = window.setInterval(() => void poll(), 2000);
+    const timer = window.setInterval(() => { if (document.visibilityState === "visible") void poll(); }, 2000);
     return () => { alive = false; window.clearInterval(timer); };
   }, [autoFollow, editorPath]);
 

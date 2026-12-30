@@ -589,7 +589,7 @@ async fn preflight_backup(
         &hex::encode(Uuid::new_v4().as_bytes())[..16]
     );
     {
-        let mut tokens = state.confirm_tokens.lock().unwrap();
+        let mut tokens = state.confirm_tokens.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         tokens.retain(|_, v| v.expires_at > now);
         if tokens.len() >= 500 {
@@ -629,7 +629,7 @@ async fn queue_restore(
     let backup_id = body.get("backupId").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let token = body.get("confirmationToken").and_then(|v| v.as_str()).unwrap_or("");
     let grant = {
-        let mut tokens = state.confirm_tokens.lock().unwrap();
+        let mut tokens = state.confirm_tokens.lock().unwrap_or_else(|e| e.into_inner());
         tokens.remove(token)
     };
     let Some(grant) = grant else {
@@ -723,8 +723,8 @@ async fn cancel_restore(State(state): State<AppState>, headers: HeaderMap) -> Re
         })
         .unwrap_or(false);
     let stage_name = j.get("stageName").and_then(|v| v.as_str()).unwrap_or("");
-    let stage_path = state.backups_dir().join(stage_name);
-    let stage_tmp = state.backups_dir().join(format!("{stage_name}.tmp"));
+    let stage_path = state.data_dir.join(stage_name);
+    let stage_tmp = state.data_dir.join(format!("{stage_name}.tmp"));
     if stage_ready || any_started || stage_path.exists() || stage_tmp.exists() {
         return ApiError(AppError::new(
             "RESTORE_CANCEL_FAILED",

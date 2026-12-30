@@ -261,6 +261,10 @@ impl BoothClient {
     }
 
     pub async fn fetch_item(&self, item_id: &str) -> AppResult<BoothItemMeta> {
+        let item_id = item_id.trim();
+        if item_id.is_empty() || item_id.len() > 16 || !item_id.chars().all(|c| c.is_ascii_digit()) {
+            return Err(AppError::invalid("无效的 BOOTH 商品编号"));
+        }
         let canonical_url = format!("https://booth.pm/ja/items/{item_id}");
         let json_url = format!("https://booth.pm/ja/items/{item_id}.json");
         let resp = self

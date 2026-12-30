@@ -288,7 +288,7 @@ async fn preview_media_cache(State(state): State<AppState>) -> ApiResult<Json<Va
     let expires_at_ms = scan.scanned_at + (TOKEN_TTL_SECS as i64) * 1000;
     let expires_instant = Instant::now() + Duration::from_secs(TOKEN_TTL_SECS);
     {
-        let mut tokens = state.confirm_tokens.lock().unwrap();
+        let mut tokens = state.confirm_tokens.lock().unwrap_or_else(|e| e.into_inner());
         let now_inst = Instant::now();
         tokens.retain(|_, v| v.expires_at > now_inst);
         if tokens.len() >= 100 {
@@ -329,7 +329,7 @@ async fn cleanup_media_cache(
     }
     let token = body.get("token").and_then(|v| v.as_str()).unwrap_or("");
     let rec = {
-        let mut tokens = state.confirm_tokens.lock().unwrap();
+        let mut tokens = state.confirm_tokens.lock().unwrap_or_else(|e| e.into_inner());
         tokens.remove(token)
     }
     .ok_or_else(|| AppError::invalid("invalid token"))?;
@@ -362,7 +362,7 @@ async fn cleanup_media_cache(
         .to_string();
     let db = state.db.clone();
     let result = tokio::task::spawn_blocking(move || -> Value {
-        let _guard = MEDIA_LOCK.lock().unwrap();
+        let _guard = MEDIA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(conn) = db.conn() else {
             return json!({ "deleted": 0, "failed": candidates.len(), "skipped": 0, "bytesFreed": 0 });
         };
@@ -465,7 +465,7 @@ async fn compact_media(State(state): State<AppState>, headers: HeaderMap) -> Api
     let media_root = state.media_dir();
     let db = state.db.clone();
     let result = tokio::task::spawn_blocking(move || -> Result<Value, AppError> {
-        let _guard = MEDIA_LOCK.lock().unwrap();
+        let _guard = MEDIA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(reason) = link_blocked_reason(&media_root) {
             return Err(AppError::invalid(reason));
         }

@@ -253,16 +253,17 @@ fn save_data_url_image(
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    if !mime.starts_with("image/") {
-        return Err(AppError::invalid("仅支持图片附件"));
-    }
     let ext = match mime.as_str() {
         "image/png" => "png",
         "image/jpeg" | "image/jpg" => "jpg",
         "image/webp" => "webp",
         "image/gif" => "gif",
-        _ => "png",
+        _ => return Err(AppError::invalid("仅支持 PNG / JPEG / WebP / GIF 图片附件")),
     };
+    // Reject oversized base64 payloads before allocating decoded bytes.
+    if b64.len() > (8 * 1024 * 1024 * 4) / 3 + 1024 {
+        return Err(AppError::invalid("单张图片大小不能超过 8 MB"));
+    }
     let bytes = base64_decode(b64)?;
     if bytes.is_empty() {
         return Err(AppError::invalid("图片内容为空"));
@@ -431,14 +432,33 @@ async fn test_connection(
             .trim()
             .to_string();
 
+        let saved_effective_base = if !saved_vendor_base.is_empty() {
+            saved_vendor_base.clone()
+        } else {
+            saved.api_base.clone()
+        };
+        let caller_overrode_origin = req_base.as_deref().is_some_and(|rb| {
+            let r_origin = url::Url::parse(rb.trim()).ok().map(|u| u.origin().ascii_serialization());
+            let s_origin = url::Url::parse(saved_effective_base.trim()).ok().map(|u| u.origin().ascii_serialization());
+            r_origin != s_origin
+        });
         let api_base = req_base
-            .or_else(|| if !saved_vendor_base.is_empty() { Some(saved_vendor_base) } else { None })
+            .or(if !saved_vendor_base.is_empty() { Some(saved_vendor_base) } else { None })
             .unwrap_or(saved.api_base);
-        let api_key = req_key
-            .or_else(|| if !saved_vendor_key.is_empty() { Some(saved_vendor_key) } else { None })
-            .unwrap_or_else(|| if pid == saved.provider { saved.api_key } else { String::new() });
+        // Never send a stored API key to a caller-supplied apiBase with a different origin.
+        let api_key = if let Some(k) = req_key {
+            k
+        } else if caller_overrode_origin {
+            String::new()
+        } else if !saved_vendor_key.is_empty() {
+            saved_vendor_key
+        } else if pid == saved.provider {
+            saved.api_key
+        } else {
+            String::new()
+        };
         let model = req_model
-            .or_else(|| if !saved_vendor_model.is_empty() { Some(saved_vendor_model) } else { None })
+            .or(if !saved_vendor_model.is_empty() { Some(saved_vendor_model) } else { None })
             .unwrap_or(saved.model);
 
         AgentConfig {
@@ -455,6 +475,13 @@ async fn test_connection(
     }
 
     let endpoint = build_openai_endpoint(&cfg.api_base);
+    let parsed_ep = url::Url::parse(&endpoint)
+        .map_err(|_| AppError::invalid("API 地址格式无效"))?;
+    let ep_host = parsed_ep.host_str().unwrap_or("").to_ascii_lowercase();
+    let ep_is_loopback = matches!(ep_host.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]");
+    if parsed_ep.scheme() != "https" && !(parsed_ep.scheme() == "http" && ep_is_loopback) {
+        return Err(ApiError(AppError::invalid("远程 API 地址必须使用 HTTPS（仅本机回环允许 HTTP）")));
+    }
     let client = state.booth.client();
     let started = std::time::Instant::now();
     let test_body = json!({
@@ -752,7 +779,7 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
         s.to_string()
     } else {
         let mut out: String = s.chars().take(max_chars).collect();
-        out.push_str("…");
+        out.push('…');
         out
     }
 }
@@ -1651,9 +1678,7 @@ return sb.ToString();
             let iq = parse_item_query(&raw);
             let res = state
                 .db
-                .conn()
-                .map_err(AppError::from)
-                .and_then(|conn| list_items_impl(&conn, &iq));
+                .conn().and_then(|conn| list_items_impl(&conn, &iq));
             match res {
                 Ok(v) => {
                     let total = v.get("total").and_then(|x| x.as_i64()).unwrap_or(0);
@@ -1718,7 +1743,7 @@ return sb.ToString();
                     json!({ "error": "itemId must be a positive integer" }),
                 );
             }
-            let detail_res = state.db.conn().map_err(AppError::from).and_then(|conn| {
+            let detail_res = state.db.conn().and_then(|conn| {
                 let d = get_item_detail(&conn, item_id)?;
                 let mut entries: Vec<String> = Vec::new();
                 if let Ok(mut stmt) = conn.prepare(
@@ -1942,11 +1967,15 @@ return sb.ToString();
                     );
                 }
             };
-            let guarded = if let Some(pp) = ctx_project_path.filter(|s| !s.trim().is_empty()) {
-                format!("{}\n{code}", unity_project_guard(pp))
-            } else {
-                code.to_string()
+            let Some(pp) = ctx_project_path.filter(|s| !s.trim().is_empty()) else {
+                let msg = match locale {
+                    "en-US" => "Blocked execution: bind a Unity project to this thread before running C# code",
+                    "ja-JP" => "実行をブロック：C# コードを実行する前に、このスレッドに Unity プロジェクトを紐付けてください",
+                    _ => "已拦截执行：运行 C# 代码前请先为当前对话绑定目标 Unity 工程",
+                };
+                return (false, msg.to_string(), json!({ "error": "PROJECT_NOT_BOUND" }));
             };
+            let guarded = format!("{}\n{code}", unity_project_guard(pp));
             match mcp.csharp(&guarded).await {
                 Ok(out) if out.trim() == "PROJECT_MISMATCH" => {
                     let msg = match locale {
@@ -3959,7 +3988,7 @@ async fn chat_in_thread_stream(
         });
         let _ = tx.send(sse_json("usage", &usage_json)).await;
 
-        let saved = state.db.conn().map_err(AppError::from).and_then(|conn| {
+        let saved = state.db.conn().and_then(|conn| {
             let now = now_iso();
             let tc_json = if tool_log.is_empty() {
                 None

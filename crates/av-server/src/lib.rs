@@ -1,3 +1,5 @@
+#![allow(clippy::type_complexity, clippy::too_many_arguments)]
+
 pub mod error;
 pub mod maintenance_daemon;
 pub mod middleware;

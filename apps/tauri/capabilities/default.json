@@ -30,6 +30,7 @@
     "allow-open-directory",
     "allow-open-external-url",
     "allow-set-always-on-top",
-    "allow-install-app-update"
+    "allow-install-app-update",
+    "allow-set-tray-locale"
   ]
 }

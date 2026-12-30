@@ -38,6 +38,9 @@ jobs:
       - name: Build production web bundle
         run: npm run build:web
 
+      - name: Rust clippy lint check
+        run: cargo clippy -p av-core -p av-db -p av-server --all-targets -- -D warnings
+
       - name: Rust workspace unit & E2E tests
         run: cargo test --workspace
 

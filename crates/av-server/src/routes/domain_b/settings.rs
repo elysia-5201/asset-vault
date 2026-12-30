@@ -1227,7 +1227,7 @@ async fn admin_rematch(State(state): State<AppState>, body: Option<Json<Value>>)
             Ok(m) => {
                 done += 1;
                 total_matched += m.get("hits").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
-                let _ = crate::routes::domain_a::common::mark_search_dirty(&conn, *item_id);
+                crate::routes::domain_a::common::mark_search_dirty(&conn, *item_id);
             }
             Err(_) => {
                 errors += 1;

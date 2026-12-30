@@ -325,7 +325,7 @@ fn find_same_product(
     source_item_id: Option<&str>,
 ) -> Option<(i64, String, String, String)> {
     let filename = basename_str(path);
-    let named: Vec<_> = identify_from_names(&[filename.clone()])
+    let named: Vec<_> = identify_from_names(std::slice::from_ref(&filename))
         .into_iter()
         .filter(|c| c.confidence >= 0.9)
         .collect();
@@ -1018,11 +1018,10 @@ async fn import_paths(
                     ));
                 } else {
                     let dp = StdPath::new(p);
-                    if dp.is_dir() {
-                        Some(p.to_string())
-                    } else if !dp.exists()
-                        && dp.parent().is_some_and(|parent| parent.is_dir())
-                        && std::fs::create_dir_all(dp).is_ok()
+                    if dp.is_dir()
+                        || (!dp.exists()
+                            && dp.parent().is_some_and(|parent| parent.is_dir())
+                            && std::fs::create_dir_all(dp).is_ok())
                     {
                         Some(p.to_string())
                     } else {
@@ -1332,7 +1331,7 @@ async fn download_booth_file(
     let cd_name = parse_content_disposition_filename(cd);
     let url_leaf = url::Url::parse(&url)
         .ok()
-        .and_then(|u| u.path_segments().and_then(|s| s.last().map(|x| x.to_string())))
+        .and_then(|u| u.path_segments().and_then(|mut s| s.next_back().map(|x| x.to_string())))
         .filter(|s| !s.is_empty());
     let raw_name = file_name_hint
         .filter(|s| !s.trim().is_empty())
@@ -1498,7 +1497,7 @@ async fn import_download(
             let conn = state.db.conn()?;
             run_precheck_sync(
                 &conn,
-                &[dl_path_str.clone()],
+                std::slice::from_ref(&dl_path_str),
                 item_id.as_ref().map(|_| "booth"),
                 item_id.as_deref(),
                 None,

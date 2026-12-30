@@ -1362,8 +1362,8 @@ fn contains_keyword(text: &str, kw: &str) -> Option<(usize, usize)> {
             let end = idx + needle.len();
             let before = text[..idx].chars().next_back();
             let after = text[end..].chars().next();
-            let boundary_before = before.map_or(true, |c| !is_ascii_alnum_char(c));
-            let boundary_after = after.map_or(true, |c| !is_ascii_alnum_char(c));
+            let boundary_before = before.is_none_or(|c| !is_ascii_alnum_char(c));
+            let boundary_after = after.is_none_or(|c| !is_ascii_alnum_char(c));
             if boundary_before && boundary_after {
                 return Some((idx, needle.len()));
             }
@@ -1525,7 +1525,7 @@ fn recommend_category(
                 matched.push((kw, folded, gain));
             }
             // Longest keyword first so substrings covered by a longer match are dropped.
-            matched.sort_by(|a, b| b.1.chars().count().cmp(&a.1.chars().count()));
+            matched.sort_by_key(|m| std::cmp::Reverse(m.1.chars().count()));
             let mut kept: Vec<(&'static str, String, f64)> = Vec::new();
             for m in matched {
                 if kept.iter().any(|k| k.1.contains(&m.1)) {
@@ -2141,7 +2141,7 @@ fn build_avatar_defs(conn: &Connection) -> Vec<AvatarDef> {
 
 fn latin_boundary_ok(hay: &str, byte_start: usize, byte_len: usize) -> bool {
     let before = hay[..byte_start].chars().next_back();
-    if before.map_or(false, |c| c.is_alphanumeric()) {
+    if before.is_some_and(|c| c.is_alphanumeric()) {
         return false;
     }
     let rest = &hay[byte_start + byte_len..];

@@ -114,9 +114,7 @@ pub fn norm_key(raw: &str) -> String {
 }
 
 pub fn base_name(p: &str) -> String {
-    p.split(['/', '\\'])
-        .filter(|s| !s.is_empty())
-        .next_back()
+    p.split(['/', '\\']).rfind(|s| !s.is_empty())
         .unwrap_or(p)
         .to_string()
 }
@@ -150,7 +148,7 @@ pub fn sha256_file(path: &Path) -> Result<(String, u64), std::io::Error> {
 
 pub fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
@@ -188,7 +186,7 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
         }
     }
     let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-    for chunk in bytes.chunks_exact(4) {
+    for chunk in bytes.as_chunks::<4>().0 {
         let c0 = val(chunk[0])?;
         let c1 = val(chunk[1])?;
         out.push((c0 << 2) | (c1 >> 4));
@@ -709,9 +707,7 @@ impl UnityMcpClient {
                     let info = json_body
                         .as_ref()
                         .and_then(|v| v.pointer("/result/serverInfo"));
-                    if status == 200 && info.is_some() && sid.is_some() {
-                        let sid = sid.unwrap();
-                        let info = info.unwrap();
+                    if let (200, Some(sid), Some(info)) = (status, sid, info) {
                         let notif = json!({
                             "jsonrpc": "2.0",
                             "method": "notifications/initialized"
