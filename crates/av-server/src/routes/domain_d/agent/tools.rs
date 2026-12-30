@@ -170,7 +170,7 @@ pub(super) fn agent_tool_definitions(allow_unity_write: bool) -> Vec<Value> {
                         },
                         "maxGoalRounds": {
                             "type": "integer",
-                            "description": "可选：允许的最大工具调用轮次（6-16，默认 14）"
+                            "description": "可选：允许的最大工具调用轮次（6-16，默认 10）"
                         }
                     },
                     "required": ["objective", "phase", "steps"]
@@ -324,7 +324,10 @@ pub(super) fn tool_display_label(name: &str, args: &Value, locale: &str) -> Stri
 pub(super) async fn connect_mcp(state: &AppState) -> Result<UnityMcpClient, AppError> {
     let plan = unity_endpoint_plan(&state.db);
     let mut mcp = UnityMcpClient::new(plan.urls, 15_000);
-    mcp.connect().await?;
+    if let Err(_first_err) = mcp.connect().await {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        mcp.connect().await?;
+    }
     Ok(mcp)
 }
 

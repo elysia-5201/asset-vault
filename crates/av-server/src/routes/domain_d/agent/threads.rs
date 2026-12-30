@@ -44,10 +44,9 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, AppError> {
     Ok(out)
 }
 
-pub(super) fn save_data_url_image(
-    data_dir: &StdPath,
-    data_url: &str,
-) -> Result<(String, String), AppError> {
+pub(super) const MAX_ATTACHMENTS_PER_MESSAGE: usize = 8;
+
+pub(super) fn validate_data_url_image(data_url: &str) -> Result<(&'static str, String, Vec<u8>), AppError> {
     let trimmed = data_url.trim();
     let Some(rest) = trimmed.strip_prefix("data:") else {
         return Err(AppError::invalid("仅支持 data:image/... base64 图片格式"));
@@ -79,6 +78,45 @@ pub(super) fn save_data_url_image(
     if bytes.len() > 8 * 1024 * 1024 {
         return Err(AppError::invalid("单张图片大小不能超过 8 MB"));
     }
+    Ok((ext, mime, bytes))
+}
+
+pub(super) fn validate_raw_attachments(attachments: &[Value]) -> Result<(), AppError> {
+    if attachments.len() > MAX_ATTACHMENTS_PER_MESSAGE {
+        return Err(AppError::invalid(format!(
+            "单次最多支持 {MAX_ATTACHMENTS_PER_MESSAGE} 个附件"
+        )));
+    }
+    for att in attachments {
+        let kind = att.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+        if kind == "image" {
+            let data_url = att
+                .get("dataUrl")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if data_url.is_empty() {
+                return Err(AppError::invalid("图片附件缺少有效的 dataUrl"));
+            }
+            let _ = validate_data_url_image(data_url)?;
+        } else if kind == "item" {
+            let valid_id = att
+                .get("itemId")
+                .and_then(|v| v.as_i64())
+                .is_some_and(|iid| iid > 0);
+            if !valid_id {
+                return Err(AppError::invalid("资产附件缺少有效的 itemId"));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn save_data_url_image(
+    data_dir: &StdPath,
+    data_url: &str,
+) -> Result<(String, String), AppError> {
+    let (ext, mime, bytes) = validate_data_url_image(data_url)?;
     let dir = data_dir.join("agent-attachments");
     std::fs::create_dir_all(&dir)
         .map_err(|e| AppError::internal(format!("创建附件目录失败：{e}")))?;
@@ -203,7 +241,7 @@ pub(super) fn thread_json(conn: &Connection, id: i64) -> Result<Option<Value>, A
              COALESCE(t.title_locked, 0), t.context_summary, COALESCE(t.compacted_before_id, 0), \
              COALESCE(t.last_prompt_tokens, 0), COALESCE(t.total_prompt_tokens, 0), \
              COALESCE(t.total_completion_tokens, 0), COALESCE(t.total_reasoning_tokens, 0), \
-             t.goal_json, t.last_context_breakdown_json \
+             t.goal_json, t.last_context_breakdown_json, COALESCE(t.goal_revision, 0) \
              FROM agent_threads t WHERE t.id = ?1",
             [id],
             |r| {
@@ -233,6 +271,7 @@ pub(super) fn thread_json(conn: &Connection, id: i64) -> Result<Option<Value>, A
                     "totalCompletionTokens": r.get::<_, i64>(12)?,
                     "totalReasoningTokens": r.get::<_, i64>(13)?,
                     "goal": goal,
+                    "goalRevision": r.get::<_, i64>(16)?,
                     "contextBreakdown": context_breakdown,
                 }))
             },
@@ -268,7 +307,7 @@ pub(super) async fn list_threads(
          COALESCE(t.title_locked, 0), t.context_summary, COALESCE(t.compacted_before_id, 0), \
          COALESCE(t.last_prompt_tokens, 0), COALESCE(t.total_prompt_tokens, 0), \
          COALESCE(t.total_completion_tokens, 0), COALESCE(t.total_reasoning_tokens, 0), \
-         t.goal_json, t.last_context_breakdown_json \
+         t.goal_json, t.last_context_breakdown_json, COALESCE(t.goal_revision, 0) \
          FROM agent_threads t WHERE t.project_key = ?1 ORDER BY t.updated_at DESC, t.id DESC LIMIT 100",
     )?;
     let threads: Vec<Value> = stmt
@@ -299,6 +338,7 @@ pub(super) async fn list_threads(
                 "totalCompletionTokens": r.get::<_, i64>(12)?,
                 "totalReasoningTokens": r.get::<_, i64>(13)?,
                 "goal": goal,
+                "goalRevision": r.get::<_, i64>(16)?,
                 "contextBreakdown": context_breakdown,
             }))
         })?
@@ -382,6 +422,7 @@ pub(super) async fn delete_thread(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
+    state.agent_runtime.remove_run(id);
     let conn = state.db.conn()?;
     let _ = conn.execute("DELETE FROM agent_messages WHERE thread_id = ?1", [id]);
     let changed = conn.execute("DELETE FROM agent_threads WHERE id = ?1", [id])?;
@@ -391,48 +432,115 @@ pub(super) async fn delete_thread(
     Ok(Json(json!({ "ok": true })))
 }
 
+fn parse_expected_revision(body: Option<&Value>, query: &HashMap<String, String>) -> Option<i64> {
+    body.and_then(|b| {
+        b.get("expectedRevision")
+            .or_else(|| b.get("expected_revision"))
+            .and_then(|v| v.as_i64())
+    })
+    .or_else(|| {
+        query
+            .get("expectedRevision")
+            .or_else(|| query.get("expected_revision"))
+            .and_then(|s| s.trim().parse::<i64>().ok())
+    })
+}
+
 pub(super) async fn put_thread_goal(
     State(state): State<AppState>,
     Path(id): Path<i64>,
+    Query(q): Query<HashMap<String, String>>,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     let raw = body.get("goal").filter(|v| v.is_object()).unwrap_or(&body);
     let normalized = normalize_goal_value(raw)?;
+    let expected_revision = parse_expected_revision(Some(&body), &q);
     let goal_str = normalized.to_string();
     let conn = state.db.conn()?;
-    let changed = conn.execute(
-        "UPDATE agent_threads SET goal_json = ?1, updated_at = ?2 WHERE id = ?3",
-        params![goal_str, now_iso(), id],
-    )?;
+    let changed = if let Some(rev) = expected_revision {
+        conn.execute(
+            "UPDATE agent_threads SET goal_json = ?1, goal_revision = COALESCE(goal_revision, 0) + 1, updated_at = ?2 WHERE id = ?3 AND COALESCE(goal_revision, 0) = ?4",
+            params![goal_str, now_iso(), id, rev],
+        )?
+    } else {
+        conn.execute(
+            "UPDATE agent_threads SET goal_json = ?1, goal_revision = COALESCE(goal_revision, 0) + 1, updated_at = ?2 WHERE id = ?3",
+            params![goal_str, now_iso(), id],
+        )?
+    };
     if changed == 0 {
+        if let Some(rev) = expected_revision {
+            let current: Option<i64> = conn
+                .query_row(
+                    "SELECT COALESCE(goal_revision, 0) FROM agent_threads WHERE id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| AppError::internal(e.to_string()))?;
+            if let Some(cur) = current {
+                return Err(ApiError(AppError::conflict(format!(
+                    "goal 版本冲突（当前版本 {cur}，期望版本 {rev}）"
+                ))));
+            }
+        }
         return Err(ApiError(AppError::not_found("对话不存在")));
     }
     let thread = thread_json(&conn, id)?
         .ok_or_else(|| AppError::not_found("对话不存在"))?;
+    let goal_revision = thread.get("goalRevision").cloned().unwrap_or(json!(0));
     Ok(Json(json!({
         "ok": true,
         "thread": thread,
         "goal": normalized,
+        "goalRevision": goal_revision,
     })))
 }
 
 pub(super) async fn delete_thread_goal(
     State(state): State<AppState>,
     Path(id): Path<i64>,
+    Query(q): Query<HashMap<String, String>>,
+    body: Option<Json<Value>>,
 ) -> ApiResult<Json<Value>> {
+    let expected_revision = parse_expected_revision(body.as_ref().map(|j| &j.0), &q);
     let conn = state.db.conn()?;
-    let changed = conn.execute(
-        "UPDATE agent_threads SET goal_json = NULL, updated_at = ?1 WHERE id = ?2",
-        params![now_iso(), id],
-    )?;
+    let changed = if let Some(rev) = expected_revision {
+        conn.execute(
+            "UPDATE agent_threads SET goal_json = NULL, goal_revision = COALESCE(goal_revision, 0) + 1, updated_at = ?1 WHERE id = ?2 AND COALESCE(goal_revision, 0) = ?3",
+            params![now_iso(), id, rev],
+        )?
+    } else {
+        conn.execute(
+            "UPDATE agent_threads SET goal_json = NULL, goal_revision = COALESCE(goal_revision, 0) + 1, updated_at = ?1 WHERE id = ?2",
+            params![now_iso(), id],
+        )?
+    };
     if changed == 0 {
+        if let Some(rev) = expected_revision {
+            let current: Option<i64> = conn
+                .query_row(
+                    "SELECT COALESCE(goal_revision, 0) FROM agent_threads WHERE id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| AppError::internal(e.to_string()))?;
+            if let Some(cur) = current {
+                return Err(ApiError(AppError::conflict(format!(
+                    "goal 版本冲突（当前版本 {cur}，期望版本 {rev}）"
+                ))));
+            }
+        }
         return Err(ApiError(AppError::not_found("对话不存在")));
     }
     let thread = thread_json(&conn, id)?
         .ok_or_else(|| AppError::not_found("对话不存在"))?;
+    let goal_revision = thread.get("goalRevision").cloned().unwrap_or(json!(0));
     Ok(Json(json!({
         "ok": true,
         "thread": thread,
+        "goalRevision": goal_revision,
     })))
 }
 

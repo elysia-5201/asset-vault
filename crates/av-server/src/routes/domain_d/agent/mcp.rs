@@ -1,5 +1,5 @@
 use super::super::agent_modding_tools;
-use super::config::{load_agent_config, resolve_agent_locale};
+use super::config::{load_agent_config, resolve_agent_locale, UnityWritePolicy};
 use super::tools::{agent_tool_definitions, connect_mcp, execute_agent_tool};
 use crate::error::ApiResult;
 use crate::state::AppState;
@@ -210,7 +210,27 @@ async fn mcp_rpc_dispatch(state: &AppState, req: Value) -> Option<Value> {
                 .map(ToString::to_string)
                 .or(allowed_project_setting);
 
-            if is_write && cfg.allow_unity_write {
+            if is_write && cfg.write_policy != UnityWritePolicy::Auto {
+                let message = match cfg.write_policy {
+                    UnityWritePolicy::Approve => {
+                        "Unity write policy is set to 'approve', which requires the interactive streaming UI for user approval. Use the interactive UI or switch write policy to 'auto' to execute write tools via /api/mcp."
+                    }
+                    UnityWritePolicy::ReadOnly => {
+                        "Unity write tools are disabled in 'readonly' policy mode. Switch write policy to 'auto' to execute write tools via /api/mcp."
+                    }
+                    UnityWritePolicy::Auto => unreachable!(),
+                };
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32004,
+                        "message": message
+                    }
+                }));
+            }
+
+            if is_write {
                 let Some(ref expected_pp) = expected_project_path else {
                     return Some(json!({
                         "jsonrpc": "2.0",

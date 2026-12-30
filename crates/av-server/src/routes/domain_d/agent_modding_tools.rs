@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 pub struct SystemPromptContext<'a> {
     pub allow_unity_write: bool,
+    pub require_write_approval: bool,
     pub custom_instructions: &'a str,
     pub thread_proj_name: &'a str,
     pub project_path: Option<&'a str>,
@@ -53,10 +54,12 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
 
 /// Build the unified VRChat/Unity Modding Engineer system prompt shared by streaming & non-streaming chat.
 pub fn build_agent_system_prompt(data_dir: &StdPath, ctx: &SystemPromptContext<'_>) -> String {
-    let write_policy = if ctx.allow_unity_write {
-        "已开启（允许直接修改 Unity 场景/资产：优先调用专用安全工具 unity_modify_blendshapes / unity_fix_materials / unity_setup_modular_avatar，仅在专用工具无法覆盖时才用 execute_unity_csharp；所有修改必须配合 Undo，改完后必须复检）"
-    } else {
+    let write_policy = if !ctx.allow_unity_write {
         "只读诊断模式（只能读取与分析，不能修改 Unity；请给出清晰分步操作指南，或在需要自动修改时提醒用户点击顶部「允许修改 Unity」开关）"
+    } else if ctx.require_write_approval {
+        "需审批写入模式（Approve：每次调用 Unity 写入工具 execute_unity_csharp / unity_modify_blendshapes / unity_fix_materials / unity_setup_modular_avatar 时都会暂停并等待用户在界面审批确认；优先调用专用安全工具，所有修改必须配合 Undo，改完后必须复检）"
+    } else {
+        "已开启（自动写入模式 Auto：允许直接修改 Unity 场景/资产；优先调用专用安全工具 unity_modify_blendshapes / unity_fix_materials / unity_setup_modular_avatar，仅在专用工具无法覆盖时才用 execute_unity_csharp；所有修改必须配合 Undo，改完后必须复检）"
     };
 
     let mut sys_lines = vec![
@@ -2553,6 +2556,7 @@ mod tests {
             &dir,
             &SystemPromptContext {
                 allow_unity_write: true,
+                require_write_approval: false,
                 custom_instructions: "常用素体 Manuka，主 FX 统一 WD OFF",
                 thread_proj_name: "ManukaProject",
                 project_path: Some("E:/vrc/manuka"),

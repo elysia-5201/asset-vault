@@ -157,18 +157,21 @@ export function removeAgentQueuedFollowup(
   return request("DELETE", `/agent/threads/${threadId}/queue/${encodeURIComponent(qid)}`);
 }
 
-export function optimizeAgentPrompt(body: {
-  draft: string;
-  locale?: string;
-  context?: {
-    selectedItemId?: number | null;
-    avatarName?: string | null;
-    projectPath?: string | null;
-    projectName?: string | null;
-    attachedItemIds?: number[];
-  };
-}): Promise<{ ok: boolean; optimizedPrompt: string; usage?: AgentTokenUsage }> {
-  return request("POST", "/agent/optimize-prompt", body, { timeoutMs: 35000 });
+export function optimizeAgentPrompt(
+  body: {
+    draft: string;
+    locale?: string;
+    context?: {
+      selectedItemId?: number | null;
+      avatarName?: string | null;
+      projectPath?: string | null;
+      projectName?: string | null;
+      attachedItemIds?: number[];
+    };
+  },
+  signal?: AbortSignal,
+): Promise<{ ok: boolean; optimizedPrompt: string; usage?: AgentTokenUsage }> {
+  return request("POST", "/agent/optimize-prompt", body, { timeoutMs: 35000, signal });
 }
 
 export interface AgentStreamStep {
@@ -185,7 +188,7 @@ export interface AgentStreamStep {
 }
 
 export interface AgentStreamHandlers {
-  onEventSeq?: (seq: number) => void;
+  onEventSeq?: (seq: number) => boolean | void;
   onStart?: (data: { thread: AgentThread; userMessage: AgentMessage }) => void;
   onTitle?: (data: { thread: AgentThread }) => void;
   onThinking?: (delta: string) => void;
@@ -210,6 +213,7 @@ export interface AgentStreamHandlers {
   onQueueUpdated?: (data: { queuedFollowups: AgentQueuedItem[] }) => void;
   onQueueDequeued?: (data: { id: string; message: string; remainingCount: number }) => void;
   onRunEnd?: (data: { runId?: string; reason?: string }) => void;
+  onResync?: (skipped: number) => void;
   onDone?: (data: { thread: AgentThread; assistantMessage: AgentMessage }) => void;
   onError?: (message: string) => void;
 }
@@ -230,9 +234,6 @@ function dispatchSseFrame(frame: string, handlers: AgentStreamHandlers): void {
       dataLines.push(rawLine.slice(5).trimStart());
     }
   }
-  if (frameSeq !== null) {
-    handlers.onEventSeq?.(frameSeq);
-  }
   if (!dataLines.length) return;
   const rawData = dataLines.join("\n");
   let payload: unknown;
@@ -240,6 +241,17 @@ function dispatchSseFrame(frame: string, handlers: AgentStreamHandlers): void {
     payload = JSON.parse(rawData);
   } catch {
     return;
+  }
+  const isControlEvent =
+    eventName === "done"
+    || eventName === "run_end"
+    || eventName === "error"
+    || eventName === "resync";
+  if (frameSeq !== null && frameSeq > 0) {
+    const accept = handlers.onEventSeq?.(frameSeq);
+    if (accept === false && !isControlEvent) {
+      return;
+    }
   }
   const obj = rec(payload);
   switch (eventName) {
@@ -361,6 +373,9 @@ function dispatchSseFrame(frame: string, handlers: AgentStreamHandlers): void {
         runId: typeof obj.runId === "string" ? obj.runId : undefined,
         reason: typeof obj.reason === "string" ? obj.reason : undefined,
       });
+      break;
+    case "resync":
+      handlers.onResync?.(typeof obj.skipped === "number" ? obj.skipped : 0);
       break;
     case "done":
       if (obj.thread && obj.assistantMessage) {

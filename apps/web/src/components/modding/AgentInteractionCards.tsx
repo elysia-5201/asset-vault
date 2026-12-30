@@ -163,7 +163,7 @@ export function AgentAskUserCard(props: AgentAskUserCardProps) {
     }
   };
 
-  const allowCustom = request.allowCustom !== false;
+  const allowCustom = request.allowCustom !== false || request.options.length === 0;
   const canSubmit = !submitting && (selectedIds.length > 0 || (allowCustom && customText.trim().length > 0));
 
   const handleConfirm = () => {

@@ -1,4 +1,5 @@
 use super::stream::stream_from_run;
+use super::threads::validate_raw_attachments;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use av_core::error::AppError;
@@ -120,6 +121,25 @@ impl PendingInteraction {
     }
 }
 
+pub type ApprovalRequestPayload = Value;
+pub type AskUserRequestPayload = Value;
+
+struct RunQueueState {
+    finished: bool,
+    finished_at: Option<Instant>,
+    steer_queue: VecDeque<SteerItem>,
+    followup_queue: VecDeque<QueuedFollowup>,
+}
+
+/// In-memory coordinator for an active streaming agent run.
+///
+/// # Lock Ordering
+/// Canonical lock acquisition order to prevent deadlocks:
+/// `pending_interaction` -> `events` -> `queue_state`
+///
+/// Callers must never acquire an earlier lock while holding a later one.
+/// `mark_finished` and `try_finish_if_idle` intentionally release `events`
+/// (and `queue_state`) before acquiring `pending_interaction`.
 pub struct ActiveAgentRun {
     pub run_id: String,
     pub thread_id: i64,
@@ -127,12 +147,10 @@ pub struct ActiveAgentRun {
     events: Mutex<VecDeque<BufferedSseEvent>>,
     broadcast: broadcast::Sender<BufferedSseEvent>,
     finished: AtomicBool,
-    finished_at: Mutex<Option<Instant>>,
     cancel_tx: watch::Sender<bool>,
     pending_interaction: Mutex<Option<PendingInteraction>>,
     session_approved_tools: Mutex<HashSet<String>>,
-    steer_queue: Mutex<VecDeque<SteerItem>>,
-    followup_queue: Mutex<VecDeque<QueuedFollowup>>,
+    queue_state: Mutex<RunQueueState>,
 }
 
 impl ActiveAgentRun {
@@ -146,12 +164,15 @@ impl ActiveAgentRun {
             events: Mutex::new(VecDeque::with_capacity(64)),
             broadcast,
             finished: AtomicBool::new(false),
-            finished_at: Mutex::new(None),
             cancel_tx,
             pending_interaction: Mutex::new(None),
             session_approved_tools: Mutex::new(HashSet::new()),
-            steer_queue: Mutex::new(VecDeque::new()),
-            followup_queue: Mutex::new(VecDeque::new()),
+            queue_state: Mutex::new(RunQueueState {
+                finished: false,
+                finished_at: None,
+                steer_queue: VecDeque::new(),
+                followup_queue: VecDeque::new(),
+            }),
         }
     }
 
@@ -209,11 +230,14 @@ impl ActiveAgentRun {
 
     pub fn mark_finished(&self) {
         let _events_guard = self.events.lock();
-        self.finished.store(true, Ordering::Release);
-        if let Ok(mut ts) = self.finished_at.lock() {
-            if ts.is_none() {
-                *ts = Some(Instant::now());
+        if let Ok(mut qs) = self.queue_state.lock() {
+            qs.finished = true;
+            if qs.finished_at.is_none() {
+                qs.finished_at = Some(Instant::now());
             }
+            self.finished.store(true, Ordering::Release);
+        } else {
+            self.finished.store(true, Ordering::Release);
         }
         drop(_events_guard);
         if let Ok(mut pending) = self.pending_interaction.lock() {
@@ -221,15 +245,44 @@ impl ActiveAgentRun {
         }
     }
 
+    pub fn try_finish_if_idle(&self) -> bool {
+        let _events_guard = self.events.lock();
+        let became_finished = match self.queue_state.lock() {
+            Ok(mut qs) => {
+                if qs.followup_queue.is_empty() && qs.steer_queue.is_empty() {
+                    qs.finished = true;
+                    if qs.finished_at.is_none() {
+                        qs.finished_at = Some(Instant::now());
+                    }
+                    self.finished.store(true, Ordering::Release);
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(_) => {
+                self.finished.store(true, Ordering::Release);
+                true
+            }
+        };
+        drop(_events_guard);
+        if became_finished {
+            if let Ok(mut pending) = self.pending_interaction.lock() {
+                *pending = None;
+            }
+        }
+        became_finished
+    }
+
     pub fn is_finished(&self) -> bool {
         self.finished.load(Ordering::Acquire)
     }
 
     pub fn finished_elapsed(&self) -> Option<Duration> {
-        self.finished_at
+        self.queue_state
             .lock()
             .ok()
-            .and_then(|g| g.map(|t| t.elapsed()))
+            .and_then(|qs| qs.finished_at.map(|t| t.elapsed()))
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -300,6 +353,46 @@ impl ActiveAgentRun {
         (id, rx)
     }
 
+    pub fn emit_approval_request(
+        &self,
+        interaction_id: String,
+        mut payload: ApprovalRequestPayload,
+    ) -> (u64, oneshot::Receiver<ApprovalDecision>) {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("interactionId".to_string(), json!(interaction_id));
+        }
+        let (tx, rx) = oneshot::channel();
+        let mut pending = self.pending_interaction.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = self.emit("approval_request", &payload);
+        *pending = Some(PendingInteraction::Approval {
+            id: interaction_id,
+            payload,
+            request_seq: seq,
+            tx,
+        });
+        (seq, rx)
+    }
+
+    pub fn emit_ask_user_request(
+        &self,
+        interaction_id: String,
+        mut payload: AskUserRequestPayload,
+    ) -> (u64, oneshot::Receiver<AskUserAnswer>) {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("interactionId".to_string(), json!(interaction_id));
+        }
+        let (tx, rx) = oneshot::channel();
+        let mut pending = self.pending_interaction.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = self.emit("ask_user_request", &payload);
+        *pending = Some(PendingInteraction::AskUser {
+            id: interaction_id,
+            payload,
+            request_seq: seq,
+            tx,
+        });
+        (seq, rx)
+    }
+
     pub fn set_interaction_seq(&self, id: &str, seq: u64) {
         if let Ok(mut pending) = self.pending_interaction.lock() {
             if let Some(p) = pending.as_mut() {
@@ -338,6 +431,40 @@ impl ActiveAgentRun {
         })
     }
 
+    pub fn pending_interaction_for_replay_with_seq(
+        &self,
+        after_seq: u64,
+    ) -> Option<(u64, &'static str, Value)> {
+        self.pending_interaction.lock().ok().and_then(|g| {
+            let p = g.as_ref()?;
+            let req_seq = p.request_seq();
+            if req_seq > after_seq {
+                Some((req_seq, p.event_name(), p.payload().clone()))
+            } else {
+                None
+            }
+        })
+    }
+
+    pub fn try_push_steer(
+        &self,
+        message: String,
+        attachments: Vec<Value>,
+    ) -> Result<SteerItem, &'static str> {
+        let item = SteerItem {
+            id: uuid::Uuid::new_v4().to_string(),
+            message,
+            attachments,
+            created_at: now_iso(),
+        };
+        let mut qs = self.queue_state.lock().map_err(|_| "run_finished")?;
+        if qs.finished {
+            return Err("run_finished");
+        }
+        qs.steer_queue.push_back(item.clone());
+        Ok(item)
+    }
+
     pub fn push_steer(&self, message: String, attachments: Vec<Value>) -> SteerItem {
         let item = SteerItem {
             id: uuid::Uuid::new_v4().to_string(),
@@ -345,24 +472,44 @@ impl ActiveAgentRun {
             attachments,
             created_at: now_iso(),
         };
-        if let Ok(mut q) = self.steer_queue.lock() {
-            q.push_back(item.clone());
+        if let Ok(mut qs) = self.queue_state.lock() {
+            qs.steer_queue.push_back(item.clone());
         }
         item
     }
 
     pub fn drain_steers(&self) -> Vec<SteerItem> {
-        self.steer_queue
+        self.queue_state
             .lock()
-            .map(|mut q| q.drain(..).collect())
+            .map(|mut qs| qs.steer_queue.drain(..).collect())
             .unwrap_or_default()
     }
 
     pub fn list_steers(&self) -> Vec<SteerItem> {
-        self.steer_queue
+        self.queue_state
             .lock()
-            .map(|q| q.iter().cloned().collect())
+            .map(|qs| qs.steer_queue.iter().cloned().collect())
             .unwrap_or_default()
+    }
+
+    pub fn try_push_followup(
+        &self,
+        message: String,
+        attachments: Vec<Value>,
+    ) -> Result<(QueuedFollowup, Vec<QueuedFollowup>), &'static str> {
+        let item = QueuedFollowup {
+            id: uuid::Uuid::new_v4().to_string(),
+            message,
+            attachments,
+            created_at: now_iso(),
+        };
+        let mut qs = self.queue_state.lock().map_err(|_| "run_finished")?;
+        if qs.finished {
+            return Err("run_finished");
+        }
+        qs.followup_queue.push_back(item.clone());
+        let list = qs.followup_queue.iter().cloned().collect();
+        Ok((item, list))
     }
 
     pub fn push_followup(
@@ -376,9 +523,9 @@ impl ActiveAgentRun {
             attachments,
             created_at: now_iso(),
         };
-        let list = if let Ok(mut q) = self.followup_queue.lock() {
-            q.push_back(item.clone());
-            q.iter().cloned().collect()
+        let list = if let Ok(mut qs) = self.queue_state.lock() {
+            qs.followup_queue.push_back(item.clone());
+            qs.followup_queue.iter().cloned().collect()
         } else {
             vec![item.clone()]
         };
@@ -386,11 +533,11 @@ impl ActiveAgentRun {
     }
 
     pub fn remove_followup(&self, qid: &str) -> (bool, Vec<QueuedFollowup>) {
-        if let Ok(mut q) = self.followup_queue.lock() {
-            let before = q.len();
-            q.retain(|item| item.id != qid);
-            let removed = q.len() < before;
-            let list = q.iter().cloned().collect();
+        if let Ok(mut qs) = self.queue_state.lock() {
+            let before = qs.followup_queue.len();
+            qs.followup_queue.retain(|item| item.id != qid);
+            let removed = qs.followup_queue.len() < before;
+            let list = qs.followup_queue.iter().cloned().collect();
             (removed, list)
         } else {
             (false, Vec::new())
@@ -398,16 +545,16 @@ impl ActiveAgentRun {
     }
 
     pub fn pop_followup(&self) -> Option<(QueuedFollowup, usize)> {
-        let mut q = self.followup_queue.lock().ok()?;
-        let item = q.pop_front()?;
-        let remaining = q.len();
+        let mut qs = self.queue_state.lock().ok()?;
+        let item = qs.followup_queue.pop_front()?;
+        let remaining = qs.followup_queue.len();
         Some((item, remaining))
     }
 
     pub fn list_followups(&self) -> Vec<QueuedFollowup> {
-        self.followup_queue
+        self.queue_state
             .lock()
-            .map(|q| q.iter().cloned().collect())
+            .map(|qs| qs.followup_queue.iter().cloned().collect())
             .unwrap_or_default()
     }
 
@@ -459,7 +606,68 @@ impl ActiveAgentRun {
                     .map_err(|_| AppError::conflict("该审批请求已超时或已取消"))?;
                 Ok(())
             }
-            (PendingInteraction::AskUser { tx, .. }, InteractionResponse::AskUser(answer)) => {
+            (
+                PendingInteraction::AskUser {
+                    id,
+                    payload,
+                    request_seq,
+                    tx,
+                },
+                InteractionResponse::AskUser(answer),
+            ) => {
+                let multi_select = payload
+                    .get("multiSelect")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let allow_custom = payload
+                    .get("allowCustom")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let option_ids: Vec<&str> = payload
+                    .get("options")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|opt| {
+                                opt.get("id")
+                                    .and_then(|v| v.as_str())
+                                    .or_else(|| opt.as_str())
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let custom_trimmed = answer.custom_text.as_deref().map(str::trim).unwrap_or("");
+
+                let validation_err = if !multi_select && answer.selected_ids.len() > 1 {
+                    Some("当前提问仅支持单选")
+                } else if !allow_custom && !custom_trimmed.is_empty() {
+                    Some("当前提问不允许自定义输入")
+                } else if !option_ids.is_empty()
+                    && answer
+                        .selected_ids
+                        .iter()
+                        .any(|sid| !option_ids.contains(&sid.as_str()))
+                {
+                    Some("包含无效的选项 ID")
+                } else if answer.selected_ids.is_empty()
+                    && custom_trimmed.is_empty()
+                    && (!option_ids.is_empty() || allow_custom)
+                {
+                    Some("请至少选择一个选项或输入自定义回答")
+                } else {
+                    None
+                };
+
+                if let Some(msg) = validation_err {
+                    *guard = Some(PendingInteraction::AskUser {
+                        id,
+                        payload,
+                        request_seq,
+                        tx,
+                    });
+                    return Err(AppError::invalid(msg));
+                }
+
                 tx.send(answer)
                     .map_err(|_| AppError::conflict("该选项询问已超时或已取消"))?;
                 Ok(())
@@ -535,6 +743,29 @@ impl AgentRuntimeHub {
             }
         }
         new_run
+    }
+
+    pub fn try_start_run(&self, thread_id: i64) -> Option<Arc<ActiveAgentRun>> {
+        let mut runs = self.runs.lock().ok()?;
+        Self::prune_stale_locked(&mut runs);
+        if let Some(existing) = runs.get(&thread_id) {
+            if !existing.is_finished() {
+                return None;
+            }
+        }
+        let new_run = Arc::new(ActiveAgentRun::new(thread_id));
+        runs.insert(thread_id, Arc::clone(&new_run));
+        Some(new_run)
+    }
+
+    pub fn remove_run(&self, thread_id: i64) -> bool {
+        let removed = self.runs.lock().ok().and_then(|mut runs| runs.remove(&thread_id));
+        if let Some(run) = removed {
+            run.cancel();
+            true
+        } else {
+            false
+        }
     }
 
     pub fn get_run(&self, thread_id: i64) -> Option<Arc<ActiveAgentRun>> {
@@ -634,7 +865,9 @@ pub(super) async fn steer_run_handler(
         return Err(ApiError(AppError::invalid("纠偏内容不能为空")));
     }
 
-    let item = run.push_steer(message, attachments);
+    let item = run
+        .try_push_steer(message, attachments)
+        .map_err(|_| ApiError(AppError::conflict("当前对话没有运行中的任务")))?;
     let pending_steers = run.list_steers();
     run.emit(
         "steer_queued",
@@ -674,8 +907,11 @@ pub(super) async fn enqueue_followup_handler(
     if message.is_empty() && attachments.is_empty() {
         return Err(ApiError(AppError::invalid("排队消息不能为空")));
     }
+    validate_raw_attachments(&attachments)?;
 
-    let (item, list) = run.push_followup(message, attachments);
+    let (item, list) = run
+        .try_push_followup(message, attachments)
+        .map_err(|_| ApiError(AppError::conflict("当前对话没有运行中的任务")))?;
     run.emit("queue_updated", &json!({ "queuedFollowups": list }));
     Ok(Json(json!({
         "ok": true,

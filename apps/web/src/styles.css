@@ -2634,6 +2634,8 @@ body.mod-dragging-cursor, body.mod-dragging-cursor * { cursor: grabbing !importa
   gap: 7px;
 }
 .agent-ctx-meter.clickable {
+  min-width: 0;
+  overflow: hidden;
   border: 1px solid transparent;
   background: transparent;
   padding: 2px 6px;

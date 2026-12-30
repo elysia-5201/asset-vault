@@ -2,7 +2,7 @@ use av_core::error::{AppError, AppResult};
 use rusqlite::Connection;
 use std::collections::HashSet;
 
-pub const SCHEMA_VERSION: i64 = 14;
+pub const SCHEMA_VERSION: i64 = 15;
 pub const SCHEMA_SQL: &str = include_str!("schema.sql");
 
 fn table_columns(conn: &Connection, table: &str) -> AppResult<HashSet<String>> {
@@ -70,6 +70,7 @@ const COLUMN_MIGRATIONS: &[(&str, &str, &str)] = &[
     ("agent_threads", "total_completion_tokens", "INTEGER NOT NULL DEFAULT 0"),
     ("agent_threads", "total_reasoning_tokens", "INTEGER NOT NULL DEFAULT 0"),
     ("agent_threads", "goal_json", "TEXT"),
+    ("agent_threads", "goal_revision", "INTEGER NOT NULL DEFAULT 0"),
     ("agent_threads", "last_context_breakdown_json", "TEXT"),
 ];
 
@@ -112,6 +113,7 @@ pub fn migrate(conn: &Connection) -> AppResult<()> {
           total_completion_tokens INTEGER NOT NULL DEFAULT 0,
           total_reasoning_tokens INTEGER NOT NULL DEFAULT 0,
           goal_json TEXT,
+          goal_revision INTEGER NOT NULL DEFAULT 0,
           last_context_breakdown_json TEXT,
           created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL

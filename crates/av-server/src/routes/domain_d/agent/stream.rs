@@ -2,7 +2,7 @@ use super::config::{
     build_openai_endpoint, estimate_tokens, infer_model_context_window, load_agent_config,
     locale_prompt_rule, record_usage_log, resolve_agent_locale, AgentConfig, UnityWritePolicy,
 };
-use super::runtime::{ActiveAgentRun, ApprovalDecision, BufferedSseEvent};
+use super::runtime::{ActiveAgentRun, ApprovalDecision, BufferedSseEvent, QueuedFollowup};
 use super::threads::{
     normalize_goal_value, parse_goal_max_rounds, save_data_url_image, thread_json,
 };
@@ -718,6 +718,8 @@ fn estimate_message_text_tokens(msg: &Value) -> u64 {
         for part in arr {
             if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
                 sum += estimate_tokens(t);
+            } else if part.get("type").and_then(|v| v.as_str()) == Some("image_url") {
+                sum += 1024;
             }
         }
         sum
@@ -726,11 +728,104 @@ fn estimate_message_text_tokens(msg: &Value) -> u64 {
     }
 }
 
+fn estimate_goal_section_tokens(goal_json: Option<&str>) -> u64 {
+    let Some(raw_goal) = goal_json.map(str::trim).filter(|s| !s.is_empty()) else {
+        return 0;
+    };
+    let Ok(goal) = serde_json::from_str::<Value>(raw_goal) else {
+        return 0;
+    };
+    let phase = goal
+        .get("phase")
+        .and_then(|v| v.as_str())
+        .unwrap_or("active");
+    if phase == "complete" {
+        return 0;
+    }
+    let objective = goal
+        .get("objective")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if objective.is_empty() {
+        return 0;
+    }
+    let mut lines = vec![
+        "## Active Goal State".to_string(),
+        format!("- Objective: {objective}"),
+        format!("- Phase: {phase}"),
+    ];
+    if let Some(steps) = goal.get("steps").and_then(|v| v.as_array()) {
+        if !steps.is_empty() {
+            lines.push("- Steps:".to_string());
+            for (idx, step) in steps.iter().enumerate() {
+                let sid = step.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let title = step.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                let status = step
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("pending");
+                let note = step
+                    .get("note")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if note.is_empty() {
+                    lines.push(format!("  {}. [{}] {}: {}", idx + 1, status, sid, title));
+                } else {
+                    lines.push(format!(
+                        "  {}. [{}] {}: {} ({})",
+                        idx + 1,
+                        status,
+                        sid,
+                        title,
+                        note
+                    ));
+                }
+            }
+        }
+    }
+    lines.push(
+        "- Call `update_goal` to keep step statuses and phase up to date as you make progress, and set `phase` to `\"complete\"` when finished."
+            .to_string(),
+    );
+    estimate_tokens(&lines.join("\n"))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn compute_context_breakdown(
     llm_messages: &[Value],
     goal_tokens: u64,
     attachments_tokens: u64,
     pruned_saved: u64,
+) -> Value {
+    let rest_start = if llm_messages
+        .first()
+        .is_some_and(|first| first.get("role").and_then(|v| v.as_str()) == Some("system"))
+    {
+        1
+    } else {
+        0
+    };
+    let last_user_idx = llm_messages[rest_start..]
+        .iter()
+        .rposition(|m| m.get("role").and_then(|v| v.as_str()) == Some("user"))
+        .map(|i| rest_start + i);
+    compute_context_breakdown_with_user_idx(
+        llm_messages,
+        goal_tokens,
+        attachments_tokens,
+        pruned_saved,
+        last_user_idx,
+    )
+}
+
+pub(super) fn compute_context_breakdown_with_user_idx(
+    llm_messages: &[Value],
+    goal_tokens: u64,
+    attachments_tokens: u64,
+    pruned_saved: u64,
+    enriched_user_idx: Option<usize>,
 ) -> Value {
     let mut system_and_skills = 0u64;
     let mut tool_outputs = 0u64;
@@ -746,11 +841,6 @@ pub(super) fn compute_context_breakdown(
     } else {
         0
     };
-
-    let last_user_idx = llm_messages[rest_start..]
-        .iter()
-        .rposition(|m| m.get("role").and_then(|v| v.as_str()) == Some("user"))
-        .map(|i| rest_start + i);
 
     for (idx, m) in llm_messages.iter().enumerate().skip(rest_start) {
         let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("");
@@ -772,7 +862,7 @@ pub(super) fn compute_context_breakdown(
             }
             "user" => {
                 let mut t = estimate_message_text_tokens(m);
-                if Some(idx) == last_user_idx {
+                if Some(idx) == enriched_user_idx {
                     t = t.saturating_sub(attachments_tokens);
                 }
                 history += t;
@@ -826,19 +916,19 @@ pub(super) async fn optimize_prompt_handler(
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string);
+        .map(|s| truncate_str(s, 256));
     let project_path = ctx
         .and_then(|c| c.get("projectPath"))
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string);
+        .map(|s| truncate_str(s, 512));
     let project_name = ctx
         .and_then(|c| c.get("projectName"))
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string);
+        .map(|s| truncate_str(s, 256));
 
     let mut attached_ids: Vec<i64> = Vec::new();
     if let Some(arr) = ctx
@@ -931,7 +1021,7 @@ pub(super) async fn optimize_prompt_handler(
     ];
 
     let client = state.booth.client();
-    let (raw_optimized, usage) = call_llm_simple(&client, &cfg, &msgs, 512, 25).await?;
+    let (raw_optimized, usage) = call_llm_simple(&client, &cfg, &msgs, 1200, 45).await?;
     let optimized = raw_optimized
         .trim()
         .strip_prefix("```")
@@ -976,49 +1066,54 @@ pub(super) struct CompactionOutcome {
     pub estimated_tokens_after: u64,
 }
 
+const MAX_COMPACT_TRANSCRIPT_CHARS: usize = 24_000;
+
 pub(super) async fn perform_thread_compaction(
     state: &AppState,
     thread_id: i64,
     compact_all: bool,
     req_locale: Option<&str>,
+    keep_from_id: Option<i64>,
 ) -> Result<CompactionOutcome, AppError> {
     let _lock = state
         .agent_runtime
         .try_lock_compaction(thread_id)
         .ok_or_else(|| AppError::conflict("该对话正在执行上下文压缩，请稍候"))?;
 
-    let (cfg, locale, prev_summary, prev_compacted_id, uncompacted) = {
-        let conn = state.db.conn()?;
-        let cfg = load_agent_config(&conn);
-        let locale = resolve_agent_locale(&conn, req_locale);
-        if !cfg.is_ready() {
-            return Err(AppError::invalid("尚未配置 AI 模型 API，无法执行上下文压缩"));
-        }
-        let row: Option<(Option<String>, i64)> = conn
-            .query_row(
-                "SELECT context_summary, COALESCE(compacted_before_id, 0) FROM agent_threads WHERE id = ?1",
-                [thread_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map_err(|e| AppError::internal(e.to_string()))?;
-        let Some((prev_sum, prev_cid)) = row else {
-            return Err(AppError::not_found("对话不存在"));
-        };
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, role, content FROM agent_messages WHERE thread_id = ?1 AND id > ?2 ORDER BY id ASC",
-            )
-            .map_err(|e| AppError::internal(e.to_string()))?;
-        let rows: Vec<(i64, String, String)> = stmt
-            .query_map(params![thread_id, prev_cid], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
-            .map_err(|e| AppError::internal(e.to_string()))?
-            .filter_map(|r| r.ok())
-            .collect();
-        (cfg, locale, prev_sum.unwrap_or_default(), prev_cid, rows)
-    };
+    let req_locale_owned = req_locale.map(str::to_string);
+    let (cfg, locale, prev_summary, prev_compacted_id, uncompacted) = state
+        .db_blocking(move |conn| {
+            let cfg = load_agent_config(conn);
+            let locale = resolve_agent_locale(conn, req_locale_owned.as_deref());
+            if !cfg.is_ready() {
+                return Err(AppError::invalid("尚未配置 AI 模型 API，无法执行上下文压缩"));
+            }
+            let row: Option<(Option<String>, i64)> = conn
+                .query_row(
+                    "SELECT context_summary, COALESCE(compacted_before_id, 0) FROM agent_threads WHERE id = ?1",
+                    [thread_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| AppError::internal(e.to_string()))?;
+            let Some((prev_sum, prev_cid)) = row else {
+                return Err(AppError::not_found("对话不存在"));
+            };
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, role, content FROM agent_messages WHERE thread_id = ?1 AND id > ?2 ORDER BY id ASC",
+                )
+                .map_err(|e| AppError::internal(e.to_string()))?;
+            let rows: Vec<(i64, String, String)> = stmt
+                .query_map(params![thread_id, prev_cid], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .map_err(|e| AppError::internal(e.to_string()))?
+                .filter_map(|r| r.ok())
+                .collect();
+            Ok((cfg, locale, prev_sum.unwrap_or_default(), prev_cid, rows))
+        })
+        .await?;
 
     if uncompacted.len() < 2 {
         return Err(AppError::invalid(
@@ -1026,11 +1121,23 @@ pub(super) async fn perform_thread_compaction(
         ));
     }
 
-    let split_idx = if !compact_all && uncompacted.len() >= 4 {
+    let mut split_idx = if !compact_all && uncompacted.len() >= 4 {
         uncompacted.len() - 2
     } else {
         uncompacted.len()
     };
+    if let Some(kid) = keep_from_id {
+        let keep_idx = uncompacted
+            .iter()
+            .position(|(id, _, _)| *id >= kid)
+            .unwrap_or(uncompacted.len());
+        split_idx = split_idx.min(keep_idx);
+    }
+    if split_idx == 0 {
+        return Err(AppError::invalid(
+            "当前没有可安全压缩的历史消息（已保留本轮活跃消息）",
+        ));
+    }
     let to_compact = &uncompacted[..split_idx];
     let kept = &uncompacted[split_idx..];
     let new_compacted_before_id = to_compact
@@ -1068,9 +1175,34 @@ pub(super) async fn perform_thread_compaction(
         transcript.push_str("\n\n");
     }
     transcript.push_str(turn_hdr);
-    for (_, role, content) in to_compact {
+
+    let remaining_budget = MAX_COMPACT_TRANSCRIPT_CHARS
+        .saturating_sub(transcript.chars().count())
+        .saturating_sub(120);
+    let mut selected_entries: Vec<String> = Vec::new();
+    let mut used_chars = 0usize;
+    let mut omitted_count = 0usize;
+    for (_, role, content) in to_compact.iter().rev() {
         let who = if role == "user" { user_lbl } else { asst_lbl };
-        transcript.push_str(&format!("{who}: {}\n\n", truncate_str(content, 1600)));
+        let entry = format!("{who}: {}\n\n", truncate_str(content, 1600));
+        let entry_chars = entry.chars().count();
+        if used_chars + entry_chars > remaining_budget && !selected_entries.is_empty() {
+            omitted_count += 1;
+            continue;
+        }
+        used_chars += entry_chars;
+        selected_entries.push(entry);
+    }
+    selected_entries.reverse();
+    if omitted_count > 0 {
+        transcript.push_str(&match locale {
+            "en-US" => format!("[Note: {omitted_count} older message(s) omitted due to compaction budget]\n\n"),
+            "ja-JP" => format!("【注：{omitted_count} 件の古いメッセージは予算上限のため省略】\n\n"),
+            _ => format!("【注：因压缩长度上限，已省略更早的 {omitted_count} 条消息】\n\n"),
+        });
+    }
+    for entry in selected_entries {
+        transcript.push_str(&entry);
     }
 
     let msgs = vec![
@@ -1095,36 +1227,40 @@ pub(super) async fn perform_thread_compaction(
         est_after += estimate_tokens(c);
     }
 
-    let updated_thread = {
-        let conn = state.db.conn()?;
-        let now = now_iso();
-        conn.execute(
-            "UPDATE agent_threads SET context_summary = ?1, compacted_before_id = ?2, \
-             last_prompt_tokens = ?3, total_prompt_tokens = COALESCE(total_prompt_tokens,0) + ?4, \
-             total_completion_tokens = COALESCE(total_completion_tokens,0) + ?5, \
-             updated_at = ?6 WHERE id = ?7",
-            params![
-                summary,
-                new_compacted_before_id,
-                est_after as i64,
-                usage.prompt_tokens as i64,
-                usage.completion_tokens as i64,
-                now,
-                thread_id,
-            ],
-        )
-        .map_err(|e| AppError::internal(e.to_string()))?;
-        record_usage_log(
-            &conn,
-            Some(thread_id),
-            &cfg,
-            usage.prompt_tokens,
-            usage.completion_tokens,
-            usage.reasoning_tokens,
-            usage.cached_tokens,
-        );
-        thread_json(&conn, thread_id)?.ok_or_else(|| AppError::not_found("对话不存在"))?
-    };
+    let summary_for_db = summary.clone();
+    let cfg_for_db = cfg.clone();
+    let usage_for_db = usage.clone();
+    let updated_thread = state
+        .db_blocking(move |conn| {
+            let now = now_iso();
+            conn.execute(
+                "UPDATE agent_threads SET context_summary = ?1, compacted_before_id = ?2, \
+                 last_prompt_tokens = ?3, total_prompt_tokens = COALESCE(total_prompt_tokens,0) + ?4, \
+                 total_completion_tokens = COALESCE(total_completion_tokens,0) + ?5, \
+                 updated_at = ?6 WHERE id = ?7",
+                params![
+                    summary_for_db,
+                    new_compacted_before_id,
+                    est_after as i64,
+                    usage_for_db.prompt_tokens as i64,
+                    usage_for_db.completion_tokens as i64,
+                    now,
+                    thread_id,
+                ],
+            )
+            .map_err(|e| AppError::internal(e.to_string()))?;
+            record_usage_log(
+                conn,
+                Some(thread_id),
+                &cfg_for_db,
+                usage_for_db.prompt_tokens,
+                usage_for_db.completion_tokens,
+                usage_for_db.reasoning_tokens,
+                usage_for_db.cached_tokens,
+            );
+            thread_json(conn, thread_id)?.ok_or_else(|| AppError::not_found("对话不存在"))
+        })
+        .await?;
 
     Ok(CompactionOutcome {
         thread: updated_thread,
@@ -1149,7 +1285,8 @@ pub(super) async fn compact_thread_handler(
         .and_then(|b| b.get("locale"))
         .and_then(|v| v.as_str());
 
-    let outcome = perform_thread_compaction(&state, thread_id, compact_all, req_locale).await?;
+    let outcome =
+        perform_thread_compaction(&state, thread_id, compact_all, req_locale, None).await?;
 
     Ok(Json(json!({
         "ok": true,
@@ -1316,6 +1453,7 @@ pub(super) async fn chat_in_thread(
         &state.data_dir,
         &SystemPromptContext {
             allow_unity_write: cfg.allow_unity_write,
+            require_write_approval: cfg.write_policy == UnityWritePolicy::Approve,
             custom_instructions: &cfg.custom_instructions,
             thread_proj_name: &thread_proj_name,
             project_path: ctx_project_path.as_deref(),
@@ -1345,6 +1483,7 @@ pub(super) async fn chat_in_thread(
     let mut thinking_all = String::new();
     let mut final_reply = String::new();
     let mut use_tools = true;
+    let mut snapshot_taken_this_turn = false;
 
     for _round in 0..10 {
         let mut round_thinking = String::new();
@@ -1420,6 +1559,109 @@ pub(super) async fn chat_in_thread(
                     serde_json::from_str::<Value>(raw_args).unwrap_or_else(|_| json!({}));
                 let label = tool_display_label(&fn_name, &parsed_args, locale);
                 let t0 = Instant::now();
+                let is_write = agent_modding_tools::is_unity_write_tool(&fn_name);
+                if is_write && cfg.write_policy != UnityWritePolicy::Auto {
+                    let msg = match cfg.write_policy {
+                        UnityWritePolicy::Approve => {
+                            "Unity write policy is set to 'approve', which requires the interactive streaming UI for user approval. Use the interactive streaming UI or switch write policy to 'auto'."
+                        }
+                        UnityWritePolicy::ReadOnly => {
+                            "Unity write tools are disabled in 'readonly' policy mode. Switch write policy to 'auto' to execute write tools."
+                        }
+                        UnityWritePolicy::Auto => unreachable!(),
+                    };
+                    let err_json = json!({
+                        "error": "WRITE_POLICY_DENIED",
+                        "policy": cfg.write_policy.as_str(),
+                        "message": msg,
+                    });
+                    let preview = truncate_str(&err_json.to_string(), 600);
+                    tool_log.push(json!({
+                        "name": fn_name,
+                        "label": label,
+                        "args": parsed_args,
+                        "ok": false,
+                        "status": "error",
+                        "summary": msg,
+                        "durationMs": t0.elapsed().as_millis() as u64,
+                        "preview": preview,
+                    }));
+                    llm_messages.push(json!({
+                        "role": "tool",
+                        "tool_call_id": tc_id,
+                        "content": truncate_str(&err_json.to_string(), 6000),
+                    }));
+                    continue;
+                }
+
+                if is_write && cfg.auto_snapshot && !snapshot_taken_this_turn {
+                    let Some(spp) = ctx_project_path
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        let msg = "Auto-snapshot failed: Unity projectPath is required before writing in auto-snapshot mode";
+                        let err_json = json!({
+                            "error": "AUTO_SNAPSHOT_FAILED",
+                            "message": msg,
+                        });
+                        tool_log.push(json!({
+                            "name": fn_name,
+                            "label": label,
+                            "args": parsed_args,
+                            "ok": false,
+                            "status": "error",
+                            "summary": msg,
+                            "durationMs": t0.elapsed().as_millis() as u64,
+                            "preview": truncate_str(&err_json.to_string(), 600),
+                        }));
+                        llm_messages.push(json!({
+                            "role": "tool",
+                            "tool_call_id": tc_id,
+                            "content": truncate_str(&err_json.to_string(), 6000),
+                        }));
+                        continue;
+                    };
+                    let ts_short = chrono::Local::now().format("%m-%d %H:%M").to_string();
+                    let snap_name = format!("AI 修改前 · {ts_short}");
+                    let snap_note = format!("Auto snapshot before AI tool `{fn_name}`");
+                    match crate::routes::domain_b::timeline::create_ai_prewrite_snapshot(
+                        &state,
+                        spp,
+                        &snap_name,
+                        &snap_note,
+                    )
+                    .await
+                    {
+                        Ok(_) => {
+                            snapshot_taken_this_turn = true;
+                        }
+                        Err(err_msg) => {
+                            let msg = format!("Auto-snapshot failed; blocked Unity write: {err_msg}");
+                            let err_json = json!({
+                                "error": "AUTO_SNAPSHOT_FAILED",
+                                "message": msg,
+                            });
+                            tool_log.push(json!({
+                                "name": fn_name,
+                                "label": label,
+                                "args": parsed_args,
+                                "ok": false,
+                                "status": "error",
+                                "summary": msg,
+                                "durationMs": t0.elapsed().as_millis() as u64,
+                                "preview": truncate_str(&err_json.to_string(), 600),
+                            }));
+                            llm_messages.push(json!({
+                                "role": "tool",
+                                "tool_call_id": tc_id,
+                                "content": truncate_str(&err_json.to_string(), 6000),
+                            }));
+                            continue;
+                        }
+                    }
+                }
+
                 let outcome = execute_agent_tool(
                     &state,
                     &cfg,
@@ -1605,14 +1847,15 @@ pub(super) fn stream_from_run(
 ) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
     let (replayed, rx, already_finished) = run.subscribe_from(after_seq);
     let pending_replay = if !already_finished && after_seq > 0 {
-        run.pending_interaction_for_replay(after_seq)
+        run.pending_interaction_for_replay_with_seq(after_seq)
     } else {
         None
     };
 
     struct StreamState {
+        run: Arc<ActiveAgentRun>,
         replayed: std::collections::VecDeque<BufferedSseEvent>,
-        pending_replay: Option<(&'static str, Value)>,
+        pending_replay: Option<(u64, &'static str, Value)>,
         rx: tokio::sync::broadcast::Receiver<BufferedSseEvent>,
         last_sent_seq: u64,
         done: bool,
@@ -1620,6 +1863,7 @@ pub(super) fn stream_from_run(
     }
 
     let init = StreamState {
+        run,
         replayed: replayed.into_iter().collect(),
         pending_replay,
         rx,
@@ -1643,9 +1887,13 @@ pub(super) fn stream_from_run(
             return Some((Ok(sse_ev), st));
         }
 
-        if let Some((ev_name, payload)) = st.pending_replay.take() {
+        if let Some((seq, ev_name, payload)) = st.pending_replay.take() {
             if !st.done {
+                if seq > st.last_sent_seq {
+                    st.last_sent_seq = seq;
+                }
                 let sse_ev = Event::default()
+                    .id(seq.to_string())
                     .event(ev_name)
                     .data(payload.to_string());
                 return Some((Ok(sse_ev), st));
@@ -1672,7 +1920,22 @@ pub(super) fn stream_from_run(
                         .data(ev.data);
                     return Some((Ok(sse_ev), st));
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    let (replayed, new_rx, finished) = st.run.subscribe_from(st.last_sent_seq);
+                    st.rx = new_rx;
+                    st.replayed.extend(replayed);
+                    if finished {
+                        st.already_finished = true;
+                    } else if st.pending_replay.is_none() {
+                        st.pending_replay = st
+                            .run
+                            .pending_interaction_for_replay_with_seq(st.last_sent_seq);
+                    }
+                    let sse_ev = Event::default()
+                        .event("resync")
+                        .data(json!({ "skipped": skipped }).to_string());
+                    return Some((Ok(sse_ev), st));
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
             }
         }
@@ -1942,7 +2205,11 @@ pub(super) async fn chat_in_thread_stream(
     let context_window = req_context_window
         .unwrap_or_else(|| infer_model_context_window(&cfg.provider, &cfg.model));
 
-    let run = state.agent_runtime.start_run(thread_id);
+    let Some(run) = state.agent_runtime.try_start_run(thread_id) else {
+        return Err(ApiError(AppError::conflict(
+            "该对话当前已有正在运行的任务，请等待完成或先取消后再试",
+        )));
+    };
     let run_bg = Arc::clone(&run);
 
     tokio::spawn(async move {
@@ -1965,7 +2232,7 @@ pub(super) async fn chat_in_thread_stream(
 
         let mut run_guard = RunFinishGuard {
             run: Arc::clone(&run_bg),
-            reason: "completed",
+            reason: "error",
         };
         let mut cancel_rx = run_bg.subscribe_cancel();
         let client = state.booth.client();
@@ -2008,6 +2275,7 @@ pub(super) async fn chat_in_thread_stream(
                     &state.data_dir,
                     &SystemPromptContext {
                         allow_unity_write: cfg.allow_unity_write,
+                        require_write_approval: cfg.write_policy == UnityWritePolicy::Approve,
                         custom_instructions: &cfg.custom_instructions,
                         thread_proj_name: &thread_proj_name,
                         project_path: ctx_project_path.as_deref(),
@@ -2060,6 +2328,7 @@ pub(super) async fn chat_in_thread_stream(
 
             let enriched_user_text = format!("{user_text}{attached_items_context}");
             let mut current_turn_start_idx = llm_messages.len();
+            let mut enriched_user_msg_idx: Option<usize> = Some(current_turn_start_idx);
             if has_images {
                 let mut parts = vec![json!({ "type": "text", "text": enriched_user_text })];
                 for data_url in &turn_image_data_urls {
@@ -2109,12 +2378,12 @@ pub(super) async fn chat_in_thread_stream(
 
             let mut round_has_tool_images = false;
             let mut snapshot_taken_this_turn = false;
-            let attachments_tokens = estimate_tokens(&attached_items_context)
+            let mut attachments_tokens = estimate_tokens(&attached_items_context)
                 + selected_item_hint
                     .as_deref()
                     .map(estimate_tokens)
                     .unwrap_or(0)
-                + (turn_image_data_urls.len() as u64) * 256;
+                + (turn_image_data_urls.len() as u64) * 1024;
             let mut max_rounds = parse_goal_max_rounds(active_goal_json.as_deref())
                 .unwrap_or(10)
                 .clamp(6, 16);
@@ -2123,6 +2392,33 @@ pub(super) async fn chat_in_thread_stream(
             while round < max_rounds {
                 if run_bg.is_cancelled() {
                     break;
+                }
+
+                // Reload goal_json each round so mid-run user edits/deletes aren't overwritten by stale cache.
+                if let Ok(latest_goal_json) = state
+                    .db_blocking(move |conn| {
+                        conn.query_row(
+                            "SELECT goal_json FROM agent_threads WHERE id = ?1",
+                            [thread_id],
+                            |r| r.get::<_, Option<String>>(0),
+                        )
+                        .optional()
+                        .map(|opt| opt.flatten())
+                        .map_err(|e| AppError::internal(e.to_string()))
+                    })
+                    .await
+                {
+                    if latest_goal_json != active_goal_json {
+                        active_goal_json = latest_goal_json;
+                        max_rounds = parse_goal_max_rounds(active_goal_json.as_deref())
+                            .unwrap_or(10)
+                            .clamp(6, 16);
+                        let new_sys =
+                            build_sys_prompt(&context_summary, active_goal_json.as_deref());
+                        if let Some(sys_msg) = llm_messages.first_mut() {
+                            sys_msg["content"] = json!(new_sys);
+                        }
+                    }
                 }
 
                 // Drain mid-run user steer corrections before each LLM round.
@@ -2215,31 +2511,64 @@ pub(super) async fn chat_in_thread_stream(
                         })
                         .unwrap_or(0);
                     if uncompacted_count >= 4 {
-                        if let Ok(outcome) =
-                            perform_thread_compaction(&state, thread_id, false, Some(locale)).await
+                        match perform_thread_compaction(
+                            &state,
+                            thread_id,
+                            false,
+                            Some(locale),
+                            Some(user_msg_id),
+                        )
+                        .await
                         {
-                            auto_compacted_this_turn = true;
-                            context_summary = outcome.summary.clone();
-                            let new_sys =
-                                build_sys_prompt(&context_summary, active_goal_json.as_deref());
-                            if let Some(sys_msg) = llm_messages.first_mut() {
-                                sys_msg["content"] = json!(new_sys);
+                            Ok(outcome) => {
+                                auto_compacted_this_turn = true;
+                                context_summary = outcome.summary.clone();
+                                let new_sys =
+                                    build_sys_prompt(&context_summary, active_goal_json.as_deref());
+                                if let Some(sys_msg) = llm_messages.first_mut() {
+                                    sys_msg["content"] = json!(new_sys);
+                                }
+                                if current_turn_start_idx > 1
+                                    && current_turn_start_idx < llm_messages.len()
+                                {
+                                    let drained = current_turn_start_idx - 1;
+                                    llm_messages.drain(1..current_turn_start_idx);
+                                    current_turn_start_idx = 1;
+                                    if let Some(ref mut e_idx) = enriched_user_msg_idx {
+                                        *e_idx = e_idx.saturating_sub(drained);
+                                    }
+                                }
+                                let compact_payload = json!({
+                                    "thread": outcome.thread,
+                                    "compactedCount": outcome.compacted_count,
+                                    "summary": outcome.summary,
+                                    "estimatedTokensAfter": outcome.estimated_tokens_after,
+                                    "prunedTokensSaved": total_pruned_saved,
+                                    "automatic": true,
+                                });
+                                run_bg.emit("compacted", &compact_payload);
                             }
-                            if current_turn_start_idx > 1
-                                && current_turn_start_idx < llm_messages.len()
-                            {
-                                llm_messages.drain(1..current_turn_start_idx);
-                                current_turn_start_idx = 1;
+                            Err(e) => {
+                                auto_compacted_this_turn = true;
+                                step_seq += 1;
+                                let warn_label = match locale {
+                                    "en-US" => "Auto context compaction skipped (failed)",
+                                    "ja-JP" => "自動コンテキスト圧縮をスキップ（失敗）",
+                                    _ => "自动上下文压缩失败，本轮跳过重试",
+                                };
+                                run_bg.emit(
+                                    "step",
+                                    &json!({
+                                        "id": format!("tool-compact-{step_seq}"),
+                                        "kind": "status",
+                                        "name": "auto_compaction",
+                                        "label": warn_label,
+                                        "ok": false,
+                                        "status": "error",
+                                        "summary": truncate_str(&e.message, 200),
+                                    }),
+                                );
                             }
-                            let compact_payload = json!({
-                                "thread": outcome.thread,
-                                "compactedCount": outcome.compacted_count,
-                                "summary": outcome.summary,
-                                "estimatedTokensAfter": outcome.estimated_tokens_after,
-                                "prunedTokensSaved": total_pruned_saved,
-                                "automatic": true,
-                            });
-                            run_bg.emit("compacted", &compact_payload);
                         }
                     }
                 }
@@ -2509,7 +2838,7 @@ pub(super) async fn chat_in_thread_stream(
                                     let goal_str = normalized_goal.to_string();
                                     let db_res = state.db.conn().and_then(|conn| {
                                         conn.execute(
-                                            "UPDATE agent_threads SET goal_json = ?1, updated_at = ?2 WHERE id = ?3",
+                                            "UPDATE agent_threads SET goal_json = ?1, goal_revision = COALESCE(goal_revision, 0) + 1, updated_at = ?2 WHERE id = ?3",
                                             params![goal_str, now_iso(), thread_id],
                                         )
                                         .map_err(|e| AppError::internal(e.to_string()))?;
@@ -2621,11 +2950,12 @@ pub(super) async fn chat_in_thread_stream(
                                 "allowCustom": allow_custom,
                                 "multiSelect": multi_select,
                             });
-                            let (interaction_id, answer_rx) =
-                                run_bg.request_ask_user(ask_payload.clone());
+                            let interaction_id = uuid::Uuid::new_v4().to_string();
                             ask_payload["interactionId"] = json!(interaction_id);
-                            let req_seq = run_bg.emit("ask_user_request", &ask_payload);
-                            run_bg.set_interaction_seq(&interaction_id, req_seq);
+                            let (_req_seq, answer_rx) = run_bg.emit_ask_user_request(
+                                interaction_id.clone(),
+                                ask_payload,
+                            );
 
                             enum AskWaitResult {
                                 Answered(super::runtime::AskUserAnswer),
@@ -2786,11 +3116,12 @@ pub(super) async fn chat_in_thread_stream(
                                     "argsSummary": args_summary,
                                     "autoSnapshotEnabled": cfg.auto_snapshot,
                                 });
-                                let (interaction_id, decision_rx) =
-                                    run_bg.request_approval(approval_payload.clone());
+                                let interaction_id = uuid::Uuid::new_v4().to_string();
                                 approval_payload["interactionId"] = json!(interaction_id);
-                                let req_seq = run_bg.emit("approval_request", &approval_payload);
-                                run_bg.set_interaction_seq(&interaction_id, req_seq);
+                                let (_req_seq, decision_rx) = run_bg.emit_approval_request(
+                                    interaction_id.clone(),
+                                    approval_payload,
+                                );
 
                                 enum ApprovalWaitResult {
                                     Decided(ApprovalDecision),
@@ -3096,7 +3427,9 @@ pub(super) async fn chat_in_thread_stream(
                             "type": "text",
                             "text": "以下是刚才从 Unity 编辑器实时拍摄的 Avatar 视口图，请结合画面检查穿模、粉红材质、明暗色差或穿戴效果："
                         })];
-                        for (_desc, data_url) in pending_vision_shots.into_iter().take(2) {
+                        let shots: Vec<_> = pending_vision_shots.into_iter().take(2).collect();
+                        attachments_tokens += (shots.len() as u64) * 1024;
+                        for (_desc, data_url) in shots {
                             parts.push(json!({
                                 "type": "image_url",
                                 "image_url": { "url": data_url }
@@ -3104,17 +3437,14 @@ pub(super) async fn chat_in_thread_stream(
                         }
                         llm_messages.push(json!({ "role": "user", "content": parts }));
                     }
-                    let round_goal_tokens = active_goal_json
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(estimate_tokens)
-                        .unwrap_or(0);
-                    let round_breakdown = compute_context_breakdown(
+                    let round_goal_tokens =
+                        estimate_goal_section_tokens(active_goal_json.as_deref());
+                    let round_breakdown = compute_context_breakdown_with_user_idx(
                         &llm_messages,
                         round_goal_tokens,
                         attachments_tokens,
                         total_pruned_saved,
+                        enriched_user_msg_idx,
                     );
                     run_bg.emit(
                         "usage",
@@ -3261,17 +3591,13 @@ pub(super) async fn chat_in_thread_stream(
                 sum_completion_tokens = estimate_tokens(&final_reply) + sum_reasoning_tokens;
             }
             let next_context_tokens = last_prompt_tokens + estimate_tokens(&final_reply);
-            let final_goal_tokens = active_goal_json
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(estimate_tokens)
-                .unwrap_or(0);
-            let breakdown = compute_context_breakdown(
+            let final_goal_tokens = estimate_goal_section_tokens(active_goal_json.as_deref());
+            let breakdown = compute_context_breakdown_with_user_idx(
                 &llm_messages,
                 final_goal_tokens,
                 attachments_tokens,
                 total_pruned_saved,
+                enriched_user_msg_idx,
             );
 
             let usage_json = json!({
@@ -3409,22 +3735,74 @@ pub(super) async fn chat_in_thread_stream(
                 return;
             }
 
-            // Seamlessly dequeue and run any queued follow-up message!
-            let Some((followup, remaining)) = run_bg.pop_followup() else {
-                break;
+            // Seamlessly dequeue and run any queued follow-up message (or late steer arriving at shutdown)!
+            let (followup, remaining_followup, synthetic_steers) = {
+                let mut found = None;
+                let mut finished = false;
+                for _ in 0..8 {
+                    if let Some((f, remaining)) = run_bg.pop_followup() {
+                        found = Some((f, Some(remaining), Vec::new()));
+                        break;
+                    }
+                    if run_bg.try_finish_if_idle() {
+                        finished = true;
+                        break;
+                    }
+                    // A follow-up may have arrived between pop_followup and try_finish_if_idle.
+                    if let Some((f, remaining)) = run_bg.pop_followup() {
+                        found = Some((f, Some(remaining), Vec::new()));
+                        break;
+                    }
+                    // Drain any late steer items into a synthetic follow-up turn so we never replay the prior turn.
+                    let late_steers = run_bg.drain_steers();
+                    if !late_steers.is_empty() {
+                        let combined_message = late_steers
+                            .iter()
+                            .map(|s| s.message.trim())
+                            .filter(|m| !m.is_empty())
+                            .collect::<Vec<_>>()
+                            .join("\n\n");
+                        let combined_attachments: Vec<Value> = late_steers
+                            .iter()
+                            .flat_map(|s| s.attachments.iter().cloned())
+                            .collect();
+                        let first = &late_steers[0];
+                        let synthetic = QueuedFollowup {
+                            id: first.id.clone(),
+                            message: combined_message,
+                            attachments: combined_attachments,
+                            created_at: first.created_at.clone(),
+                        };
+                        found = Some((synthetic, None, late_steers));
+                        break;
+                    }
+                }
+                if finished {
+                    run_guard.reason = "completed";
+                    break;
+                }
+                let Some(next) = found else {
+                    // Spurious race persisted across bounded retries; finish safely without replaying prior turn.
+                    run_bg.mark_finished();
+                    run_guard.reason = "completed";
+                    break;
+                };
+                next
             };
-            run_bg.emit(
-                "queue_dequeued",
-                &json!({
-                    "id": followup.id,
-                    "message": followup.message,
-                    "remaining": remaining,
-                }),
-            );
-            run_bg.emit(
-                "queue_updated",
-                &json!({ "queuedFollowups": run_bg.list_followups() }),
-            );
+            if let Some(remaining) = remaining_followup {
+                run_bg.emit(
+                    "queue_dequeued",
+                    &json!({
+                        "id": followup.id,
+                        "message": followup.message,
+                        "remaining": remaining,
+                    }),
+                );
+                run_bg.emit(
+                    "queue_updated",
+                    &json!({ "queuedFollowups": run_bg.list_followups() }),
+                );
+            }
 
             let (next_stored, next_images, next_item_ids) =
                 match process_raw_attachments(&state.data_dir, followup.attachments) {
@@ -3504,6 +3882,28 @@ pub(super) async fn chat_in_thread_stream(
                     user_text = next_text;
                     stored_attachments = next_stored;
                     turn_image_data_urls = next_images;
+                    if !synthetic_steers.is_empty() {
+                        let steer_user_msg = json!({
+                            "id": user_msg_id,
+                            "threadId": thread_id,
+                            "role": "user",
+                            "content": user_text,
+                            "thinking": Value::Null,
+                            "toolCalls": [],
+                            "attachments": stored_attachments,
+                            "createdAt": user_msg_at,
+                        });
+                        for steer in &synthetic_steers {
+                            run_bg.emit(
+                                "steer_applied",
+                                &json!({
+                                    "id": steer.id,
+                                    "message": steer.message,
+                                    "userMessage": steer_user_msg,
+                                }),
+                            );
+                        }
+                    }
                 }
                 Err(e) => {
                     run_bg.emit("error", &json!({ "message": e.message }));

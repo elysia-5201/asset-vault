@@ -391,8 +391,29 @@ async fn mcp_enforces_bearer_token_batch_cap_and_write_project_guard() {
     let r_batch = c.post(&mcp_url).json(&oversized).send().await.unwrap();
     assert_eq!(r_batch.status().as_u16(), 400);
 
-    // 2. Unity write tool without expectedProjectPath -> fail closed (-32602)
+    // 2a. Legacy agent_allow_unity_write=1 resolves to Approve policy -> /api/mcp blocks writes (-32004)
     av_db::repo::set_setting(&handle.state.db, "agent_allow_unity_write", Some("1")).unwrap();
+    let r_write_approve: serde_json::Value = c
+        .post(&mcp_url)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 98,
+            "method": "tools/call",
+            "params": {
+                "name": "execute_unity_csharp",
+                "arguments": { "code": "return \"ok\";", "reason": "test" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_write_approve["error"]["code"], -32004);
+
+    // 2b. Auto policy without expectedProjectPath -> fail closed (-32602)
+    av_db::repo::set_setting(&handle.state.db, "agent_unity_write_policy", Some("auto")).unwrap();
     let r_write_no_proj: serde_json::Value = c
         .post(&mcp_url)
         .json(&json!({

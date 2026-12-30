@@ -141,9 +141,28 @@ export function AgentComposer(props: AgentComposerProps) {
   const [undoDraft, setUndoDraft] = useState<string | null>(null);
   const [xrayOpen, setXrayOpen] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const optGenRef = useRef(0);
+  const optAbortRef = useRef<AbortController | null>(null);
+  const optBusyRef = useRef(false);
+  const latestInputRef = useRef(input);
+  latestInputRef.current = input;
+  const latestThreadIdRef = useRef(activeThreadId);
+  latestThreadIdRef.current = activeThreadId;
   const hasPendingImages = pendingAttachments.some((a) => a.kind === "image");
 
   useEffect(() => {
+    return () => {
+      optAbortRef.current?.abort();
+      optAbortRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    optGenRef.current += 1;
+    optAbortRef.current?.abort();
+    optAbortRef.current = null;
+    optBusyRef.current = false;
+    setOptimizingPrompt(false);
     setUndoDraft(null);
   }, [activeThreadId]);
 
@@ -160,24 +179,40 @@ export function AgentComposer(props: AgentComposerProps) {
 
   const handleOptimizePrompt = async () => {
     const draft = input.trim();
-    if (!draft || optimizingPrompt) return;
+    if (!draft || optimizingPrompt || optBusyRef.current) return;
     const prevDraft = input;
+    const startThreadId = activeThreadId;
+    const gen = ++optGenRef.current;
+    optAbortRef.current?.abort();
+    const ctl = new AbortController();
+    optAbortRef.current = ctl;
+    optBusyRef.current = true;
     setOptimizingPrompt(true);
     try {
       const attachedItemIds = pendingAttachments
         .filter((a): a is AgentAttachmentItem => a.kind === "item")
         .map((a) => a.itemId);
-      const res = await optimizeAgentPrompt({
-        draft: prevDraft,
-        locale,
-        context: {
-          selectedItemId,
-          avatarName: activeAvatarName ?? null,
-          projectPath: projectPath || null,
-          projectName: projectName || null,
-          attachedItemIds: attachedItemIds.length > 0 ? attachedItemIds : undefined,
+      const res = await optimizeAgentPrompt(
+        {
+          draft: prevDraft,
+          locale,
+          context: {
+            selectedItemId,
+            avatarName: activeAvatarName ?? null,
+            projectPath: projectPath || null,
+            projectName: projectName || null,
+            attachedItemIds: attachedItemIds.length > 0 ? attachedItemIds : undefined,
+          },
         },
-      });
+        ctl.signal,
+      );
+      if (
+        optGenRef.current !== gen ||
+        latestThreadIdRef.current !== startThreadId ||
+        latestInputRef.current !== prevDraft
+      ) {
+        return;
+      }
       const nextPrompt = res.optimizedPrompt?.trim();
       if (nextPrompt) {
         setUndoDraft(prevDraft);
@@ -186,9 +221,22 @@ export function AgentComposer(props: AgentComposerProps) {
         requestAnimationFrame(() => textareaRef.current?.focus());
       }
     } catch (e) {
+      const isAbort =
+        ctl.signal.aborted ||
+        (e instanceof DOMException && e.name === "AbortError") ||
+        (typeof e === "object" && e !== null && (e as { name?: string }).name === "AbortError");
+      if (isAbort || optGenRef.current !== gen || latestThreadIdRef.current !== startThreadId) {
+        return;
+      }
       onToast("bad", tw("ag.optimizePromptErr", { err: describeError(e) }));
     } finally {
-      setOptimizingPrompt(false);
+      if (optAbortRef.current === ctl) {
+        optAbortRef.current = null;
+      }
+      if (optGenRef.current === gen) {
+        optBusyRef.current = false;
+        setOptimizingPrompt(false);
+      }
     }
   };
 
@@ -199,19 +247,23 @@ export function AgentComposer(props: AgentComposerProps) {
     requestAnimationFrame(() => textareaRef.current?.focus());
   };
 
+  const safe = (v?: number) => (typeof v === "number" && Number.isFinite(v) ? Math.max(0, v) : 0);
+  const xrayUsedTokens = safe(contextBreakdown?.totalEstimated ?? usedCtxTokens);
+  const xrayMaxTokens = Math.max(1, safe(modelCaps.contextWindow));
+  const xrayPct = Math.min(100, Math.round((xrayUsedTokens / xrayMaxTokens) * 100));
   const xraySegments =
-    contextBreakdown && contextBreakdown.totalEstimated > 0
+    contextBreakdown && safe(contextBreakdown.totalEstimated) > 0
       ? [
-          { key: "systemAndSkills", label: tw("ag.xraySystem"), color: "#6366f1", tokens: Math.max(0, contextBreakdown.systemAndSkills) },
-          { key: "goal", label: tw("ag.xrayGoal"), color: "#a855f7", tokens: Math.max(0, contextBreakdown.goal) },
-          { key: "attachmentsAndReadme", label: tw("ag.xrayAttachments"), color: "#06b6d4", tokens: Math.max(0, contextBreakdown.attachmentsAndReadme) },
-          { key: "toolOutputs", label: tw("ag.xrayToolOutputs"), color: "#f59e0b", tokens: Math.max(0, contextBreakdown.toolOutputs) },
-          { key: "history", label: tw("ag.xrayHistory"), color: "#22c55e", tokens: Math.max(0, contextBreakdown.history) },
+          { key: "systemAndSkills", label: tw("ag.xraySystem"), color: "#6366f1", tokens: safe(contextBreakdown.systemAndSkills) },
+          { key: "goal", label: tw("ag.xrayGoal"), color: "#a855f7", tokens: safe(contextBreakdown.goal) },
+          { key: "attachmentsAndReadme", label: tw("ag.xrayAttachments"), color: "#06b6d4", tokens: safe(contextBreakdown.attachmentsAndReadme) },
+          { key: "toolOutputs", label: tw("ag.xrayToolOutputs"), color: "#f59e0b", tokens: safe(contextBreakdown.toolOutputs) },
+          { key: "history", label: tw("ag.xrayHistory"), color: "#22c55e", tokens: safe(contextBreakdown.history) },
         ]
       : null;
   const xraySegSum = xraySegments ? Math.max(1, xraySegments.reduce((sum, s) => sum + s.tokens, 0)) : 0;
-  const xrayTotalBarPct = Math.max(ctxPct, usedCtxTokens > 0 ? 3 : 0);
-  const prunedSavedTokens = Math.max(contextBreakdown?.prunedSaved ?? 0, lastPrunedTokens);
+  const xrayTotalBarPct = Math.max(safe(ctxPct), safe(usedCtxTokens) > 0 ? 3 : 0);
+  const prunedSavedTokens = Math.max(safe(contextBreakdown?.prunedSaved), safe(lastPrunedTokens));
 
   const addImageFiles = async (files: File[]) => {
     const imgs = files.filter((f) => f.type.startsWith("image/"));
@@ -304,7 +356,7 @@ export function AgentComposer(props: AgentComposerProps) {
             <b>{tw("ag.xrayTitle")}</b>
             <div className="row" style={{ gap: "8px", alignItems: "center" }}>
               <span className="agent-xray-total">
-                {formatTokenCount(contextBreakdown?.totalEstimated ?? usedCtxTokens)} / {formatTokenCount(modelCaps.contextWindow)} ({ctxPct}%)
+                {formatTokenCount(xrayUsedTokens)} / {formatTokenCount(xrayMaxTokens)} ({xrayPct}%)
               </span>
               <button
                 type="button"
