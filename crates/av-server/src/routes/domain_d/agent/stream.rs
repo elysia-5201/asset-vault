@@ -205,6 +205,13 @@ where
     FC: FnMut(&str),
 {
     let endpoint = build_openai_endpoint(&cfg.api_base);
+    let parsed_ep = url::Url::parse(&endpoint)
+        .map_err(|_| AppError::invalid("无效的 AI API Base URL"))?;
+    if !av_core::translate::is_allowed_api_endpoint(&parsed_ep) {
+        return Err(AppError::invalid(
+            "AI API 仅支持 HTTPS 协议（或本机回环地址 http://127.0.0.1 / localhost）",
+        ));
+    }
     let build_body = |include_stream_options: bool| {
         let mut body = json!({
             "model": cfg.model,
@@ -500,6 +507,13 @@ async fn call_llm_simple(
     timeout_secs: u64,
 ) -> Result<(String, TurnUsage), AppError> {
     let endpoint = build_openai_endpoint(&cfg.api_base);
+    let parsed_ep = url::Url::parse(&endpoint)
+        .map_err(|_| AppError::invalid("无效的 AI API Base URL"))?;
+    if !av_core::translate::is_allowed_api_endpoint(&parsed_ep) {
+        return Err(AppError::invalid(
+            "AI API 仅支持 HTTPS 协议（或本机回环地址 http://127.0.0.1 / localhost）",
+        ));
+    }
     let body = json!({
         "model": cfg.model,
         "messages": messages,

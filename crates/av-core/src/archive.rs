@@ -527,6 +527,7 @@ fn list_bsdtar_raw_names(path: &Path) -> AppResult<Vec<String>> {
     let out = tar_cmd()
         .arg("-tf")
         .arg(path)
+        .arg("--")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -546,17 +547,24 @@ fn list_bsdtar_raw_names(path: &Path) -> AppResult<Vec<String>> {
 
 fn list_bsdtar_entries(path: &Path) -> AppResult<Vec<ArchiveEntryInfo>> {
     let names = list_bsdtar_raw_names(path)?;
-    let verbose_lines: Vec<String> = tar_cmd()
+    let verbose_out = tar_cmd()
         .arg("-tvf")
         .arg(path)
+        .arg("--")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| decode_bsdtar_lines(&o.stdout))
-        .unwrap_or_default();
+        .map_err(|e| AppError::internal(format!("执行 tar -tvf 失败: {e}")))?;
+    if !verbose_out.status.success() {
+        let stderr = decode_bsdtar_bytes(&verbose_out.stderr).trim().to_string();
+        return Err(AppError::invalid(if stderr.is_empty() {
+            format!("无法读取归档元数据（退出码 {:?}）", verbose_out.status.code())
+        } else {
+            format!("无法读取归档元数据: {stderr}")
+        }));
+    }
+    let verbose_lines = decode_bsdtar_lines(&verbose_out.stdout);
 
     let mut out = Vec::with_capacity(names.len());
     for (idx, raw) in names.into_iter().enumerate() {

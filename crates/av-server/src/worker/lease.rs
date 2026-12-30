@@ -3,16 +3,11 @@ use rusqlite::{params, OptionalExtension};
 use serde_json::Value;
 
 const WORKER_HOLDER: &str = "rust-worker";
+const LEASE_DURATION_MINUTES: i64 = 10;
 
-const FAST_JOB_KINDS: &[&str] = &[
-    "import_url",
-    "check_update",
-    "rebuild_search",
-    "repair_search",
-    "reindex",
-    "match_avatars",
-    "translate_library",
-];
+/// Only genuinely fast, lightweight jobs belong in the Fast lane so heavy
+/// indexing, avatar matching, or multi-minute LLM translation jobs cannot starve them.
+const FAST_JOB_KINDS: &[&str] = &["import_url", "check_update"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum JobLane {
@@ -20,12 +15,18 @@ pub(super) enum JobLane {
     Heavy,
 }
 
+#[derive(Clone)]
 pub(super) struct ClaimedJob {
     pub(super) id: i64,
     pub(super) kind: String,
     pub(super) item_id: Option<i64>,
     pub(super) payload: Value,
     pub(super) lease_token: i64,
+}
+
+fn next_lease_until_iso() -> String {
+    (chrono::Utc::now() + chrono::Duration::minutes(LEASE_DURATION_MINUTES))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
 pub(super) fn recover_orphaned_jobs(db: &av_db::pool::DbPool) {
@@ -58,6 +59,19 @@ pub(super) fn recover_expired_leases(db: &av_db::pool::DbPool) -> usize {
     n
 }
 
+pub(super) fn renew_job_lease(db: &av_db::pool::DbPool, job_id: i64, lease_token: i64) -> bool {
+    let Ok(conn) = db.conn() else { return false };
+    let t = now_iso();
+    let lease_until = next_lease_until_iso();
+    conn.execute(
+        "UPDATE jobs SET lease_until = ?1, heartbeat_at = ?2 \
+         WHERE id = ?3 AND state = 'resolving' AND lease_token = ?4",
+        params![lease_until, t, job_id, lease_token],
+    )
+    .map(|n| n == 1)
+    .unwrap_or(false)
+}
+
 pub(super) fn claim_specific_job(db: &av_db::pool::DbPool, target_id: i64) -> Option<ClaimedJob> {
     let conn = db.conn().ok()?;
     let row: Option<(i64, String, Option<i64>, Option<String>)> = conn
@@ -71,8 +85,7 @@ pub(super) fn claim_specific_job(db: &av_db::pool::DbPool, target_id: i64) -> Op
         .flatten();
     let (id, kind, item_id, payload_str) = row?;
     let t = now_iso();
-    let lease_until = (chrono::Utc::now() + chrono::Duration::minutes(10))
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let lease_until = next_lease_until_iso();
     let changed = conn
         .execute(
             "UPDATE jobs SET state = 'resolving', started_at = COALESCE(started_at, ?1), \
@@ -131,8 +144,7 @@ pub(super) fn claim_next_job_for_lane(db: &av_db::pool::DbPool, lane: JobLane) -
         .flatten();
     let (id, kind, item_id, payload_str) = row?;
     let t = now_iso();
-    let lease_until = (chrono::Utc::now() + chrono::Duration::minutes(10))
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let lease_until = next_lease_until_iso();
     let changed = conn
         .execute(
             "UPDATE jobs SET state = 'resolving', started_at = COALESCE(started_at, ?1), \

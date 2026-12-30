@@ -916,20 +916,17 @@ return sb.ToString();
                     );
                 }
             };
-            let target_project_path = if let Some(pp) = ctx_project_path.filter(|s| !s.trim().is_empty()) {
-                pp.to_string()
-            } else {
-                match mcp.editor_info().await {
-                    Ok(info) if !info.project_path.trim().is_empty() => info.project_path,
-                    _ => {
-                        let msg = match locale {
-                            "en-US" => "Blocked execution: no active Unity project detected; open a Unity project first",
-                            "ja-JP" => "実行をブロック：アクティブな Unity プロジェクトが検出されません。先にプロジェクトを開いてください",
-                            _ => "已拦截执行：未检测到当前打开的 Unity 工程，请先打开目标工程",
-                        };
-                        return (false, msg.to_string(), json!({ "error": "NO_UNITY_PROJECT" }));
-                    }
-                }
+            let Some(target_project_path) = ctx_project_path
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+            else {
+                let msg = match locale {
+                    "en-US" => "Blocked execution: a bound Unity project path is required before executing C#",
+                    "ja-JP" => "実行をブロック：C# を実行するには紐付け済みの Unity プロジェクトパスが必要です",
+                    _ => "已拦截执行：必须先绑定目标 Unity 工程路径后才能执行 C#",
+                };
+                return (false, msg.to_string(), json!({ "error": "NO_UNITY_PROJECT" }));
             };
             let guarded = format!("{}\n{code}", unity_project_guard(&target_project_path));
             match mcp.csharp(&guarded).await {

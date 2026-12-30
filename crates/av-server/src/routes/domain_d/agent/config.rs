@@ -413,6 +413,38 @@ async fn query_provider_balance(client: &reqwest::Client, cfg: &AgentConfig) -> 
         });
     }
     let origin = origin_of(&cfg.api_base).unwrap_or_default();
+    let is_safe_probe_url = |raw_url: &str| -> bool {
+        url::Url::parse(raw_url)
+            .ok()
+            .is_some_and(|u| av_core::translate::is_allowed_api_endpoint(&u))
+    };
+    let is_private_or_loopback_origin = |raw_origin: &str| -> bool {
+        let Ok(u) = url::Url::parse(raw_origin) else {
+            return true;
+        };
+        let Some(host) = u.host() else {
+            return true;
+        };
+        match host {
+            url::Host::Domain(d) => {
+                let low = d.to_ascii_lowercase();
+                low == "localhost" || low.ends_with(".localhost") || low.ends_with(".local")
+            }
+            url::Host::Ipv4(ip) => {
+                ip.is_loopback()
+                    || ip.is_private()
+                    || ip.is_link_local()
+                    || ip.is_unspecified()
+                    || ip.is_broadcast()
+            }
+            url::Host::Ipv6(ip) => {
+                ip.is_loopback()
+                    || ip.is_unspecified()
+                    || ip.is_unique_local()
+                    || ip.is_unicast_link_local()
+            }
+        }
+    };
 
     match provider.as_str() {
         "deepseek" => {
@@ -424,6 +456,9 @@ async fn query_provider_balance(client: &reqwest::Client, cfg: &AgentConfig) -> 
             } else {
                 format!("{origin}/user/balance")
             };
+            if !is_safe_probe_url(&url) {
+                return json!({ "supported": true, "available": false, "error": "仅允许 HTTPS 余额查询地址", "checkedAt": now });
+            }
             match client
                 .get(&url)
                 .bearer_auth(key)
@@ -479,6 +514,9 @@ async fn query_provider_balance(client: &reqwest::Client, cfg: &AgentConfig) -> 
             } else {
                 format!("{origin}/v1/user/info")
             };
+            if !is_safe_probe_url(&url) {
+                return json!({ "supported": true, "available": false, "error": "仅允许 HTTPS 余额查询地址", "checkedAt": now });
+            }
             match client
                 .get(&url)
                 .bearer_auth(key)
@@ -571,6 +609,9 @@ async fn query_provider_balance(client: &reqwest::Client, cfg: &AgentConfig) -> 
             } else {
                 format!("{origin}/v1/users/me/balance")
             };
+            if !is_safe_probe_url(&url) {
+                return json!({ "supported": true, "available": false, "error": "仅允许 HTTPS 余额查询地址", "checkedAt": now });
+            }
             match client
                 .get(&url)
                 .bearer_auth(key)
@@ -615,7 +656,11 @@ async fn query_provider_balance(client: &reqwest::Client, cfg: &AgentConfig) -> 
             }
         }
         "custom" => {
-            if key.is_empty() || origin.is_empty() || origin.contains("127.0.0.1") || origin.contains("localhost") {
+            if key.is_empty()
+                || origin.is_empty()
+                || is_private_or_loopback_origin(&origin)
+                || !is_safe_probe_url(&origin)
+            {
                 return json!({
                     "supported": false,
                     "note": "当前自定义接口未提供标准余额查询，已显示本地 Token 统计",

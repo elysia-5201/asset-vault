@@ -1088,7 +1088,11 @@ async fn reveal_library_file(state: State<'_, DesktopState>, asset_id: i64) -> R
     if asset.status != "present" {
         return Ok(false);
     }
-    let pb = PathBuf::from(&asset.path);
+    let raw_trimmed = asset.path.trim();
+    if raw_trimmed.starts_with("\\") || raw_trimmed.starts_with("//") {
+        return Err("不允许定位网络 UNC 路径".to_string());
+    }
+    let pb = PathBuf::from(raw_trimmed);
     if !pb.is_absolute() || !pb.exists() {
         return Ok(false);
     }
@@ -1609,12 +1613,7 @@ pub fn run() {
                         open_or_focus_main_window_with_action(app_handle, &url_menu, Some("scan"))
                     }
                     "open_browser" => {
-                        #[cfg(target_os = "windows")]
-                        {
-                            let _ = std::process::Command::new("cmd")
-                                .args(["/c", "start", "", &url_browser])
-                                .spawn();
-                        }
+                        let _ = open_http_url_in_browser(app_handle, &url_browser);
                     }
                     "open_data" => {
                         #[cfg(target_os = "windows")]

@@ -812,9 +812,11 @@ pub async fn execute_extra_tool(
             let mut candidates: Vec<(i32, String, String)> = Vec::new();
             for (_aid, archive_path, entry_path) in &rows {
                 if !req_entry.is_empty() {
-                    if entry_path.eq_ignore_ascii_case(&req_entry)
-                        || entry_path.ends_with(&req_entry)
-                    {
+                    let norm_entry = entry_path.replace('\\', "/").to_ascii_lowercase();
+                    let norm_req = req_entry.replace('\\', "/").trim_start_matches('/').to_ascii_lowercase();
+                    let boundary_match = norm_entry == norm_req
+                        || norm_entry.ends_with(&format!("/{norm_req}"));
+                    if boundary_match {
                         candidates.push((1000, archive_path.clone(), entry_path.clone()));
                     }
                 } else {
@@ -1656,13 +1658,32 @@ try {{
             match mcp.csharp(&code).await {
                 Ok(out) => {
                     if let Some(b64) = out.trim().strip_prefix("PNG_B64:") {
-                        let data_url = format!("data:image/png;base64,{}", b64.trim());
+                        const MAX_VIEWPORT_B64_BYTES: usize = 12 * 1024 * 1024;
+                        let b64_trimmed = b64.trim();
+                        if b64_trimmed.len() > MAX_VIEWPORT_B64_BYTES {
+                            return Some(ExtraToolOutcome {
+                                ok: false,
+                                summary: "视口截图超过大小上限（12 MiB）".to_string(),
+                                result_json: json!({ "error": "VIEWPORT_IMAGE_TOO_LARGE" }),
+                                screenshot_url: None,
+                                vision_data_url: None,
+                            });
+                        }
+                        let data_url = format!("data:image/png;base64,{b64_trimmed}");
                         let att_dir = state.data_dir.join("agent-attachments");
-                        let _ = std::fs::create_dir_all(&att_dir);
                         let filename = format!("viewport-{}-{}.png", angle, Uuid::new_v4());
                         let mut saved_url = None;
-                        if let Some(bytes) = decode_base64_simple(b64.trim()) {
-                            if std::fs::write(att_dir.join(&filename), &bytes).is_ok() {
+                        if let Some(bytes) = decode_base64_simple(b64_trimmed) {
+                            let target_path = att_dir.join(&filename);
+                            let wrote = tokio::task::spawn_blocking(move || {
+                                std::fs::create_dir_all(&att_dir)?;
+                                std::fs::write(&target_path, &bytes)
+                            })
+                            .await
+                            .ok()
+                            .and_then(|r| r.ok())
+                            .is_some();
+                            if wrote {
                                 saved_url = Some(format!("/api/agent/attachments/{filename}"));
                             }
                         }
@@ -1768,10 +1789,16 @@ try {{
                 }
             };
 
-            let guard = ctx_project_path
-                .filter(|s| !s.trim().is_empty())
-                .map(unity_project_guard)
-                .unwrap_or_default();
+            let Some(bound_pp) = ctx_project_path.map(str::trim).filter(|s| !s.is_empty()) else {
+                return Some(ExtraToolOutcome {
+                    ok: false,
+                    summary: "已拦截：必须先绑定目标 Unity 工程路径后才能修改 BlendShape".to_string(),
+                    result_json: json!({ "error": "NO_UNITY_PROJECT" }),
+                    screenshot_url: None,
+                    vision_data_url: None,
+                });
+            };
+            let guard = unity_project_guard(bound_pp);
             let find_root = csharp_find_avatar_root_snippet(&base64_encode(root_name.as_bytes()));
             let mesh_b64 = base64_encode(mesh_path.as_bytes());
             let holder_b64 = base64_encode(holder_path.as_bytes());
@@ -1958,10 +1985,16 @@ return sb.ToString();
                 }
             };
 
-            let guard = ctx_project_path
-                .filter(|s| !s.trim().is_empty())
-                .map(unity_project_guard)
-                .unwrap_or_default();
+            let Some(bound_pp) = ctx_project_path.map(str::trim).filter(|s| !s.is_empty()) else {
+                return Some(ExtraToolOutcome {
+                    ok: false,
+                    summary: "已拦截：必须先绑定目标 Unity 工程路径后才能修改材质".to_string(),
+                    result_json: json!({ "error": "NO_UNITY_PROJECT" }),
+                    screenshot_url: None,
+                    vision_data_url: None,
+                });
+            };
+            let guard = unity_project_guard(bound_pp);
             let find_root = csharp_find_avatar_root_snippet(&base64_encode(root_name.as_bytes()));
             let action_b64 = base64_encode(action.as_bytes());
             let bone_b64 = base64_encode(anchor_bone.as_bytes());
@@ -2115,10 +2148,16 @@ return sb.ToString();
                 }
             };
 
-            let guard = ctx_project_path
-                .filter(|s| !s.trim().is_empty())
-                .map(unity_project_guard)
-                .unwrap_or_default();
+            let Some(bound_pp) = ctx_project_path.map(str::trim).filter(|s| !s.is_empty()) else {
+                return Some(ExtraToolOutcome {
+                    ok: false,
+                    summary: "已拦截：必须先绑定目标 Unity 工程路径后才能装配 Modular Avatar".to_string(),
+                    result_json: json!({ "error": "NO_UNITY_PROJECT" }),
+                    screenshot_url: None,
+                    vision_data_url: None,
+                });
+            };
+            let guard = unity_project_guard(bound_pp);
             let find_root = csharp_find_avatar_root_snippet(&base64_encode(root_name.as_bytes()));
             let action_b64 = base64_encode(action.as_bytes());
             let target_b64 = base64_encode(target_path.as_bytes());

@@ -337,3 +337,108 @@ fn archive_rejects_traversal_symlinks_and_zip_bomb() {
     assert_eq!(b_bytes, 0);
     assert!(!bomb_dest.join("huge.bin").exists());
 }
+
+#[tokio::test]
+async fn booth_extension_malformed_pinned_id_fails_closed() {
+    let tmp = TempDir::new().unwrap();
+    let handle = start_server(StartOptions {
+        data_dir: tmp.path().join("data"),
+        logs_dir: tmp.path().join("logs"),
+        web_dist_dir: tmp.path().join("web"),
+        version: "0.9.0-test".to_string(),
+        ports: (18711..18730).collect(),
+    })
+    .await
+    .expect("start server");
+
+    av_db::repo::set_setting(&handle.state.db, "booth_extension_id", Some("NOT_A_VALID_EXT_ID")).unwrap();
+
+    let c = reqwest::Client::builder().no_proxy().build().unwrap();
+    let ext_a = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let resp = c
+        .post(format!("{}/api/booth-extension/status", handle.url))
+        .header("X-AssetVault-Extension", "booth-status-v1")
+        .header("Origin", ext_a)
+        .json(&json!({ "itemIds": ["12345"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 403);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_enforces_bearer_token_batch_cap_and_write_project_guard() {
+    let tmp = TempDir::new().unwrap();
+    let handle = start_server(StartOptions {
+        data_dir: tmp.path().join("data"),
+        logs_dir: tmp.path().join("logs"),
+        web_dist_dir: tmp.path().join("web"),
+        version: "0.9.0-test".to_string(),
+        ports: (18731..18750).collect(),
+    })
+    .await
+    .expect("start server");
+
+    let c = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mcp_url = format!("{}/api/mcp", handle.url);
+
+    // 1. Oversized batch (>20) -> 400 Bad Request
+    let oversized: Vec<serde_json::Value> = (0..21)
+        .map(|i| json!({ "jsonrpc": "2.0", "id": i, "method": "ping" }))
+        .collect();
+    let r_batch = c.post(&mcp_url).json(&oversized).send().await.unwrap();
+    assert_eq!(r_batch.status().as_u16(), 400);
+
+    // 2. Unity write tool without expectedProjectPath -> fail closed (-32602)
+    av_db::repo::set_setting(&handle.state.db, "agent_allow_unity_write", Some("1")).unwrap();
+    let r_write_no_proj: serde_json::Value = c
+        .post(&mcp_url)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {
+                "name": "execute_unity_csharp",
+                "arguments": { "code": "return \"ok\";", "reason": "test" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_write_no_proj["error"]["code"], -32602);
+
+    // 3. Configure mcp_api_token -> missing/wrong Bearer returns 401, valid Bearer returns 200
+    av_db::repo::set_setting(&handle.state.db, "mcp_api_token", Some("super-secret-mcp-token")).unwrap();
+    let r_no_auth = c
+        .post(&mcp_url)
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_no_auth.status().as_u16(), 401);
+
+    let r_bad_auth = c
+        .post(&mcp_url)
+        .bearer_auth("wrong-token")
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_bad_auth.status().as_u16(), 401);
+
+    let r_ok_auth = c
+        .post(&mcp_url)
+        .bearer_auth("super-secret-mcp-token")
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ok_auth.status().as_u16(), 200);
+
+    handle.shutdown().await;
+}

@@ -16,14 +16,16 @@ use handlers::translate::handle_translate_library_job;
 use handlers::unity::handle_unity_import_job;
 use lease::{
     claim_next_job_for_lane, claim_specific_job, finish_job_done, finish_job_failed,
-    recover_expired_leases, recover_orphaned_jobs, ClaimedJob, JobLane,
+    recover_expired_leases, recover_orphaned_jobs, renew_job_lease, ClaimedJob, JobLane,
 };
 use search_indexer::{handle_search_job, run_search_loop};
 
 const JOB_IDLE_MS: u64 = 1000;
 const JOB_BUSY_MS: u64 = 100;
+const LEASE_RENEW_INTERVAL_SECS: u64 = 180;
 
 /// Spawn the lightweight background worker (FTS5 indexer + Fast/Heavy dual-lane job runners).
+/// Each loop runs in its own supervised task so a panic in one lane cannot bring down the others.
 /// Stops cleanly as soon as `shutdown_rx` turns `true` or is dropped.
 pub fn spawn_worker(state: AppState, shutdown_rx: watch::Receiver<bool>) -> JoinHandle<()> {
     let search_state = state.clone();
@@ -37,11 +39,20 @@ pub fn spawn_worker(state: AppState, shutdown_rx: watch::Receiver<bool>) -> Join
         tracing::info!("AssetVault background worker started (fast + heavy lanes)");
         let db_recover = fast_state.db.clone();
         let _ = tokio::task::spawn_blocking(move || recover_orphaned_jobs(&db_recover)).await;
-        tokio::join!(
-            run_search_loop(search_state, search_rx),
-            run_job_lane(fast_state, fast_rx, JobLane::Fast),
-            run_job_lane(heavy_state, heavy_rx, JobLane::Heavy),
-        );
+
+        let search_task = tokio::spawn(run_search_loop(search_state, search_rx));
+        let fast_task = tokio::spawn(run_job_lane(fast_state, fast_rx, JobLane::Fast));
+        let heavy_task = tokio::spawn(run_job_lane(heavy_state, heavy_rx, JobLane::Heavy));
+
+        if let Err(e) = search_task.await {
+            tracing::error!("AssetVault search indexer task panicked: {e}");
+        }
+        if let Err(e) = fast_task.await {
+            tracing::error!("AssetVault fast job lane task panicked: {e}");
+        }
+        if let Err(e) = heavy_task.await {
+            tracing::error!("AssetVault heavy job lane task panicked: {e}");
+        }
         tracing::info!("AssetVault background worker stopped");
     })
 }
@@ -53,6 +64,42 @@ async fn wait_or_shutdown(rx: &mut watch::Receiver<bool>, dur: Duration) -> bool
     tokio::select! {
         _ = tokio::time::sleep(dur) => *rx.borrow(),
         res = rx.changed() => res.is_err() || *rx.borrow(),
+    }
+}
+
+/// Run a single job inside an isolated task with a background lease-renewal heartbeat
+/// so long-running jobs (>10 min) never expire mid-execution and a handler panic is caught cleanly.
+async fn execute_job_isolated(
+    state: &AppState,
+    job: ClaimedJob,
+    shutdown_rx: &watch::Receiver<bool>,
+) -> Result<Value, String> {
+    let db_renew = state.db.clone();
+    let job_id = job.id;
+    let lease_token = job.lease_token;
+    let renew_handle = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(LEASE_RENEW_INTERVAL_SECS));
+        interval.tick().await; // skip immediate tick
+        loop {
+            interval.tick().await;
+            let db_step = db_renew.clone();
+            let ok = tokio::task::spawn_blocking(move || renew_job_lease(&db_step, job_id, lease_token))
+                .await
+                .unwrap_or(false);
+            if !ok {
+                break;
+            }
+        }
+    });
+
+    let exec_state = state.clone();
+    let exec_rx = shutdown_rx.clone();
+    let exec_res = tokio::spawn(async move { execute_job(&exec_state, &job, &exec_rx).await }).await;
+    renew_handle.abort();
+
+    match exec_res {
+        Ok(outcome) => outcome,
+        Err(join_err) => Err(format!("job panicked: {join_err}")),
     }
 }
 
@@ -96,7 +143,7 @@ async fn run_job_lane(state: AppState, mut shutdown_rx: watch::Receiver<bool>, l
         let job_id = job.id;
         let job_lease = job.lease_token;
         let job_kind = job.kind.clone();
-        let outcome = execute_job(&state, &job, &shutdown_rx).await;
+        let outcome = execute_job_isolated(&state, job, &shutdown_rx).await;
 
         let db_done = state.db.clone();
         let _ = tokio::task::spawn_blocking(move || match outcome {
@@ -124,10 +171,10 @@ pub async fn run_job_by_id(state: &AppState, job_id: i64) -> Result<bool, String
         return Ok(false);
     };
     let job_lease = job.lease_token;
-    let (_tx, rx) = watch::channel(false);
-    let outcome = execute_job(state, &job, &rx).await;
-    let db_done = state.db.clone();
     let job_kind = job.kind.clone();
+    let (_tx, rx) = watch::channel(false);
+    let outcome = execute_job_isolated(state, job, &rx).await;
+    let db_done = state.db.clone();
     tokio::task::spawn_blocking(move || match outcome {
         Ok(detail) => finish_job_done(&db_done, job_id, job_lease, &detail),
         Err(err_msg) => {

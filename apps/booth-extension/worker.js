@@ -127,6 +127,7 @@ async function parseAppError(response, port) {
   const body = await response.json().catch(() => null);
   const code = body?.error?.code;
   if (typeof code !== "string" || typeof body?.error?.message !== "string") return null;
+  if (code === "FORBIDDEN" || response.status === 403) return "forbidden";
   if (code === "TRASHED") return "trashed";
   if (code === "NOT_FOUND") return "not-found";
   if (code === "INVALID_INPUT") return "invalid-request";

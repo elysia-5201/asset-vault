@@ -179,11 +179,20 @@ pub fn authorize_booth_extension(
     if proto != "booth-status-v1" {
         return Err(ApiError(AppError::forbidden("缺少或无效的扩展协议头")));
     }
-    let pinned_id: Option<String> = av_db::repo::get_setting(&state.db, "booth_extension_id")
+    let raw_pinned = av_db::repo::get_setting(&state.db, "booth_extension_id")
         .ok()
         .flatten()
         .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| CHROME_EXT_ID_RE.is_match(s));
+        .filter(|s| !s.is_empty());
+    let pinned_id: Option<String> = match raw_pinned {
+        Some(id) if CHROME_EXT_ID_RE.is_match(&id) => Some(id),
+        Some(_) => {
+            return Err(ApiError(AppError::forbidden(
+                "已配置的 booth_extension_id 格式无效，已拒绝访问",
+            )));
+        }
+        None => None,
+    };
 
     match headers.get(header::ORIGIN) {
         Some(origin_hv) => {
