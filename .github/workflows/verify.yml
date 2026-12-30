@@ -16,7 +16,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   web:
@@ -78,7 +78,7 @@ jobs:
         run: cargo test -p av-core -p av-db -p av-server
 
   tauri-windows:
-    name: Tauri Desktop (Windows clippy + check)
+    name: Tauri Desktop (Windows clippy + tests + check)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -101,6 +101,9 @@ jobs:
 
       - name: Rust clippy lint check (Tauri)
         run: cargo clippy --manifest-path apps/tauri/Cargo.toml -- -D warnings
+
+      - name: Windows-specific Rust & Tauri tests
+        run: cargo test -p av-core -p asset-vault-desktop
 
       - name: Check Tauri desktop release build
         if: github.event_name != 'workflow_dispatch'
