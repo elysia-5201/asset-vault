@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   evaluateAvatarMetric, summarizeAvatarHealth, type AvatarHealthReport,
-} from "../../packages/core/src/avatar-health";
+} from "../../apps/web/src/shared/avatar-health";
 
 const MB = 1024 * 1024;
 

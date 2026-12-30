@@ -42,6 +42,22 @@ const MAX_IMAGE_PIXELS: u64 = 64_000_000;
 const LARGE_IMAGE_BYTES: usize = 128 * 1024;
 const WORKER_HOLDER: &str = "rust-worker";
 
+const FAST_JOB_KINDS: &[&str] = &[
+    "import_url",
+    "check_update",
+    "rebuild_search",
+    "repair_search",
+    "reindex",
+    "match_avatars",
+    "translate_library",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JobLane {
+    Fast,
+    Heavy,
+}
+
 struct ClaimedJob {
     id: i64,
     kind: String,
@@ -64,21 +80,40 @@ fn recover_orphaned_jobs(db: &av_db::pool::DbPool) {
     }
 }
 
-/// Spawn the lightweight background worker (FTS5 indexer + queued jobs runner).
+fn recover_expired_leases(db: &av_db::pool::DbPool) -> usize {
+    let Ok(conn) = db.conn() else { return 0 };
+    let t = now_iso();
+    let n = conn
+        .execute(
+            "UPDATE jobs SET state = 'queued', holder = NULL, lease_until = NULL, heartbeat_at = ?1 \
+             WHERE state = 'resolving' AND lease_until IS NOT NULL AND lease_until < ?1",
+            params![t],
+        )
+        .unwrap_or(0);
+    if n > 0 {
+        tracing::warn!("Requeued {n} expired-lease job(s) past lease_until");
+    }
+    n
+}
+
+/// Spawn the lightweight background worker (FTS5 indexer + Fast/Heavy dual-lane job runners).
 /// Stops cleanly as soon as `shutdown_rx` turns `true` or is dropped.
 pub fn spawn_worker(state: AppState, shutdown_rx: watch::Receiver<bool>) -> JoinHandle<()> {
     let search_state = state.clone();
     let search_rx = shutdown_rx.clone();
-    let job_state = state;
-    let job_rx = shutdown_rx;
+    let fast_state = state.clone();
+    let fast_rx = shutdown_rx.clone();
+    let heavy_state = state;
+    let heavy_rx = shutdown_rx;
 
     tokio::spawn(async move {
-        tracing::info!("AssetVault background worker started");
-        let db_recover = job_state.db.clone();
+        tracing::info!("AssetVault background worker started (fast + heavy lanes)");
+        let db_recover = fast_state.db.clone();
         let _ = tokio::task::spawn_blocking(move || recover_orphaned_jobs(&db_recover)).await;
         tokio::join!(
             run_search_loop(search_state, search_rx),
-            run_job_loop(job_state, job_rx),
+            run_job_lane(fast_state, fast_rx, JobLane::Fast),
+            run_job_lane(heavy_state, heavy_rx, JobLane::Heavy),
         );
         tracing::info!("AssetVault background worker stopped");
     })
@@ -161,7 +196,8 @@ fn drain_search_dirty_batch(db: &av_db::pool::DbPool) -> usize {
 // 2. Queued Jobs Runner (`jobs` table drain)
 // =====================================================================
 
-async fn run_job_loop(state: AppState, mut shutdown_rx: watch::Receiver<bool>) {
+async fn run_job_lane(state: AppState, mut shutdown_rx: watch::Receiver<bool>, lane: JobLane) {
+    let mut last_lease_sweep = std::time::Instant::now();
     loop {
         if *shutdown_rx.borrow() {
             break;
@@ -172,11 +208,16 @@ async fn run_job_loop(state: AppState, mut shutdown_rx: watch::Receiver<bool>) {
             }
             continue;
         }
+        if lane == JobLane::Fast && last_lease_sweep.elapsed() >= Duration::from_secs(60) {
+            last_lease_sweep = std::time::Instant::now();
+            let db_sweep = state.db.clone();
+            let _ = tokio::task::spawn_blocking(move || recover_expired_leases(&db_sweep)).await;
+        }
         let db = state.db.clone();
-        let claimed = match tokio::task::spawn_blocking(move || claim_next_job(&db)).await {
+        let claimed = match tokio::task::spawn_blocking(move || claim_next_job_for_lane(&db, lane)).await {
             Ok(opt) => opt,
             Err(e) => {
-                tracing::warn!("job claim join error: {e}");
+                tracing::warn!("job claim ({lane:?}) join error: {e}");
                 None
             }
         };
@@ -282,15 +323,27 @@ pub async fn run_job_by_id(state: &AppState, job_id: i64) -> Result<bool, String
     Ok(true)
 }
 
-fn claim_next_job(db: &av_db::pool::DbPool) -> Option<ClaimedJob> {
+fn claim_next_job_for_lane(db: &av_db::pool::DbPool, lane: JobLane) -> Option<ClaimedJob> {
     let conn = db.conn().ok()?;
+    let ph = std::iter::repeat_n("?", FAST_JOB_KINDS.len())
+        .collect::<Vec<_>>()
+        .join(",");
+    let op = match lane {
+        JobLane::Fast => "IN",
+        JobLane::Heavy => "NOT IN",
+    };
+    let sql = format!(
+        "SELECT id, kind, item_id, payload FROM jobs \
+         WHERE state = 'queued' AND kind {op} ({ph}) ORDER BY priority DESC, id ASC LIMIT 1"
+    );
+    let kind_params: Vec<&dyn rusqlite::ToSql> = FAST_JOB_KINDS
+        .iter()
+        .map(|k| k as &dyn rusqlite::ToSql)
+        .collect();
     let row: Option<(i64, String, Option<i64>, Option<String>)> = conn
-        .query_row(
-            "SELECT id, kind, item_id, payload FROM jobs \
-             WHERE state = 'queued' ORDER BY priority DESC, id ASC LIMIT 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
+        .query_row(&sql, kind_params.as_slice(), |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
         .optional()
         .ok()
         .flatten();

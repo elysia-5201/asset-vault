@@ -168,8 +168,11 @@ fn list_jobs_rows(conn: &rusqlite::Connection, state_filter: Option<&str>, limit
 }
 
 async fn list_jobs(State(state): State<AppState>, Query(q): Query<JobsQuery>) -> ApiResult<Json<Value>> {
-    let conn = state.db.conn()?;
-    let jobs = list_jobs_rows(&conn, q.state.as_deref(), q.limit.unwrap_or(100))?;
+    let st_filter = q.state.clone();
+    let limit = q.limit.unwrap_or(100);
+    let jobs = state
+        .db_blocking(move |conn| list_jobs_rows(conn, st_filter.as_deref(), limit).map_err(|e| e.0))
+        .await?;
     Ok(Json(json!({ "jobs": jobs })))
 }
 

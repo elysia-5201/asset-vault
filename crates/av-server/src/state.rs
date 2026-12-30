@@ -1,5 +1,6 @@
 use av_core::booth::BoothClient;
-use av_db::pool::DbPool;
+use av_core::error::{AppError, AppResult};
+use av_db::pool::{DbConn, DbPool};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -102,5 +103,21 @@ impl AppState {
 
     pub fn staging_dir(&self) -> PathBuf {
         self.data_dir.join("unity-staging")
+    }
+
+    /// Execute a synchronous SQLite closure on Tokio's blocking thread pool so
+    /// heavy queries never starve async HTTP/SSE/WebSocket worker threads.
+    pub async fn db_blocking<F, T>(&self, f: F) -> AppResult<T>
+    where
+        F: FnOnce(&DbConn) -> AppResult<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = db.conn()?;
+            f(&conn)
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("db blocking task join failed: {e}")))?
     }
 }

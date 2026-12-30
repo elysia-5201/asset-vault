@@ -9,9 +9,8 @@ import {
   itemUsage, listImportPlans, request, scanItemFiles, scanProjectUsage,
   type EntryPreview,
 } from "../api";
-import type { AssetRow, AvatarCard, DuplicateFileDiff, DuplicateLevel, DuplicateMatch, ImportPlan, ItemDetailWeb, ProjectRefUsage, RelatedMatch } from "../types";
+import type { AssetRow, AvatarCard, DuplicateFileDiff, DuplicateLevel, DuplicateMatch, ImportPlan, ItemDependencyReport, ItemDetailWeb, ProjectRefUsage, RelatedMatch } from "../types";
 import type { WorkbenchFocus } from "../workbench-focus";
-import type { ItemDependencyReport } from "../../../server/src/services/unity-dependencies";
 import { formatBytes, formatDate, formatYen, shortenPath } from "../util";
 import { ArchiveView } from "./ArchiveView";
 import { ImportResult } from "./AvatarWorkbench";

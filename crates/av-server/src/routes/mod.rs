@@ -15,24 +15,32 @@ use serde_json::json;
 use tower_http::services::ServeDir;
 
 async fn api_health(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
-    let counts = av_db::repo::stats(&state.db)?;
-    let conn = state.db.conn()?;
-    let mut stmt = conn.prepare("SELECT id, path, mode, enabled FROM library_roots ORDER BY id")?;
-    let roots: Vec<serde_json::Value> = stmt
-        .query_map([], |r| {
-            Ok(json!({
-                "id": r.get::<_, i64>(0)?,
-                "path": r.get::<_, String>(1)?,
-                "mode": r.get::<_, String>(2)?,
-                "enabled": r.get::<_, i64>(3)? != 0
-            }))
-        })?
-        .filter_map(|r| r.ok())
-        .collect();
-    let allow_remote = av_db::repo::get_setting(&state.db, "unity_mcp_allow_remote")?
-        .map(|v| v == "1" || v == "true")
-        .unwrap_or(false);
-    let configured_url = av_db::repo::get_setting(&state.db, "unity_mcp_url")?;
+    let db_for_stats = state.db.clone();
+    let (counts, roots, allow_remote, configured_url) = state
+        .db_blocking(move |conn| {
+            let counts = av_db::repo::stats(&db_for_stats)?;
+            let mut stmt = conn
+                .prepare("SELECT id, path, mode, enabled FROM library_roots ORDER BY id")
+                .map_err(|e| AppError::internal(e.to_string()))?;
+            let roots: Vec<serde_json::Value> = stmt
+                .query_map([], |r| {
+                    Ok(json!({
+                        "id": r.get::<_, i64>(0)?,
+                        "path": r.get::<_, String>(1)?,
+                        "mode": r.get::<_, String>(2)?,
+                        "enabled": r.get::<_, i64>(3)? != 0
+                    }))
+                })
+                .map_err(|e| AppError::internal(e.to_string()))?
+                .filter_map(|r| r.ok())
+                .collect();
+            let allow_remote = av_db::repo::get_setting(&db_for_stats, "unity_mcp_allow_remote")?
+                .map(|v| v == "1" || v == "true")
+                .unwrap_or(false);
+            let configured_url = av_db::repo::get_setting(&db_for_stats, "unity_mcp_url")?;
+            Ok((counts, roots, allow_remote, configured_url))
+        })
+        .await?;
     let candidates: Vec<String> = match configured_url {
         Some(u) if !u.trim().is_empty() => vec![u],
         _ => vec!["http://127.0.0.1:8080/mcp".to_string()],

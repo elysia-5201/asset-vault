@@ -23,27 +23,36 @@ pub async fn list_items(
     Query(raw): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<Value>> {
     let iq = parse_item_query(&raw);
-    let conn = state.db.conn()?;
-    Ok(Json(list_items_impl(&conn, &iq)?))
+    let res = state
+        .db_blocking(move |conn| list_items_impl(conn, &iq))
+        .await?;
+    Ok(Json(res))
 }
 
 pub async fn get_item(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
-    let conn = state.db.conn()?;
-    let mut detail = get_item_detail(&conn, id)?
-        .ok_or_else(|| AppError::not_found("条目不存在"))?;
-    let mut stmt = conn.prepare("SELECT * FROM updates WHERE item_id=?1 ORDER BY id DESC")?;
-    let cols = col_names_of(&stmt);
-    let updates: Vec<Value> = stmt
-        .query_map([id], |r| row_to_json(r, &cols))?
-        .filter_map(|r| r.ok())
-        .collect();
-    if let Value::Object(ref mut m) = detail {
-        m.insert("updates".into(), Value::Array(updates));
-        m.insert("suggestedTags".into(), json!([]));
-    }
+    let detail = state
+        .db_blocking(move |conn| {
+            let mut detail = get_item_detail(conn, id)?
+                .ok_or_else(|| AppError::not_found("条目不存在"))?;
+            let mut stmt = conn
+                .prepare("SELECT * FROM updates WHERE item_id=?1 ORDER BY id DESC")
+                .map_err(|e| AppError::internal(e.to_string()))?;
+            let cols = col_names_of(&stmt);
+            let updates: Vec<Value> = stmt
+                .query_map([id], |r| row_to_json(r, &cols))
+                .map_err(|e| AppError::internal(e.to_string()))?
+                .filter_map(|r| r.ok())
+                .collect();
+            if let Value::Object(ref mut m) = detail {
+                m.insert("updates".into(), Value::Array(updates));
+                m.insert("suggestedTags".into(), json!([]));
+            }
+            Ok(detail)
+        })
+        .await?;
     Ok(Json(detail))
 }
 

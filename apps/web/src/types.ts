@@ -611,6 +611,42 @@ export interface UpdateCheckResponse {
   error?: string;
 }
 
+export interface ItemDependencyReport {
+  itemId: number;
+  evidenceCoverage: {
+    projectRefs: "positive-only; completeness unknown";
+    projectImports: "recorded-only";
+    loadouts: "database-records";
+  };
+  avatarAssociations: Array<{ avatarId: number; avatarName: string; evidence: "catalog-association" }>;
+  projectRefs: Array<{
+    projectId: number;
+    projectName: string;
+    projectPath: string;
+    filePath: string;
+    guid: string;
+    scannedAt: string;
+    evidence: "verified-guid-match";
+  }>;
+  projectImports: Array<{
+    projectId: number;
+    projectName: string;
+    projectPath: string;
+    assetId: number | null;
+    importedAt: string;
+    evidence: "recorded-import";
+  }>;
+  loadouts: Array<{
+    avatarId: number;
+    avatarName: string;
+    loadoutId: number;
+    loadoutName: string;
+    state: "planned" | "imported" | "verified";
+    evidence: "saved-loadout";
+  }>;
+  safeCleanup: { conclusion: "unknown"; reason: string };
+}
+
 // ---------------- 疑似同商品（/api/items/:id/related） ----------------
 /** same-product = 认成同一商品（产品名片段完全一致）；likely = 疑似（片段高度重合）。 */
 export type RelatedLevel = "same-product" | "likely";

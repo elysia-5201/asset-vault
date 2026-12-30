@@ -80,7 +80,7 @@ test("no unexpected hardcoded or unicode-escaped CJK UI strings outside i18n/moc
       }
       if (!/\.(ts|tsx)$/.test(entry.name)) continue;
       const rel = path.relative(webSrc, full).split(path.sep).join("/");
-      if (rel.startsWith("i18n/") || rel.startsWith("mock/") || rel.endsWith(".test.ts") || rel.endsWith(".test.tsx")) {
+      if (rel.startsWith("i18n/") || rel.startsWith("mock/") || rel.startsWith("shared/") || rel.endsWith(".test.ts") || rel.endsWith(".test.tsx")) {
         continue;
       }
       if (ALLOWLIST.has(rel)) continue;
