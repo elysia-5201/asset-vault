@@ -9,7 +9,6 @@ import {
   ApiError,
   clearAgentGoal,
   createAgentThread,
-  deleteAgentSkill,
   deleteAgentThread,
   describeError,
   getAgentMessages,
@@ -18,7 +17,6 @@ import {
   listAgentSkills,
   listAgentThreads,
   renameAgentThread,
-  saveAgentSkill,
   updateAgentGoal,
   updateSettings,
 } from "../api";
@@ -48,6 +46,8 @@ import {
   type ModdingAgentPanelProps,
 } from "./modding/agentRenderers";
 import { useAgentStream } from "./modding/useAgentStream";
+import { AgentHeader } from "./modding/AgentHeader";
+import { AgentSkillsDrawer } from "./modding/AgentSkillsDrawer";
 import { AgentGoalBar } from "./modding/AgentGoalBar";
 import { AgentMessageList } from "./modding/AgentMessageList";
 import { AgentComposer } from "./modding/AgentComposer";
@@ -100,7 +100,7 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
   const prefsMenuRef = useRef<HTMLDivElement | null>(null);
 
-  // Thread rename & delete
+  // Thread rename, delete & goal
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
   const [savingTitle, setSavingTitle] = useState(false);
@@ -114,13 +114,6 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
   const [skills, setSkills] = useState<AgentSkill[]>([]);
   const [pinnedSkillIds, setPinnedSkillIds] = useState<string[]>(readPinnedSkills);
   const [skillsOpen, setSkillsOpen] = useState(false);
-  const [previewSkillId, setPreviewSkillId] = useState<string | null>(null);
-  const [addingSkill, setAddingSkill] = useState(false);
-  const [newSkillId, setNewSkillId] = useState("");
-  const [newSkillName, setNewSkillName] = useState("");
-  const [newSkillSummary, setNewSkillSummary] = useState("");
-  const [newSkillContent, setNewSkillContent] = useState("");
-  const [savingSkill, setSavingSkill] = useState(false);
 
   // Quota & usage
   const [quota, setQuota] = useState<AgentQuotaResponse | null>(null);
@@ -139,7 +132,7 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
   activeThreadIdRef.current = activeThreadId;
 
   const activeThread = useMemo(
-    () => threads.find((t) => t.id === activeThreadId) ?? null,
+    () => threads.find((th) => th.id === activeThreadId) ?? null,
     [threads, activeThreadId],
   );
   const modelCaps = useMemo(
@@ -325,7 +318,7 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
         if (loadGenRef.current !== gen) return;
         setMessages(res.messages ?? []);
         if (res.thread) {
-          setThreads((prev) => prev.map((t) => (t.id === res.thread.id ? res.thread : t)));
+          setThreads((prev) => prev.map((th) => (th.id === res.thread.id ? res.thread : th)));
         }
         jumpToBottom();
         void attachActiveRun(threadId);
@@ -440,10 +433,10 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
         expectedRevision,
       );
       setThreads((prev) =>
-        prev.map((t) => (
-          t.id === res.thread.id
+        prev.map((th) => (
+          th.id === res.thread.id
             ? { ...res.thread, goal: res.goal, goalRevision: res.goalRevision ?? res.thread.goalRevision }
-            : t
+            : th
         )),
       );
       onToast("info", tw(nextPhase === "paused" ? "ag.goalPausedToast" : "ag.goalResumedToast"));
@@ -472,10 +465,10 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
     try {
       const res = await clearAgentGoal(reqThreadId, expectedRevision);
       setThreads((prev) =>
-        prev.map((t) => (
-          t.id === res.thread.id
+        prev.map((th) => (
+          th.id === res.thread.id
             ? { ...res.thread, goal: null, goalRevision: res.goalRevision ?? res.thread.goalRevision }
-            : t
+            : th
         )),
       );
       onToast("info", tw("ag.goalClearedToast"));
@@ -506,7 +499,7 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
         projectName: projectName || undefined,
       });
       const created = res.thread;
-      setThreads((prev) => [created, ...prev.filter((t) => t.id !== created.id)]);
+      setThreads((prev) => [created, ...prev.filter((th) => th.id !== created.id)]);
       setActiveThreadId(created.id);
       setMessages([]);
       setConfirmDelete(false);
@@ -535,7 +528,7 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
     setSavingTitle(true);
     try {
       const res = await renameAgentThread(activeThreadId, trimmed);
-      setThreads((prev) => prev.map((t) => (t.id === res.thread.id ? res.thread : t)));
+      setThreads((prev) => prev.map((th) => (th.id === res.thread.id ? res.thread : th)));
       setEditingTitle(false);
       onToast("ok", tw("ag.renamed"));
     } catch (e) {
@@ -556,7 +549,7 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
     try {
       await deleteAgentThread(targetId);
       abortAndResetStream();
-      const nextList = threads.filter((t) => t.id !== targetId);
+      const nextList = threads.filter((th) => th.id !== targetId);
       setThreads(nextList);
       setConfirmDelete(false);
       onToast("ok", tw("ag.deleted"));
@@ -619,49 +612,17 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
     });
   };
 
-  const handleCreateCustomSkill = async () => {
-    if (savingSkill) return;
-    if (!newSkillId.trim() || !newSkillName.trim() || !newSkillContent.trim()) {
-      onToast("bad", tw("ag.skillFieldsRequired"));
-      return;
-    }
-    setSavingSkill(true);
-    try {
-      const res = await saveAgentSkill({
-        id: newSkillId.trim(),
-        name: newSkillName.trim(),
-        category: tw("ag.skillCategoryCustom"),
-        summary: newSkillSummary.trim(),
-        content: newSkillContent.trim(),
-      });
-      setSkills((prev) => [...prev.filter((s) => s.id !== res.skill.id), res.skill]);
-      setAddingSkill(false);
-      setNewSkillId("");
-      setNewSkillName("");
-      setNewSkillSummary("");
-      setNewSkillContent("");
-      onToast("ok", tw("ag.skillSaved", { name: res.skill.name }));
-    } catch (e) {
-      onToast("bad", tw("ag.skillSaveErr", { err: describeError(e) }));
-    } finally {
-      setSavingSkill(false);
-    }
+  const handleSkillSaved = (skill: AgentSkill) => {
+    setSkills((prev) => [...prev.filter((s) => s.id !== skill.id), skill]);
   };
 
-  const handleDeleteCustomSkill = async (id: string) => {
-    try {
-      await deleteAgentSkill(id);
-      setSkills((prev) => prev.filter((s) => s.id !== id));
-      setPinnedSkillIds((prev) => {
-        const next = prev.filter((x) => x !== id);
-        savePinnedSkills(next);
-        return next;
-      });
-      if (previewSkillId === id) setPreviewSkillId(null);
-      onToast("ok", tw("ag.skillDeleted"));
-    } catch (e) {
-      onToast("bad", tw("ag.skillDeleteErr", { err: describeError(e) }));
-    }
+  const handleSkillDeleted = (id: string) => {
+    setSkills((prev) => prev.filter((s) => s.id !== id));
+    setPinnedSkillIds((prev) => {
+      const next = prev.filter((x) => x !== id);
+      savePinnedSkills(next);
+      return next;
+    });
   };
 
   const handleQuickSwitchModel = async (pid: string, nextModel: string) => {
@@ -750,30 +711,15 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
       ? tw("ag.promptRecommendAvatar", { name: activeAvatarName })
       : tw("ag.promptRecommendGeneral");
     return [
-      {
-        label: t("agent.quickDiagnose"),
-        prompt: tw("ag.promptDiagnose"),
-      },
-      {
-        label: t("agent.quickMa"),
-        prompt: tw("ag.promptMA"),
-      },
-      {
-        label: t("agent.quickViewport"),
-        prompt: tw("ag.promptViewport"),
-      },
-      {
-        label: t("agent.quickConsole"),
-        prompt: tw("ag.promptConsole"),
-      },
+      { label: t("agent.quickDiagnose"), prompt: tw("ag.promptDiagnose") },
+      { label: t("agent.quickMa"), prompt: tw("ag.promptMA") },
+      { label: t("agent.quickViewport"), prompt: tw("ag.promptViewport") },
+      { label: t("agent.quickConsole"), prompt: tw("ag.promptConsole") },
       {
         label: selectedItemTitle ? `${t("agent.quickExplain")} · ${selectedItemTitle}` : t("agent.quickExplain"),
         prompt: inspectPrompt,
       },
-      {
-        label: t("agent.quickFindTools"),
-        prompt: searchPrompt,
-      },
+      { label: t("agent.quickFindTools"), prompt: searchPrompt },
     ];
   }, [selectedItemTitle, activeAvatarName, t, tw]);
 
@@ -808,10 +754,6 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
     () => skills.filter((s) => pinnedSkillIds.includes(s.id)),
     [skills, pinnedSkillIds],
   );
-  const previewSkill = useMemo(
-    () => skills.find((s) => s.id === previewSkillId) ?? null,
-    [skills, previewSkillId],
-  );
 
   const contextParts: string[] = [];
   if (activeAvatarName) contextParts.push(tw("ag.ctxAvatar", { name: activeAvatarName }));
@@ -837,11 +779,7 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
       if (pid === providerId && modelName.trim() && !models.includes(modelName.trim())) {
         models.unshift(modelName.trim());
       }
-      return {
-        id: pid,
-        name: localized.name,
-        models,
-      };
+      return { id: pid, name: localized.name, models };
     });
   }, [savedProviders, providerId, modelName, locale]);
 
@@ -862,426 +800,97 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
   return (
     <div className="agent-panel">
       {/* Top toolbar */}
-      <div className="agent-header">
-        <div className="agent-header-row">
-          <span
-            className={"agent-project-badge" + (unityConnected ? " connected" : "")}
-            title={projectPath || t("agent.noProject")}
-          >
-            📁 {unityConnected ? t("agent.projectTag", { name: displayProject }) : t("agent.noProject")}
-          </span>
-
-          {editingTitle ? (
-            <div className="agent-title-edit-wrap">
-              <input
-                className="agent-title-input"
-                type="text"
-                autoFocus
-                maxLength={40}
-                value={titleDraft}
-                disabled={savingTitle}
-                onChange={(e) => setTitleDraft(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    void commitRenameTitle();
-                  } else if (e.key === "Escape") {
-                    setEditingTitle(false);
-                  }
-                }}
-              />
-              <button
-                type="button"
-                className="btn tiny primary"
-                disabled={savingTitle || !titleDraft.trim()}
-                onClick={() => void commitRenameTitle()}
-                title={tw("ag.saveTitle")}
-              >
-                ✓
-              </button>
-              <button
-                type="button"
-                className="btn tiny ghost"
-                disabled={savingTitle}
-                onClick={() => setEditingTitle(false)}
-                title={tw("ag.cancel")}
-              >
-                ✕
-              </button>
-            </div>
-          ) : (
-            <>
-              <select
-                className="agent-thread-select"
-                aria-label={tw("ag.selectThreadAria")}
-                disabled={loadingThreads || threads.length === 0}
-                value={activeThreadId ?? ""}
-                onChange={(e) => {
-                  const id = Number(e.target.value);
-                  if (Number.isFinite(id) && id > 0) void handleSelectThread(id);
-                }}
-              >
-                {threads.length === 0 ? (
-                  <option value="">{t("agent.noThreads")}</option>
-                ) : (
-                  threads.map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.title}{typeof t.messageCount === "number" ? ` (${t.messageCount})` : ""}
-                    </option>
-                  ))
-                )}
-              </select>
-              {activeThreadId !== null && (
-                <button
-                  type="button"
-                  className="btn tiny ghost"
-                  disabled={sending}
-                  onClick={beginRenameTitle}
-                  title={t("agent.renameThread")}
-                >
-                  ✎
-                </button>
-              )}
-            </>
-          )}
-
-          <button
-            type="button"
-            className="btn tiny"
-            disabled={creatingThread || sending}
-            onClick={() => void handleNewThread()}
-            title={t("agent.newThread")}
-          >
-            {creatingThread ? t("common.loading") : t("agent.newThread")}
-          </button>
-          {activeThreadId !== null && (
-            confirmDelete ? (
-              <>
-                <button
-                  type="button"
-                  className="btn tiny danger"
-                  disabled={deletingThread || sending}
-                  onClick={() => void handleDeleteThread()}
-                >
-                  {deletingThread ? t("common.loading") : t("common.confirm")}
-                </button>
-                <button
-                  type="button"
-                  className="btn tiny ghost"
-                  disabled={deletingThread}
-                  onClick={() => setConfirmDelete(false)}
-                >
-                  {t("common.cancel")}
-                </button>
-              </>
-            ) : (
-              <button
-                type="button"
-                className="btn tiny ghost"
-                disabled={sending}
-                onClick={() => void handleDeleteThread()}
-                title={t("agent.deleteThread")}
-              >
-                {t("agent.deleteThread")}
-              </button>
-            )
-          )}
-        </div>
-
-        <div className="agent-header-row">
-          <div className="agent-policy-seg" role="group" aria-label={t("settings.aiWritePolicy")}>
-            {(
-              [
-                ["readonly", t("agent.policyReadonly"), t("agent.policyReadonlyTip")],
-                ["approve", t("agent.policyApprove"), t("agent.policyApproveTip")],
-                ["auto", t("agent.policyAuto"), t("agent.policyAutoTip")],
-              ] as const
-            ).map(([val, label, tip]) => (
-              <button
-                key={val}
-                type="button"
-                className={`agent-policy-btn tone-${val}${unityWritePolicy === val ? " active" : ""}`}
-                disabled={savingWriteToggle}
-                aria-pressed={unityWritePolicy === val}
-                title={tip}
-                onClick={() => void handleChangeWritePolicy(val)}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-
-          <button
-            type="button"
-            className={"btn tiny" + (skillsOpen || pinnedSkillIds.length > 0 ? " primary" : " ghost")}
-            onClick={() => {
-              const next = !skillsOpen;
-              setSkillsOpen(next);
-              if (next) {
-                setPrefsOpen(false);
-                setModelMenuOpen(false);
-                setQuotaOpen(false);
-              }
-            }}
-            title={t("agent.skills")}
-          >
-            📚 {t("agent.skills")}{pinnedSkillIds.length > 0 ? ` (${pinnedSkillIds.length})` : ` · ${skills.length}`}
-          </button>
-
-          <div className="agent-prefs-wrap" ref={prefsMenuRef}>
-            <button
-              type="button"
-              className={"btn tiny" + (prefsOpen ? " primary" : " ghost")}
-              onClick={() => {
-                const next = !prefsOpen;
-                setPrefsOpen(next);
-                if (next) {
-                  setSkillsOpen(false);
-                  setModelMenuOpen(false);
-                  setQuotaOpen(false);
-                  setCustomInstructionsDraft(customInstructions);
-                }
-              }}
-              title={t("agent.prefsTitle")}
-            >
-              ⚙ {t("agent.prefsBtn")}
-              {customInstructions.trim().length > 0 && (
-                <span className="agent-prefs-dot" aria-hidden="true" />
-              )}
-            </button>
-            {prefsOpen && (
-              <div className="agent-prefs-popover" role="dialog">
-                <div className="agent-prefs-head">
-                  <b>{t("agent.prefsTitle")}</b>
-                  <button
-                    type="button"
-                    className="btn tiny ghost"
-                    onClick={() => setPrefsOpen(false)}
-                    aria-label={t("common.close")}
-                  >
-                    ×
-                  </button>
-                </div>
-                <label className="agent-prefs-check">
-                  <input
-                    type="checkbox"
-                    checked={autoSnapshot}
-                    disabled={savingAutoSnapshot}
-                    onChange={(e) => void handleToggleAutoSnapshot(e.target.checked)}
-                  />
-                  <span>{t("agent.autoSnapshotLabel")}</span>
-                </label>
-                <div className="agent-prefs-field">
-                  <label htmlFor="agent-custom-instructions-input">
-                    {t("settings.aiCustomInstructions")}
-                  </label>
-                  <textarea
-                    id="agent-custom-instructions-input"
-                    rows={4}
-                    value={customInstructionsDraft}
-                    disabled={savingCustomInstructions}
-                    placeholder={t("settings.aiCustomInstructionsPlaceholder")}
-                    onChange={(e) => setCustomInstructionsDraft(e.target.value)}
-                  />
-                </div>
-                <div className="agent-prefs-actions">
-                  <button
-                    type="button"
-                    className="btn tiny primary"
-                    disabled={savingCustomInstructions}
-                    onClick={() => void handleSaveCustomInstructions()}
-                  >
-                    {t("agent.prefsSave")}
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
-
-          <span className="spacer" />
-
-          <div className="agent-model-menu-wrap" ref={modelMenuRef}>
-            <button
-              type="button"
-              className={"agent-model-pill agent-model-pill-btn" + (modelMenuOpen ? " open" : "")}
-              disabled={switchingModel}
-              onClick={() => {
-                const next = !modelMenuOpen;
-                setModelMenuOpen(next);
-                if (next) {
-                  setSkillsOpen(false);
-                  setPrefsOpen(false);
-                  setQuotaOpen(false);
-                }
-              }}
-              title={t("agent.switchModelTip")}
-            >
-              {modelCaps.supportsVision === true ? "👁 " : ""}
-              {providerLabel} · {modelName || "..."} ▾
-            </button>
-            {modelMenuOpen && (
-              <div className="agent-model-menu" role="menu">
-                {configuredProviders.length === 0 ? (
-                  <div className="agent-model-menu-empty">{t("agent.noOtherProviders")}</div>
-                ) : (
-                  configuredProviders.map((prov) => (
-                    <div key={prov.id} className="agent-model-menu-group">
-                      <div className="agent-model-menu-provider">{prov.name}</div>
-                      <div className="agent-model-menu-models">
-                        {prov.models.map((m) => {
-                          const isActive = prov.id === providerId && m === modelName;
-                          return (
-                            <button
-                              key={`${prov.id}:${m}`}
-                              type="button"
-                              className={"agent-model-option" + (isActive ? " active" : "")}
-                              disabled={switchingModel}
-                              onClick={() => void handleQuickSwitchModel(prov.id, m)}
-                            >
-                              {m}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  ))
-                )}
-                <div className="agent-model-menu-footer">
-                  <button
-                    type="button"
-                    className="btn tiny ghost"
-                    onClick={() => {
-                      setModelMenuOpen(false);
-                      onOpenAiSettings?.();
-                    }}
-                  >
-                    {t("agent.openFullSettings")}
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
-        </div>
-      </div>
+      <AgentHeader
+        unityConnected={unityConnected}
+        projectPath={projectPath}
+        displayProject={displayProject}
+        threads={threads}
+        activeThreadId={activeThreadId}
+        loadingThreads={loadingThreads}
+        sending={sending}
+        editingTitle={editingTitle}
+        titleDraft={titleDraft}
+        savingTitle={savingTitle}
+        onChangeTitleDraft={setTitleDraft}
+        onBeginRenameTitle={beginRenameTitle}
+        onCommitRenameTitle={() => void commitRenameTitle()}
+        onCancelRenameTitle={() => setEditingTitle(false)}
+        creatingThread={creatingThread}
+        onNewThread={() => void handleNewThread()}
+        confirmDelete={confirmDelete}
+        deletingThread={deletingThread}
+        onDeleteThread={() => void handleDeleteThread()}
+        onCancelDeleteThread={() => setConfirmDelete(false)}
+        onSelectThread={(id) => void handleSelectThread(id)}
+        unityWritePolicy={unityWritePolicy}
+        savingWriteToggle={savingWriteToggle}
+        onChangeWritePolicy={(next) => void handleChangeWritePolicy(next)}
+        skillsCount={skills.length}
+        pinnedSkillCount={pinnedSkillIds.length}
+        skillsOpen={skillsOpen}
+        onToggleSkillsOpen={() => {
+          const next = !skillsOpen;
+          setSkillsOpen(next);
+          if (next) {
+            setPrefsOpen(false);
+            setModelMenuOpen(false);
+            setQuotaOpen(false);
+          }
+        }}
+        prefsOpen={prefsOpen}
+        prefsMenuRef={prefsMenuRef}
+        autoSnapshot={autoSnapshot}
+        savingAutoSnapshot={savingAutoSnapshot}
+        customInstructions={customInstructions}
+        customInstructionsDraft={customInstructionsDraft}
+        savingCustomInstructions={savingCustomInstructions}
+        onTogglePrefsOpen={() => {
+          const next = !prefsOpen;
+          setPrefsOpen(next);
+          if (next) {
+            setSkillsOpen(false);
+            setModelMenuOpen(false);
+            setQuotaOpen(false);
+            setCustomInstructionsDraft(customInstructions);
+          }
+        }}
+        onClosePrefs={() => setPrefsOpen(false)}
+        onToggleAutoSnapshot={(next) => void handleToggleAutoSnapshot(next)}
+        onChangeCustomInstructionsDraft={setCustomInstructionsDraft}
+        onSaveCustomInstructions={() => void handleSaveCustomInstructions()}
+        modelMenuOpen={modelMenuOpen}
+        modelMenuRef={modelMenuRef}
+        switchingModel={switchingModel}
+        supportsVision={modelCaps.supportsVision}
+        providerId={providerId}
+        providerLabel={providerLabel}
+        modelName={modelName}
+        configuredProviders={configuredProviders}
+        onToggleModelMenuOpen={() => {
+          const next = !modelMenuOpen;
+          setModelMenuOpen(next);
+          if (next) {
+            setSkillsOpen(false);
+            setPrefsOpen(false);
+            setQuotaOpen(false);
+          }
+        }}
+        onQuickSwitchModel={(pid, m) => void handleQuickSwitchModel(pid, m)}
+        onOpenAiSettings={onOpenAiSettings}
+        onCloseModelMenu={() => setModelMenuOpen(false)}
+      />
 
       {/* Skills drawer */}
       {skillsOpen && (
-        <div className="agent-skills-drawer">
-          <div className="agent-skills-head">
-            <div>
-              <b>{t("agent.skillsTitle")}</b>
-              <span className="hint" style={{ marginLeft: "6px" }}>
-                {t("agent.skillsHint")}
-              </span>
-            </div>
-            <div className="row" style={{ gap: "6px" }}>
-              <button
-                type="button"
-                className="btn tiny"
-                onClick={() => setAddingSkill((v) => !v)}
-              >
-                {addingSkill ? t("agent.cancelNewSkill") : t("agent.addCustomSkill")}
-              </button>
-              <button type="button" className="btn tiny ghost" onClick={() => setSkillsOpen(false)}>
-                {t("modding.collapse")}
-              </button>
-            </div>
-          </div>
-
-          {addingSkill && (
-            <div className="agent-skill-form">
-              <div className="agent-skill-form-row">
-                <input
-                  type="text"
-                  placeholder={tw("ag.skillIdPlaceholder")}
-                  value={newSkillId}
-                  onChange={(e) => setNewSkillId(e.target.value)}
-                />
-                <input
-                  type="text"
-                  placeholder={tw("ag.skillNamePlaceholder")}
-                  value={newSkillName}
-                  onChange={(e) => setNewSkillName(e.target.value)}
-                />
-              </div>
-              <input
-                type="text"
-                placeholder={tw("ag.skillSummaryPlaceholder")}
-                value={newSkillSummary}
-                onChange={(e) => setNewSkillSummary(e.target.value)}
-              />
-              <textarea
-                rows={4}
-                placeholder={tw("ag.skillContentPlaceholder")}
-                value={newSkillContent}
-                onChange={(e) => setNewSkillContent(e.target.value)}
-              />
-              <div className="row" style={{ justifyContent: "flex-end", gap: "6px" }}>
-                <button
-                  type="button"
-                  className="btn tiny primary"
-                  disabled={savingSkill}
-                  onClick={() => void handleCreateCustomSkill()}
-                >
-                  {savingSkill ? tw("ag.savingSkill") : tw("ag.saveSkill")}
-                </button>
-              </div>
-            </div>
-          )}
-
-          <div className="agent-skills-list">
-            {skills.map((sk) => {
-              const pinned = pinnedSkillIds.includes(sk.id);
-              const isPrev = previewSkillId === sk.id;
-              return (
-                <div key={sk.id} className={"agent-skill-card" + (pinned ? " pinned" : "")}>
-                  <label className="agent-skill-check">
-                    <input
-                      type="checkbox"
-                      checked={pinned}
-                      onChange={() => togglePinSkill(sk.id)}
-                    />
-                    <div className="agent-skill-meta">
-                      <div className="agent-skill-title-row">
-                        <span className="agent-skill-name">{sk.name}</span>
-                        <span className="agent-skill-cat">{sk.category}</span>
-                      </div>
-                      <div className="agent-skill-summary">{sk.summary}</div>
-                    </div>
-                  </label>
-                  <div className="agent-skill-actions">
-                    <button
-                      type="button"
-                      className="btn tiny ghost"
-                      onClick={() => setPreviewSkillId(isPrev ? null : sk.id)}
-                    >
-                      {isPrev ? tw("ag.collapse") : tw("ag.view")}
-                    </button>
-                    {!sk.builtin && (
-                      <button
-                        type="button"
-                        className="btn tiny ghost"
-                        onClick={() => void handleDeleteCustomSkill(sk.id)}
-                      >
-                        {tw("ag.delete")}
-                      </button>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-
-          {previewSkill && (
-            <div className="agent-skill-preview">
-              <div className="agent-skill-preview-head">
-                <b>{previewSkill.name}</b>
-                <span className="hint mono">{previewSkill.id}</span>
-              </div>
-              <pre>{previewSkill.content}</pre>
-            </div>
-          )}
-        </div>
+        <AgentSkillsDrawer
+          skills={skills}
+          pinnedSkillIds={pinnedSkillIds}
+          onTogglePinSkill={togglePinSkill}
+          onSkillSaved={handleSkillSaved}
+          onSkillDeleted={handleSkillDeleted}
+          onClose={() => setSkillsOpen(false)}
+          onToast={onToast}
+        />
       )}
 
       {/* Sticky collapsible goal bar */}

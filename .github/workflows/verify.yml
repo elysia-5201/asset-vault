@@ -1,4 +1,4 @@
-name: Verify Tauri + Rust
+name: CI Gate (Rust + Web + Tauri)
 
 on:
   pull_request:
@@ -6,14 +6,22 @@ on:
     branches:
       - main
       - "feat/**"
+      - "fix/**"
+      - "chore/**"
+      - "refactor/**"
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  verify:
-    runs-on: windows-latest
+  web:
+    name: Web (typecheck + test + build)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -21,10 +29,6 @@ jobs:
         with:
           node-version: "22"
           cache: npm
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
 
       - name: Install web dependencies
         run: npm ci
@@ -38,25 +42,65 @@ jobs:
       - name: Build production web bundle
         run: npm run build:web
 
+  rust-core:
+    name: Rust Core (clippy -D warnings + tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
       - name: Check version parity (Cargo.toml, package.json, tauri.conf.json)
-        shell: pwsh
         run: |
-          $cargo = Get-Content Cargo.toml -Raw
-          if (-not ($cargo -match 'version\s*=\s*"([^"]+)"')) { throw "Missing version in Cargo.toml" }
-          $ver = $Matches[1]
-          $pkg = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          $tauri = (Get-Content apps/tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
-          if ($pkg -ne $ver -or $tauri -ne $ver) {
-            throw "Version mismatch: Cargo.toml=$ver package.json=$pkg tauri.conf.json=$tauri"
-          }
+          python3 - << 'EOF'
+          import json, re
+          from pathlib import Path
 
-      - name: Rust clippy lint check (workspace + Tauri)
+          cargo = Path("Cargo.toml").read_text(encoding="utf-8")
+          m = re.search(r'version\s*=\s*"([^"]+)"', cargo)
+          assert m, "Missing version in Cargo.toml"
+          ver = m.group(1)
+          pkg = json.loads(Path("package.json").read_text(encoding="utf-8"))["version"]
+          tauri = json.loads(Path("apps/tauri/tauri.conf.json").read_text(encoding="utf-8"))["version"]
+          if pkg != ver or tauri != ver:
+              raise SystemExit(f"Version mismatch: Cargo.toml={ver} package.json={pkg} tauri.conf.json={tauri}")
+          print(f"Version parity OK: {ver}")
+          EOF
+
+      - name: Rust clippy lint check (av-core, av-db, av-server)
+        run: cargo clippy -p av-core -p av-db -p av-server --all-targets -- -D warnings
+
+      - name: Rust unit & E2E tests (av-core, av-db, av-server)
+        run: cargo test -p av-core -p av-db -p av-server
+
+  tauri-windows:
+    name: Tauri Desktop (Windows clippy + check)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install web dependencies & build bundle
         run: |
-          cargo clippy -p av-core -p av-db -p av-server --all-targets -- -D warnings
-          cargo clippy --manifest-path apps/tauri/Cargo.toml -- -D warnings
+          npm ci
+          npm run build:web
 
-      - name: Rust workspace unit & E2E tests
-        run: cargo test --workspace
+      - name: Rust clippy lint check (Tauri)
+        run: cargo clippy --manifest-path apps/tauri/Cargo.toml -- -D warnings
 
       - name: Check Tauri desktop release build
         if: github.event_name != 'workflow_dispatch'
