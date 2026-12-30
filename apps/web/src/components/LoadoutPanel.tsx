@@ -1,3 +1,4 @@
+import { safeExternalUrl } from "../shared/safe-url";
 /**
  * 搭配清单面板（avatar-loadouts spec §7.2；P3-T4）。
  *
@@ -910,8 +911,8 @@ export function LoadoutPanel(props: LoadoutPanelProps) {
                         {(row?.state === "missing" || row?.state === "unindexed") && props.onOpenItem && (
                           <button type="button" className="btn tiny" disabled={busy !== ""} onClick={() => props.onOpenItem?.(it.itemId)}>{tt("loadout.openAsset")}</button>
                         )}
-                        {row?.state === "missing" && it.item.sourceSite === "booth" && it.item.sourceUrl && (
-                          <a className="btn tiny" href={it.item.sourceUrl} target="_blank" rel="noreferrer">BOOTH</a>
+                        {row?.state === "missing" && it.item.sourceSite === "booth" && safeExternalUrl(it.item.sourceUrl) && (
+                          <a className="btn tiny" href={safeExternalUrl(it.item.sourceUrl)!} target="_blank" rel="noreferrer">BOOTH</a>
                         )}
                         <select
                           className={`outfit-state-select state-${it.state}`}

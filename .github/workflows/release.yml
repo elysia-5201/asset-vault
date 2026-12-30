@@ -1,15 +1,17 @@
 name: Release Tauri Portable
 
-# Manual trigger only: run from GitHub Actions UI or `gh workflow run release.yml --ref v0.8.0`.
+# Manual trigger only: run from GitHub Actions UI or `gh workflow run release.yml --ref v0.9.0`.
 # GitHub Release publishing only runs when triggered on a `refs/tags/v*` tag ref.
 on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   windows-portable:
+    permissions:
+      contents: write
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4

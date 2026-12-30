@@ -1,3 +1,4 @@
+import { safeExternalUrl } from "../shared/safe-url";
 import { useEffect, useRef, useState } from "react";
 import type { UnitySelectionSource, UnitySelectionSourcesResult } from "@core/contracts";
 import { describeError, getUnitySelectionSources } from "../api";
@@ -109,7 +110,7 @@ export function UnitySelectionLookup({ onClose, onChoose }: {
                   ) : null}
                 </div>
                 <div className="row" style={{ gap: "6px", flex: "none" }}>
-                  {source.boothUrl && <a className="btn tiny" href={source.boothUrl} target="_blank" rel="noreferrer">BOOTH</a>}
+                  {safeExternalUrl(source.boothUrl) && <a className="btn tiny" href={safeExternalUrl(source.boothUrl)!} target="_blank" rel="noreferrer">BOOTH</a>}
                   <button className="btn tiny primary" onClick={() => onChoose(source)}>{t("lookup.openCard")}</button>
                 </div>
               </div>

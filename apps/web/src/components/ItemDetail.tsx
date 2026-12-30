@@ -1,3 +1,4 @@
+import { safeExternalUrl } from "../shared/safe-url";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { AvatarMatch, ItemAssetScanResult, UnitySelectionSource } from "@core/contracts";
@@ -881,7 +882,7 @@ export function ItemDetail(props: {
                         <dt>{t("search.advSite")}</dt>
                         <dd className="row wrap">
                           <span>
-                            {it.source_url ? <a href={it.source_url} target="_blank" rel="noreferrer">{sourceName}</a> : sourceName}
+                            {safeExternalUrl(it.source_url) ? <a href={safeExternalUrl(it.source_url)!} target="_blank" rel="noreferrer">{sourceName}</a> : sourceName}
                             {it.shop_name && <> · {it.shop_name}</>}
                           </span>
                           {canRefreshImages && <button type="button" className="btn tiny" disabled={refreshingImages || boothBusy}
@@ -904,7 +905,7 @@ export function ItemDetail(props: {
                       <div className="row wrap">
                         <strong>{td("detail.unitySource")}</strong>
                         {props.unitySource.status === "missing" && <span className="hint">{td("detail.localFileMissing")}</span>}
-                        {props.unitySource.boothUrl && <a href={props.unitySource.boothUrl} target="_blank" rel="noreferrer">{t("detail.openBooth")}</a>}
+                        {safeExternalUrl(props.unitySource.boothUrl) && <a href={safeExternalUrl(props.unitySource.boothUrl)!} target="_blank" rel="noreferrer">{t("detail.openBooth")}</a>}
                       </div>
                       <div className="mono unity-source-path">{props.unitySource.packagePath}</div>
                       {props.unitySource.packageEntry && <div className="hint mono unity-source-path">{props.unitySource.packageEntry}</div>}
@@ -1386,8 +1387,8 @@ export function ItemDetail(props: {
                         <tr>
                           <td className="k">{td("detail.metaSource")}</td>
                           <td>
-                            {it.source_url
-                              ? <a href={it.source_url} target="_blank" rel="noreferrer" title={td("detail.openSourceTitle", { url: it.source_url })}>{SITE_LABEL[it.source_site]} {it.source_item_id ?? ""}</a>
+                            {safeExternalUrl(it.source_url)
+                              ? <a href={safeExternalUrl(it.source_url)!} target="_blank" rel="noreferrer" title={td("detail.openSourceTitle", { url: it.source_url! })}>{SITE_LABEL[it.source_site]} {it.source_item_id ?? ""}</a>
                               : <span>{SITE_LABEL[it.source_site]}{it.source_item_id ? " " + it.source_item_id : ""}</span>}
                             {boothUrlFromItem && (
                               <>

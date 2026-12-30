@@ -1763,7 +1763,8 @@ try {{
                     .unwrap_or(0.0)
                     .clamp(0.0, 100.0);
                 if !n.is_empty() {
-                    pairs.push(format!("{n}\t{w:.2}"));
+                    let nb64 = base64_encode(n.as_bytes());
+                    pairs.push(format!("{nb64}\t{w:.2}"));
                 }
             }
             if pairs.is_empty() {
@@ -1830,7 +1831,7 @@ var missingNames = new System.Collections.Generic.List<string>();
 foreach (var line in pairsRaw.Split('\n')) {{
     var parts = line.Split('\t');
     if (parts.Length < 2) continue;
-    var bsName = parts[0].Trim();
+    var bsName = System.Text.Encoding.UTF8.GetString(System.Convert.FromBase64String(parts[0].Trim())).Trim();
     float wVal = 0f;
     float.TryParse(parts[1].Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out wVal);
     int idx = targetSmr.sharedMesh.GetBlendShapeIndex(bsName);

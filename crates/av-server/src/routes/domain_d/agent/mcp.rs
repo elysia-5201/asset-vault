@@ -50,12 +50,12 @@ fn load_unprotected_setting(conn: &rusqlite::Connection, key: &str) -> Option<St
     .filter(|s| !s.is_empty())
 }
 
-fn check_mcp_bearer_auth(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+async fn check_mcp_bearer_auth(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
     let expected = state
-        .db
-        .conn()
+        .db_blocking(|conn| Ok(load_unprotected_setting(conn, "mcp_api_token")))
+        .await
         .ok()
-        .and_then(|conn| load_unprotected_setting(&conn, "mcp_api_token"));
+        .flatten();
     let Some(expected_token) = expected else {
         return Ok(());
     };
@@ -79,12 +79,13 @@ fn check_mcp_bearer_auth(state: &AppState, headers: &HeaderMap) -> Result<(), Re
 // ---------- Standard MCP Server Endpoint (/api/mcp) ----------
 
 pub(super) async fn mcp_info_handler(State(state): State<AppState>) -> ApiResult<Json<Value>> {
-    let (cfg, auth_required) = {
-        let conn = state.db.conn()?;
-        let cfg = load_agent_config(&conn);
-        let auth_required = load_unprotected_setting(&conn, "mcp_api_token").is_some();
-        (cfg, auth_required)
-    };
+    let (cfg, auth_required) = state
+        .db_blocking(|conn| {
+            let cfg = load_agent_config(conn);
+            let auth_required = load_unprotected_setting(conn, "mcp_api_token").is_some();
+            Ok((cfg, auth_required))
+        })
+        .await?;
     let tools = agent_tool_definitions(cfg.allow_unity_write);
     Ok(Json(json!({
         "name": "asset-vault-mcp",
@@ -109,13 +110,13 @@ async fn mcp_rpc_dispatch(state: &AppState, req: Value) -> Option<Value> {
         return None;
     }
 
-    let cfg = match state.db.conn() {
-        Ok(conn) => load_agent_config(&conn),
+    let cfg = match state.db_blocking(|conn| Ok(load_agent_config(conn))).await {
+        Ok(c) => c,
         Err(e) => {
             return Some(json!({
                 "jsonrpc": "2.0",
                 "id": id,
-                "error": { "code": -32603, "message": format!("DB error: {e}") }
+                "error": { "code": -32603, "message": format!("DB error: {}", e.message) }
             }));
         }
     };
@@ -178,15 +179,13 @@ async fn mcp_rpc_dispatch(state: &AppState, req: Value) -> Option<Value> {
                 }));
             }
             let (locale, allowed_project_setting) = state
-                .db
-                .conn()
-                .ok()
-                .map(|c| {
-                    (
-                        resolve_agent_locale(&c, None),
-                        load_unprotected_setting(&c, "mcp_allowed_project_path"),
-                    )
+                .db_blocking(|c| {
+                    Ok((
+                        resolve_agent_locale(c, None),
+                        load_unprotected_setting(c, "mcp_allowed_project_path"),
+                    ))
                 })
+                .await
                 .unwrap_or(("zh-CN", None));
 
             let is_write = agent_modding_tools::is_unity_write_tool(name);
@@ -350,7 +349,7 @@ pub(super) async fn mcp_rpc_handler(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if let Err(unauth) = check_mcp_bearer_auth(&state, &headers) {
+    if let Err(unauth) = check_mcp_bearer_auth(&state, &headers).await {
         return unauth;
     }
     if let Some(arr) = body.as_array() {

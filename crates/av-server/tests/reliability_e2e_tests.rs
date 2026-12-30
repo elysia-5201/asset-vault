@@ -410,3 +410,50 @@ async fn e2e_worker_recovers_orphaned_resolving_job_on_startup() {
 
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn e2e_worker_handles_heavy_and_fast_lanes_with_failure_isolation() {
+    let tmp = TempDir::new().unwrap();
+    let handle = boot_test_server(tmp.path()).await;
+
+    let (bad_id, ok_id): (i64, i64) = {
+        let conn = handle.state.db.conn().unwrap();
+        let now = "2026-01-01T00:00:00.000Z";
+        // Unknown job kind fails in Heavy lane without stalling subsequent Heavy jobs.
+        conn.execute(
+            "INSERT INTO jobs(kind, item_id, payload, state, attempts, priority, created_at)              VALUES ('nonexistent_kind_for_test', NULL, '{}', 'queued', 0, 10, ?1)",
+            [now],
+        )
+        .unwrap();
+        let bad = conn.last_insert_rowid();
+        // Rebuild search now runs in Heavy lane and should complete right after the failed job.
+        conn.execute(
+            "INSERT INTO jobs(kind, item_id, payload, state, attempts, priority, created_at)              VALUES ('rebuild_search', NULL, '{}', 'queued', 0, 5, ?1)",
+            [now],
+        )
+        .unwrap();
+        let ok = conn.last_insert_rowid();
+        (bad, ok)
+    };
+
+    let mut bad_state = String::new();
+    let mut ok_state = String::new();
+    for _ in 0..80 {
+        let conn = handle.state.db.conn().unwrap();
+        bad_state = conn
+            .query_row("SELECT state FROM jobs WHERE id = ?1", [bad_id], |r| r.get(0))
+            .unwrap();
+        ok_state = conn
+            .query_row("SELECT state FROM jobs WHERE id = ?1", [ok_id], |r| r.get(0))
+            .unwrap();
+        if bad_state == "failed" && ok_state == "done" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    assert_eq!(bad_state, "failed", "unknown job kind should fail cleanly");
+    assert_eq!(ok_state, "done", "subsequent heavy job must still complete after prior failure");
+
+    handle.shutdown().await;
+}

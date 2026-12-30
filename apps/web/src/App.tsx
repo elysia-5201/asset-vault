@@ -1,3 +1,4 @@
+import { safeExternalUrl } from "./shared/safe-url";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import type { AvatarMatch, CategoryNode, JobRow, LibraryRootRow, TagRow } from "@core/contracts";
 import {
@@ -1372,8 +1373,8 @@ export default function App() {
                     {updateInstalling ? <><Spinner /> {tc2("app.installingUpdate")}</> : tc2("app.installUpdateBtn")}
                   </button>
                 )}
-                {updateInfo.url && (
-                  <a className="btn tiny" href={updateInfo.url} target="_blank" rel="noreferrer">{tc2("app.openRelease")}</a>
+                {safeExternalUrl(updateInfo.url) && (
+                  <a className="btn tiny" href={safeExternalUrl(updateInfo.url)!} target="_blank" rel="noreferrer">{tc2("app.openRelease")}</a>
                 )}
                 <span className="spacer" />
                 <button className="btn tiny" disabled={updateBusy || updateInstalling} onClick={doCheckUpdate}>{updateBusy ? tc2("app.checking") : tc2("app.checkAgain")}</button>

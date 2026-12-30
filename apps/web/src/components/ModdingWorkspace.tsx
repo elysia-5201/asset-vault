@@ -1,3 +1,4 @@
+import { safeExternalUrl } from "../shared/safe-url";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import type { CategoryNode, UnitySelectionSource } from "@core/contracts";
 import {
@@ -1238,8 +1239,8 @@ export function ModdingWorkspace(props: {
                           </button>
                         </div>
                         <div className="row wrap" style={{ gap: "6px" }}>
-                          {selectedDetail.item.source_url ? (
-                            <a className="btn tiny" href={selectedDetail.item.source_url} target="_blank" rel="noreferrer">
+                          {safeExternalUrl(selectedDetail.item.source_url) ? (
+                            <a className="btn tiny" href={safeExternalUrl(selectedDetail.item.source_url)!} target="_blank" rel="noreferrer">
                               {selectedDetail.item.source_site === "local" ? t("card.sourceLocal") : SITE_LABEL[selectedDetail.item.source_site]} {selectedDetail.item.source_item_id ?? ""} ↗
                             </a>
                           ) : (

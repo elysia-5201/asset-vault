@@ -10,7 +10,6 @@ downloads/
 
 # 构建产物（用 README 里的命令生成）
 apps/web/dist/
-apps/desktop/build/
 apps/tauri/gen/
 dist-desktop/
 dist-release/

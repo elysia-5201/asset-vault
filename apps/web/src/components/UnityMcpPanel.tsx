@@ -1,3 +1,4 @@
+import { safeExternalUrl } from "../shared/safe-url";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   describeError, unityInstallApply, unityInstallCancelPreview, unityInstallLatest, unityInstallOperation,
@@ -380,8 +381,8 @@ export function UnityMcpPanel(props: {
               ) : (
                 <Badge tone="muted">{checkingLatest ? t("mcp.checking") : t("mcp.bundledVer", { ver: bundledVersion })}</Badge>
               )}
-              {latest?.releaseUrl && (
-                <a className="btn tiny ghost" href={latest.releaseUrl} target="_blank" rel="noreferrer">{t("mcp.releaseNotes")}</a>
+              {safeExternalUrl(latest?.releaseUrl) && (
+                <a className="btn tiny ghost" href={safeExternalUrl(latest?.releaseUrl)!} target="_blank" rel="noreferrer">{t("mcp.releaseNotes")}</a>
               )}
               {props.embedded && (
                 <button type="button" className="btn tiny" disabled={checkingLatest} onClick={() => void fetchLatest(true)}>
