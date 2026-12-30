@@ -39,6 +39,9 @@ pub fn list_zip_entries(path: &Path) -> AppResult<Vec<ArchiveEntryInfo>> {
         let entry = zip
             .by_index(i)
             .map_err(|e| AppError::invalid(format!("zip entry {i}: {e}")))?;
+        if is_zip_symlink(entry.unix_mode()) {
+            continue;
+        }
         let name = entry.name().replace('\\', "/");
         out.push(ArchiveEntryInfo {
             entry_path: name,
@@ -116,7 +119,7 @@ pub fn extract_zip_entry_to_file(
         .by_index(idx)
         .map_err(|e| AppError::invalid(format!("zip entry: {e}")))?;
     if is_zip_symlink(entry.unix_mode()) {
-        return Err(AppError::invalid("压缩包内包含符号链接条目，已拒绝解压"));
+        return Err(AppError::new("UNSAFE_ENTRY", "压缩包内包含符号链接条目，已拒绝解压", 400));
     }
     if entry.size() > max_bytes {
         return Err(AppError::new("TOO_LARGE", "包内文件超过大小限制", 413));
@@ -212,7 +215,7 @@ pub fn extract_rar_entry_to_file(
             if let Ok(meta) = fs::symlink_metadata(dest_path) {
                 if meta.file_type().is_symlink() {
                     let _ = fs::remove_file(dest_path);
-                    return Err(AppError::invalid("RAR 压缩包内包含符号链接条目，已拒绝解压"));
+                    return Err(AppError::new("UNSAFE_ENTRY", "RAR 压缩包内包含符号链接条目，已拒绝解压", 400));
                 }
             }
             let actual = fs::metadata(dest_path).map(|m| m.len()).unwrap_or(0);
@@ -335,7 +338,7 @@ pub fn extract_7z_entry_to_file(
         }
         if norm_entry_key(&entry.name) == target_key {
             if is_7z_symlink(entry.has_windows_attributes, entry.windows_attributes) {
-                app_err = Some(AppError::invalid("7z 压缩包内包含符号链接条目，已拒绝解压"));
+                app_err = Some(AppError::new("UNSAFE_ENTRY", "7z 压缩包内包含符号链接条目，已拒绝解压", 400));
                 return Ok(sevenz_rust2::EntryDecision::Stop);
             }
             if entry.size > max_bytes {
@@ -724,19 +727,23 @@ pub fn extract_archive_entry_to_file(
     if is_zip_path(archive_path) {
         match extract_zip_entry_to_file(archive_path, entry_path, dest_path, max_bytes) {
             Ok(n) => return Ok(n),
-            Err(e) if e.code == "TOO_LARGE" => return Err(e),
+            Err(e) if e.code == "TOO_LARGE" || e.code == "UNSAFE_ENTRY" => return Err(e),
             Err(_) => {}
         }
     } else if is_rar_path(archive_path) {
         match extract_rar_entry_to_file(archive_path, entry_path, dest_path, max_bytes) {
             Ok(n) => return Ok(n),
-            Err(e) if e.code == "TOO_LARGE" || e.code == "NOT_FOUND" => return Err(e),
+            Err(e) if e.code == "TOO_LARGE" || e.code == "NOT_FOUND" || e.code == "UNSAFE_ENTRY" => {
+                return Err(e);
+            }
             Err(_) => {}
         }
     } else if is_7z_path(archive_path) {
         match extract_7z_entry_to_file(archive_path, entry_path, dest_path, max_bytes) {
             Ok(n) => return Ok(n),
-            Err(e) if e.code == "TOO_LARGE" || e.code == "NOT_FOUND" => return Err(e),
+            Err(e) if e.code == "TOO_LARGE" || e.code == "NOT_FOUND" || e.code == "UNSAFE_ENTRY" => {
+                return Err(e);
+            }
             Err(_) => {}
         }
     }

@@ -38,8 +38,22 @@ jobs:
       - name: Build production web bundle
         run: npm run build:web
 
-      - name: Rust clippy lint check
-        run: cargo clippy -p av-core -p av-db -p av-server --all-targets -- -D warnings
+      - name: Check version parity (Cargo.toml, package.json, tauri.conf.json)
+        shell: pwsh
+        run: |
+          $cargo = Get-Content Cargo.toml -Raw
+          if (-not ($cargo -match 'version\s*=\s*"([^"]+)"')) { throw "Missing version in Cargo.toml" }
+          $ver = $Matches[1]
+          $pkg = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $tauri = (Get-Content apps/tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          if ($pkg -ne $ver -or $tauri -ne $ver) {
+            throw "Version mismatch: Cargo.toml=$ver package.json=$pkg tauri.conf.json=$tauri"
+          }
+
+      - name: Rust clippy lint check (workspace + Tauri)
+        run: |
+          cargo clippy -p av-core -p av-db -p av-server --all-targets -- -D warnings
+          cargo clippy --manifest-path apps/tauri/Cargo.toml -- -D warnings
 
       - name: Rust workspace unit & E2E tests
         run: cargo test --workspace
