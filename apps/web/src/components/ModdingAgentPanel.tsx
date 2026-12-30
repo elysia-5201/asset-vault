@@ -608,9 +608,9 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
 
   const pinSkills = (ids: string[]) => {
     if (ids.length === 0) return;
-    const validIds =
+    const toAdd =
       skills.length > 0 ? ids.filter((id) => skills.some((s) => s.id === id)) : ids;
-    const toAdd = validIds.length > 0 ? validIds : ids;
+    if (toAdd.length === 0) return;
     setPinnedSkillIds((prev) => {
       const next = Array.from(new Set([...prev, ...toAdd]));
       if (next.length === prev.length) return prev;
