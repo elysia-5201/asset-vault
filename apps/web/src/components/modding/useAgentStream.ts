@@ -85,6 +85,14 @@ export function useAgentStream(params: UseAgentStreamParams) {
 
   const { locale } = useI18n();
   const tw = useWorkbenchT();
+  const twRef = useRef(tw);
+  twRef.current = tw;
+  const onToastRef = useRef(onToast);
+  onToastRef.current = onToast;
+  const refreshQuotaRef = useRef(refreshQuota);
+  refreshQuotaRef.current = refreshQuota;
+  const supportsLiveBalanceRef = useRef(supportsLiveBalance);
+  supportsLiveBalanceRef.current = supportsLiveBalance;
 
   const [sending, setSending] = useState(false);
   const [compacting, setCompacting] = useState(false);
@@ -347,9 +355,9 @@ export function useAgentStream(params: UseAgentStreamParams) {
       if (typeof data.prunedTokensSaved === "number" && data.prunedTokensSaved > 0) {
         setLastPrunedTokens((prev) => Math.max(prev, data.prunedTokensSaved!));
       }
-      onToast(
+      onToastRef.current(
         "info",
-        tw(data.automatic ? "ag.autoCompacted" : "ag.compacted", {
+        twRef.current(data.automatic ? "ag.autoCompacted" : "ag.compacted", {
           count: data.compactedCount,
           tokens: formatTokenCount(data.estimatedTokensAfter),
         }),
@@ -399,7 +407,7 @@ export function useAgentStream(params: UseAgentStreamParams) {
         const rest = prev.filter((t) => t.id !== data.thread.id);
         return [data.thread, ...rest];
       });
-      void refreshQuota(data.thread.id, supportsLiveBalance);
+      void refreshQuotaRef.current(data.thread.id, supportsLiveBalanceRef.current);
     },
     onRunEnd: () => {
       state.onRunEnded?.();
@@ -416,9 +424,9 @@ export function useAgentStream(params: UseAgentStreamParams) {
     onError: (msg: string) => {
       state.onStreamErr?.(msg);
       setErrorMsg(msg);
-      onToast("bad", tw("ag.genErr", { err: msg }));
+      onToastRef.current("bad", twRef.current("ag.genErr", { err: msg }));
     },
-  }), [setMessages, setThreads, setCtxWarnDismissed, onToast, tw, refreshQuota, supportsLiveBalance, setErrorMsg]);
+  }), [setMessages, setThreads, setCtxWarnDismissed, setErrorMsg]);
 
   const attachActiveRun = useCallback(async (threadId: number) => {
     const gen = ++attachGenRef.current;
@@ -479,7 +487,7 @@ export function useAgentStream(params: UseAgentStreamParams) {
       if (!ctl.signal.aborted) {
         const msg = describeError(e);
         setErrorMsg(msg);
-        onToast("bad", tw("ag.sendErr", { err: msg }));
+        onToastRef.current("bad", twRef.current("ag.sendErr", { err: msg }));
       }
     } finally {
       if (streamAbortRef.current === ctl) {
@@ -492,7 +500,7 @@ export function useAgentStream(params: UseAgentStreamParams) {
         setSending(false);
       }
     }
-  }, [buildStreamHandlers, onToast, setErrorMsg, tw]);
+  }, [buildStreamHandlers, setErrorMsg]);
 
   const removeQueuedFollowup = useCallback(async (qid: string) => {
     const tid = activeStreamThreadIdRef.current ?? activeThreadId;

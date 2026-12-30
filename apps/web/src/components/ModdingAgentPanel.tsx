@@ -338,9 +338,16 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
     [jumpToBottom, attachActiveRun, tw],
   );
 
+  const loadThreadMessagesRef = useRef(loadThreadMessages);
+  loadThreadMessagesRef.current = loadThreadMessages;
+  const refreshQuotaRef = useRef(refreshQuota);
+  refreshQuotaRef.current = refreshQuota;
+  const abortAndResetStreamRef = useRef(abortAndResetStream);
+  abortAndResetStreamRef.current = abortAndResetStream;
+
   // Automatically switch thread history whenever projectPath changes
   useEffect(() => {
-    abortAndResetStream();
+    abortAndResetStreamRef.current();
 
     const gen = ++loadGenRef.current;
     setLoadingThreads(true);
@@ -362,12 +369,12 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
         if (list.length > 0) {
           const latest = list[0]!;
           setActiveThreadId(latest.id);
-          await loadThreadMessages(latest.id, gen);
-          void refreshQuota(latest.id, true);
+          await loadThreadMessagesRef.current(latest.id, gen);
+          void refreshQuotaRef.current(latest.id, true);
         } else {
           setActiveThreadId(null);
           setMessages([]);
-          void refreshQuota(null, true);
+          void refreshQuotaRef.current(null, true);
         }
       })
       .catch((e) => {
@@ -380,7 +387,8 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
           setLoadingThreads(false);
         }
       });
-  }, [projectKey, projectPath, projectName, loadThreadMessages, refreshQuota, abortAndResetStream]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectKey, projectPath, projectName]);
 
   // Refresh active provider/model/configReady + balance when settings drawer updates
   useEffect(() => {

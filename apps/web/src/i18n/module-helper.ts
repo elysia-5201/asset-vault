@@ -1,3 +1,4 @@
+import { useCallback } from "react";
 import type { MessageParams, ResolvedLocale } from "./types";
 import { getActiveLocale, useI18n } from "./index";
 
@@ -21,7 +22,7 @@ export function createModuleTranslator<T extends LocaleModule>(messages: T) {
   }
   function useModuleT() {
     const { locale } = useI18n();
-    return (key: Key, params?: MessageParams) => tm(key, params, locale);
+    return useCallback((key: Key, params?: MessageParams) => tm(key, params, locale), [locale]);
   }
   return { messages, tm, useModuleT };
 }
