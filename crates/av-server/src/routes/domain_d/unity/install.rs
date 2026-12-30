@@ -1556,6 +1556,53 @@ async fn ping_unity_asset_path(state: &AppState, asset_path: &str) -> Result<Str
     Ok(asset_path.to_string())
 }
 
+async fn ping_unity_scene_object(state: &AppState, object_path: &str) -> Result<String, AppError> {
+    let trimmed = object_path.trim().trim_matches('/');
+    if trimmed.is_empty() || trimmed.len() > 260 || trimmed.contains('\0') {
+        return Err(AppError::invalid("无效的场景对象路径"));
+    }
+    let plan = unity_endpoint_plan(&state.db);
+    let mut client = UnityMcpClient::new(plan.urls, 6000);
+    if client.connect().await.is_err() {
+        return Err(AppError::new(
+            "UPSTREAM_ERROR",
+            "连不上 Unity。请打开编辑器并确认 Unity MCP 已连接。",
+            503,
+        ));
+    }
+    let b64 = base64_encode(trimmed.as_bytes());
+    let code = format!(
+        r#"
+var targetPath = System.Text.Encoding.UTF8.GetString(System.Convert.FromBase64String("{b64}"));
+var scene = UnityEngine.SceneManagement.SceneManager.GetActiveScene();
+var segs = targetPath.Split('/');
+UnityEngine.GameObject found = null;
+foreach (var root in scene.GetRootGameObjects()) {{
+  if (string.Equals(root.name, segs[0], System.StringComparison.Ordinal)) {{
+    if (segs.Length == 1) {{ found = root; break; }}
+    var rel = string.Join("/", segs, 1, segs.Length - 1);
+    var tr = root.transform.Find(rel);
+    if (tr != null) {{ found = tr.gameObject; break; }}
+  }}
+}}
+if (found == null) return "NOT_FOUND";
+UnityEditor.Selection.activeGameObject = found;
+UnityEditor.EditorGUIUtility.PingObject(found);
+return "OK";
+"#
+    );
+    let res = client
+        .csharp(&code)
+        .await
+        .map_err(|_| AppError::new("UPSTREAM_ERROR", "在 Unity 场景中定位对象失败。", 502))?;
+    if res.trim() != "OK" {
+        return Err(AppError::not_found(format!(
+            "当前打开场景中未找到对象：{trimmed}"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
 pub(super) async fn post_unity_ping(
     State(state): State<AppState>,
     Json(body): Json<Value>,
@@ -1567,6 +1614,15 @@ pub(super) async fn post_unity_ping(
         .filter(|s| !s.is_empty())
     {
         let pinged = ping_unity_asset_path(&state, ap).await?;
+        return Ok(Json(json!({ "ok": true, "pingedPath": pinged })));
+    }
+    if let Some(sp) = body
+        .get("sceneObjectPath")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        let pinged = ping_unity_scene_object(&state, sp).await?;
         return Ok(Json(json!({ "ok": true, "pingedPath": pinged })));
     }
 
@@ -1700,4 +1756,183 @@ pub(super) async fn post_unity_ping(
     Err(ApiError(AppError::not_found(
         "当前 Unity 工程中未找到该素材的文件（可能尚未导入当前工程）",
     )))
+}
+
+fn parse_scene_backup_original_name(backup_name: &str) -> Option<String> {
+    let trimmed = backup_name.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 200
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    // Strip optional duplicate counter suffix `_<digits>`
+    let without_dup = match trimmed.rsplit_once('_') {
+        Some((head, tail)) if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) => head,
+        _ => trimmed,
+    };
+    // Must end with `(yyyyMMddHHmmss)` (14 ASCII digits)
+    let without_close = without_dup.strip_suffix(')')?;
+    let (orig, ts) = without_close.rsplit_once('(')?;
+    if ts.len() != 14 || !ts.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let orig_trimmed = orig.trim();
+    if orig_trimmed.is_empty() {
+        return None;
+    }
+    Some(orig_trimmed.to_string())
+}
+
+pub(super) async fn post_unity_restore_scene_backup(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let backup_name = body
+        .get("backupName")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let original_name = parse_scene_backup_original_name(backup_name).ok_or_else(|| {
+        AppError::invalid("无效的场景备份名称（必须为带 14 位时间戳的隐藏备份对象名）")
+    })?;
+    let project_path = body
+        .get("projectPath")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_control()))
+        .ok_or_else(|| {
+            AppError::invalid("缺少目标 Unity 工程路径，请先连接对应的 Unity 工程后再恢复场景备份。")
+        })?;
+
+    let plan = unity_endpoint_plan(&state.db);
+    let mut client = UnityMcpClient::new(plan.urls, 30_000);
+    if client.connect().await.is_err() {
+        return Err(ApiError(AppError::new(
+            "UPSTREAM_ERROR",
+            "连不上 Unity。请打开编辑器并确认 Unity MCP 已连接。",
+            503,
+        )));
+    }
+
+    let backup_b64 = base64_encode(backup_name.as_bytes());
+    let orig_b64 = base64_encode(original_name.as_bytes());
+    let proj_b64 = base64_encode(project_path.as_bytes());
+
+    let code = format!(
+        r#"
+var expectedProj = System.Text.Encoding.UTF8.GetString(System.Convert.FromBase64String("{proj_b64}")).Trim();
+if (string.IsNullOrEmpty(expectedProj)) return "INVALID_PROJECT_PATH";
+try {{
+  var actualProj = System.IO.Path.GetFullPath(System.IO.Path.Combine(UnityEngine.Application.dataPath, "..")).TrimEnd('/', '\\');
+  var normExpected = System.IO.Path.GetFullPath(expectedProj).TrimEnd('/', '\\');
+  if (!string.Equals(actualProj, normExpected, System.StringComparison.OrdinalIgnoreCase)) return "PROJECT_MISMATCH";
+}} catch {{
+  return "INVALID_PROJECT_PATH";
+}}
+var backupName = System.Text.Encoding.UTF8.GetString(System.Convert.FromBase64String("{backup_b64}"));
+var origName = System.Text.Encoding.UTF8.GetString(System.Convert.FromBase64String("{orig_b64}"));
+var scene = UnityEngine.SceneManagement.SceneManager.GetActiveScene();
+UnityEngine.GameObject backupGo = null;
+UnityEngine.GameObject prevActive = null;
+foreach (var root in scene.GetRootGameObjects()) {{
+  if (backupGo == null && !root.activeSelf && string.Equals(root.name, backupName, System.StringComparison.Ordinal)) backupGo = root;
+  if (prevActive == null && root.activeSelf && string.Equals(root.name, origName, System.StringComparison.Ordinal)) prevActive = root;
+}}
+if (backupGo == null) return "BACKUP_NOT_FOUND";
+var undoGroup = UnityEditor.Undo.GetCurrentGroup();
+UnityEditor.Undo.SetCurrentGroupName("AssetVault Restore Scene Backup");
+var deactivated = false;
+if (prevActive != null && prevActive != backupGo) {{
+  UnityEditor.Undo.RecordObject(prevActive, "Deactivate Modified Avatar");
+  prevActive.SetActive(false);
+  deactivated = true;
+}}
+var restored = UnityEngine.Object.Instantiate(backupGo);
+restored.name = origName;
+restored.SetActive(true);
+UnityEditor.Undo.RegisterCreatedObjectUndo(restored, "AssetVault Restore Scene Backup");
+UnityEditor.Undo.CollapseUndoOperations(undoGroup);
+UnityEditor.Selection.activeGameObject = restored;
+UnityEditor.EditorGUIUtility.PingObject(restored);
+UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(scene);
+var sp = scene.path ?? "";
+return "OK|" + (deactivated ? "1" : "0") + "|" + System.Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(sp));
+"#
+    );
+
+    let raw = client
+        .csharp(&code)
+        .await
+        .map_err(|_| AppError::new("UPSTREAM_ERROR", "恢复 Unity 场景备份失败。", 502))?;
+    let trimmed = raw.trim();
+    if trimmed == "INVALID_PROJECT_PATH" {
+        return Err(ApiError(AppError::invalid("目标 Unity 工程路径格式无效。")));
+    }
+    if trimmed == "PROJECT_MISMATCH" {
+        return Err(ApiError(AppError::new(
+            "PROJECT_MISMATCH",
+            "当前打开的 Unity 工程与对话绑定的工程不一致，已拦截恢复操作。",
+            409,
+        )));
+    }
+    if trimmed == "BACKUP_NOT_FOUND" {
+        return Err(ApiError(AppError::not_found(format!(
+            "当前打开的场景中未找到隐藏备份：{backup_name}"
+        ))));
+    }
+    if let Some(rest) = trimmed.strip_prefix("OK|") {
+        let mut parts = rest.splitn(2, '|');
+        let deactivated_previous = parts.next() == Some("1");
+        let scene_path = parts
+            .next()
+            .and_then(base64_decode_utf8)
+            .unwrap_or_default();
+        return Ok(Json(json!({
+            "ok": true,
+            "restoredName": original_name,
+            "backupName": backup_name,
+            "deactivatedPrevious": deactivated_previous,
+            "scenePath": scene_path,
+        })));
+    }
+    Err(ApiError(AppError::new(
+        "UPSTREAM_ERROR",
+        format!("恢复场景备份返回异常结果：{trimmed}"),
+        502,
+    )))
+}
+
+#[cfg(test)]
+mod scene_backup_restore_tests {
+    use super::parse_scene_backup_original_name;
+
+    #[test]
+    fn parses_valid_timestamped_backup_names_and_rejects_arbitrary_objects() {
+        assert_eq!(
+            parse_scene_backup_original_name("Manuka(20261231012045)").as_deref(),
+            Some("Manuka")
+        );
+        assert_eq!(
+            parse_scene_backup_original_name("Manuka Outfit(20261231012045)_2").as_deref(),
+            Some("Manuka Outfit")
+        );
+        assert_eq!(parse_scene_backup_original_name("Manuka"), None);
+        assert_eq!(parse_scene_backup_original_name("Manuka(2026)"), None);
+        assert_eq!(parse_scene_backup_original_name("(20261231012045)"), None);
+        assert_eq!(
+            parse_scene_backup_original_name("Root/Manuka(20261231012045)"),
+            None
+        );
+        assert_eq!(
+            parse_scene_backup_original_name("Root\\Manuka(20261231012045)"),
+            None
+        );
+        assert_eq!(
+            parse_scene_backup_original_name("Manuka\n(20261231012045)"),
+            None
+        );
+    }
 }

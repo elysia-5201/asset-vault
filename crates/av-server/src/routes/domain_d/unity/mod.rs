@@ -52,6 +52,10 @@ pub fn router() -> Router<AppState> {
         .route("/api/unity/send-files", post(install::post_unity_send_files))
         .route("/api/unity/ping", post(install::post_unity_ping))
         .route(
+            "/api/unity/restore-scene-backup",
+            post(install::post_unity_restore_scene_backup),
+        )
+        .route(
             "/api/unity/avatar-loadout-extract",
             post(loadout_extract::post_unity_avatar_loadout_extract),
         )

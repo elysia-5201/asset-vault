@@ -12,6 +12,8 @@ import { Spinner } from "../ui";
 import { useI18n } from "../../i18n";
 import { useWorkbenchT } from "../../i18n/modules/workbench";
 import { AgentApprovalCard, AgentAskUserCard } from "./AgentInteractionCards";
+import { AgentChangelogCard } from "./AgentChangelogCard";
+import { extractAgentChangelog } from "./agentChangelog";
 import {
   renderAgentMarkdown,
   renderStepsTimeline,
@@ -32,6 +34,7 @@ export type AgentMessageListProps = {
   loadingMessages: boolean;
   isEmpty: boolean;
   unityConnected: boolean;
+  projectPath: string;
   displayProject: string;
   skillsCount: number;
   quickPrompts: QuickPromptItem[];
@@ -61,6 +64,7 @@ export type AgentMessageListProps = {
   onPreviewImage: (url: string) => void;
   onSubmitApproval: (decision: "approve_once" | "approve_session" | "reject", reason?: string) => void;
   onSubmitAskUser: (selectedIds: string[], customText?: string) => void;
+  onToast: (kind: "ok" | "bad" | "info", text: string) => void;
 };
 
 export function AgentMessageList(props: AgentMessageListProps) {
@@ -75,6 +79,7 @@ export function AgentMessageList(props: AgentMessageListProps) {
     loadingMessages,
     isEmpty,
     unityConnected,
+    projectPath,
     displayProject,
     skillsCount,
     quickPrompts,
@@ -104,6 +109,7 @@ export function AgentMessageList(props: AgentMessageListProps) {
     onPreviewImage,
     onSubmitApproval,
     onSubmitAskUser,
+    onToast,
   } = props;
 
   const { t } = useI18n();
@@ -179,6 +185,19 @@ export function AgentMessageList(props: AgentMessageListProps) {
         )
       )}
       <div className="agent-bubble">{renderAgentMarkdown(m.content, onCopyCode, t("common.copy"))}</div>
+      {(() => {
+        const changelog = extractAgentChangelog(m);
+        if (!changelog) return null;
+        return (
+          <AgentChangelogCard
+            changelog={changelog}
+            defaultOpen={m.id === lastAssistantMsgId}
+            unityConnected={unityConnected}
+            projectPath={projectPath}
+            onToast={onToast}
+          />
+        );
+      })()}
       {m.role === "assistant" && (
         <div className="agent-msg-actions">
           <button

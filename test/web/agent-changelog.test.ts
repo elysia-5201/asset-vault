@@ -1,0 +1,99 @@
+import assert from "node:assert/strict";
+import { describe, test } from "node:test";
+import {
+  deriveOriginalNameFromBackup,
+  extractAgentChangelog,
+  parseSceneBackupFromSummary,
+} from "../../apps/web/src/components/modding/agentChangelog";
+import type { AgentMessage } from "../../apps/web/src/types";
+
+function makeAssistantMsg(overrides: Partial<AgentMessage> = {}): AgentMessage {
+  return {
+    id: 1,
+    threadId: 10,
+    role: "assistant",
+    content: "Done.",
+    createdAt: "2026-12-30T00:00:00Z",
+    ...overrides,
+  };
+}
+
+describe("parseSceneBackupFromSummary & deriveOriginalNameFromBackup", () => {
+  test("parses zh-CN, en-US, and ja-JP scene backup summaries", () => {
+    assert.deepEqual(
+      parseSceneBackupFromSummary(
+        "已在场景内创建隐藏备份「Manuka(20261231012045)」（原对象：Manuka，支持 Ctrl+Z 撤销）",
+      ),
+      { backupName: "Manuka(20261231012045)", originalName: "Manuka" },
+    );
+    assert.deepEqual(
+      parseSceneBackupFromSummary(
+        'Created hidden scene backup "Kikyo_Dress(20261231012045)_2" for "Kikyo_Dress"',
+      ),
+      { backupName: "Kikyo_Dress(20261231012045)_2", originalName: "Kikyo_Dress" },
+    );
+    assert.deepEqual(
+      parseSceneBackupFromSummary(
+        "「Shinra」の非表示バックアップ「Shinra(20261231012045)」をシーン内に作成しました",
+      ),
+      { backupName: "Shinra(20261231012045)", originalName: "Shinra" },
+    );
+    assert.equal(deriveOriginalNameFromBackup("Manuka(20261231012045)"), "Manuka");
+    assert.equal(deriveOriginalNameFromBackup("Manuka"), null);
+  });
+});
+
+describe("extractAgentChangelog", () => {
+  test("returns null for read-only or user messages", () => {
+    const userMsg = makeAssistantMsg({ role: "user" });
+    assert.equal(extractAgentChangelog(userMsg), null);
+
+    const readonlyMsg = makeAssistantMsg({
+      toolCalls: [
+        { name: "inspect_unity_avatar", ok: true, summary: "Inspected Manuka" },
+        { name: "unity_fix_materials", ok: false, summary: "Blocked in read-only mode" },
+      ],
+    });
+    assert.equal(extractAgentChangelog(readonlyMsg), null);
+  });
+
+  test("extracts write operations, scene backup, deduplicated Unity asset paths, and scene paths", () => {
+    const msg = makeAssistantMsg({
+      content:
+        "已修复 `Assets/Manuka/Materials/Hair.mat` 与 `Assets/Manuka/Materials/Body.mat`，并配置 `Assets/Outfits/Coat.prefab`。",
+      toolCalls: [
+        {
+          name: "unity_backup_avatar_in_scene",
+          label: "场景备份",
+          ok: true,
+          summary: "已在场景内创建隐藏备份「Manuka(20261231012045)」（原对象：Manuka，支持 Ctrl+Z 撤销）",
+          args: { targetAvatarName: "Manuka" },
+        },
+        {
+          name: "unity_fix_materials",
+          label: "修复材质",
+          ok: true,
+          summary: "Updated Assets/Manuka/Materials/Hair.mat",
+          args: {
+            avatarPath: "Manuka/Body",
+            materialPaths: ["Assets/Manuka/Materials/Hair.mat"],
+          },
+        },
+      ],
+    });
+
+    const cl = extractAgentChangelog(msg);
+    assert.ok(cl);
+    assert.equal(cl.writes.length, 2);
+    assert.deepEqual(cl.sceneBackup, {
+      backupName: "Manuka(20261231012045)",
+      originalName: "Manuka",
+    });
+    assert.deepEqual(cl.assetPaths, [
+      "Assets/Manuka/Materials/Hair.mat",
+      "Assets/Manuka/Materials/Body.mat",
+      "Assets/Outfits/Coat.prefab",
+    ]);
+    assert.deepEqual(cl.scenePaths, ["Manuka", "Manuka/Body"]);
+  });
+});
