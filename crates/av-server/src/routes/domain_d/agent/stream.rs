@@ -1440,7 +1440,11 @@ pub(super) async fn chat_in_thread_stream(
                                 );
                                 let ts_short =
                                     chrono::Local::now().format("%m-%d %H:%M").to_string();
-                                let snap_name = format!("AI 修改前 · {ts_short}");
+                                let snap_name = match locale {
+                                    "en-US" => format!("Before AI edit · {ts_short}"),
+                                    "ja-JP" => format!("AI 編集前 · {ts_short}"),
+                                    _ => format!("AI 修改前 · {ts_short}"),
+                                };
                                 let snap_note = format!("Auto snapshot before AI tool `{fn_name}`");
                                 let t_snap = Instant::now();
                                 let snap_res =
@@ -1455,28 +1459,43 @@ pub(super) async fn chat_in_thread_stream(
                                 let (snap_ok, snap_summary, snap_preview, snap_args) = match snap_res {
                                     Ok(val) => {
                                         snapshot_taken_this_turn = true;
-                                        let files =
-                                            val.get("files").and_then(|v| v.as_u64()).unwrap_or(0);
+                                        let files = val.get("files").and_then(|v| v.as_u64());
+                                        let actual_name = val
+                                            .get("name")
+                                            .and_then(|v| v.as_str())
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .unwrap_or(&snap_name);
+                                        let files_num = files.unwrap_or(0);
                                         let sum = match locale {
                                             "en-US" => format!(
-                                                "Saved snapshot \"{snap_name}\" ({files} files)"
+                                                "Saved snapshot \"{actual_name}\" ({files_num} files)"
                                             ),
                                             "ja-JP" => format!(
-                                                "スナップショット「{snap_name}」を保存（{files} ファイル）"
+                                                "スナップショット「{actual_name}」を保存（{files_num} ファイル）"
                                             ),
                                             _ => format!(
-                                                "已拍时间机器快照「{snap_name}」（{files} 个文件）"
+                                                "已拍时间机器快照「{actual_name}」（{files_num} 个文件）"
                                             ),
                                         };
-                                        let meta = json!({
-                                            "snapshotId": val.get("id").cloned().unwrap_or(Value::Null),
-                                            "projectId": val.get("projectId").cloned().unwrap_or(Value::Null),
-                                            "name": val.get("name").cloned().unwrap_or_else(|| json!(snap_name)),
-                                            "files": files,
-                                            "storedBytes": val.get("storedBytes").cloned().unwrap_or(Value::Null),
-                                            "createdAt": val.get("createdAt").cloned().unwrap_or(Value::Null),
-                                        });
-                                        (true, sum, val.to_string(), Some(meta))
+                                        let mut meta = serde_json::Map::new();
+                                        if let Some(id) = val.get("id").filter(|v| !v.is_null()) {
+                                            meta.insert("snapshotId".to_string(), id.clone());
+                                        }
+                                        if let Some(pid) = val.get("projectId").filter(|v| !v.is_null()) {
+                                            meta.insert("projectId".to_string(), pid.clone());
+                                        }
+                                        meta.insert("name".to_string(), json!(actual_name));
+                                        if let Some(f) = files {
+                                            meta.insert("files".to_string(), json!(f));
+                                        }
+                                        if let Some(sb) = val.get("storedBytes").filter(|v| !v.is_null()) {
+                                            meta.insert("storedBytes".to_string(), sb.clone());
+                                        }
+                                        if let Some(ca) = val.get("createdAt").filter(|v| !v.is_null()) {
+                                            meta.insert("createdAt".to_string(), ca.clone());
+                                        }
+                                        (true, sum, val.to_string(), Some(Value::Object(meta)))
                                     }
                                     Err(err_msg) => {
                                         let sum = match locale {

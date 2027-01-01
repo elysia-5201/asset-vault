@@ -194,6 +194,38 @@ describe("extractAgentChangelog", () => {
     ]);
     assert.deepEqual(cl.scenePaths, ["Manuka", "Manuka/Body"]);
   });
+
+  test("prefers the pre-first-write Time Machine snapshot when multiple snapshots occur in one turn", () => {
+    const msg = makeAssistantMsg({
+      toolCalls: [
+        {
+          name: "auto_time_machine_snapshot",
+          ok: true,
+          summary: "First pre-write snapshot",
+          args: { snapshotId: "snap-first", projectId: 2, name: "Before W1", files: 100 },
+        },
+        {
+          name: "unity_fix_materials",
+          ok: true,
+          summary: "Write 1",
+        },
+        {
+          name: "auto_time_machine_snapshot",
+          ok: true,
+          summary: "Later snapshot",
+          args: { snapshotId: "snap-second", projectId: 2, name: "Before W2", files: 101 },
+        },
+        {
+          name: "unity_modify_blendshapes",
+          ok: true,
+          summary: "Write 2",
+        },
+      ],
+    });
+    const cl = extractAgentChangelog(msg);
+    assert.ok(cl);
+    assert.equal(cl.timeMachineSnapshot?.snapshotId, "snap-first");
+  });
 });
 
 describe("formatSceneBackupTimestamp", () => {

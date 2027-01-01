@@ -594,6 +594,8 @@ export const {
   "ag.changelogRollbackDone": { "zh-CN": "已从「{backup}」恢复「{avatar}」（支持 Ctrl+Z 撤销）", "en-US": "Restored \"{avatar}\" from \"{backup}\" (Ctrl+Z supported)", "ja-JP": "「{backup}」から「{avatar}」を復元しました（Ctrl+Z 対応）" },
   "ag.changelogRollbackErr": { "zh-CN": "恢复场景备份失败：{err}", "en-US": "Failed to restore scene backup: {err}", "ja-JP": "シーンバックアップの復元に失敗: {err}" },
   "ag.changelogTmSnapLabel": { "zh-CN": "写前时间机器快照「{name}」（{files} 个文件）", "en-US": "Pre-write Time Machine snapshot \"{name}\" ({files} files)", "ja-JP": "書き込み前スナップショット「{name}」（{files} ファイル）" },
+  "ag.changelogTmSnapLabelNoFiles": { "zh-CN": "写前时间机器快照「{name}」", "en-US": "Pre-write Time Machine snapshot \"{name}\"", "ja-JP": "書き込み前スナップショット「{name}」" },
+  "ag.changelogTmPollTimeout": { "zh-CN": "等待时间机器任务超时，请打开时间机器面板确认当前状态", "en-US": "Timed out waiting for Time Machine job; check the Time Machine panel for status", "ja-JP": "タイムマシンジョブの待機がタイムアウトしました。タイムマシンパネルで状態を確認してください" },
   "ag.changelogTmRollbackBtn": { "zh-CN": "一键回滚工程快照", "en-US": "Rollback Project Snapshot", "ja-JP": "プロジェクトをスナップショットへ復元" },
   "ag.changelogTmRollbackTip": { "zh-CN": "比对当前工程与写前快照「{name}」的差异并一键回滚（会自动创建恢复前备份，建议先关闭 Unity）", "en-US": "Compare current project with \"{name}\" and restore (creates a pre-restore backup; close Unity first)", "ja-JP": "現在のプロジェクトと「{name}」を比較して復元（復元前バックアップを自動作成、事前に Unity を閉じてください）" },
   "ag.changelogTmComparing": { "zh-CN": "正在比对工程与快照差异…", "en-US": "Comparing project with snapshot…", "ja-JP": "スナップショットとの差分を確認中…" },

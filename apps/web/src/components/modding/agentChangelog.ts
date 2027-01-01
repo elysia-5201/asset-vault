@@ -188,11 +188,18 @@ export function extractAgentChangelog(message: AgentMessage): AgentChangelogSumm
 
   let sceneBackup: SceneBackupRef | null = null;
   let timeMachineSnapshot: TimeMachineSnapshotRef | null = null;
+  let seenWrite = false;
   for (const tc of calls) {
+    if (tc.ok && UNITY_WRITE_TOOL_NAMES.has(tc.name)) {
+      seenWrite = true;
+    }
     if (tc.name === AUTO_TIME_MACHINE_SNAPSHOT_TOOL) {
       const parsed = parseTimeMachineSnapshotFromToolCall(tc);
-      if (parsed) {
-        timeMachineSnapshot = parsed;
+      if (parsed && (!seenWrite || !timeMachineSnapshot)) {
+        // Prefer the snapshot captured immediately before the first write in this turn.
+        if (!timeMachineSnapshot || !seenWrite) {
+          timeMachineSnapshot = parsed;
+        }
       }
     }
   }

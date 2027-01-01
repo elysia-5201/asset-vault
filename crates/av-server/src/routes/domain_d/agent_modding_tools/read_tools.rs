@@ -271,9 +271,16 @@ pub(super) async fn execute_read_tool(
                     let ap = archive_path.clone();
                     let ep = entry_path.clone();
                     move || -> Result<(String, bool), AppError> {
+                        const TEXT_LIMIT_CHARS: usize = 4800;
+                        const TEXT_LIMIT_BYTES: u64 = 2 * 1024 * 1024;
+                        let limits_tag = format!("txt-{TEXT_LIMIT_CHARS}-{TEXT_LIMIT_BYTES}");
                         let targets = vec![(ap.clone(), ep.clone())];
-                        let cache_key =
-                            super::readme_cache::compute_cache_key("text", item_id, &targets);
+                        let cache_key = super::readme_cache::compute_cache_key(
+                            "text",
+                            item_id,
+                            &limits_tag,
+                            &targets,
+                        );
                         if let Some(ref key) = cache_key {
                             if let Some(hit) = super::readme_cache::load_text_manual(&data_dir, key) {
                                 return Ok((hit.content, true));
@@ -287,12 +294,12 @@ pub(super) async fn execute_read_tool(
                             StdPath::new(&ap),
                             &ep,
                             &out_file,
-                            2 * 1024 * 1024,
+                            TEXT_LIMIT_BYTES,
                         )
                         .and_then(|_| std::fs::read(&out_file).map_err(AppError::from));
                         let _ = std::fs::remove_dir_all(&tmp_dir);
                         let bytes = res?;
-                        let text = decode_text_bytes(&bytes);
+                        let text = truncate_str(&decode_text_bytes(&bytes), TEXT_LIMIT_CHARS);
                         if let Some(ref key) = cache_key {
                             super::readme_cache::store_text_manual(&data_dir, key, &text);
                         }
@@ -377,8 +384,15 @@ pub(super) async fn execute_read_tool(
                 let extract_res = tokio::task::spawn_blocking({
                     let sel = selected.clone();
                     move || {
-                        let cache_key =
-                            super::readme_cache::compute_cache_key("images", item_id, &sel);
+                        let limits_tag = format!(
+                            "img-{MAX_README_IMAGES}-{MAX_README_IMAGE_BYTES}-{MAX_README_IMAGES_TOTAL_BYTES}"
+                        );
+                        let cache_key = super::readme_cache::compute_cache_key(
+                            "images",
+                            item_id,
+                            &limits_tag,
+                            &sel,
+                        );
                         if let Some(ref key) = cache_key {
                             if let Some(hit) =
                                 super::readme_cache::load_image_manual(&data_dir, key)

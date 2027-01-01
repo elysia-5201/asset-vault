@@ -12,8 +12,8 @@ export function listProjectSnapshots(projectId: number, signal?: AbortSignal): P
   return request("GET", `/projects/${projectId}/timeline`, undefined, { signal });
 }
 
-export function startProjectTimelineJob(projectId: number, operation: ProjectTimelineOperation): Promise<ProjectTimelineJob> {
-  return request("POST", `/projects/${projectId}/timeline/jobs`, operation);
+export function startProjectTimelineJob(projectId: number, operation: ProjectTimelineOperation, signal?: AbortSignal): Promise<ProjectTimelineJob> {
+  return request("POST", `/projects/${projectId}/timeline/jobs`, operation, signal ? { signal } : undefined);
 }
 
 export function getProjectTimelineJob(projectId: number, jobId: string, signal?: AbortSignal): Promise<ProjectTimelineJob> {
