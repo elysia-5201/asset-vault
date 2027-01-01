@@ -767,4 +767,18 @@ export const {
   "ah.find.ma_armature_invalid.advice": { "zh-CN": "核对目标是否位于 Avatar 自身的骨架上，再检查衣物变形。", "en-US": "Verify the target is on this avatar's own armature, then check clothing deformation.", "ja-JP": "対象がアバター自身のアーマチュア上にあるか確認し、衣装の変形を確認してください。" },
   "ah.find.ma_menu_missing.title": { "zh-CN": "MA Menu Installer 暂无菜单来源", "en-US": "MA Menu Installer has no menu source", "ja-JP": "MA Menu Installer にメニュー元がありません" },
   "ah.find.ma_menu_missing.advice": { "zh-CN": "检查 Menu to Install，或核对同物体上的 MA Menu Item、MA Menu Group。", "en-US": "Check Menu to Install, or verify MA Menu Item / MA Menu Group on the same object.", "ja-JP": "Menu to Install または同一オブジェクトの MA Menu Item / MA Menu Group を確認してください。" },
+  "ah.fixReportWithAgent": { "zh-CN": "交给 AI 诊断修复", "en-US": "Fix with AI Agent", "ja-JP": "AI で診断・修復" },
+  "ah.fixFindingWithAgent": { "zh-CN": "让 AI 修复此项", "en-US": "Fix with AI", "ja-JP": "AI で修復" },
+  "ah.handoffExamplesHeader": { "zh-CN": "涉及对象/资产示例：", "en-US": "Affected objects/assets:", "ja-JP": "対象オブジェクト／アセット例：" },
+  "ah.handoffFindingPrompt": {
+    "zh-CN": "请帮我诊断并修复模型体检发现的问题：\n- 模型：{avatar}（工程：{project}，目标平台：{platform}，位置：{location}）\n- 问题：{title}（共 {count} 处）\n- 体检建议：{advice}{examples}\n\n请先在 Unity 中检查具体对象状态，写入修改前先创建场景隐藏备份，再用可 Ctrl+Z 撤销的安全操作修复并复检。",
+    "en-US": "Please diagnose and fix this Avatar Health finding:\n- Avatar: {avatar} (Project: {project}, Target: {platform}, Location: {location})\n- Issue: {title} ({count} occurrences)\n- Advice: {advice}{examples}\n\nPlease inspect the affected objects in Unity first, create a hidden scene backup before making writes, apply Undo-safe fixes, and re-verify.",
+    "ja-JP": "アバター診断で検出された以下の問題を診断・修復してください：\n- アバター：{avatar}（プロジェクト：{project}、対象：{platform}、場所：{location}）\n- 問題：{title}（計 {count} 件）\n- 診断アドバイス：{advice}{examples}\n\nまず Unity で対象の状態を確認し、書き込み前にシーン内非表示バックアップを作成したうえで、Ctrl+Z で戻せる安全な操作で修復・再確認してください。"
+  },
+  "ah.handoffReportPrompt": {
+    "zh-CN": "请按优先级帮我逐项诊断并修复以下模型体检问题：\n- 模型：{avatar}（工程：{project}，目标平台：{platform}，位置：{location}）\n{issues}\n\n请先排查上传阻断项与高优先级错误，写入修改前先创建场景隐藏备份，所有改动使用可 Ctrl+Z 撤销的安全工具并在完成后复检。",
+    "en-US": "Please diagnose and fix these Avatar Health findings in priority order:\n- Avatar: {avatar} (Project: {project}, Target: {platform}, Location: {location})\n{issues}\n\nStart with upload blockers and errors, create a hidden scene backup before writes, use Undo-safe tools, and re-verify after fixing.",
+    "ja-JP": "以下のアバター診断の問題を優先順に診断・修復してください：\n- アバター：{avatar}（プロジェクト：{project}、対象：{platform}、場所：{location}）\n{issues}\n\nまずアップロード阻害項目とエラーから確認し、書き込み前にシーン内非表示バックアップを作成、Ctrl+Z 対応の安全なツールで修復後に再確認してください。"
+  },
+  "ag.healthHandoffToast": { "zh-CN": "已从模型体检带入修复上下文并自动固定相关技能", "en-US": "Loaded Avatar Health fix context & pinned matching skills", "ja-JP": "アバター診断の修復コンテキストを取り込み、関連スキルを固定しました" },
 } as const);

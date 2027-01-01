@@ -13,6 +13,11 @@ import { tWorkbench, useWorkbenchT, workbenchMessages } from "../i18n/modules/wo
 import { formatBytes } from "../util";
 import type { UnityLiveStatus } from "../use-unity-live-status";
 import { Badge, Spinner } from "./ui";
+import {
+  buildFindingFixPrompt,
+  buildReportFixPrompt,
+  recommendSkillsForFinding,
+} from "./modding/avatarHealthHandoff";
 import "./avatar-health.css";
 
 const PRESET_KEY = "av.avatarHealthPreset";
@@ -275,7 +280,7 @@ function UploadLimits({ report, disabled, onBuild }: { report: AvatarHealthRepor
   </section>;
 }
 
-export function AvatarHealthPanel({ onClose, unity, embedded }: { onClose: () => void; unity?: UnityLiveStatus; embedded?: boolean }) {
+export function AvatarHealthPanel({ onClose, unity, embedded, onAskAgent }: { onClose: () => void; unity?: UnityLiveStatus; embedded?: boolean; onAskAgent?: (payload: { prompt: string; skillIds: string[] }) => void }) {
   const { t, locale } = useI18n();
   const tw = useWorkbenchT();
   const unityDisconnected = !!unity && !(unity.status?.ok && unity.status.editor);
@@ -442,6 +447,23 @@ export function AvatarHealthPanel({ onClose, unity, embedded }: { onClose: () =>
                   {tw(rankKeys[report.sdkRank])}{effectivePreset === "practical" && (report.sdkRank === "poor" || report.sdkRank === "veryPoor") ? tw("ah.commonPc") : ""}
                 </Badge>
               </div>}
+              {onAskAgent && report.findings.length > 0 && (
+                <button
+                  type="button"
+                  className="btn tiny primary"
+                  style={{ marginTop: "6px" }}
+                  onClick={() => {
+                    const localized = report.findings.map((finding) => ({
+                      finding,
+                      title: findingText(finding, "title", locale, tw),
+                      advice: findingText(finding, "advice", locale, tw),
+                    }));
+                    onAskAgent(buildReportFixPrompt(report, localized, locale));
+                  }}
+                >
+                  ✨ {tw("ah.fixReportWithAgent")}
+                </button>
+              )}
             </div>
           </section>
 
@@ -497,7 +519,20 @@ export function AvatarHealthPanel({ onClose, unity, embedded }: { onClose: () =>
               </div>
             </div>
             {!visible.length && <p className="hint">{filter === "all" ? t("ah.noFindings") : t("ah.noFilterFindings")}</p>}
-            {visible.map((finding) => <Finding key={finding.key} finding={finding} locating={locating} onLocate={(key) => void locate(key)} />)}
+            {visible.map((finding) => (
+              <Finding
+                key={finding.key}
+                finding={finding}
+                locating={locating}
+                onLocate={(key) => void locate(key)}
+                onAskAgent={onAskAgent && report ? () => {
+                  const title = findingText(finding, "title", locale, tw);
+                  const advice = findingText(finding, "advice", locale, tw);
+                  const prompt = buildFindingFixPrompt(report, { finding, title, advice }, locale);
+                  onAskAgent({ prompt, skillIds: recommendSkillsForFinding(finding) });
+                } : undefined}
+              />
+            ))}
           </section>
         </>}
     </div>
@@ -518,7 +553,7 @@ export function AvatarHealthPanel({ onClose, unity, embedded }: { onClose: () =>
   </div>;
 }
 
-function Finding({ finding, locating, onLocate }: { finding: AvatarHealthFinding; locating: string; onLocate: (id: string) => void }) {
+function Finding({ finding, locating, onLocate, onAskAgent }: { finding: AvatarHealthFinding; locating: string; onLocate: (id: string) => void; onAskAgent?: () => void }) {
   const { t, locale } = useI18n();
   const tw = useWorkbenchT();
   const tone = finding.severity === "error" ? "bad" : finding.severity === "warning" ? "warn" : "muted";
@@ -530,7 +565,14 @@ function Finding({ finding, locating, onLocate }: { finding: AvatarHealthFinding
       <strong>{findingText(finding, "title", locale, tw)}</strong>
       <span className="hint">{tw("ah.findingCount", { area: tw(areaKeys[finding.area]), count: finding.count })}</span>
     </summary>
-    <p>{findingText(finding, "advice", locale, tw)}</p>
+    <div className="row wrap" style={{ justifyContent: "space-between", alignItems: "center", gap: "8px" }}>
+      <p style={{ margin: 0 }}>{findingText(finding, "advice", locale, tw)}</p>
+      {onAskAgent && (
+        <button type="button" className="btn tiny" onClick={onAskAgent}>
+          ✨ {tw("ah.fixFindingWithAgent")}
+        </button>
+      )}
+    </div>
     {finding.examples.map((sample, index) => <div className="ah-example row wrap" key={sample.locator ?? index}>
       <div>
         {sample.path && <code>{sample.path}</code>}

@@ -62,6 +62,8 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
     activeAvatarName,
     pendingAttachItem,
     onClearPendingAttachItem,
+    pendingPrompt,
+    onClearPendingPrompt,
     onOpenInspectItem,
     onOpenAiSettings,
     configRefreshKey,
@@ -302,6 +304,31 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
     onClearPendingAttachItem?.();
     requestAnimationFrame(() => textareaRef.current?.focus());
   }, [pendingAttachItem, onClearPendingAttachItem, onToast]);
+
+  // Consume structured fix prompt handed off from AvatarHealthPanel
+  useEffect(() => {
+    if (!pendingPrompt) return;
+    const incoming = pendingPrompt.prompt.trim();
+    if (incoming) {
+      setInput((prev) => {
+        const cur = prev.trim();
+        return cur ? `${cur}\n\n${incoming}` : incoming;
+      });
+    }
+    if (pendingPrompt.skillIds && pendingPrompt.skillIds.length > 0) {
+      setPinnedSkillIds((prev) => {
+        const knownIds = skills.length > 0 ? new Set(skills.map((s) => s.id)) : null;
+        const toAdd = pendingPrompt.skillIds!.filter((id) => !knownIds || knownIds.has(id));
+        if (toAdd.length === 0) return prev;
+        const next = Array.from(new Set([...prev, ...toAdd]));
+        savePinnedSkills(next);
+        return next;
+      });
+    }
+    onClearPendingPrompt?.();
+    onToast("info", twRef.current("ag.healthHandoffToast"));
+    requestAnimationFrame(() => textareaRef.current?.focus());
+  }, [pendingPrompt, onClearPendingPrompt, onToast, skills]);
 
   useEffect(() => {
     setConfirmDelete(false);

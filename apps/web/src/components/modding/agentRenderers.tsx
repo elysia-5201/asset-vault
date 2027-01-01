@@ -4,6 +4,9 @@ import { estimateTokens, formatTokenCount } from "../../ai-providers";
 import type { AgentAttachment, AgentToolCallRecord } from "../../types";
 import { Spinner } from "../ui";
 import { tWorkbench } from "../../i18n/modules/workbench";
+import type { PendingAgentPrompt } from "./avatarHealthHandoff";
+
+export type { PendingAgentPrompt };
 
 const URL_RE = /(https?:\/\/[^\s<>"'）)\]]+)/gu;
 const PINNED_SKILLS_KEY = "av.agent.pinnedSkills";
@@ -35,6 +38,8 @@ export type ModdingAgentPanelProps = {
   activeAvatarName?: string | null;
   pendingAttachItem?: PendingAttachItem | null;
   onClearPendingAttachItem?: () => void;
+  pendingPrompt?: PendingAgentPrompt | null;
+  onClearPendingPrompt?: () => void;
   onOpenInspectItem?: (itemId: number) => void;
   onOpenAiSettings?: () => void;
   configRefreshKey?: number;

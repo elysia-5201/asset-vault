@@ -259,6 +259,16 @@ export function ModdingWorkspace(props: {
     seq: number;
   } | null>(null);
   const clearPendingAgentItem = useCallback(() => setPendingAgentItem(null), []);
+  const [pendingAgentPrompt, setPendingAgentPrompt] = useState<{
+    prompt: string;
+    skillIds?: string[];
+    seq: number;
+  } | null>(null);
+  const clearPendingAgentPrompt = useCallback(() => setPendingAgentPrompt(null), []);
+  const handleAskAgentFromHealth = useCallback((payload: { prompt: string; skillIds: string[] }) => {
+    setPendingAgentPrompt({ prompt: payload.prompt, skillIds: payload.skillIds, seq: Date.now() });
+    setRightTab("agent");
+  }, []);
   const inspectTabRef = useRef<HTMLButtonElement | null>(null);
   const workbenchTabRef = useRef<HTMLButtonElement | null>(null);
   const agentTabRef = useRef<HTMLButtonElement | null>(null);
@@ -1358,6 +1368,8 @@ export function ModdingWorkspace(props: {
                     onToast={props.onToast}
                     pendingAttachItem={pendingAgentItem}
                     onClearPendingAttachItem={clearPendingAgentItem}
+                    pendingPrompt={pendingAgentPrompt}
+                    onClearPendingPrompt={clearPendingAgentPrompt}
                   />
                 </Suspense>
               </div>
@@ -1433,7 +1445,7 @@ export function ModdingWorkspace(props: {
                       />
                     )}
                     {toolsSub === "avatar-health" && (
-                      <AvatarHealthPanel embedded unity={props.unity} onClose={() => setRightTab("inspect")} />
+                      <AvatarHealthPanel embedded unity={props.unity} onClose={() => setRightTab("inspect")} onAskAgent={handleAskAgentFromHealth} />
                     )}
                     {toolsSub === "history" && (
                       <ImportHistoryPanel embedded onClose={() => setRightTab("inspect")} />
