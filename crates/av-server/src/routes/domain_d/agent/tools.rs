@@ -388,7 +388,7 @@ pub(super) async fn execute_agent_tool(
         summary,
         result_json,
         screenshot_url: None,
-        vision_data_url: None,
+        vision_images: Vec::new(),
     }
 }
 

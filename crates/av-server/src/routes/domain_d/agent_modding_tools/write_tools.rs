@@ -44,7 +44,7 @@ pub(super) async fn execute_write_tool(
                     summary: "meshPath 和 changes 不能为空".to_string(),
                     result_json: json!({ "error": "meshPath and non-empty changes are required" }),
                     screenshot_url: None,
-                    vision_data_url: None,
+                    vision_images: Vec::new(),
                 });
             }
             let mut pairs = Vec::new();
@@ -66,7 +66,7 @@ pub(super) async fn execute_write_tool(
                     summary: "未提供有效的 BlendShape 修改项".to_string(),
                     result_json: json!({ "error": "no valid name/weight pairs" }),
                     screenshot_url: None,
-                    vision_data_url: None,
+                    vision_images: Vec::new(),
                 });
             }
 
@@ -78,7 +78,7 @@ pub(super) async fn execute_write_tool(
                         summary: mcp_err(&e.message),
                         result_json: json!({ "error": e.message }),
                         screenshot_url: None,
-                        vision_data_url: None,
+                        vision_images: Vec::new(),
                     });
                 }
             };
@@ -89,7 +89,7 @@ pub(super) async fn execute_write_tool(
                     summary: "已拦截：必须先绑定目标 Unity 工程路径后才能修改 BlendShape".to_string(),
                     result_json: json!({ "error": "NO_UNITY_PROJECT" }),
                     screenshot_url: None,
-                    vision_data_url: None,
+                    vision_images: Vec::new(),
                 });
             };
             let guard = unity_project_guard(bound_pp);
@@ -214,28 +214,28 @@ return sb.ToString();
                     summary: "已拦截：Unity 当前打开的工程与对话绑定工程不一致".to_string(),
                     result_json: json!({ "error": "PROJECT_MISMATCH" }),
                     screenshot_url: None,
-                    vision_data_url: None,
+                    vision_images: Vec::new(),
                 }),
                 Ok(out) if out.starts_with("ERR:") => Some(ExtraToolOutcome {
                     ok: false,
                     summary: truncate_str(&out, 120),
                     result_json: json!({ "error": out }),
                     screenshot_url: None,
-                    vision_data_url: None,
+                    vision_images: Vec::new(),
                 }),
                 Ok(out) => Some(ExtraToolOutcome {
                     ok: true,
                     summary: format!("已完成 BlendShape 修改（{mode}，支持 Ctrl+Z 撤销）"),
                     result_json: json!({ "ok": true, "detail": truncate_str(&out, 3000) }),
                     screenshot_url: None,
-                    vision_data_url: None,
+                    vision_images: Vec::new(),
                 }),
                 Err(e) => Some(ExtraToolOutcome {
                     ok: false,
                     summary: format!("BlendShape 修改失败：{}", e.message),
                     result_json: json!({ "error": e.message }),
                     screenshot_url: None,
-                    vision_data_url: None,
+                    vision_images: Vec::new(),
                 }),
             }
         }
@@ -274,7 +274,7 @@ return sb.ToString();
                         summary: mcp_err(&e.message),
                         result_json: json!({ "error": e.message }),
                         screenshot_url: None,
-                        vision_data_url: None,
+                        vision_images: Vec::new(),
                     });
                 }
             };
@@ -285,7 +285,7 @@ return sb.ToString();
                     summary: "已拦截：必须先绑定目标 Unity 工程路径后才能修改材质".to_string(),
                     result_json: json!({ "error": "NO_UNITY_PROJECT" }),
                     screenshot_url: None,
-                    vision_data_url: None,
+                    vision_images: Vec::new(),
                 });
             };
             let guard = unity_project_guard(bound_pp);
@@ -386,28 +386,28 @@ return sb.ToString();
                     summary: "已拦截：Unity 当前工程与对话绑定工程不一致".to_string(),
                     result_json: json!({ "error": "PROJECT_MISMATCH" }),
                     screenshot_url: None,
-                    vision_data_url: None,
+                    vision_images: Vec::new(),
                 }),
                 Ok(out) if out.starts_with("ERR:") => Some(ExtraToolOutcome {
                     ok: false,
                     summary: truncate_str(&out, 120),
                     result_json: json!({ "error": out }),
                     screenshot_url: None,
-                    vision_data_url: None,
+                    vision_images: Vec::new(),
                 }),
                 Ok(out) => Some(ExtraToolOutcome {
                     ok: true,
                     summary: format!("已完成安全材质修复（{action}，支持 Ctrl+Z 撤销）"),
                     result_json: json!({ "ok": true, "detail": truncate_str(&out, 3000) }),
                     screenshot_url: None,
-                    vision_data_url: None,
+                    vision_images: Vec::new(),
                 }),
                 Err(e) => Some(ExtraToolOutcome {
                     ok: false,
                     summary: format!("材质修复失败：{}", e.message),
                     result_json: json!({ "error": e.message }),
                     screenshot_url: None,
-                    vision_data_url: None,
+                    vision_images: Vec::new(),
                 }),
             }
         }
@@ -437,7 +437,7 @@ return sb.ToString();
                         summary: mcp_err(&e.message),
                         result_json: json!({ "error": e.message }),
                         screenshot_url: None,
-                        vision_data_url: None,
+                        vision_images: Vec::new(),
                     });
                 }
             };
@@ -448,7 +448,7 @@ return sb.ToString();
                     summary: "已拦截：必须先绑定目标 Unity 工程路径后才能装配 Modular Avatar".to_string(),
                     result_json: json!({ "error": "NO_UNITY_PROJECT" }),
                     screenshot_url: None,
-                    vision_data_url: None,
+                    vision_images: Vec::new(),
                 });
             };
             let guard = unity_project_guard(bound_pp);
@@ -623,28 +623,28 @@ return "ERR:UNKNOWN_MA_ACTION:" + act;
                     summary: "已拦截：Unity 当前工程与对话绑定工程不一致".to_string(),
                     result_json: json!({ "error": "PROJECT_MISMATCH" }),
                     screenshot_url: None,
-                    vision_data_url: None,
+                    vision_images: Vec::new(),
                 }),
                 Ok(out) if out.starts_with("ERR:") => Some(ExtraToolOutcome {
                     ok: false,
                     summary: truncate_str(&out, 120),
                     result_json: json!({ "error": out }),
                     screenshot_url: None,
-                    vision_data_url: None,
+                    vision_images: Vec::new(),
                 }),
                 Ok(out) => Some(ExtraToolOutcome {
                     ok: true,
                     summary: format!("已配置 Modular Avatar（{action}，支持 Ctrl+Z 撤销）"),
                     result_json: json!({ "ok": true, "detail": truncate_str(&out, 2000) }),
                     screenshot_url: None,
-                    vision_data_url: None,
+                    vision_images: Vec::new(),
                 }),
                 Err(e) => Some(ExtraToolOutcome {
                     ok: false,
                     summary: format!("Modular Avatar 配置失败：{}", e.message),
                     result_json: json!({ "error": e.message }),
                     screenshot_url: None,
-                    vision_data_url: None,
+                    vision_images: Vec::new(),
                 }),
             }
         }

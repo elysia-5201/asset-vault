@@ -7,12 +7,12 @@ pub fn extra_tool_definitions(allow_unity_write: bool) -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "read_item_readme",
-                "description": "从 AssetVault 素材库中指定素材的本地压缩包（zip/rar/7z）里读取 Readme / 説明書 / 導入方法 等文本文件全文，获取原作者指定的穿戴步骤、Shrink BlendShape 名称与依赖版本。",
+                "description": "从 AssetVault 素材库中指定素材的本地压缩包（zip/rar/7z）里读取 Readme / 説明書 / 導入方法 等说明文件；优先读取文本文件（.txt/.md），若包内仅有图片版说明书（如「やさしい説明書」等 .png/.jpg/.webp）或通过 entryPath 指定了图片，则自动提取并注入视觉上下文供直接阅读。",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "itemId": { "type": "integer", "description": "素材库中的 itemId" },
-                        "entryPath": { "type": "string", "description": "可选：指定压缩包内要读取的文本文件路径；留空则自动挑选最相关的 Readme / 説明書文件" }
+                        "entryPath": { "type": "string", "description": "可选：指定压缩包内要读取的文本或图片说明书路径（支持 .txt/.md/.png/.jpg/.webp）；留空则自动挑选最相关的文本或图片版 Readme / 説明書" }
                     },
                     "required": ["itemId"]
                 }

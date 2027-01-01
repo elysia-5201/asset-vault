@@ -330,13 +330,15 @@ async fn mcp_rpc_dispatch(state: &AppState, req: Value) -> Option<Value> {
                 "type": "text",
                 "text": format!("{}\n\n{}", outcome.summary, text_payload)
             })];
-            if let Some(ref vurl) = outcome.vision_data_url {
-                if let Some(b64) = vurl.strip_prefix("data:image/png;base64,") {
-                    content.push(json!({
-                        "type": "image",
-                        "data": b64,
-                        "mimeType": "image/png"
-                    }));
+            for vimg in &outcome.vision_images {
+                if let Some(rest) = vimg.data_url.strip_prefix("data:") {
+                    if let Some((mime, b64)) = rest.split_once(";base64,") {
+                        content.push(json!({
+                            "type": "image",
+                            "data": b64,
+                            "mimeType": mime
+                        }));
+                    }
                 }
             }
             json!({

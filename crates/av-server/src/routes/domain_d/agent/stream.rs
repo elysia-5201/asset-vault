@@ -945,7 +945,7 @@ pub(super) async fn chat_in_thread_stream(
                         assistant_msg["reasoning_content"] = json!(turn.thinking.trim());
                     }
                     llm_messages.push(assistant_msg);
-                    let mut pending_vision_shots: Vec<(String, String)> = Vec::new();
+                    let mut pending_vision_shots: Vec<(String, String, String)> = Vec::new();
                     for tc in turn.tool_calls {
                         if run_bg.is_cancelled() {
                             break;
@@ -1500,7 +1500,7 @@ pub(super) async fn chat_in_thread_stream(
                             outcome_summary,
                             outcome_result_json,
                             outcome_screenshot_url,
-                            outcome_vision_data_url,
+                            outcome_vision_images,
                             duration_ms,
                         ) = if let Some(err_msg) = snapshot_block_err {
                             let blocked_summary = match locale {
@@ -1520,7 +1520,7 @@ pub(super) async fn chat_in_thread_stream(
                                     "message": format!("Auto-snapshot failed before Unity write: {err_msg}"),
                                 }),
                                 None,
-                                None,
+                                Vec::new(),
                                 0u64,
                             )
                         } else {
@@ -1573,7 +1573,7 @@ pub(super) async fn chat_in_thread_stream(
                                 outcome.summary,
                                 outcome.result_json,
                                 outcome.screenshot_url,
-                                outcome.vision_data_url,
+                                outcome.vision_images,
                                 duration_ms,
                             )
                         };
@@ -1594,8 +1594,8 @@ pub(super) async fn chat_in_thread_stream(
                         if let Some(ref surl) = outcome_screenshot_url {
                             step_record["screenshotUrl"] = json!(surl);
                         }
-                        if let Some(vdata) = outcome_vision_data_url {
-                            pending_vision_shots.push((outcome_summary.clone(), vdata));
+                        for vimg in outcome_vision_images {
+                            pending_vision_shots.push((fn_name.clone(), vimg.label, vimg.data_url));
                         }
                         run_bg.emit("step", &step_record);
                         tool_log.push(step_record);
@@ -1619,13 +1619,34 @@ pub(super) async fn chat_in_thread_stream(
                     }
                     if !pending_vision_shots.is_empty() {
                         round_has_tool_images = true;
+                        let shots: Vec<_> = pending_vision_shots.into_iter().take(4).collect();
+                        let has_readme = shots.iter().any(|(t, _, _)| t == "read_item_readme");
+                        let has_viewport = shots.iter().any(|(t, _, _)| t != "read_item_readme");
+                        let labels: Vec<String> = shots
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, (_, lbl, _))| format!("[图{}] {}", idx + 1, lbl))
+                            .collect();
+                        let header = match (has_readme, has_viewport) {
+                            (true, false) => format!(
+                                "以下是刚才从素材压缩包提取的图片版说明书（{}），请仔细阅读每张图中的文字、步骤与参数数值（如 BlendShape 名称与权重）：",
+                                labels.join("、")
+                            ),
+                            (false, true) => format!(
+                                "以下是刚才从 Unity 编辑器实时拍摄的 Avatar 视口图（{}），请结合画面检查穿模、粉红材质、明暗色差或穿戴效果：",
+                                labels.join("、")
+                            ),
+                            _ => format!(
+                                "以下是刚才工具返回的图片（{}），请仔细阅读其中的文字、参数数值与画面细节：",
+                                labels.join("、")
+                            ),
+                        };
                         let mut parts = vec![json!({
                             "type": "text",
-                            "text": "以下是刚才从 Unity 编辑器实时拍摄的 Avatar 视口图，请结合画面检查穿模、粉红材质、明暗色差或穿戴效果："
+                            "text": header
                         })];
-                        let shots: Vec<_> = pending_vision_shots.into_iter().take(2).collect();
                         attachments_tokens += (shots.len() as u64) * 1024;
-                        for (_desc, data_url) in shots {
+                        for (_tool, _desc, data_url) in shots {
                             parts.push(json!({
                                 "type": "image_url",
                                 "image_url": { "url": data_url }

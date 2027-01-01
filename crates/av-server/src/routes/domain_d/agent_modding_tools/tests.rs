@@ -1,4 +1,4 @@
-use super::read_tools::score_readme_candidate;
+use super::read_tools::{score_readme_candidate, score_readme_image_candidate};
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -166,6 +166,116 @@ use super::read_tools::score_readme_candidate;
             },
         );
         assert!(!ro_prompt.contains("写入后强制结构化变更日志"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn readme_image_scoring_matches_manuals_and_ignores_textures() {
+        assert!(score_readme_image_candidate("やさしい説明書/01.png") >= 50);
+        assert!(score_readme_image_candidate("Readme_JP.jpg") >= 50);
+        assert!(score_readme_image_candidate("使用说明/安装教程.webp") >= 50);
+        assert_eq!(score_readme_image_candidate("Textures/body_normal.png"), -1);
+        assert_eq!(score_readme_image_candidate("preview/01.png"), -1);
+        assert_eq!(score_readme_image_candidate("__MACOSX/説明書/01.png"), -1);
+        assert_eq!(score_readme_image_candidate("model.fbx"), -1);
+    }
+
+    #[tokio::test]
+    async fn read_item_readme_extracts_image_manuals_when_no_text_readme_exists() {
+        use av_db::pool::DbPool;
+        use std::io::Write;
+
+        let dir = make_temp_dir("img-readme");
+        let db_path = dir.join("test.db");
+        let db = DbPool::open(&db_path).expect("open db");
+
+        // Create a real ZIP archive containing 2 PNG manual pages and no text Readme
+        let zip_path = dir.join("outfit.zip");
+        let png_stub: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01];
+        {
+            let file = std::fs::File::create(&zip_path).expect("create zip");
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("やさしい説明書/01_setup.png", opts).unwrap();
+            zw.write_all(png_stub).unwrap();
+            zw.start_file("やさしい説明書/02_blendshape.png", opts).unwrap();
+            zw.write_all(png_stub).unwrap();
+            zw.start_file("Textures/cloth_normal.png", opts).unwrap();
+            zw.write_all(png_stub).unwrap();
+            zw.finish().unwrap();
+        }
+
+        let item_id: i64 = {
+            let conn = db.conn().unwrap();
+            conn.execute(
+                "INSERT INTO library_roots(path, path_norm, created_at) VALUES (?1, ?2, '2027-01-01T00:00:00Z')",
+                rusqlite::params![dir.to_string_lossy().to_string(), dir.to_string_lossy().to_string()],
+            )
+            .unwrap();
+            let root_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO items(uid, source_site, title, status, created_at, updated_at) VALUES ('u-img-readme', 'local', 'Test Outfit', 'active', '2027-01-01T00:00:00Z', '2027-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            let iid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO assets(item_id, kind, container, path, path_norm, root_id, status, discovered_by, first_seen) VALUES (?1, 'archive', 'zip', ?2, ?2, ?3, 'present', 'test', '2027-01-01T00:00:00Z')",
+                rusqlite::params![iid, zip_path.to_string_lossy().to_string(), root_id],
+            )
+            .unwrap();
+            let aid = conn.last_insert_rowid();
+            for ep in [
+                "やさしい説明書/01_setup.png",
+                "やさしい説明書/02_blendshape.png",
+                "Textures/cloth_normal.png",
+            ] {
+                conn.execute(
+                    "INSERT INTO archive_entries(asset_id, entry_path, is_dir) VALUES (?1, ?2, 0)",
+                    rusqlite::params![aid, ep],
+                )
+                .unwrap();
+            }
+            iid
+        };
+
+        let state = crate::state::AppState::new(db, dir.clone(), dir.join("logs"), dir.join("web"), "test".to_string(), 0);
+        let outcome = execute_extra_tool(
+            &state,
+            false,
+            "read_item_readme",
+            &json!({ "itemId": item_id }),
+            None,
+            "zh-CN",
+            async { Err(av_core::error::AppError::internal("unused")) },
+        )
+        .await
+        .expect("read_item_readme handled");
+
+        assert!(outcome.ok, "expected ok outcome, got: {}", outcome.result_json);
+        assert_eq!(outcome.result_json["mode"], json!("images"));
+        assert_eq!(outcome.vision_images.len(), 2);
+        assert_eq!(outcome.vision_images[0].label, "やさしい説明書/01_setup.png");
+        assert!(outcome.vision_images[0].data_url.starts_with("data:image/png;base64,"));
+        assert_eq!(outcome.vision_images[1].label, "やさしい説明書/02_blendshape.png");
+
+        // Explicit entryPath targeting a single image should return just that image
+        let single = execute_extra_tool(
+            &state,
+            false,
+            "read_item_readme",
+            &json!({ "itemId": item_id, "entryPath": "やさしい説明書/02_blendshape.png" }),
+            None,
+            "zh-CN",
+            async { Err(av_core::error::AppError::internal("unused")) },
+        )
+        .await
+        .expect("single image handled");
+        assert!(single.ok);
+        assert_eq!(single.vision_images.len(), 1);
+        assert_eq!(single.vision_images[0].label, "やさしい説明書/02_blendshape.png");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

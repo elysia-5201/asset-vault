@@ -1,5 +1,5 @@
 use super::super::common::{base64_encode, UnityMcpClient};
-use super::{csharp_find_avatar_root_snippet, mcp_err_msg, truncate_str, ExtraToolOutcome};
+use super::{csharp_find_avatar_root_snippet, mcp_err_msg, truncate_str, ExtraToolOutcome, VisionImage};
 use crate::state::AppState;
 use av_core::archive;
 use av_core::error::AppError;
@@ -40,6 +40,89 @@ pub(super) fn score_readme_candidate(entry_path: &str) -> i32 {
     let depth = entry_path.matches('/').count() + entry_path.matches('\\').count();
     score - (depth as i32).min(6)
 }
+
+pub(super) fn image_mime_from_path(entry_path: &str) -> Option<&'static str> {
+    let low = entry_path.to_ascii_lowercase();
+    if low.ends_with(".png") {
+        Some("image/png")
+    } else if low.ends_with(".jpg") || low.ends_with(".jpeg") {
+        Some("image/jpeg")
+    } else if low.ends_with(".webp") {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+pub(super) fn score_readme_image_candidate(entry_path: &str) -> i32 {
+    if image_mime_from_path(entry_path).is_none() {
+        return -1;
+    }
+    let low = entry_path.to_ascii_lowercase();
+    if low.contains("__macosx") || low.ends_with(".meta") {
+        return -1;
+    }
+    let has_manual_kw = low.contains("readme")
+        || low.contains("read_me")
+        || low.contains("説明書")
+        || low.contains("説明")
+        || low.contains("せつめい")
+        || low.contains("導入")
+        || low.contains("使い方")
+        || low.contains("手順")
+        || low.contains("ガイド")
+        || low.contains("guide")
+        || low.contains("manual")
+        || low.contains("howto")
+        || low.contains("how_to")
+        || low.contains("how-to")
+        || low.contains("使用说明")
+        || low.contains("说明")
+        || low.contains("安装")
+        || low.contains("教程")
+        || low.contains("着用")
+        || low.contains("着せ方")
+        || low.contains("setup")
+        || low.contains("install");
+    if !has_manual_kw {
+        return -1;
+    }
+    // Avoid texture/UV assets that happen to sit under a folder with a generic keyword.
+    let file_name = low.rsplit(['/', '\\']).next().unwrap_or(&low);
+    let looks_like_texture = file_name.contains("_normal")
+        || file_name.contains("_rough")
+        || file_name.contains("_metal")
+        || file_name.contains("_mask")
+        || file_name.contains("_albedo")
+        || file_name.contains("_matcap")
+        || file_name.contains("_ao.");
+    if looks_like_texture {
+        return -1;
+    }
+    let mut score = 60;
+    let has_lang_tag = |tags: &[&str]| {
+        tags.iter().any(|t| {
+            low.contains(&format!("_{t}"))
+                || low.contains(&format!("-{t}"))
+                || low.contains(&format!("/{t}"))
+                || low.contains(&format!("{t}_"))
+                || low.contains(&format!("{t}-"))
+                || low.contains(&format!("{t}."))
+        })
+    };
+    if low.contains("中文") || has_lang_tag(&["zh", "cn"]) {
+        score += 20;
+    } else if low.contains("日本語") || has_lang_tag(&["jp", "ja"]) {
+        score += 12;
+    } else if low.contains("english") || has_lang_tag(&["en"]) {
+        score += 8;
+    }
+    let depth = entry_path.matches('/').count() + entry_path.matches('\\').count();
+    score - (depth as i32).min(6)
+}
+
+const MAX_README_IMAGES: usize = 4;
+const MAX_README_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
 
 fn decode_text_bytes(bytes: &[u8]) -> String {
     if let Ok(s) = std::str::from_utf8(bytes) {
@@ -83,7 +166,7 @@ pub(super) async fn execute_read_tool(
                     summary: "itemId 无效".to_string(),
                     result_json: json!({ "error": "itemId must be positive" }),
                     screenshot_url: None,
-                    vision_data_url: None,
+                    vision_images: Vec::new(),
                 });
             }
             let db_res = state.db.conn().and_then(|conn| {
@@ -111,110 +194,265 @@ pub(super) async fn execute_read_tool(
                         summary: format!("读取压缩包索引失败：{}", e.message),
                         result_json: json!({ "error": e.message }),
                         screenshot_url: None,
-                        vision_data_url: None,
+                        vision_images: Vec::new(),
                     });
                 }
             };
 
-            let mut candidates: Vec<(i32, String, String)> = Vec::new();
+            let mut text_candidates: Vec<(i32, String, String)> = Vec::new();
+            let mut image_candidates: Vec<(i32, String, String)> = Vec::new();
+            let mut all_images: Vec<String> = Vec::new();
+
             for (_aid, archive_path, entry_path) in &rows {
+                let is_img = image_mime_from_path(entry_path).is_some()
+                    && !entry_path.to_ascii_lowercase().contains("__macosx");
+                if is_img && all_images.len() < 20 {
+                    all_images.push(entry_path.clone());
+                }
                 if !req_entry.is_empty() {
                     let norm_entry = entry_path.replace('\\', "/").to_ascii_lowercase();
-                    let norm_req = req_entry.replace('\\', "/").trim_start_matches('/').to_ascii_lowercase();
-                    let boundary_match = norm_entry == norm_req
-                        || norm_entry.ends_with(&format!("/{norm_req}"));
+                    let norm_req = req_entry
+                        .replace('\\', "/")
+                        .trim_start_matches('/')
+                        .to_ascii_lowercase();
+                    let boundary_match =
+                        norm_entry == norm_req || norm_entry.ends_with(&format!("/{norm_req}"));
                     if boundary_match {
-                        candidates.push((1000, archive_path.clone(), entry_path.clone()));
+                        if is_img {
+                            image_candidates.push((1000, archive_path.clone(), entry_path.clone()));
+                        } else {
+                            text_candidates.push((1000, archive_path.clone(), entry_path.clone()));
+                        }
                     }
                 } else {
-                    let s = score_readme_candidate(entry_path);
-                    if s > 0 {
-                        candidates.push((s, archive_path.clone(), entry_path.clone()));
+                    let ts = score_readme_candidate(entry_path);
+                    if ts > 0 {
+                        text_candidates.push((ts, archive_path.clone(), entry_path.clone()));
+                    }
+                    let iscore = score_readme_image_candidate(entry_path);
+                    if iscore > 0 {
+                        image_candidates.push((iscore, archive_path.clone(), entry_path.clone()));
                     }
                 }
             }
-            candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+            text_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
+            image_candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
 
-            let Some((_, archive_path, entry_path)) = candidates.first().cloned() else {
-                let msg = match locale {
-                    "en-US" => format!("No Readme/text file found in item #{item_id} archives"),
-                    "ja-JP" => format!("アイテム #{item_id} のアーカイブ内に Readme が見つかりません"),
-                    _ => format!("素材 #{item_id} 的压缩包中未找到 Readme / 文本说明文件"),
+            // If we have a matching text Readme (or user explicitly requested a text entry), read it.
+            if let Some((_, archive_path, entry_path)) = text_candidates.first().cloned() {
+                let other_readmes: Vec<String> = text_candidates
+                    .iter()
+                    .skip(1)
+                    .take(6)
+                    .map(|(_, _, p)| p.clone())
+                    .collect();
+                let image_readmes: Vec<String> = image_candidates
+                    .iter()
+                    .take(8)
+                    .map(|(_, _, p)| p.clone())
+                    .collect();
+
+                let tmp_dir = std::env::temp_dir().join(format!("av-readme-{}", Uuid::new_v4()));
+                let out_file = tmp_dir.join("readme.txt");
+                let extract_res = tokio::task::spawn_blocking({
+                    let ap = archive_path.clone();
+                    let ep = entry_path.clone();
+                    let of = out_file.clone();
+                    let td = tmp_dir.clone();
+                    move || {
+                        let _ = std::fs::create_dir_all(&td);
+                        let res = archive::extract_archive_entry_to_file(
+                            StdPath::new(&ap),
+                            &ep,
+                            &of,
+                            2 * 1024 * 1024,
+                        )
+                        .and_then(|_| std::fs::read(&of).map_err(AppError::from));
+                        let _ = std::fs::remove_dir_all(&td);
+                        res
+                    }
+                })
+                .await;
+
+                return match extract_res {
+                    Ok(Ok(bytes)) => {
+                        let text = decode_text_bytes(&bytes);
+                        let summary = match locale {
+                            "en-US" => format!(
+                                "Read \"{}\" from item #{item_id}",
+                                truncate_str(&entry_path, 36)
+                            ),
+                            "ja-JP" => format!(
+                                "アイテム #{item_id} から「{}」を読み込み",
+                                truncate_str(&entry_path, 36)
+                            ),
+                            _ => format!(
+                                "已读取素材 #{item_id} 包内说明「{}」",
+                                truncate_str(&entry_path, 36)
+                            ),
+                        };
+                        Some(ExtraToolOutcome {
+                            ok: true,
+                            summary,
+                            result_json: json!({
+                                "mode": "text",
+                                "itemId": item_id,
+                                "entryPath": entry_path,
+                                "otherTextFiles": other_readmes,
+                                "imageReadmeFiles": image_readmes,
+                                "content": truncate_str(&text, 4800),
+                            }),
+                            screenshot_url: None,
+                            vision_images: Vec::new(),
+                        })
+                    }
+                    Ok(Err(e)) => Some(ExtraToolOutcome {
+                        ok: false,
+                        summary: format!("提取包内 Readme 失败：{}", e.message),
+                        result_json: json!({ "error": e.message, "entryPath": entry_path }),
+                        screenshot_url: None,
+                        vision_images: Vec::new(),
+                    }),
+                    Err(e) => Some(ExtraToolOutcome {
+                        ok: false,
+                        summary: format!("读取任务异常：{e}"),
+                        result_json: json!({ "error": e.to_string() }),
+                        screenshot_url: None,
+                        vision_images: Vec::new(),
+                    }),
                 };
-                return Some(ExtraToolOutcome {
-                    ok: false,
-                    summary: msg,
-                    result_json: json!({ "found": false, "checkedEntries": rows.len() }),
-                    screenshot_url: None,
-                    vision_data_url: None,
-                });
-            };
+            }
 
-            let other_readmes: Vec<String> = candidates
-                .iter()
-                .skip(1)
-                .take(6)
-                .map(|(_, _, p)| p.clone())
-                .collect();
+            // No text Readme matched — fall back to image-based manuals (or explicitly requested image entry).
+            if !image_candidates.is_empty() {
+                let selected: Vec<(String, String)> = image_candidates
+                    .iter()
+                    .take(MAX_README_IMAGES)
+                    .map(|(_, ap, ep)| (ap.clone(), ep.clone()))
+                    .collect();
+                let more_images: Vec<String> = image_candidates
+                    .iter()
+                    .skip(MAX_README_IMAGES)
+                    .take(8)
+                    .map(|(_, _, p)| p.clone())
+                    .collect();
 
-            let tmp_dir = std::env::temp_dir().join(format!("av-readme-{}", Uuid::new_v4()));
-            let out_file = tmp_dir.join("readme.txt");
-            let extract_res = tokio::task::spawn_blocking({
-                let ap = archive_path.clone();
-                let ep = entry_path.clone();
-                let of = out_file.clone();
-                let td = tmp_dir.clone();
-                move || {
-                    let _ = std::fs::create_dir_all(&td);
-                    let res = archive::extract_archive_entry_to_file(
-                        StdPath::new(&ap),
-                        &ep,
-                        &of,
-                        2 * 1024 * 1024,
-                    )
-                    .and_then(|_| std::fs::read(&of).map_err(AppError::from));
-                    let _ = std::fs::remove_dir_all(&td);
-                    res
-                }
-            })
-            .await;
+                let tmp_dir =
+                    std::env::temp_dir().join(format!("av-readme-img-{}", Uuid::new_v4()));
+                let extract_res = tokio::task::spawn_blocking({
+                    let td = tmp_dir.clone();
+                    let sel = selected.clone();
+                    move || {
+                        let _ = std::fs::create_dir_all(&td);
+                        let mut extracted: Vec<(String, String, Vec<u8>)> = Vec::new();
+                        let mut skipped: Vec<Value> = Vec::new();
+                        for (idx, (ap, ep)) in sel.iter().enumerate() {
+                            let Some(mime) = image_mime_from_path(ep) else {
+                                continue;
+                            };
+                            let out_file = td.join(format!("page-{idx}.bin"));
+                            match archive::extract_archive_entry_to_file(
+                                StdPath::new(ap),
+                                ep,
+                                &out_file,
+                                MAX_README_IMAGE_BYTES,
+                            )
+                            .and_then(|_| std::fs::read(&out_file).map_err(AppError::from))
+                            {
+                                Ok(bytes) if !bytes.is_empty() => {
+                                    extracted.push((ep.clone(), mime.to_string(), bytes));
+                                }
+                                Ok(_) => {
+                                    skipped.push(json!({ "entryPath": ep, "reason": "empty file" }));
+                                }
+                                Err(e) => {
+                                    skipped.push(json!({ "entryPath": ep, "reason": e.message }));
+                                }
+                            }
+                            let _ = std::fs::remove_file(&out_file);
+                        }
+                        let _ = std::fs::remove_dir_all(&td);
+                        (extracted, skipped)
+                    }
+                })
+                .await;
 
-            match extract_res {
-                Ok(Ok(bytes)) => {
-                    let text = decode_text_bytes(&bytes);
-                    let summary = match locale {
-                        "en-US" => format!("Read \"{}\" from item #{item_id}", truncate_str(&entry_path, 36)),
-                        "ja-JP" => format!("アイテム #{item_id} から「{}」を読み込み", truncate_str(&entry_path, 36)),
-                        _ => format!("已读取素材 #{item_id} 包内说明「{}」", truncate_str(&entry_path, 36)),
-                    };
-                    Some(ExtraToolOutcome {
-                        ok: true,
-                        summary,
+                return match extract_res {
+                    Ok((extracted, skipped)) if !extracted.is_empty() => {
+                        let mut vision_images = Vec::with_capacity(extracted.len());
+                        let mut extracted_paths = Vec::with_capacity(extracted.len());
+                        for (ep, mime, bytes) in extracted {
+                            let b64 = base64_encode(&bytes);
+                            vision_images.push(VisionImage {
+                                label: ep.clone(),
+                                data_url: format!("data:{mime};base64,{b64}"),
+                            });
+                            extracted_paths.push(ep);
+                        }
+                        let count = vision_images.len();
+                        let summary = match locale {
+                            "en-US" => format!(
+                                "Extracted {count} image manual page(s) from item #{item_id} for vision reading"
+                            ),
+                            "ja-JP" => format!(
+                                "アイテム #{item_id} から画像説明書 {count} 枚を視覚読み込み用に抽出"
+                            ),
+                            _ => format!(
+                                "已从素材 #{item_id} 压缩包提取 {count} 张图片版说明书供视觉识别"
+                            ),
+                        };
+                        Some(ExtraToolOutcome {
+                            ok: true,
+                            summary,
+                            result_json: json!({
+                                "mode": "images",
+                                "itemId": item_id,
+                                "imageEntries": extracted_paths,
+                                "moreImageFiles": more_images,
+                                "skippedImages": skipped,
+                                "note": "图片版说明书已注入本轮视觉上下文，请直接读取每张图片中的文字、穿戴步骤与参数数值；若还有 moreImageFiles，可按 entryPath 继续分批读取。"
+                            }),
+                            screenshot_url: None,
+                            vision_images,
+                        })
+                    }
+                    Ok((_, skipped)) => Some(ExtraToolOutcome {
+                        ok: false,
+                        summary: format!("提取素材 #{item_id} 图片版说明书失败"),
                         result_json: json!({
-                            "itemId": item_id,
-                            "entryPath": entry_path,
-                            "otherTextFiles": other_readmes,
-                            "content": truncate_str(&text, 4800),
+                            "found": false,
+                            "error": "IMAGE_EXTRACT_FAILED",
+                            "skippedImages": skipped,
                         }),
                         screenshot_url: None,
-                        vision_data_url: None,
-                    })
-                }
-                Ok(Err(e)) => Some(ExtraToolOutcome {
-                    ok: false,
-                    summary: format!("提取包内 Readme 失败：{}", e.message),
-                    result_json: json!({ "error": e.message, "entryPath": entry_path }),
-                    screenshot_url: None,
-                    vision_data_url: None,
-                }),
-                Err(e) => Some(ExtraToolOutcome {
-                    ok: false,
-                    summary: format!("读取任务异常：{e}"),
-                    result_json: json!({ "error": e.to_string() }),
-                    screenshot_url: None,
-                    vision_data_url: None,
-                }),
+                        vision_images: Vec::new(),
+                    }),
+                    Err(e) => Some(ExtraToolOutcome {
+                        ok: false,
+                        summary: format!("读取图片说明书任务异常：{e}"),
+                        result_json: json!({ "error": e.to_string() }),
+                        screenshot_url: None,
+                        vision_images: Vec::new(),
+                    }),
+                };
             }
+
+            let msg = match locale {
+                "en-US" => format!("No Readme/manual file found in item #{item_id} archives"),
+                "ja-JP" => format!("アイテム #{item_id} のアーカイブ内に説明書が見つかりません"),
+                _ => format!("素材 #{item_id} 的压缩包中未找到文本或图片版说明书"),
+            };
+            Some(ExtraToolOutcome {
+                ok: false,
+                summary: msg,
+                result_json: json!({
+                    "found": false,
+                    "checkedEntries": rows.len(),
+                    "imageEntries": all_images,
+                }),
+                screenshot_url: None,
+                vision_images: Vec::new(),
+            })
         }
 
         "inspect_unity_blendshapes" => {
@@ -231,7 +469,7 @@ pub(super) async fn execute_read_tool(
                         summary: mcp_err(&e.message),
                         result_json: json!({ "error": e.message }),
                         screenshot_url: None,
-                        vision_data_url: None,
+                        vision_images: Vec::new(),
                     });
                 }
             };
@@ -304,7 +542,7 @@ return sb.ToString();
                         summary: msg,
                         result_json: json!({ "report": truncate_str(&report, 5600) }),
                         screenshot_url: None,
-                        vision_data_url: None,
+                        vision_images: Vec::new(),
                     })
                 }
                 Err(e) => Some(ExtraToolOutcome {
@@ -312,7 +550,7 @@ return sb.ToString();
                     summary: format!("BlendShape 读取失败：{}", e.message),
                     result_json: json!({ "error": e.message }),
                     screenshot_url: None,
-                    vision_data_url: None,
+                    vision_images: Vec::new(),
                 }),
             }
         }
@@ -328,7 +566,7 @@ return sb.ToString();
                         summary: mcp_err(&e.message),
                         result_json: json!({ "error": e.message }),
                         screenshot_url: None,
-                        vision_data_url: None,
+                        vision_images: Vec::new(),
                     });
                 }
             };
@@ -420,7 +658,7 @@ return sb.ToString();
                         summary: msg,
                         result_json: json!({ "report": truncate_str(&report, 5800) }),
                         screenshot_url: None,
-                        vision_data_url: None,
+                        vision_images: Vec::new(),
                     })
                 }
                 Err(e) => Some(ExtraToolOutcome {
@@ -428,7 +666,7 @@ return sb.ToString();
                     summary: format!("材质检查失败：{}", e.message),
                     result_json: json!({ "error": e.message }),
                     screenshot_url: None,
-                    vision_data_url: None,
+                    vision_images: Vec::new(),
                 }),
             }
         }
@@ -443,7 +681,7 @@ return sb.ToString();
                         summary: mcp_err(&e.message),
                         result_json: json!({ "error": e.message }),
                         screenshot_url: None,
-                        vision_data_url: None,
+                        vision_images: Vec::new(),
                     });
                 }
             };
@@ -615,7 +853,7 @@ return sb.ToString();
                         summary: msg,
                         result_json: json!({ "report": truncate_str(&report, 5800) }),
                         screenshot_url: None,
-                        vision_data_url: None,
+                        vision_images: Vec::new(),
                     })
                 }
                 Err(e) => Some(ExtraToolOutcome {
@@ -623,7 +861,7 @@ return sb.ToString();
                     summary: format!("Avatar 深度审计失败：{}", e.message),
                     result_json: json!({ "error": e.message }),
                     screenshot_url: None,
-                    vision_data_url: None,
+                    vision_images: Vec::new(),
                 }),
             }
         }
@@ -645,7 +883,7 @@ return sb.ToString();
                         summary: mcp_err(&e.message),
                         result_json: json!({ "error": e.message }),
                         screenshot_url: None,
-                        vision_data_url: None,
+                        vision_images: Vec::new(),
                     });
                 }
             };
@@ -723,7 +961,7 @@ return sb.ToString();
                         summary: msg,
                         result_json: json!({ "report": truncate_str(&report, 5600) }),
                         screenshot_url: None,
-                        vision_data_url: None,
+                        vision_images: Vec::new(),
                     })
                 }
                 Err(e) => Some(ExtraToolOutcome {
@@ -731,7 +969,7 @@ return sb.ToString();
                     summary: format!("层级树读取失败：{}", e.message),
                     result_json: json!({ "error": e.message }),
                     screenshot_url: None,
-                    vision_data_url: None,
+                    vision_images: Vec::new(),
                 }),
             }
         }
@@ -748,7 +986,7 @@ return sb.ToString();
                         summary: mcp_err(&e.message),
                         result_json: json!({ "error": e.message }),
                         screenshot_url: None,
-                        vision_data_url: None,
+                        vision_images: Vec::new(),
                     });
                 }
             };
@@ -843,7 +1081,7 @@ return sb.ToString();
                         summary: msg,
                         result_json: json!({ "report": truncate_str(&report, 5600) }),
                         screenshot_url: None,
-                        vision_data_url: None,
+                        vision_images: Vec::new(),
                     })
                 }
                 Err(e) => Some(ExtraToolOutcome {
@@ -851,7 +1089,7 @@ return sb.ToString();
                     summary: format!("PhysBone 审计失败：{}", e.message),
                     result_json: json!({ "error": e.message }),
                     screenshot_url: None,
-                    vision_data_url: None,
+                    vision_images: Vec::new(),
                 }),
             }
         }
@@ -872,7 +1110,7 @@ return sb.ToString();
                         summary: mcp_err(&e.message),
                         result_json: json!({ "error": e.message }),
                         screenshot_url: None,
-                        vision_data_url: None,
+                        vision_images: Vec::new(),
                     });
                 }
             };
@@ -973,7 +1211,7 @@ try {{
                                 summary: "视口截图超过大小上限（12 MiB）".to_string(),
                                 result_json: json!({ "error": "VIEWPORT_IMAGE_TOO_LARGE" }),
                                 screenshot_url: None,
-                                vision_data_url: None,
+                                vision_images: Vec::new(),
                             });
                         }
                         let data_url = format!("data:image/png;base64,{b64_trimmed}");
@@ -1009,7 +1247,7 @@ try {{
                                 "note": "截图已保存并在支持视觉的模型下自动附带给下一轮推理用于检查穿模/粉红材质/明暗色差。"
                             }),
                             screenshot_url: saved_url,
-                            vision_data_url: Some(data_url),
+                            vision_images: vec![VisionImage { label: format!("Unity viewport ({angle})"), data_url }],
                         })
                     } else {
                         Some(ExtraToolOutcome {
@@ -1017,7 +1255,7 @@ try {{
                             summary: format!("视口截图未返回图像：{}", truncate_str(&out, 120)),
                             result_json: json!({ "error": truncate_str(&out, 400) }),
                             screenshot_url: None,
-                            vision_data_url: None,
+                            vision_images: Vec::new(),
                         })
                     }
                 }
@@ -1026,7 +1264,7 @@ try {{
                     summary: format!("Unity 视口截图失败：{}", e.message),
                     result_json: json!({ "error": e.message }),
                     screenshot_url: None,
-                    vision_data_url: None,
+                    vision_images: Vec::new(),
                 }),
             }
         }

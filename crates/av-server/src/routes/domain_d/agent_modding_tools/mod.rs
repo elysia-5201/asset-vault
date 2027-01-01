@@ -42,12 +42,18 @@ pub fn is_unity_write_tool(name: &str) -> bool {
     )
 }
 
+#[derive(Clone, Debug)]
+pub struct VisionImage {
+    pub label: String,
+    pub data_url: String,
+}
+
 pub struct ExtraToolOutcome {
     pub ok: bool,
     pub summary: String,
     pub result_json: Value,
     pub screenshot_url: Option<String>,
-    pub vision_data_url: Option<String>,
+    pub vision_images: Vec<VisionImage>,
 }
 
 pub(super) fn truncate_str(s: &str, max_chars: usize) -> String {
@@ -89,7 +95,7 @@ pub(super) fn write_blocked_outcome(locale: &str) -> ExtraToolOutcome {
         summary: summary.to_string(),
         result_json: json!({ "error": err }),
         screenshot_url: None,
-        vision_data_url: None,
+        vision_images: Vec::new(),
     }
 }
 
