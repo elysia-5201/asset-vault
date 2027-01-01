@@ -29,6 +29,20 @@ pub struct UnityPackageAssetInfo {
     pub bytes: u64,
 }
 
+fn zip_entry_name<R: Read>(entry: &zip::read::ZipFile<'_, R>) -> String {
+    let raw = entry.name_raw();
+    if let Ok(s) = std::str::from_utf8(raw) {
+        return s.replace('\\', "/");
+    }
+    if let Ok(s) = entry.name() {
+        // Info-ZIP Unicode Path extra field (0x7075) or valid decoded UTF-8 name.
+        if !s.is_empty() {
+            return s.replace('\\', "/");
+        }
+    }
+    decode_zip_name_bytes(raw).replace('\\', "/")
+}
+
 /// List entries in a `.zip` archive.
 pub fn list_zip_entries(path: &Path) -> AppResult<Vec<ArchiveEntryInfo>> {
     let file = File::open(path).map_err(|e| AppError::internal(format!("open zip: {e}")))?;
@@ -42,13 +56,10 @@ pub fn list_zip_entries(path: &Path) -> AppResult<Vec<ArchiveEntryInfo>> {
         if is_zip_symlink(entry.unix_mode()) {
             continue;
         }
-        let name = entry
-            .name()
-            .map_err(|e| AppError::invalid(format!("zip entry {i} name: {e}")))?
-            .replace('\\', "/");
+        let name = zip_entry_name(&entry);
         out.push(ArchiveEntryInfo {
+            is_dir: entry.is_dir() || name.ends_with('/'),
             entry_path: name,
-            is_dir: entry.is_dir(),
             bytes: entry.size(),
         });
     }
@@ -111,7 +122,7 @@ pub fn extract_zip_entry_to_file(
     let mut found_idx = None;
     for i in 0..zip.len() {
         if let Ok(e) = zip.by_index_raw(i) {
-            if e.name().is_ok_and(|n| n.replace('\\', "/") == target_norm) {
+            if zip_entry_name(&e) == target_norm {
                 found_idx = Some(i);
                 break;
             }
@@ -464,14 +475,13 @@ fn tar_cmd() -> Command {
 }
 
 #[cfg(target_os = "windows")]
-fn decode_bsdtar_bytes(bytes: &[u8]) -> String {
-    if let Ok(s) = std::str::from_utf8(bytes) {
-        return s.to_string();
-    }
+fn decode_windows_codepage(bytes: &[u8], code_page: u32, flags: u32) -> Option<String> {
     if bytes.is_empty() {
-        return String::new();
+        return Some(String::new());
     }
-    const CP_ACP: u32 = 0;
+    if bytes.len() > i32::MAX as usize {
+        return None;
+    }
     extern "system" {
         fn MultiByteToWideChar(
             code_page: u32,
@@ -482,40 +492,74 @@ fn decode_bsdtar_bytes(bytes: &[u8]) -> String {
             cch_wide_char: i32,
         ) -> i32;
     }
-    if bytes.len() <= i32::MAX as usize {
-        // SAFETY: `bytes.as_ptr()` is valid for `bytes.len()` bytes (checked <= i32::MAX),
-        // and `wide` is allocated with the exact `needed` length returned by the first call.
-        unsafe {
-            let needed = MultiByteToWideChar(
-                CP_ACP,
-                0,
-                bytes.as_ptr(),
-                bytes.len() as i32,
-                std::ptr::null_mut(),
-                0,
-            );
-            if needed > 0 {
-                let mut wide = vec![0u16; needed as usize];
-                let written = MultiByteToWideChar(
-                    CP_ACP,
-                    0,
-                    bytes.as_ptr(),
-                    bytes.len() as i32,
-                    wide.as_mut_ptr(),
-                    needed,
-                );
-                if written > 0 {
-                    wide.truncate(written as usize);
-                    return String::from_utf16_lossy(&wide);
-                }
-            }
+    // SAFETY: `bytes.as_ptr()` is valid for `bytes.len()` bytes (checked <= i32::MAX),
+    // and `wide` is allocated with the exact `needed` length returned by the first call.
+    unsafe {
+        let needed = MultiByteToWideChar(
+            code_page,
+            flags,
+            bytes.as_ptr(),
+            bytes.len() as i32,
+            std::ptr::null_mut(),
+            0,
+        );
+        if needed <= 0 {
+            return None;
         }
+        let mut wide = vec![0u16; needed as usize];
+        let written = MultiByteToWideChar(
+            code_page,
+            flags,
+            bytes.as_ptr(),
+            bytes.len() as i32,
+            wide.as_mut_ptr(),
+            needed,
+        );
+        if written <= 0 {
+            return None;
+        }
+        wide.truncate(written as usize);
+        Some(String::from_utf16_lossy(&wide))
     }
-    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[cfg(target_os = "windows")]
+fn decode_bsdtar_bytes(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    const CP_ACP: u32 = 0;
+    decode_windows_codepage(bytes, CP_ACP, 0)
+        .unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned())
 }
 
 #[cfg(not(target_os = "windows"))]
 fn decode_bsdtar_bytes(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Decode raw non-UTF-8 ZIP entry filename bytes.
+/// On Windows, prefers Shift-JIS (CP932, common in BOOTH Japanese archives) with strict validation
+/// before falling back to system ANSI (`CP_ACP`) and finally lossy UTF-8.
+fn decode_zip_name_bytes(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        const CP_SHIFT_JIS: u32 = 932;
+        const CP_ACP: u32 = 0;
+        const MB_ERR_INVALID_CHARS: u32 = 0x0000_0008;
+        if let Some(s) = decode_windows_codepage(bytes, CP_SHIFT_JIS, MB_ERR_INVALID_CHARS) {
+            return s;
+        }
+        if let Some(s) = decode_windows_codepage(bytes, CP_ACP, MB_ERR_INVALID_CHARS) {
+            return s;
+        }
+        if let Some(s) = decode_windows_codepage(bytes, CP_ACP, 0) {
+            return s;
+        }
+    }
     String::from_utf8_lossy(bytes).into_owned()
 }
 
@@ -926,6 +970,18 @@ pub fn list_unitypackage_assets(path: &Path) -> AppResult<Vec<UnityPackageAssetI
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_zip_name_bytes_handles_utf8_and_shift_jis() {
+        assert_eq!(decode_zip_name_bytes("説明書1.png".as_bytes()), "説明書1.png");
+        // Shift-JIS (CP932) bytes for "説明書1.png"
+        let sjis = [0x90u8, 0xE0, 0x96, 0xBE, 0x8F, 0x91, b'1', b'.', b'p', b'n', b'g'];
+        let decoded = decode_zip_name_bytes(&sjis);
+        #[cfg(target_os = "windows")]
+        assert_eq!(decoded, "説明書1.png");
+        #[cfg(not(target_os = "windows"))]
+        assert!(decoded.ends_with("1.png"));
+    }
 
     #[test]
     #[ignore]
