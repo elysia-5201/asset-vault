@@ -289,6 +289,7 @@ pub(super) async fn chat_in_thread(
                     let ts_short = chrono::Local::now().format("%m-%d %H:%M").to_string();
                     let snap_name = format!("AI 修改前 · {ts_short}");
                     let snap_note = format!("Auto snapshot before AI tool `{fn_name}`");
+                    let t_snap = Instant::now();
                     match crate::routes::domain_b::timeline::create_ai_prewrite_snapshot(
                         &state,
                         spp,
@@ -297,8 +298,36 @@ pub(super) async fn chat_in_thread(
                     )
                     .await
                     {
-                        Ok(_) => {
+                        Ok(val) => {
                             snapshot_taken_this_turn = true;
+                            let files = val.get("files").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let snap_label = match locale {
+                                "en-US" => "Pre-write auto-snapshot",
+                                "ja-JP" => "書き込み前の自動スナップショット",
+                                _ => "写前自动快照",
+                            };
+                            let snap_summary = match locale {
+                                "en-US" => format!("Saved snapshot \"{snap_name}\" ({files} files)"),
+                                "ja-JP" => format!("スナップショット「{snap_name}」を保存（{files} ファイル）"),
+                                _ => format!("已拍时间机器快照「{snap_name}」（{files} 个文件）"),
+                            };
+                            tool_log.push(json!({
+                                "name": "auto_time_machine_snapshot",
+                                "label": snap_label,
+                                "args": {
+                                    "snapshotId": val.get("id").cloned().unwrap_or(Value::Null),
+                                    "projectId": val.get("projectId").cloned().unwrap_or(Value::Null),
+                                    "name": val.get("name").cloned().unwrap_or_else(|| json!(snap_name)),
+                                    "files": files,
+                                    "storedBytes": val.get("storedBytes").cloned().unwrap_or(Value::Null),
+                                    "createdAt": val.get("createdAt").cloned().unwrap_or(Value::Null),
+                                },
+                                "ok": true,
+                                "status": "done",
+                                "summary": snap_summary,
+                                "durationMs": t_snap.elapsed().as_millis() as u64,
+                                "preview": truncate_str(&val.to_string(), 400),
+                            }));
                         }
                         Err(err_msg) => {
                             let msg = format!("Auto-snapshot failed; blocked Unity write: {err_msg}");

@@ -266,42 +266,63 @@ pub(super) async fn execute_read_tool(
                     .map(|(_, _, p)| p.clone())
                     .collect();
 
-                let tmp_dir = std::env::temp_dir().join(format!("av-readme-{}", Uuid::new_v4()));
-                let out_file = tmp_dir.join("readme.txt");
+                let data_dir = state.data_dir.clone();
                 let extract_res = tokio::task::spawn_blocking({
                     let ap = archive_path.clone();
                     let ep = entry_path.clone();
-                    let of = out_file.clone();
-                    let td = tmp_dir.clone();
-                    move || {
-                        let _ = std::fs::create_dir_all(&td);
+                    move || -> Result<(String, bool), AppError> {
+                        let targets = vec![(ap.clone(), ep.clone())];
+                        let cache_key =
+                            super::readme_cache::compute_cache_key("text", item_id, &targets);
+                        if let Some(ref key) = cache_key {
+                            if let Some(hit) = super::readme_cache::load_text_manual(&data_dir, key) {
+                                return Ok((hit.content, true));
+                            }
+                        }
+                        let tmp_dir =
+                            std::env::temp_dir().join(format!("av-readme-{}", Uuid::new_v4()));
+                        let out_file = tmp_dir.join("readme.txt");
+                        let _ = std::fs::create_dir_all(&tmp_dir);
                         let res = archive::extract_archive_entry_to_file(
                             StdPath::new(&ap),
                             &ep,
-                            &of,
+                            &out_file,
                             2 * 1024 * 1024,
                         )
-                        .and_then(|_| std::fs::read(&of).map_err(AppError::from));
-                        let _ = std::fs::remove_dir_all(&td);
-                        res
+                        .and_then(|_| std::fs::read(&out_file).map_err(AppError::from));
+                        let _ = std::fs::remove_dir_all(&tmp_dir);
+                        let bytes = res?;
+                        let text = decode_text_bytes(&bytes);
+                        if let Some(ref key) = cache_key {
+                            super::readme_cache::store_text_manual(&data_dir, key, &text);
+                        }
+                        Ok((text, false))
                     }
                 })
                 .await;
 
                 return match extract_res {
-                    Ok(Ok(bytes)) => {
-                        let text = decode_text_bytes(&bytes);
+                    Ok(Ok((text, from_cache))) => {
+                        let cache_tag = if from_cache {
+                            match locale {
+                                "en-US" => " (cached)",
+                                "ja-JP" => "（キャッシュ）",
+                                _ => "（命中缓存）",
+                            }
+                        } else {
+                            ""
+                        };
                         let summary = match locale {
                             "en-US" => format!(
-                                "Read \"{}\" from item #{item_id}",
+                                "Read \"{}\" from item #{item_id}{cache_tag}",
                                 truncate_str(&entry_path, 36)
                             ),
                             "ja-JP" => format!(
-                                "アイテム #{item_id} から「{}」を読み込み",
+                                "アイテム #{item_id} から「{}」を読み込み{cache_tag}",
                                 truncate_str(&entry_path, 36)
                             ),
                             _ => format!(
-                                "已读取素材 #{item_id} 包内说明「{}」",
+                                "已读取素材 #{item_id} 包内说明「{}」{cache_tag}",
                                 truncate_str(&entry_path, 36)
                             ),
                         };
@@ -312,6 +333,7 @@ pub(super) async fn execute_read_tool(
                                 "mode": "text",
                                 "itemId": item_id,
                                 "entryPath": entry_path,
+                                "cached": from_cache,
                                 "otherTextFiles": other_readmes,
                                 "imageReadmeFiles": image_readmes,
                                 "content": truncate_str(&text, 4800),
@@ -351,12 +373,30 @@ pub(super) async fn execute_read_tool(
                     .map(|(_, _, p)| p.clone())
                     .collect();
 
-                let tmp_dir =
-                    std::env::temp_dir().join(format!("av-readme-img-{}", Uuid::new_v4()));
+                let data_dir = state.data_dir.clone();
                 let extract_res = tokio::task::spawn_blocking({
-                    let td = tmp_dir.clone();
                     let sel = selected.clone();
                     move || {
+                        let cache_key =
+                            super::readme_cache::compute_cache_key("images", item_id, &sel);
+                        if let Some(ref key) = cache_key {
+                            if let Some(hit) =
+                                super::readme_cache::load_image_manual(&data_dir, key)
+                            {
+                                let vision_images: Vec<VisionImage> = hit
+                                    .images
+                                    .into_iter()
+                                    .map(|img| VisionImage {
+                                        label: img.label,
+                                        data_url: img.data_url,
+                                    })
+                                    .collect();
+                                return (vision_images, hit.skipped, true);
+                            }
+                        }
+
+                        let td =
+                            std::env::temp_dir().join(format!("av-readme-img-{}", Uuid::new_v4()));
                         let _ = std::fs::create_dir_all(&td);
                         let mut extracted: Vec<(String, String, Vec<u8>)> = Vec::new();
                         let mut skipped: Vec<Value> = Vec::new();
@@ -407,33 +447,59 @@ pub(super) async fn execute_read_tool(
                             let _ = std::fs::remove_file(&out_file);
                         }
                         let _ = std::fs::remove_dir_all(&td);
-                        (extracted, skipped)
+
+                        let mut vision_images = Vec::with_capacity(extracted.len());
+                        let mut cached_images = Vec::with_capacity(extracted.len());
+                        for (ep, mime, bytes) in extracted {
+                            let b64 = base64_encode(&bytes);
+                            let data_url = format!("data:{mime};base64,{b64}");
+                            cached_images.push(super::readme_cache::CachedVisionImage {
+                                label: ep.clone(),
+                                data_url: data_url.clone(),
+                            });
+                            vision_images.push(VisionImage {
+                                label: ep,
+                                data_url,
+                            });
+                        }
+                        if !cached_images.is_empty() {
+                            if let Some(ref key) = cache_key {
+                                super::readme_cache::store_image_manual(
+                                    &data_dir,
+                                    key,
+                                    &cached_images,
+                                    &skipped,
+                                );
+                            }
+                        }
+                        (vision_images, skipped, false)
                     }
                 })
                 .await;
 
                 return match extract_res {
-                    Ok((extracted, skipped)) if !extracted.is_empty() => {
-                        let mut vision_images = Vec::with_capacity(extracted.len());
-                        let mut extracted_paths = Vec::with_capacity(extracted.len());
-                        for (ep, mime, bytes) in extracted {
-                            let b64 = base64_encode(&bytes);
-                            vision_images.push(VisionImage {
-                                label: ep.clone(),
-                                data_url: format!("data:{mime};base64,{b64}"),
-                            });
-                            extracted_paths.push(ep);
-                        }
+                    Ok((vision_images, skipped, from_cache)) if !vision_images.is_empty() => {
+                        let extracted_paths: Vec<String> =
+                            vision_images.iter().map(|v| v.label.clone()).collect();
                         let count = vision_images.len();
+                        let cache_tag = if from_cache {
+                            match locale {
+                                "en-US" => " (cached)",
+                                "ja-JP" => "（キャッシュ）",
+                                _ => "（命中缓存）",
+                            }
+                        } else {
+                            ""
+                        };
                         let summary = match locale {
                             "en-US" => format!(
-                                "Extracted {count} image manual page(s) from item #{item_id} for vision reading"
+                                "Extracted {count} image manual page(s) from item #{item_id} for vision reading{cache_tag}"
                             ),
                             "ja-JP" => format!(
-                                "アイテム #{item_id} から画像説明書 {count} 枚を視覚読み込み用に抽出"
+                                "アイテム #{item_id} から画像説明書 {count} 枚を視覚読み込み用に抽出{cache_tag}"
                             ),
                             _ => format!(
-                                "已从素材 #{item_id} 压缩包提取 {count} 张图片版说明书供视觉识别"
+                                "已从素材 #{item_id} 压缩包提取 {count} 张图片版说明书供视觉识别{cache_tag}"
                             ),
                         };
                         Some(ExtraToolOutcome {
@@ -442,6 +508,7 @@ pub(super) async fn execute_read_tool(
                             result_json: json!({
                                 "mode": "images",
                                 "itemId": item_id,
+                                "cached": from_cache,
                                 "imageEntries": extracted_paths,
                                 "moreImageFiles": more_images,
                                 "skippedImages": skipped,
@@ -451,7 +518,7 @@ pub(super) async fn execute_read_tool(
                             vision_images,
                         })
                     }
-                    Ok((_, skipped)) => Some(ExtraToolOutcome {
+                    Ok((_, skipped, _)) => Some(ExtraToolOutcome {
                         ok: false,
                         summary: format!("提取素材 #{item_id} 图片版说明书失败"),
                         result_json: json!({

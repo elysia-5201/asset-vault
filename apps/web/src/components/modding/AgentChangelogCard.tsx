@@ -1,7 +1,13 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { describeError, pingUnityAsset, restoreUnitySceneBackup } from "../../api";
 import { useI18n } from "../../i18n";
 import { useWorkbenchT } from "../../i18n/modules/workbench";
+import {
+  getProjectTimelineJob,
+  startProjectTimelineJob,
+  type ProjectTimelineDiff,
+  type ProjectTimelineJob,
+} from "../../project-timeline-api";
 import type { AgentChangelogSummary } from "./agentChangelog";
 
 export type AgentChangelogCardProps = {
@@ -12,6 +18,68 @@ export type AgentChangelogCardProps = {
   onToast: (kind: "ok" | "bad" | "info", text: string) => void;
 };
 
+type TmRollbackPhase = "idle" | "comparing" | "confirming" | "restoring";
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new DOMException("Aborted", "AbortError"));
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function pollTimelineJob(
+  projectId: number,
+  jobId: string,
+  signal: AbortSignal,
+  onProgress: (job: ProjectTimelineJob) => void,
+): Promise<ProjectTimelineJob> {
+  for (;;) {
+    await sleepAbortable(500, signal);
+    const next = await getProjectTimelineJob(projectId, jobId, signal);
+    onProgress(next);
+    if (next.state === "done" || next.state === "failed") {
+      return next;
+    }
+  }
+}
+
+function timelinePhaseLabel(
+  phase: string | undefined,
+  tw: ReturnType<typeof useWorkbenchT>,
+): string {
+  switch (phase) {
+    case "queued":
+      return tw("tl.phase.queued");
+    case "checking":
+      return tw("tl.phase.checking");
+    case "capturing_before_restore":
+      return tw("tl.phase.capturing_before_restore");
+    case "staging":
+      return tw("tl.phase.staging");
+    case "verifying":
+      return tw("tl.phase.verifying");
+    case "swapping":
+      return tw("tl.phase.swapping");
+    case "cleanup":
+      return tw("tl.phase.cleanup");
+    case "complete":
+      return tw("tl.phase.complete");
+    default:
+      return tw("tl.phase.default");
+  }
+}
+
 export function AgentChangelogCard(props: AgentChangelogCardProps) {
   const { changelog, defaultOpen, unityConnected, projectPath, onToast } = props;
   const { t } = useI18n();
@@ -21,6 +89,21 @@ export function AgentChangelogCard(props: AgentChangelogCardProps) {
   const [pingingKey, setPingingKey] = useState<string | null>(null);
   const [confirmRollback, setConfirmRollback] = useState(false);
   const [rollingBack, setRollingBack] = useState(false);
+
+  const [tmPhase, setTmPhase] = useState<TmRollbackPhase>("idle");
+  const [tmDiff, setTmDiff] = useState<ProjectTimelineDiff | null>(null);
+  const [tmStatusText, setTmStatusText] = useState("");
+  const tmAbortRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      tmAbortRef.current?.abort();
+      tmAbortRef.current = null;
+    };
+  }, []);
 
   const handlePingAsset = async (assetPath: string) => {
     if (!unityConnected) {
@@ -89,7 +172,126 @@ export function AgentChangelogCard(props: AgentChangelogCardProps) {
     }
   };
 
+  const handleCancelTmRollback = () => {
+    tmAbortRef.current?.abort();
+    tmAbortRef.current = null;
+    setTmPhase("idle");
+    setTmDiff(null);
+    setTmStatusText("");
+  };
+
+  const handlePreviewTmRollback = async () => {
+    const snap = changelog.timeMachineSnapshot;
+    if (!snap || tmPhase !== "idle") return;
+    tmAbortRef.current?.abort();
+    const controller = new AbortController();
+    tmAbortRef.current = controller;
+    setTmPhase("comparing");
+    setTmDiff(null);
+    setTmStatusText(tw("ag.changelogTmComparing"));
+    try {
+      const started = await startProjectTimelineJob(snap.projectId, {
+        type: "compare",
+        from: snap.snapshotId,
+        to: "current",
+      });
+      const finalJob =
+        started.state === "done" || started.state === "failed"
+          ? started
+          : await pollTimelineJob(snap.projectId, started.id, controller.signal, (j) => {
+              if (mountedRef.current) {
+                setTmStatusText(timelinePhaseLabel(j.phase, tw));
+              }
+            });
+      if (!mountedRef.current || controller.signal.aborted) return;
+      if (finalJob.state === "failed") {
+        setTmPhase("idle");
+        setTmStatusText("");
+        onToast(
+          "bad",
+          tw("ag.changelogTmRollbackErr", {
+            err: finalJob.error || tw("tl.retryFallback"),
+          }),
+        );
+        return;
+      }
+      const diff = finalJob.result?.diff ?? null;
+      if (!diff || !diff.token) {
+        setTmPhase("idle");
+        setTmStatusText("");
+        onToast(
+          "bad",
+          tw("ag.changelogTmRollbackErr", { err: tw("tl.retryFallback") }),
+        );
+        return;
+      }
+      setTmDiff(diff);
+      setTmPhase("confirming");
+      setTmStatusText("");
+    } catch (e) {
+      if (!mountedRef.current || controller.signal.aborted) return;
+      setTmPhase("idle");
+      setTmDiff(null);
+      setTmStatusText("");
+      onToast("bad", tw("ag.changelogTmRollbackErr", { err: describeError(e) }));
+    }
+  };
+
+  const handleConfirmTmRollback = async () => {
+    const snap = changelog.timeMachineSnapshot;
+    if (!snap || tmPhase !== "confirming" || !tmDiff?.token) return;
+    tmAbortRef.current?.abort();
+    const controller = new AbortController();
+    tmAbortRef.current = controller;
+    setTmPhase("restoring");
+    setTmStatusText(tw("tl.phase.capturing_before_restore"));
+    try {
+      const started = await startProjectTimelineJob(snap.projectId, {
+        type: "restore",
+        snapshotId: snap.snapshotId,
+        token: tmDiff.token,
+      });
+      const finalJob =
+        started.state === "done" || started.state === "failed"
+          ? started
+          : await pollTimelineJob(snap.projectId, started.id, controller.signal, (j) => {
+              if (mountedRef.current) {
+                setTmStatusText(timelinePhaseLabel(j.phase, tw));
+              }
+            });
+      if (!mountedRef.current || controller.signal.aborted) return;
+      if (finalJob.state === "failed") {
+        setTmPhase("idle");
+        setTmDiff(null);
+        setTmStatusText("");
+        onToast(
+          "bad",
+          tw("ag.changelogTmRollbackErr", {
+            err: finalJob.error || tw("tl.retryFallback"),
+          }),
+        );
+        return;
+      }
+      setTmPhase("idle");
+      setTmDiff(null);
+      setTmStatusText("");
+      onToast(
+        "ok",
+        tw("ag.changelogTmRollbackDone", {
+          name: finalJob.result?.snapshot?.name || snap.name,
+        }),
+      );
+    } catch (e) {
+      if (!mountedRef.current || controller.signal.aborted) return;
+      setTmPhase("idle");
+      setTmDiff(null);
+      setTmStatusText("");
+      onToast("bad", tw("ag.changelogTmRollbackErr", { err: describeError(e) }));
+    }
+  };
+
   const hasTargets = changelog.assetPaths.length > 0 || changelog.scenePaths.length > 0;
+  const tmSnap = changelog.timeMachineSnapshot;
 
   return (
     <div className="agent-changelog-card">
@@ -103,8 +305,13 @@ export function AgentChangelogCard(props: AgentChangelogCardProps) {
           🛠️ {tw("ag.changelogTitle", { count: changelog.writes.length })}
         </span>
         <span className="agent-changelog-meta">
+          {tmSnap && (
+            <span className="agent-changelog-badge tm" title={tmSnap.name}>
+              ⏱️ {tmSnap.name}
+            </span>
+          )}
           {changelog.sceneBackup && (
-            <span className="agent-changelog-badge">
+            <span className="agent-changelog-badge" title={changelog.sceneBackup.backupName}>
               💾 {changelog.sceneBackup.backupName}
             </span>
           )}
@@ -159,6 +366,76 @@ export function AgentChangelogCard(props: AgentChangelogCardProps) {
                   );
                 })}
               </div>
+            </div>
+          )}
+
+          {tmSnap && (
+            <div className="agent-changelog-rollback">
+              <span className="agent-changelog-sublabel">
+                ⏱️ {tw("ag.changelogTmSnapLabel", {
+                  name: tmSnap.name,
+                  files: tmSnap.files ?? 0,
+                })}
+              </span>
+              {tmPhase === "idle" && (
+                <button
+                  type="button"
+                  className="btn tiny"
+                  title={tw("ag.changelogTmRollbackTip", { name: tmSnap.name })}
+                  onClick={() => void handlePreviewTmRollback()}
+                >
+                  ⏪ {tw("ag.changelogTmRollbackBtn")}
+                </button>
+              )}
+              {tmPhase === "comparing" && (
+                <div className="agent-changelog-confirm">
+                  <span className="agent-changelog-sublabel">
+                    {tmStatusText || tw("ag.changelogTmComparing")}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn tiny ghost"
+                    onClick={handleCancelTmRollback}
+                  >
+                    {t("common.cancel")}
+                  </button>
+                </div>
+              )}
+              {tmPhase === "confirming" && tmDiff && (
+                <div className="agent-changelog-confirm">
+                  <span className="agent-changelog-confirm-hint">
+                    {tmDiff.total === 0
+                      ? tw("ag.changelogTmNoDiff", { name: tmSnap.name })
+                      : tw("ag.changelogTmConfirm", {
+                          name: tmSnap.name,
+                          added: tmDiff.added,
+                          modified: tmDiff.modified,
+                          removed: tmDiff.removed,
+                        })}
+                  </span>
+                  {tmDiff.total > 0 && (
+                    <button
+                      type="button"
+                      className="btn tiny danger"
+                      onClick={() => void handleConfirmTmRollback()}
+                    >
+                      {t("common.confirm")}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn tiny ghost"
+                    onClick={handleCancelTmRollback}
+                  >
+                    {t("common.cancel")}
+                  </button>
+                </div>
+              )}
+              {tmPhase === "restoring" && (
+                <span className="agent-changelog-confirm-hint" role="status">
+                  ⏳ {tmStatusText || tw("tl.phase.default")}
+                </span>
+              )}
             </div>
           )}
 

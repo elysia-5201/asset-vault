@@ -8,9 +8,19 @@ export const UNITY_WRITE_TOOL_NAMES = new Set([
   "execute_unity_csharp",
 ]);
 
+export const AUTO_TIME_MACHINE_SNAPSHOT_TOOL = "auto_time_machine_snapshot";
+
 export interface SceneBackupRef {
   backupName: string;
   originalName: string;
+}
+
+export interface TimeMachineSnapshotRef {
+  snapshotId: string;
+  projectId: number;
+  name: string;
+  files?: number;
+  createdAt?: string;
 }
 
 export interface AgentChangelogWriteItem {
@@ -22,6 +32,7 @@ export interface AgentChangelogWriteItem {
 export interface AgentChangelogSummary {
   writes: AgentChangelogWriteItem[];
   sceneBackup: SceneBackupRef | null;
+  timeMachineSnapshot: TimeMachineSnapshotRef | null;
   assetPaths: string[];
   scenePaths: string[];
 }
@@ -63,6 +74,56 @@ export function parseSceneBackupFromSummary(summary: string): SceneBackupRef | n
   const originalName = deriveOriginalNameFromBackup(candidate);
   if (!originalName) return null;
   return { backupName: candidate, originalName };
+}
+
+function parseTimeMachineSnapshotObj(obj: unknown): TimeMachineSnapshotRef | null {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
+  const rec = obj as Record<string, unknown>;
+  const rawId = typeof rec.snapshotId === "string"
+    ? rec.snapshotId
+    : typeof rec.id === "string"
+      ? rec.id
+      : "";
+  const snapshotId = rawId.trim();
+  const projectId = typeof rec.projectId === "number" && Number.isInteger(rec.projectId) && rec.projectId > 0
+    ? rec.projectId
+    : 0;
+  const name = typeof rec.name === "string" ? rec.name.trim() : "";
+  if (!snapshotId || !projectId || !name) return null;
+  const files = typeof rec.files === "number" && Number.isFinite(rec.files) && rec.files >= 0
+    ? rec.files
+    : undefined;
+  const createdAt = typeof rec.createdAt === "string" && rec.createdAt.trim()
+    ? rec.createdAt.trim()
+    : undefined;
+  return {
+    snapshotId,
+    projectId,
+    name,
+    ...(files !== undefined ? { files } : {}),
+    ...(createdAt !== undefined ? { createdAt } : {}),
+  };
+}
+
+export function parseTimeMachineSnapshotFromToolCall(
+  tc: AgentToolCallRecord,
+): TimeMachineSnapshotRef | null {
+  if (!tc.ok || tc.name !== AUTO_TIME_MACHINE_SNAPSHOT_TOOL) return null;
+  const fromArgs = parseTimeMachineSnapshotObj(tc.args);
+  if (fromArgs) return fromArgs;
+  if (typeof tc.preview === "string") {
+    const trimmed = tc.preview.trim();
+    if (trimmed.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        const fromPreview = parseTimeMachineSnapshotObj(parsed);
+        if (fromPreview) return fromPreview;
+      } catch {
+        // Ignore truncated or non-JSON preview strings.
+      }
+    }
+  }
+  return null;
 }
 
 function collectAssetPathsFromText(text: string, out: Set<string>, limit: number): void {
@@ -126,6 +187,16 @@ export function extractAgentChangelog(message: AgentMessage): AgentChangelogSumm
   if (writeCalls.length === 0) return null;
 
   let sceneBackup: SceneBackupRef | null = null;
+  let timeMachineSnapshot: TimeMachineSnapshotRef | null = null;
+  for (const tc of calls) {
+    if (tc.name === AUTO_TIME_MACHINE_SNAPSHOT_TOOL) {
+      const parsed = parseTimeMachineSnapshotFromToolCall(tc);
+      if (parsed) {
+        timeMachineSnapshot = parsed;
+      }
+    }
+  }
+
   const assetPaths = new Set<string>();
   const scenePaths = new Set<string>();
   const writes: AgentChangelogWriteItem[] = [];
@@ -164,6 +235,7 @@ export function extractAgentChangelog(message: AgentMessage): AgentChangelogSumm
   return {
     writes,
     sceneBackup,
+    timeMachineSnapshot,
     assetPaths: Array.from(assetPaths),
     scenePaths: Array.from(scenePaths),
   };

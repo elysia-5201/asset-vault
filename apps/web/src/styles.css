@@ -2959,6 +2959,10 @@ body.mod-dragging-cursor, body.mod-dragging-cursor * { cursor: grabbing !importa
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.agent-changelog-badge.tm {
+  border-color: rgba(104, 164, 255, 0.45);
+  color: var(--accent);
+}
 .agent-changelog-body {
   padding: 6px 10px 8px;
   border-top: 1px solid var(--line);

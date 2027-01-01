@@ -4,6 +4,7 @@ import {
   deriveOriginalNameFromBackup,
   extractAgentChangelog,
   parseSceneBackupFromSummary,
+  parseTimeMachineSnapshotFromToolCall,
 } from "../../apps/web/src/components/modding/agentChangelog";
 import { formatSceneBackupTimestamp } from "../../apps/web/src/components/modding/AgentSceneBackupsDrawer";
 import type { AgentMessage } from "../../apps/web/src/types";
@@ -44,6 +45,84 @@ describe("parseSceneBackupFromSummary & deriveOriginalNameFromBackup", () => {
   });
 });
 
+describe("parseTimeMachineSnapshotFromToolCall", () => {
+  test("parses structured args from auto_time_machine_snapshot", () => {
+    assert.deepEqual(
+      parseTimeMachineSnapshotFromToolCall({
+        name: "auto_time_machine_snapshot",
+        ok: true,
+        summary: "已拍时间机器快照「AI 修改前 · 01-01 12:30」（420 个文件）",
+        args: {
+          snapshotId: "snap-abc-123",
+          projectId: 7,
+          name: "AI 修改前 · 01-01 12:30",
+          files: 420,
+          createdAt: "2027-01-01T12:30:00Z",
+        },
+      }),
+      {
+        snapshotId: "snap-abc-123",
+        projectId: 7,
+        name: "AI 修改前 · 01-01 12:30",
+        files: 420,
+        createdAt: "2027-01-01T12:30:00Z",
+      },
+    );
+  });
+
+  test("falls back to parsing legacy JSON preview when args is absent", () => {
+    assert.deepEqual(
+      parseTimeMachineSnapshotFromToolCall({
+        name: "auto_time_machine_snapshot",
+        ok: true,
+        summary: "Saved snapshot",
+        preview: JSON.stringify({
+          id: "snap-legacy-9",
+          projectId: 3,
+          name: "AI 修改前 · 12-31 23:50",
+          files: 88,
+        }),
+      }),
+      {
+        snapshotId: "snap-legacy-9",
+        projectId: 3,
+        name: "AI 修改前 · 12-31 23:50",
+        files: 88,
+      },
+    );
+  });
+
+  test("returns null for failed, malformed, or unrelated tool calls", () => {
+    assert.equal(
+      parseTimeMachineSnapshotFromToolCall({
+        name: "auto_time_machine_snapshot",
+        ok: false,
+        summary: "Snapshot failed",
+        args: { snapshotId: "s1", projectId: 1, name: "x" },
+      }),
+      null,
+    );
+    assert.equal(
+      parseTimeMachineSnapshotFromToolCall({
+        name: "auto_time_machine_snapshot",
+        ok: true,
+        summary: "Truncated",
+        preview: '{"id":"s1","projectId":1',
+      }),
+      null,
+    );
+    assert.equal(
+      parseTimeMachineSnapshotFromToolCall({
+        name: "unity_fix_materials",
+        ok: true,
+        summary: "ok",
+        args: { snapshotId: "s1", projectId: 1, name: "x" },
+      }),
+      null,
+    );
+  });
+});
+
 describe("extractAgentChangelog", () => {
   test("returns null for read-only or user messages", () => {
     const userMsg = makeAssistantMsg({ role: "user" });
@@ -58,11 +137,23 @@ describe("extractAgentChangelog", () => {
     assert.equal(extractAgentChangelog(readonlyMsg), null);
   });
 
-  test("extracts write operations, scene backup, deduplicated Unity asset paths, and scene paths", () => {
+  test("extracts write operations, Time Machine snapshot, scene backup, deduplicated Unity asset paths, and scene paths", () => {
     const msg = makeAssistantMsg({
       content:
         "已修复 `Assets/Manuka/Materials/Hair.mat` 与 `Assets/Manuka/Materials/Body.mat`，并配置 `Assets/Outfits/Coat.prefab`。",
       toolCalls: [
+        {
+          name: "auto_time_machine_snapshot",
+          label: "写前自动快照",
+          ok: true,
+          summary: "已拍时间机器快照「AI 修改前 · 01-01 12:30」（512 个文件）",
+          args: {
+            snapshotId: "snap-512",
+            projectId: 4,
+            name: "AI 修改前 · 01-01 12:30",
+            files: 512,
+          },
+        },
         {
           name: "unity_backup_avatar_in_scene",
           label: "场景备份",
@@ -86,6 +177,12 @@ describe("extractAgentChangelog", () => {
     const cl = extractAgentChangelog(msg);
     assert.ok(cl);
     assert.equal(cl.writes.length, 2);
+    assert.deepEqual(cl.timeMachineSnapshot, {
+      snapshotId: "snap-512",
+      projectId: 4,
+      name: "AI 修改前 · 01-01 12:30",
+      files: 512,
+    });
     assert.deepEqual(cl.sceneBackup, {
       backupName: "Manuka(20261231012045)",
       originalName: "Manuka",

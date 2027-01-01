@@ -1452,7 +1452,7 @@ pub(super) async fn chat_in_thread_stream(
                                     )
                                     .await;
                                 let snap_ms = t_snap.elapsed().as_millis() as u64;
-                                let (snap_ok, snap_summary, snap_preview) = match snap_res {
+                                let (snap_ok, snap_summary, snap_preview, snap_args) = match snap_res {
                                     Ok(val) => {
                                         snapshot_taken_this_turn = true;
                                         let files =
@@ -1468,7 +1468,15 @@ pub(super) async fn chat_in_thread_stream(
                                                 "已拍时间机器快照「{snap_name}」（{files} 个文件）"
                                             ),
                                         };
-                                        (true, sum, val.to_string())
+                                        let meta = json!({
+                                            "snapshotId": val.get("id").cloned().unwrap_or(Value::Null),
+                                            "projectId": val.get("projectId").cloned().unwrap_or(Value::Null),
+                                            "name": val.get("name").cloned().unwrap_or_else(|| json!(snap_name)),
+                                            "files": files,
+                                            "storedBytes": val.get("storedBytes").cloned().unwrap_or(Value::Null),
+                                            "createdAt": val.get("createdAt").cloned().unwrap_or(Value::Null),
+                                        });
+                                        (true, sum, val.to_string(), Some(meta))
                                     }
                                     Err(err_msg) => {
                                         let sum = match locale {
@@ -1481,10 +1489,10 @@ pub(super) async fn chat_in_thread_stream(
                                             _ => format!("自动快照失败，已拦截 Unity 写入：{err_msg}"),
                                         };
                                         snapshot_block_err = Some(err_msg.clone());
-                                        (false, sum, err_msg)
+                                        (false, sum, err_msg, None)
                                     }
                                 };
-                                let snap_rec = json!({
+                                let mut snap_rec = json!({
                                     "id": snap_step_id,
                                     "kind": "tool",
                                     "name": "auto_time_machine_snapshot",
@@ -1495,6 +1503,9 @@ pub(super) async fn chat_in_thread_stream(
                                     "durationMs": snap_ms,
                                     "preview": truncate_str(&snap_preview, 400),
                                 });
+                                if let Some(meta) = snap_args {
+                                    snap_rec["args"] = meta;
+                                }
                                 run_bg.emit("step", &snap_rec);
                                 tool_log.push(snap_rec);
                             }

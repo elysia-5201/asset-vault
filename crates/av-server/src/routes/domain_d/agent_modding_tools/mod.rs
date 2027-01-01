@@ -1,6 +1,7 @@
 mod definitions;
 mod prompt;
 mod read_tools;
+mod readme_cache;
 mod write_tools;
 #[cfg(test)]
 mod tests;
