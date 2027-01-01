@@ -267,12 +267,12 @@ pub(super) async fn execute_read_tool(
                     .collect();
 
                 let data_dir = state.data_dir.clone();
+                const TEXT_LIMIT_CHARS: usize = 4800;
+                const TEXT_LIMIT_BYTES: u64 = 2 * 1024 * 1024;
                 let extract_res = tokio::task::spawn_blocking({
                     let ap = archive_path.clone();
                     let ep = entry_path.clone();
                     move || -> Result<(String, bool), AppError> {
-                        const TEXT_LIMIT_CHARS: usize = 4800;
-                        const TEXT_LIMIT_BYTES: u64 = 2 * 1024 * 1024;
                         let limits_tag = format!("txt-{TEXT_LIMIT_CHARS}-{TEXT_LIMIT_BYTES}");
                         let targets = vec![(ap.clone(), ep.clone())];
                         let cache_key = super::readme_cache::compute_cache_key(
@@ -343,7 +343,7 @@ pub(super) async fn execute_read_tool(
                                 "cached": from_cache,
                                 "otherTextFiles": other_readmes,
                                 "imageReadmeFiles": image_readmes,
-                                "content": truncate_str(&text, 4800),
+                                "content": truncate_str(&text, TEXT_LIMIT_CHARS),
                             }),
                             screenshot_url: None,
                             vision_images: Vec::new(),

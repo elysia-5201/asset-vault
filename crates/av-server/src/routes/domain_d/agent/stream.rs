@@ -1416,18 +1416,14 @@ pub(super) async fn chat_in_thread_stream(
                             && !snapshot_taken_this_turn
                             && agent_modding_tools::is_unity_write_tool(&fn_name)
                         {
+                            step_seq += 1;
+                            let snap_step_id = format!("tool-snap-{step_seq}");
+                            let snap_label = super::chat_sync::auto_snapshot_label(locale);
                             if let Some(spp) = ctx_project_path
                                 .as_deref()
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
                             {
-                                step_seq += 1;
-                                let snap_step_id = format!("tool-snap-{step_seq}");
-                                let snap_label = match locale {
-                                    "en-US" => "Auto-create Time Machine safety snapshot",
-                                    "ja-JP" => "タイムマシン安全スナップショットを自動作成",
-                                    _ => "自动创建时间机器安全快照（防改炸）",
-                                };
                                 run_bg.emit(
                                     "step",
                                     &json!({
@@ -1438,13 +1434,7 @@ pub(super) async fn chat_in_thread_stream(
                                         "status": "running",
                                     }),
                                 );
-                                let ts_short =
-                                    chrono::Local::now().format("%m-%d %H:%M").to_string();
-                                let snap_name = match locale {
-                                    "en-US" => format!("Before AI edit · {ts_short}"),
-                                    "ja-JP" => format!("AI 編集前 · {ts_short}"),
-                                    _ => format!("AI 修改前 · {ts_short}"),
-                                };
+                                let snap_name = super::chat_sync::auto_snapshot_default_name(locale);
                                 let snap_note = format!("Auto snapshot before AI tool `{fn_name}`");
                                 let t_snap = Instant::now();
                                 let snap_res =
@@ -1459,54 +1449,18 @@ pub(super) async fn chat_in_thread_stream(
                                 let (snap_ok, snap_summary, snap_preview, snap_args) = match snap_res {
                                     Ok(val) => {
                                         snapshot_taken_this_turn = true;
-                                        let files = val.get("files").and_then(|v| v.as_u64());
-                                        let actual_name = val
-                                            .get("name")
-                                            .and_then(|v| v.as_str())
-                                            .map(str::trim)
-                                            .filter(|s| !s.is_empty())
-                                            .unwrap_or(&snap_name);
-                                        let files_num = files.unwrap_or(0);
-                                        let sum = match locale {
-                                            "en-US" => format!(
-                                                "Saved snapshot \"{actual_name}\" ({files_num} files)"
-                                            ),
-                                            "ja-JP" => format!(
-                                                "スナップショット「{actual_name}」を保存（{files_num} ファイル）"
-                                            ),
-                                            _ => format!(
-                                                "已拍时间机器快照「{actual_name}」（{files_num} 个文件）"
-                                            ),
-                                        };
-                                        let mut meta = serde_json::Map::new();
-                                        if let Some(id) = val.get("id").filter(|v| !v.is_null()) {
-                                            meta.insert("snapshotId".to_string(), id.clone());
-                                        }
-                                        if let Some(pid) = val.get("projectId").filter(|v| !v.is_null()) {
-                                            meta.insert("projectId".to_string(), pid.clone());
-                                        }
-                                        meta.insert("name".to_string(), json!(actual_name));
-                                        if let Some(f) = files {
-                                            meta.insert("files".to_string(), json!(f));
-                                        }
-                                        if let Some(sb) = val.get("storedBytes").filter(|v| !v.is_null()) {
-                                            meta.insert("storedBytes".to_string(), sb.clone());
-                                        }
-                                        if let Some(ca) = val.get("createdAt").filter(|v| !v.is_null()) {
-                                            meta.insert("createdAt".to_string(), ca.clone());
-                                        }
+                                        let (sum, meta) =
+                                            super::chat_sync::build_auto_snapshot_success_fields(
+                                                locale,
+                                                &val,
+                                                &snap_name,
+                                            );
                                         (true, sum, val.to_string(), Some(Value::Object(meta)))
                                     }
                                     Err(err_msg) => {
-                                        let sum = match locale {
-                                            "en-US" => format!(
-                                                "Auto-snapshot failed; blocked Unity write: {err_msg}"
-                                            ),
-                                            "ja-JP" => format!(
-                                                "自動スナップショットに失敗したため書き込みをブロック: {err_msg}"
-                                            ),
-                                            _ => format!("自动快照失败，已拦截 Unity 写入：{err_msg}"),
-                                        };
+                                        let sum = super::chat_sync::auto_snapshot_fail_summary(
+                                            locale, &err_msg,
+                                        );
                                         snapshot_block_err = Some(err_msg.clone());
                                         (false, sum, err_msg, None)
                                     }
@@ -1527,6 +1481,25 @@ pub(super) async fn chat_in_thread_stream(
                                 }
                                 run_bg.emit("step", &snap_rec);
                                 tool_log.push(snap_rec);
+                            } else {
+                                let err_msg =
+                                    super::chat_sync::auto_snapshot_missing_project_msg(locale);
+                                let sum =
+                                    super::chat_sync::auto_snapshot_fail_summary(locale, err_msg);
+                                snapshot_block_err = Some(err_msg.to_string());
+                                let snap_rec = json!({
+                                    "id": snap_step_id,
+                                    "kind": "tool",
+                                    "name": "auto_time_machine_snapshot",
+                                    "label": snap_label,
+                                    "ok": false,
+                                    "status": "error",
+                                    "summary": sum,
+                                    "durationMs": 0u64,
+                                    "preview": truncate_str(err_msg, 400),
+                                });
+                                run_bg.emit("step", &snap_rec);
+                                tool_log.push(snap_rec);
                             }
                         }
 
@@ -1538,15 +1511,8 @@ pub(super) async fn chat_in_thread_stream(
                             outcome_vision_images,
                             duration_ms,
                         ) = if let Some(err_msg) = snapshot_block_err {
-                            let blocked_summary = match locale {
-                                "en-US" => format!(
-                                    "Blocked Unity write because pre-write auto-snapshot failed: {err_msg}"
-                                ),
-                                "ja-JP" => format!(
-                                    "書き込み前の自動スナップショットに失敗したため Unity 書き込みをブロックしました: {err_msg}"
-                                ),
-                                _ => format!("已拦截 Unity 写入：写前自动快照失败（{err_msg}）"),
-                            };
+                            let blocked_summary =
+                                super::chat_sync::auto_snapshot_blocked_summary(locale, &err_msg);
                             (
                                 false,
                                 blocked_summary,

@@ -234,3 +234,37 @@ describe("formatSceneBackupTimestamp", () => {
     assert.equal(formatSceneBackupTimestamp("invalid"), "invalid");
   });
 });
+
+test("extractAgentChangelog ignores snapshots captured after the first write", () => {
+  const msg = {
+    id: 103,
+    threadId: 1,
+    createdAt: "2027-01-01T00:00:00Z",
+    role: "assistant" as const,
+    content: "edited then snapshotted",
+    toolCalls: [
+      {
+        name: "unity_fix_materials",
+        label: "Modify material",
+        ok: true,
+        summary: "Updated material",
+      },
+      {
+        name: "auto_time_machine_snapshot",
+        label: "Auto snapshot",
+        ok: true,
+        args: {
+          snapshotId: "snap-after-write",
+          projectId: 7,
+          name: "After first write",
+          files: 20,
+        },
+        summary: "Saved snapshot",
+      },
+    ],
+  };
+
+  const summary = extractAgentChangelog(msg);
+  assert.ok(summary);
+  assert.equal(summary.timeMachineSnapshot, null);
+});

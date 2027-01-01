@@ -16,7 +16,6 @@ export type AgentChangelogCardProps = {
   unityConnected: boolean;
   projectPath: string;
   onToast: (kind: "ok" | "bad" | "info", text: string) => void;
-  onTmRestored?: () => void;
 };
 
 type TmRollbackPhase = "idle" | "comparing" | "confirming" | "restoring";
@@ -107,7 +106,7 @@ function timelinePhaseLabel(
 }
 
 export function AgentChangelogCard(props: AgentChangelogCardProps) {
-  const { changelog, defaultOpen, unityConnected, projectPath, onToast, onTmRestored } = props;
+  const { changelog, defaultOpen, unityConnected, projectPath, onToast } = props;
   const { t } = useI18n();
   const tw = useWorkbenchT();
 
@@ -367,7 +366,6 @@ export function AgentChangelogCard(props: AgentChangelogCardProps) {
           name: finalJob.result?.snapshot?.name || snap.name,
         }),
       );
-      onTmRestored?.();
     } catch (e) {
       if (!mountedRef.current || controller.signal.aborted) return;
       setTmPhase("idle");
@@ -481,8 +479,29 @@ export function AgentChangelogCard(props: AgentChangelogCardProps) {
                   ⏪ {tw("ag.changelogTmRollbackBtn")}
                 </button>
               )}
+              <span
+                role="status"
+                aria-live="polite"
+                style={{
+                  position: "absolute",
+                  width: 1,
+                  height: 1,
+                  padding: 0,
+                  margin: -1,
+                  overflow: "hidden",
+                  clip: "rect(0, 0, 0, 0)",
+                  whiteSpace: "nowrap",
+                  border: 0,
+                }}
+              >
+                {tmPhase === "comparing"
+                  ? (tmStatusText || tw("ag.changelogTmComparing"))
+                  : tmPhase === "restoring"
+                    ? (tmStatusText || tw("tl.phase.default"))
+                    : ""}
+              </span>
               {tmPhase === "comparing" && (
-                <div className="agent-changelog-confirm" aria-live="polite">
+                <div className="agent-changelog-confirm">
                   <span className="agent-changelog-sublabel">
                     {tmStatusText || tw("ag.changelogTmComparing")}
                   </span>
@@ -522,7 +541,7 @@ export function AgentChangelogCard(props: AgentChangelogCardProps) {
                 </div>
               )}
               {tmPhase === "restoring" && (
-                <span className="agent-changelog-confirm-hint" role="status" aria-live="polite">
+                <span className="agent-changelog-confirm-hint">
                   ⏳ {tmStatusText || tw("tl.phase.default")}
                 </span>
               )}

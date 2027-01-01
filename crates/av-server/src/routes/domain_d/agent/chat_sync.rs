@@ -224,6 +224,31 @@ pub(super) async fn chat_in_thread(
                 let label = tool_display_label(&fn_name, &parsed_args, locale);
                 let t0 = Instant::now();
                 let is_write = agent_modding_tools::is_unity_write_tool(&fn_name);
+                if is_write && !cfg.allow_unity_write {
+                    let msg = "Unity write tools are disabled (allowUnityWrite is false).";
+                    let err_json = json!({
+                        "error": "WRITE_POLICY_DENIED",
+                        "policy": cfg.write_policy.as_str(),
+                        "message": msg,
+                    });
+                    let preview = truncate_str(&err_json.to_string(), 600);
+                    tool_log.push(json!({
+                        "name": fn_name,
+                        "label": label,
+                        "args": parsed_args,
+                        "ok": false,
+                        "status": "error",
+                        "summary": msg,
+                        "durationMs": t0.elapsed().as_millis() as u64,
+                        "preview": preview,
+                    }));
+                    llm_messages.push(json!({
+                        "role": "tool",
+                        "tool_call_id": tc_id,
+                        "content": truncate_str(&err_json.to_string(), 6000),
+                    }));
+                    continue;
+                }
                 if is_write && cfg.write_policy != UnityWritePolicy::Auto {
                     let msg = match cfg.write_policy {
                         UnityWritePolicy::Approve => {
@@ -258,16 +283,29 @@ pub(super) async fn chat_in_thread(
                     continue;
                 }
 
-                if is_write && cfg.auto_snapshot && !snapshot_taken_this_turn {
+                if is_write && cfg.allow_unity_write && cfg.auto_snapshot && !snapshot_taken_this_turn {
+                    let snap_label = auto_snapshot_label(locale);
                     let Some(spp) = ctx_project_path
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     else {
-                        let msg = "Auto-snapshot failed: Unity projectPath is required before writing in auto-snapshot mode";
+                        let err_msg = auto_snapshot_missing_project_msg(locale);
+                        let snap_summary = auto_snapshot_fail_summary(locale, err_msg);
+                        let blocked_summary = auto_snapshot_blocked_summary(locale, err_msg);
+                        tool_log.push(json!({
+                            "kind": "tool",
+                            "name": "auto_time_machine_snapshot",
+                            "label": snap_label,
+                            "ok": false,
+                            "status": "error",
+                            "summary": snap_summary,
+                            "durationMs": 0u64,
+                            "preview": truncate_str(err_msg, 400),
+                        }));
                         let err_json = json!({
                             "error": "AUTO_SNAPSHOT_FAILED",
-                            "message": msg,
+                            "message": format!("Auto-snapshot failed before Unity write: {err_msg}"),
                         });
                         tool_log.push(json!({
                             "name": fn_name,
@@ -275,7 +313,7 @@ pub(super) async fn chat_in_thread(
                             "args": parsed_args,
                             "ok": false,
                             "status": "error",
-                            "summary": msg,
+                            "summary": blocked_summary,
                             "durationMs": t0.elapsed().as_millis() as u64,
                             "preview": truncate_str(&err_json.to_string(), 600),
                         }));
@@ -286,12 +324,7 @@ pub(super) async fn chat_in_thread(
                         }));
                         continue;
                     };
-                    let ts_short = chrono::Local::now().format("%m-%d %H:%M").to_string();
-                    let snap_name = match locale {
-                        "en-US" => format!("Before AI edit · {ts_short}"),
-                        "ja-JP" => format!("AI 編集前 · {ts_short}"),
-                        _ => format!("AI 修改前 · {ts_short}"),
-                    };
+                    let snap_name = auto_snapshot_default_name(locale);
                     let snap_note = format!("Auto snapshot before AI tool `{fn_name}`");
                     let t_snap = Instant::now();
                     match crate::routes::domain_b::timeline::create_ai_prewrite_snapshot(
@@ -304,41 +337,8 @@ pub(super) async fn chat_in_thread(
                     {
                         Ok(val) => {
                             snapshot_taken_this_turn = true;
-                            let files = val.get("files").and_then(|v| v.as_u64());
-                            let actual_name = val
-                                .get("name")
-                                .and_then(|v| v.as_str())
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or(&snap_name);
-                            let files_num = files.unwrap_or(0);
-                            let snap_label = match locale {
-                                "en-US" => "Pre-write auto-snapshot",
-                                "ja-JP" => "書き込み前の自動スナップショット",
-                                _ => "写前自动快照",
-                            };
-                            let snap_summary = match locale {
-                                "en-US" => format!("Saved snapshot \"{actual_name}\" ({files_num} files)"),
-                                "ja-JP" => format!("スナップショット「{actual_name}」を保存（{files_num} ファイル）"),
-                                _ => format!("已拍时间机器快照「{actual_name}」（{files_num} 个文件）"),
-                            };
-                            let mut meta = serde_json::Map::new();
-                            if let Some(id) = val.get("id").filter(|v| !v.is_null()) {
-                                meta.insert("snapshotId".to_string(), id.clone());
-                            }
-                            if let Some(pid) = val.get("projectId").filter(|v| !v.is_null()) {
-                                meta.insert("projectId".to_string(), pid.clone());
-                            }
-                            meta.insert("name".to_string(), json!(actual_name));
-                            if let Some(f) = files {
-                                meta.insert("files".to_string(), json!(f));
-                            }
-                            if let Some(sb) = val.get("storedBytes").filter(|v| !v.is_null()) {
-                                meta.insert("storedBytes".to_string(), sb.clone());
-                            }
-                            if let Some(ca) = val.get("createdAt").filter(|v| !v.is_null()) {
-                                meta.insert("createdAt".to_string(), ca.clone());
-                            }
+                            let (snap_summary, meta) =
+                                build_auto_snapshot_success_fields(locale, &val, &snap_name);
                             tool_log.push(json!({
                                 "kind": "tool",
                                 "name": "auto_time_machine_snapshot",
@@ -352,10 +352,22 @@ pub(super) async fn chat_in_thread(
                             }));
                         }
                         Err(err_msg) => {
-                            let msg = format!("Auto-snapshot failed; blocked Unity write: {err_msg}");
+                            let snap_ms = t_snap.elapsed().as_millis() as u64;
+                            let snap_summary = auto_snapshot_fail_summary(locale, &err_msg);
+                            let blocked_summary = auto_snapshot_blocked_summary(locale, &err_msg);
+                            tool_log.push(json!({
+                                "kind": "tool",
+                                "name": "auto_time_machine_snapshot",
+                                "label": snap_label,
+                                "ok": false,
+                                "status": "error",
+                                "summary": snap_summary,
+                                "durationMs": snap_ms,
+                                "preview": truncate_str(&err_msg, 400),
+                            }));
                             let err_json = json!({
                                 "error": "AUTO_SNAPSHOT_FAILED",
-                                "message": msg,
+                                "message": format!("Auto-snapshot failed before Unity write: {err_msg}"),
                             });
                             tool_log.push(json!({
                                 "name": fn_name,
@@ -363,7 +375,7 @@ pub(super) async fn chat_in_thread(
                                 "args": parsed_args,
                                 "ok": false,
                                 "status": "error",
-                                "summary": msg,
+                                "summary": blocked_summary,
                                 "durationMs": t0.elapsed().as_millis() as u64,
                                 "preview": truncate_str(&err_json.to_string(), 600),
                             }));
@@ -556,3 +568,86 @@ pub(super) fn process_raw_attachments(
     Ok((stored_attachments, turn_image_data_urls, attached_item_ids))
 }
 
+
+pub(super) fn auto_snapshot_label(locale: &str) -> &'static str {
+    match locale {
+        "en-US" => "Auto-create Time Machine safety snapshot",
+        "ja-JP" => "タイムマシン安全スナップショットを自動作成",
+        _ => "自动创建时间机器安全快照（防改炸）",
+    }
+}
+
+pub(super) fn auto_snapshot_default_name(locale: &str) -> String {
+    let ts_short = chrono::Local::now().format("%m-%d %H:%M").to_string();
+    match locale {
+        "en-US" => format!("Before AI edit · {ts_short}"),
+        "ja-JP" => format!("AI 編集前 · {ts_short}"),
+        _ => format!("AI 修改前 · {ts_short}"),
+    }
+}
+
+pub(super) fn auto_snapshot_missing_project_msg(locale: &str) -> &'static str {
+    match locale {
+        "en-US" => "Unity projectPath is required before writing in auto-snapshot mode",
+        "ja-JP" => "自動スナップショットモードで書き込むには Unity プロジェクトパスが必要です",
+        _ => "自动快照模式下执行写入前必须先指定 Unity 工程路径",
+    }
+}
+
+pub(super) fn auto_snapshot_fail_summary(locale: &str, err_msg: &str) -> String {
+    match locale {
+        "en-US" => format!("Auto-snapshot failed; blocked Unity write: {err_msg}"),
+        "ja-JP" => format!("自動スナップショットに失敗したため書き込みをブロック: {err_msg}"),
+        _ => format!("自动快照失败，已拦截 Unity 写入：{err_msg}"),
+    }
+}
+
+pub(super) fn auto_snapshot_blocked_summary(locale: &str, err_msg: &str) -> String {
+    match locale {
+        "en-US" => format!("Blocked Unity write because pre-write auto-snapshot failed: {err_msg}"),
+        "ja-JP" => format!(
+            "書き込み前の自動スナップショットに失敗したため Unity 書き込みをブロックしました: {err_msg}"
+        ),
+        _ => format!("已拦截 Unity 写入：写前自动快照失败（{err_msg}）"),
+    }
+}
+
+pub(super) fn build_auto_snapshot_success_fields(
+    locale: &str,
+    val: &Value,
+    fallback_name: &str,
+) -> (String, serde_json::Map<String, Value>) {
+    let files = val.get("files").and_then(|v| v.as_u64());
+    let actual_name = val
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_name);
+    let summary = match (locale, files) {
+        ("en-US", Some(n)) => format!("Saved snapshot \"{actual_name}\" ({n} files)"),
+        ("en-US", None) => format!("Saved snapshot \"{actual_name}\""),
+        ("ja-JP", Some(n)) => format!("スナップショット「{actual_name}」を保存（{n} ファイル）"),
+        ("ja-JP", None) => format!("スナップショット「{actual_name}」を保存"),
+        (_, Some(n)) => format!("已拍时间机器快照「{actual_name}」（{n} 个文件）"),
+        (_, None) => format!("已拍时间机器快照「{actual_name}」"),
+    };
+    let mut meta = serde_json::Map::new();
+    if let Some(id) = val.get("id").filter(|v| !v.is_null()) {
+        meta.insert("snapshotId".to_string(), id.clone());
+    }
+    if let Some(pid) = val.get("projectId").filter(|v| !v.is_null()) {
+        meta.insert("projectId".to_string(), pid.clone());
+    }
+    meta.insert("name".to_string(), json!(actual_name));
+    if let Some(f) = files {
+        meta.insert("files".to_string(), json!(f));
+    }
+    if let Some(sb) = val.get("storedBytes").filter(|v| !v.is_null()) {
+        meta.insert("storedBytes".to_string(), sb.clone());
+    }
+    if let Some(ca) = val.get("createdAt").filter(|v| !v.is_null()) {
+        meta.insert("createdAt".to_string(), ca.clone());
+    }
+    (summary, meta)
+}

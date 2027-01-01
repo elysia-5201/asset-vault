@@ -97,38 +97,69 @@ fn entry_path(data_dir: &Path, key: &str) -> Option<PathBuf> {
     Some(cache_dir(data_dir).join(format!("{key}.json")))
 }
 
-fn read_bounded_cache_file(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+fn is_same_regular_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    if !a.file_type().is_file() || !b.file_type().is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        a.dev() == b.dev() && a.ino() == b.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        a.len() == b.len() && a.modified().ok() == b.modified().ok()
+    }
+}
+
+fn remove_cache_file_if_same(path: &Path, expected: &std::fs::Metadata) {
+    let _guard = write_lock().lock().unwrap_or_else(|e| e.into_inner());
+    if let Ok(current) = std::fs::symlink_metadata(path) {
+        if is_same_regular_file(&current, expected) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn read_bounded_cache_file(path: &Path, max_bytes: u64) -> Option<(Vec<u8>, std::fs::Metadata)> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     if !meta.file_type().is_file() {
         return None;
     }
     if meta.len() > max_bytes {
-        let _ = std::fs::remove_file(path);
+        remove_cache_file_if_same(path, &meta);
         return None;
     }
     let file = std::fs::File::open(path).ok()?;
-    let mut buf = Vec::with_capacity(meta.len().min(max_bytes) as usize);
+    let opened_meta = file.metadata().ok()?;
+    if !is_same_regular_file(&meta, &opened_meta) {
+        return None;
+    }
+    if opened_meta.len() > max_bytes {
+        remove_cache_file_if_same(path, &opened_meta);
+        return None;
+    }
+    let mut buf = Vec::with_capacity(opened_meta.len().min(max_bytes) as usize);
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
         .ok()?;
     if buf.len() as u64 > max_bytes {
-        let _ = std::fs::remove_file(path);
+        remove_cache_file_if_same(path, &opened_meta);
         return None;
     }
-    Some(buf)
+    Some((buf, opened_meta))
 }
 
 pub(super) fn load_image_manual(data_dir: &Path, key: &str) -> Option<CachedImageManual> {
     let path = entry_path(data_dir, key)?;
-    let raw = read_bounded_cache_file(&path, MAX_CACHE_FILE_BYTES)?;
+    let (raw, meta) = read_bounded_cache_file(&path, MAX_CACHE_FILE_BYTES)?;
     match serde_json::from_slice::<CachedImageManual>(&raw) {
         Ok(parsed) if parsed.version == CACHE_SCHEMA_VERSION && !parsed.images.is_empty() => {
             Some(parsed)
         }
         Ok(_) => None,
         Err(_) => {
-            let _guard = write_lock().lock().unwrap_or_else(|e| e.into_inner());
-            let _ = std::fs::remove_file(&path);
+            remove_cache_file_if_same(&path, &meta);
             None
         }
     }
@@ -136,13 +167,12 @@ pub(super) fn load_image_manual(data_dir: &Path, key: &str) -> Option<CachedImag
 
 pub(super) fn load_text_manual(data_dir: &Path, key: &str) -> Option<CachedTextManual> {
     let path = entry_path(data_dir, key)?;
-    let raw = read_bounded_cache_file(&path, MAX_CACHE_FILE_BYTES)?;
+    let (raw, meta) = read_bounded_cache_file(&path, MAX_CACHE_FILE_BYTES)?;
     match serde_json::from_slice::<CachedTextManual>(&raw) {
         Ok(parsed) if parsed.version == CACHE_SCHEMA_VERSION => Some(parsed),
         Ok(_) => None,
         Err(_) => {
-            let _guard = write_lock().lock().unwrap_or_else(|e| e.into_inner());
-            let _ = std::fs::remove_file(&path);
+            remove_cache_file_if_same(&path, &meta);
             None
         }
     }
