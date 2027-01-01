@@ -1,7 +1,7 @@
 //! 6-Source Alias-Aware Avatar Matcher.
 
 use super::engine::{fold, load_item_assets_and_paths, load_item_tags, round3};
-use super::super::common::norm_key;
+use super::super::common::{auto_promote_ready_inbox_items, norm_key};
 use av_core::error::AppError;
 use regex::Regex;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -650,6 +650,8 @@ pub fn match_item_avatars_db(conn: &Connection, item_id: i64) -> Result<Value, A
             removed_item += 1;
         }
     }
+
+    auto_promote_ready_inbox_items(conn, Some(item_id));
 
     Ok(json!({
         "itemId": item_id,

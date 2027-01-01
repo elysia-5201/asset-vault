@@ -527,8 +527,46 @@ pub fn set_item_category_db(
         before,
         Some(json!({ "catId": cat_id, "subId": sub_id, "source": source })),
     );
+    if cat_id.is_some() {
+        auto_promote_ready_inbox_items(conn, Some(item_id));
+    }
     mark_search_dirty(conn, item_id);
     item_row_json(conn, item_id)?.ok_or_else(|| AppError::not_found("条目不存在"))
+}
+
+/// Automatically promote `inbox` items to `active` once all core metadata is present:
+/// primary category, at least one non-excluded compatible avatar, cover/gallery image,
+/// source URL (or `source_gone = 1`), and at least one present local asset with no missing assets.
+pub fn auto_promote_ready_inbox_items(conn: &Connection, item_id: Option<i64>) -> usize {
+    let ts = now_iso();
+    let res = match item_id {
+        Some(id) => conn.execute(
+            "UPDATE items \
+             SET status = 'active', updated_at = ?1 \
+             WHERE id = ?2 \
+               AND status = 'inbox' \
+               AND TRIM(COALESCE(cat_id, '')) <> '' \
+               AND (TRIM(COALESCE(source_url, '')) <> '' OR source_gone = 1) \
+               AND EXISTS (SELECT 1 FROM item_avatars ia WHERE ia.item_id = items.id AND ia.match <> 'exclude') \
+               AND EXISTS (SELECT 1 FROM item_images im WHERE im.item_id = items.id) \
+               AND EXISTS (SELECT 1 FROM assets a WHERE a.item_id = items.id AND a.status = 'present') \
+               AND NOT EXISTS (SELECT 1 FROM assets a WHERE a.item_id = items.id AND a.status = 'missing')",
+            params![ts, id],
+        ),
+        None => conn.execute(
+            "UPDATE items \
+             SET status = 'active', updated_at = ?1 \
+             WHERE status = 'inbox' \
+               AND TRIM(COALESCE(cat_id, '')) <> '' \
+               AND (TRIM(COALESCE(source_url, '')) <> '' OR source_gone = 1) \
+               AND EXISTS (SELECT 1 FROM item_avatars ia WHERE ia.item_id = items.id AND ia.match <> 'exclude') \
+               AND EXISTS (SELECT 1 FROM item_images im WHERE im.item_id = items.id) \
+               AND EXISTS (SELECT 1 FROM assets a WHERE a.item_id = items.id AND a.status = 'present') \
+               AND NOT EXISTS (SELECT 1 FROM assets a WHERE a.item_id = items.id AND a.status = 'missing')",
+            params![ts],
+        ),
+    };
+    res.unwrap_or(0)
 }
 
 // ---------- Tags helpers ----------
@@ -1688,4 +1726,131 @@ pub fn reindex_item_search(conn: &Connection, item_id: i64) -> rusqlite::Result<
     )?;
     conn.execute("DELETE FROM search_dirty WHERE item_id=?1", [item_id])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod inbox_auto_promote_tests {
+    use super::auto_promote_ready_inbox_items;
+    use av_db::pool::DbPool;
+    use rusqlite::params;
+    use tempfile::TempDir;
+
+    fn status_of(conn: &rusqlite::Connection, id: i64) -> String {
+        conn.query_row("SELECT status FROM items WHERE id = ?1", [id], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn promotes_inbox_item_only_when_all_five_core_fields_are_complete() {
+        let dir = TempDir::new().unwrap();
+        let pool = DbPool::open(&dir.path().join("vault.db")).unwrap();
+        let conn = pool.conn().unwrap();
+        let now = "2027-01-01T00:00:00Z";
+
+        conn.execute(
+            "INSERT INTO library_roots(path, path_norm, created_at) VALUES (?1, ?2, ?3)",
+            params!["D:\\lib", "d:/lib", now],
+        )
+        .unwrap();
+        let root_id = conn.last_insert_rowid();
+
+        conn.execute(
+            "INSERT INTO avatars(name, name_norm, kind, owned, created_at, updated_at) VALUES ('Salt', 'salt', 'avatar', 1, ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        let avatar_id = conn.last_insert_rowid();
+
+        conn.execute(
+            "INSERT INTO items(uid, source_site, title, status, created_at, updated_at) VALUES ('u1', 'local', 'Hair', 'inbox', ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        let item_id = conn.last_insert_rowid();
+
+        // Missing everything -> stays inbox
+        assert_eq!(auto_promote_ready_inbox_items(&conn, Some(item_id)), 0);
+        assert_eq!(status_of(&conn, item_id), "inbox");
+
+        // Add category, source_url, avatar, image -> still missing local asset
+        conn.execute(
+            "UPDATE items SET cat_id = 'texture', source_url = 'https://booth.pm/ja/items/1' WHERE id = ?1",
+            params![item_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO item_avatars(item_id, avatar_id, match, confidence, source) VALUES (?1, ?2, 'any', 1.0, 'manual')",
+            params![item_id, avatar_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO item_images(item_id, role, origin, position, created_at) VALUES (?1, 'cover', 'booth', 0, ?2)",
+            params![item_id, now],
+        )
+        .unwrap();
+        assert_eq!(auto_promote_ready_inbox_items(&conn, Some(item_id)), 0);
+        assert_eq!(status_of(&conn, item_id), "inbox");
+
+        // Add a missing asset alongside a present asset -> stays inbox
+        conn.execute(
+            "INSERT INTO assets(item_id, kind, container, path, path_norm, root_id, status, discovered_by, first_seen) \
+             VALUES (?1, 'archive', 'zip', 'D:\\lib\\a.zip', 'd:/lib/a.zip', ?2, 'present', 'scan', ?3)",
+            params![item_id, root_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO assets(item_id, kind, container, path, path_norm, root_id, status, discovered_by, first_seen) \
+             VALUES (?1, 'archive', 'zip', 'D:\\lib\\b.zip', 'd:/lib/b.zip', ?2, 'missing', 'scan', ?3)",
+            params![item_id, root_id, now],
+        )
+        .unwrap();
+        assert_eq!(auto_promote_ready_inbox_items(&conn, Some(item_id)), 0);
+        assert_eq!(status_of(&conn, item_id), "inbox");
+
+        // Resolve missing asset -> all 5 conditions satisfied -> auto-promoted to active!
+        conn.execute(
+            "UPDATE assets SET status = 'present' WHERE path_norm = 'd:/lib/b.zip'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(auto_promote_ready_inbox_items(&conn, Some(item_id)), 1);
+        assert_eq!(status_of(&conn, item_id), "active");
+
+        // Batch sweep respects archived/trashed and promotes complete inbox with source_gone=1
+        conn.execute(
+            "INSERT INTO items(uid, source_site, title, status, cat_id, source_gone, created_at, updated_at) \
+             VALUES ('u2', 'local', 'Gone', 'inbox', 'texture', 1, ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        let item2 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO item_avatars(item_id, avatar_id, match, confidence, source) VALUES (?1, ?2, 'any', 1.0, 'manual')",
+            params![item2, avatar_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO item_images(item_id, role, origin, position, created_at) VALUES (?1, 'cover', 'user', 0, ?2)",
+            params![item2, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO assets(item_id, kind, container, path, path_norm, root_id, status, discovered_by, first_seen) \
+             VALUES (?1, 'archive', 'zip', 'D:\\lib\\c.zip', 'd:/lib/c.zip', ?2, 'present', 'scan', ?3)",
+            params![item2, root_id, now],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO items(uid, source_site, title, status, cat_id, source_gone, created_at, updated_at) \
+             VALUES ('u3', 'local', 'Archived', 'archived', 'texture', 1, ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        let item3 = conn.last_insert_rowid();
+
+        assert_eq!(auto_promote_ready_inbox_items(&conn, None), 1);
+        assert_eq!(status_of(&conn, item2), "active");
+        assert_eq!(status_of(&conn, item3), "archived");
+    }
 }

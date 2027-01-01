@@ -86,6 +86,13 @@ pub async fn start_server(opts: StartOptions) -> AppResult<ServerHandle> {
     let db_path = opts.data_dir.join("vault.db");
     let db = DbPool::open(&db_path)?;
 
+    if let Ok(conn) = db.conn() {
+        let promoted = routes::domain_a::common::auto_promote_ready_inbox_items(&conn, None);
+        if promoted > 0 {
+            tracing::info!("Auto-promoted {promoted} ready inbox item(s) to active on startup");
+        }
+    }
+
     let mut bound: Option<(TcpListener, u16)> = None;
     let mut last_err = String::new();
     for port in &opts.ports {

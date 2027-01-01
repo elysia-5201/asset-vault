@@ -316,6 +316,10 @@ pub async fn patch_item(
     if cat_trigger {
         let _ = super::super::classify::apply_category_evidence(&conn, id, true);
     }
+    let explicitly_set_inbox = obj.get("status").and_then(|v| v.as_str()) == Some("inbox");
+    if !explicitly_set_inbox {
+        auto_promote_ready_inbox_items(&conn, Some(id));
+    }
     let _ = reindex_item_search(&conn, id);
     let item = get_item_detail(&conn, id)?
         .ok_or_else(|| AppError::not_found("条目不存在"))?;

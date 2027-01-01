@@ -150,6 +150,9 @@ pub async fn post_item_images(
             )?;
         }
     }
+    if !added.is_empty() {
+        auto_promote_ready_inbox_items(&conn, Some(item_id));
+    }
     Ok(Json(Value::Array(added)))
 }
 
@@ -349,6 +352,7 @@ pub async fn download_booth_images_for_item(
              ), updated_at = ?2 WHERE id = ?1 AND cover_image_id IS NULL",
             params![item_id, now_iso()],
         );
+        auto_promote_ready_inbox_items(&conn, Some(item_id));
     }
 
     stats

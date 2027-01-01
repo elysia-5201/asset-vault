@@ -179,6 +179,9 @@ pub async fn post_item_assets(
             params![item_id, payload, now],
         );
     }
+    if !added.is_empty() {
+        auto_promote_ready_inbox_items(&conn, Some(item_id));
+    }
     Ok(Json(json!({ "added": added.len(), "assetIds": added })))
 }
 
@@ -354,6 +357,7 @@ pub async fn scan_item_assets(
         files.push(Value::Object(obj));
     }
 
+    auto_promote_ready_inbox_items(&conn, Some(item_id));
     Ok(Json(json!({ "files": files })))
 }
 
@@ -381,6 +385,7 @@ pub async fn post_item_avatars(
         }
     }
     mark_search_dirty(&conn, item_id);
+    auto_promote_ready_inbox_items(&conn, Some(item_id));
     Ok(Json(Value::Array(list_item_avatars(&conn, item_id))))
 }
 
@@ -574,6 +579,10 @@ pub async fn link_booth(
                 }
             }
         }
+    }
+
+    if let Ok(conn) = state.db.conn() {
+        auto_promote_ready_inbox_items(&conn, Some(id));
     }
 
     Ok(Json(json!({
