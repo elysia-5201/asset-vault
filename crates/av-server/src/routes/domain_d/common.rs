@@ -769,7 +769,7 @@ impl UnityMcpClient {
                     }
                     Ok(false) => {}
                     Err(launch_err) => {
-                        errors.push(format!("自动拉起失败：{launch_err}"));
+                        errors.push(format!("自动拉起失败：{}", launch_err.message));
                     }
                 }
             }

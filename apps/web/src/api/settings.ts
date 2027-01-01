@@ -115,6 +115,14 @@ export interface UnityMcpServerStatus {
   stopped?: boolean;
 }
 
+export async function getUnityMcpServerStatus(): Promise<UnityMcpServerStatus> {
+  return request<UnityMcpServerStatus>("GET", "/unity/mcp-server/status");
+}
+
 export async function startUnityMcpServer(): Promise<UnityMcpServerStatus> {
   return request<UnityMcpServerStatus>("POST", "/unity/mcp-server/start", {});
+}
+
+export async function stopUnityMcpServer(): Promise<UnityMcpServerStatus> {
+  return request<UnityMcpServerStatus>("POST", "/unity/mcp-server/stop", {});
 }

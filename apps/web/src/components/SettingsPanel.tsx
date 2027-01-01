@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   addRoot, addWatch, compactMediaLibrary, describeError, getSettings, listRoots, listWatches, removeRoot, removeWatch,
   maintainLibrary, mediaCacheCleanup, mediaCachePreview, mediaCacheUsage, stagingCleanup, stagingUsage, startTranslateLibrary,
-  startUnityMcpServer, testAgentConnection, updateSettings,
+  getUnityMcpServerStatus, startUnityMcpServer, stopUnityMcpServer, testAgentConnection, updateSettings, type UnityMcpServerStatus,
   unityInstallApply, unityInstallCancelPreview, unityInstallOperation, unityInstallPreview, unityInstallProbe,
   unityInstallRollback, unityInstallStatus,
 } from "../api";
@@ -78,6 +78,7 @@ export function SettingsPanel(props: {
   const [watches, setWatches] = useState<WatchEntry[]>([]);
   const [activeWatchPaths, setActiveWatchPaths] = useState<string[] | null>(null);
   const [settings, setSettings] = useState<SettingsResponse | null>(null);
+  const [mcpStatus, setMcpStatus] = useState<UnityMcpServerStatus | null>(null);
   const [desktopPrefs, setDesktopPrefs] = useState<DesktopPrefs | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState("");
@@ -583,6 +584,20 @@ export function SettingsPanel(props: {
     }
   };
 
+  const refreshMcpStatus = async () => {
+    try {
+      setMcpStatus(await getUnityMcpServerStatus());
+    } catch {
+      /* ignore transient status poll error */
+    }
+  };
+
+  useEffect(() => {
+    if (section === "unity" && !props.hidden) {
+      void refreshMcpStatus();
+    }
+  }, [section, props.hidden]);
+
   const doSave = () => run(t("settings.saveBtn"), async () => {
     const patch: Parameters<typeof updateSettings>[0] = {};
     const rawKeep = draft.backupKeepCount.trim();
@@ -628,6 +643,7 @@ export function SettingsPanel(props: {
     if (draft.translateApiKey.trim()) patch.translateApiKey = draft.translateApiKey.trim();
     if (Object.keys(patch).length === 0) { props.onToast("info", tc2("settings.noChanges")); return; }
     await updateSettings(patch);
+    if (section === "unity") void refreshMcpStatus();
     setDraft((d) => ({
       ...d,
       backupKeepCount: String(keepCount),
@@ -1203,7 +1219,24 @@ export function SettingsPanel(props: {
             <div className="hint" style={{ marginTop: "2px" }}>
               {t("settings.unityAllowRemoteWarn")}
             </div>
-            <div className="row settings-form-actions" style={{ gap: "8px" }}>
+            {mcpStatus && (
+              <div className="hint" style={{ marginTop: "8px", display: "flex", flexWrap: "wrap", alignItems: "center", gap: "6px" }}>
+                <Badge tone={mcpStatus.running ? "ok" : "muted"}>
+                  {mcpStatus.running ? t("settings.unityMcpStatusRunning") : t("settings.unityMcpStatusStopped")}
+                </Badge>
+                {mcpStatus.managed && mcpStatus.pid != null && (
+                  <span>{t("settings.unityMcpManagedPid", { pid: String(mcpStatus.pid) })}</span>
+                )}
+                {mcpStatus.targetUrl && <code>{mcpStatus.targetUrl}</code>}
+                {!mcpStatus.uvxPath && (
+                  <span style={{ color: "var(--warn, #d97706)" }}>{t("settings.unityMcpUvxMissing")}</span>
+                )}
+                {mcpStatus.lastError && (
+                  <span style={{ color: "var(--bad, #dc2626)", width: "100%" }}>{mcpStatus.lastError}</span>
+                )}
+              </div>
+            )}
+            <div className="row settings-form-actions" style={{ gap: "8px", flexWrap: "wrap" }}>
               <button type="button" className="btn primary" disabled={!!busy} onClick={doSave}>{t("settings.saveBtn")}</button>
               <button
                 type="button"
@@ -1212,7 +1245,17 @@ export function SettingsPanel(props: {
                 onClick={async () => {
                   setBusy("mcp-start");
                   try {
+                    const urlDirty = draft.unityMcpUrl.trim() !== (settings?.unityMcpUrl ?? "");
+                    const remoteDirty = draft.unityMcpAllowRemote !== (settings?.unityMcpAllowRemote === true);
+                    if (urlDirty || remoteDirty) {
+                      const updated = await updateSettings({
+                        unityMcpUrl: draft.unityMcpUrl.trim(),
+                        unityMcpAllowRemote: draft.unityMcpAllowRemote,
+                      });
+                      setSettings((prev) => (prev ? { ...prev, ...updated } : prev));
+                    }
                     const res = await startUnityMcpServer();
+                    setMcpStatus(res);
                     if (res.running || res.ready) {
                       props.onToast("ok", t("settings.unityStartMcpOk"));
                     } else {
@@ -1220,6 +1263,7 @@ export function SettingsPanel(props: {
                     }
                   } catch (e) {
                     props.onToast("bad", describeError(e));
+                    void refreshMcpStatus();
                   } finally {
                     setBusy("");
                   }
@@ -1227,6 +1271,27 @@ export function SettingsPanel(props: {
               >
                 {t("settings.unityStartMcpBtn")}
               </button>
+              {mcpStatus?.managed && (
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={!!busy}
+                  onClick={async () => {
+                    setBusy("mcp-stop");
+                    try {
+                      const res = await stopUnityMcpServer();
+                      setMcpStatus(res);
+                      props.onToast("ok", t("settings.unityStopMcpOk"));
+                    } catch (e) {
+                      props.onToast("bad", describeError(e));
+                    } finally {
+                      setBusy("");
+                    }
+                  }}
+                >
+                  {t("settings.unityStopMcpBtn")}
+                </button>
+              )}
             </div>
           </div>
 

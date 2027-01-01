@@ -20,8 +20,39 @@ use url::Url;
 const AUTO_LAUNCH_COOLDOWN: Duration = Duration::from_secs(20);
 const STARTUP_WAIT_MAX: Duration = Duration::from_secs(8);
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const DEFAULT_MCP_PACKAGE_SPEC: &str = "mcpforunityserver";
+const MCP_PACKAGE_SPEC_ENV: &str = "ASSET_VAULT_UNITY_MCP_PACKAGE";
 
 static AUTO_LAUNCH_ENABLED: AtomicBool = AtomicBool::new(true);
+
+#[derive(Debug, Clone)]
+pub struct LaunchError {
+    pub code: &'static str,
+    pub status: u16,
+    pub message: String,
+}
+
+impl LaunchError {
+    fn uvx_not_found() -> Self {
+        Self {
+            code: "UVX_NOT_FOUND",
+            status: 503,
+            message: "未找到 uvx，请先安装 uv（https://docs.astral.sh/uv/）或在 Unity 中手动启动 MCP Server。".to_string(),
+        }
+    }
+
+    fn failed(message: impl Into<String>) -> Self {
+        Self {
+            code: "MCP_LAUNCH_FAILED",
+            status: 500,
+            message: message.into(),
+        }
+    }
+
+    pub fn into_app_error(self) -> AppError {
+        AppError::new(self.code, self.message, self.status)
+    }
+}
 
 #[derive(Default)]
 struct ManagedMcpState {
@@ -40,12 +71,120 @@ static MANAGED_STATE: LazyLock<Mutex<ManagedMcpState>> =
 static LAUNCH_GATE: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
 
+#[cfg(windows)]
+mod win_job {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+    use std::sync::LazyLock;
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(lp_job_attributes: *mut c_void, lp_name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            h_job: *mut c_void,
+            job_object_info_class: u32,
+            lp_job_object_info: *const c_void,
+            cb_job_object_info_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    struct JobHandle(*mut c_void);
+
+    // SAFETY: A Windows Job Object handle is an opaque kernel handle safe to share across threads.
+    unsafe impl Send for JobHandle {}
+    unsafe impl Sync for JobHandle {}
+
+    static MCP_JOB: LazyLock<Option<JobHandle>> = LazyLock::new(|| unsafe {
+        let handle = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+        if handle.is_null() {
+            return None;
+        }
+        let mut info = JobObjectExtendedLimitInformation::default();
+        info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = SetInformationJobObject(
+            handle,
+            JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+            (&info as *const JobObjectExtendedLimitInformation).cast::<c_void>(),
+            std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+        );
+        if ok == 0 {
+            CloseHandle(handle);
+            return None;
+        }
+        Some(JobHandle(handle))
+    });
+
+    pub fn attach_child(child: &Child) {
+        if let Some(job) = MCP_JOB.as_ref() {
+            let proc_handle = child.as_raw_handle();
+            // SAFETY: Both `job.0` and `proc_handle` are valid kernel handles for the duration of the call.
+            let ok = unsafe { AssignProcessToJobObject(job.0, proc_handle) };
+            if ok == 0 {
+                tracing::debug!(
+                    pid = child.id(),
+                    "AssignProcessToJobObject returned 0 (process may already be in a nested job)"
+                );
+            }
+        }
+    }
+}
+
 pub fn is_auto_launch_enabled() -> bool {
     AUTO_LAUNCH_ENABLED.load(Ordering::Relaxed)
 }
 
 pub fn set_auto_launch_enabled(enabled: bool) {
     AUTO_LAUNCH_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+pub fn mcp_package_spec() -> String {
+    std::env::var(MCP_PACKAGE_SPEC_ENV)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_MCP_PACKAGE_SPEC.to_string())
 }
 
 pub fn router() -> Router<AppState> {
@@ -55,11 +194,12 @@ pub fn router() -> Router<AppState> {
         .route("/api/unity/mcp-server/stop", post(post_mcp_server_stop))
 }
 
-/// Parse a local loopback Unity MCP endpoint URL into `(http_base_url, host, port)`.
-/// Refuses non-loopback or non-HTTP(S) URLs so we never attempt to spawn a server for remote hosts.
+/// Parse a local loopback Unity MCP endpoint URL into `(http_base_url, dial_host, port)`.
+/// Refuses non-loopback or non-HTTP URLs (`https://` is rejected because `mcpforunityserver --transport http`
+/// only serves plaintext HTTP on loopback).
 pub fn derive_http_base_url(mcp_url: &str) -> Option<(String, String, u16)> {
     let parsed = Url::parse(mcp_url.trim()).ok()?;
-    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+    if parsed.scheme() != "http" {
         return None;
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
@@ -70,7 +210,7 @@ pub fn derive_http_base_url(mcp_url: &str) -> Option<(String, String, u16)> {
         return None;
     }
     let port = parsed.port_or_known_default()?;
-    let base = format!("{}://{}:{}", parsed.scheme(), host_raw, port);
+    let base = format!("http://{host_raw}:{port}");
     let dial_host = host_raw
         .trim_start_matches('[')
         .trim_end_matches(']')
@@ -84,45 +224,46 @@ fn is_executable_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-pub fn find_uvx_binary() -> Option<PathBuf> {
-    #[cfg(windows)]
-    let bin_names: &[&str] = &["uvx.exe", "uvx.cmd", "uvx"];
-    #[cfg(not(windows))]
-    let bin_names: &[&str] = &["uvx"];
-
+fn candidate_uvx_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
     if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            for name in bin_names {
-                let candidate = dir.join(name);
-                if is_executable_file(&candidate) {
-                    return Some(candidate);
-                }
-            }
-        }
+        dirs.extend(std::env::split_paths(&path_var));
     }
-
-    let mut fallbacks: Vec<PathBuf> = Vec::new();
-    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from) {
-        fallbacks.push(home.join(".local").join("bin"));
-        fallbacks.push(home.join(".cargo").join("bin"));
+    if let Some(home) = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+    {
+        dirs.push(home.join(".local").join("bin"));
+        dirs.push(home.join(".cargo").join("bin"));
         #[cfg(windows)]
         {
-            fallbacks.push(home.join("scoop").join("shims"));
-            fallbacks.push(home.join("AppData").join("Local").join("Programs").join("uv"));
+            dirs.push(home.join("scoop").join("shims"));
+            dirs.push(home.join("AppData").join("Local").join("Programs").join("uv"));
         }
     }
     #[cfg(windows)]
     if let Some(local_app) = std::env::var_os("LOCALAPPDATA") {
-        fallbacks.push(PathBuf::from(local_app).join("Programs").join("uv"));
+        dirs.push(PathBuf::from(local_app).join("Programs").join("uv"));
     }
     #[cfg(not(windows))]
     {
-        fallbacks.push(PathBuf::from("/opt/homebrew/bin"));
-        fallbacks.push(PathBuf::from("/usr/local/bin"));
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
     }
+    dirs
+}
 
-    for dir in fallbacks {
-        for name in bin_names {
+pub fn find_uvx_binary() -> Option<PathBuf> {
+    let dirs = candidate_uvx_dirs();
+    // On Windows, only match real Windows executables (.exe first across all dirs, then .cmd),
+    // never extensionless POSIX shell scripts (e.g. from Git Bash / MSYS2).
+    #[cfg(windows)]
+    let bin_names: &[&str] = &["uvx.exe", "uvx.cmd"];
+    #[cfg(not(windows))]
+    let bin_names: &[&str] = &["uvx"];
+
+    for name in bin_names {
+        for dir in &dirs {
             let candidate = dir.join(name);
             if is_executable_file(&candidate) {
                 return Some(candidate);
@@ -166,6 +307,7 @@ fn refresh_child_alive(st: &mut ManagedMcpState) -> Option<u32> {
             Ok(None) => Some(child.id()),
             Err(_) => {
                 st.child = None;
+                st.stderr_tail = None;
                 None
             }
         }
@@ -190,6 +332,15 @@ fn kill_child_tree(child: &mut Child) {
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+fn take_managed_child() -> Option<Child> {
+    let mut st = MANAGED_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let child = st.child.take();
+    st.target_url = None;
+    st.started_at = None;
+    st.stderr_tail = None;
+    child
 }
 
 fn spawn_stderr_drain(mut stderr: std::process::ChildStderr) -> Arc<Mutex<String>> {
@@ -223,11 +374,12 @@ fn spawn_stderr_drain(mut stderr: std::process::ChildStderr) -> Arc<Mutex<String
 fn spawn_mcp_process(
     uvx: &Path,
     http_base_url: &str,
-) -> Result<(Child, Option<Arc<Mutex<String>>>), String> {
+) -> Result<(Child, Option<Arc<Mutex<String>>>), LaunchError> {
+    let pkg = mcp_package_spec();
     let mut cmd = Command::new(uvx);
     cmd.args([
         "--from",
-        "mcpforunityserver",
+        pkg.as_str(),
         "mcp-for-unity",
         "--transport",
         "http",
@@ -247,15 +399,19 @@ fn spawn_mcp_process(
 
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("启动 Unity MCP 服务失败（{}）：{e}", uvx.display()))?;
+        .map_err(|e| LaunchError::failed(format!("启动 Unity MCP 服务失败（{}）：{e}", uvx.display())))?;
+
+    #[cfg(windows)]
+    win_job::attach_child(&child);
+
     let tail = child.stderr.take().map(spawn_stderr_drain);
     Ok((child, tail))
 }
 
 /// Ensure a local Unity MCP HTTP server is running for `mcp_url`.
 /// Returns `Ok(true)` if the port is now listening, `Ok(false)` if skipped (e.g. cooldown / disabled),
-/// or `Err(reason)` if launch failed.
-pub async fn ensure_started(mcp_url: &str, force: bool) -> Result<bool, String> {
+/// or `Err(LaunchError)` if launch failed.
+pub async fn ensure_started(mcp_url: &str, force: bool) -> Result<bool, LaunchError> {
     if !force && !is_auto_launch_enabled() {
         return Ok(false);
     }
@@ -275,11 +431,11 @@ pub async fn ensure_started(mcp_url: &str, force: bool) -> Result<bool, String> 
         return Ok(true);
     }
 
-    let need_spawn = {
+    let (need_spawn, old_child) = {
         let mut st = MANAGED_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let alive_pid = refresh_child_alive(&mut st);
         if alive_pid.is_some() && st.target_url.as_deref() == Some(base_url.as_str()) {
-            false
+            (false, None)
         } else {
             if !force {
                 if let Some(last) = st.last_attempt {
@@ -288,14 +444,20 @@ pub async fn ensure_started(mcp_url: &str, force: bool) -> Result<bool, String> 
                     }
                 }
             }
-            if let Some(mut old) = st.child.take() {
-                kill_child_tree(&mut old);
+            let old = st.child.take();
+            if old.is_some() {
+                st.target_url = None;
+                st.started_at = None;
                 st.stderr_tail = None;
             }
             st.last_attempt = Some(Instant::now());
-            true
+            (true, old)
         }
     };
+
+    if let Some(mut old) = old_child {
+        let _ = tokio::task::spawn_blocking(move || kill_child_tree(&mut old)).await;
+    }
 
     if need_spawn {
         let uvx = match tokio::task::spawn_blocking(find_uvx_binary)
@@ -305,10 +467,10 @@ pub async fn ensure_started(mcp_url: &str, force: bool) -> Result<bool, String> 
         {
             Some(p) => p,
             None => {
-                let msg = "未找到 uvx，请先安装 uv（https://docs.astral.sh/uv/）或在 Unity 中手动启动 MCP Server。".to_string();
+                let err = LaunchError::uvx_not_found();
                 let mut st = MANAGED_STATE.lock().unwrap_or_else(|e| e.into_inner());
-                st.last_error = Some(msg.clone());
-                return Err(msg);
+                st.last_error = Some(err.message.clone());
+                return Err(err);
             }
         };
         let uvx_display = uvx.to_string_lossy().into_owned();
@@ -318,7 +480,7 @@ pub async fn ensure_started(mcp_url: &str, force: bool) -> Result<bool, String> 
             move || spawn_mcp_process(&uvx_clone, &base_clone)
         })
         .await
-        .map_err(|e| format!("启动线程异常：{e}"))?;
+        .map_err(|e| LaunchError::failed(format!("启动线程异常：{e}")))?;
 
         match spawn_res {
             Ok((child, stderr_tail)) => {
@@ -339,7 +501,7 @@ pub async fn ensure_started(mcp_url: &str, force: bool) -> Result<bool, String> 
             }
             Err(err) => {
                 let mut st = MANAGED_STATE.lock().unwrap_or_else(|e| e.into_inner());
-                st.last_error = Some(err.clone());
+                st.last_error = Some(err.message.clone());
                 return Err(err);
             }
         }
@@ -363,7 +525,7 @@ pub async fn ensure_started(mcp_url: &str, force: bool) -> Result<bool, String> 
                     .last_error
                     .clone()
                     .unwrap_or_else(|| "Unity MCP 服务启动后立即退出".to_string());
-                return Err(err);
+                return Err(LaunchError::failed(err));
             }
         }
         tokio::time::sleep(STARTUP_POLL_INTERVAL).await;
@@ -373,16 +535,24 @@ pub async fn ensure_started(mcp_url: &str, force: bool) -> Result<bool, String> 
     Ok(false)
 }
 
+/// Synchronous stop used during `ServerHandle::shutdown()` after the HTTP server has drained.
 pub fn stop_managed_server() -> bool {
-    let mut st = MANAGED_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(mut child) = st.child.take() {
+    if let Some(mut child) = take_managed_child() {
         kill_child_tree(&mut child);
-        st.started_at = None;
-        st.stderr_tail = None;
         true
     } else {
         false
     }
+}
+
+/// Async stop serialized with `LAUNCH_GATE` so it cannot race with an in-flight `ensure_started()`.
+pub async fn stop_managed_server_async() -> bool {
+    let _gate = LAUNCH_GATE.lock().await;
+    let Some(mut child) = take_managed_child() else {
+        return false;
+    };
+    let _ = tokio::task::spawn_blocking(move || kill_child_tree(&mut child)).await;
+    true
 }
 
 async fn status_snapshot(state: &AppState) -> Value {
@@ -444,12 +614,12 @@ async fn post_mcp_server_start(
     };
     if derive_http_base_url(&primary).is_none() {
         return Err(
-            AppError::invalid("当前配置的 Unity MCP 为远程地址，仅支持自动拉起本机回环服务").into(),
+            AppError::invalid("当前配置的 Unity MCP 地址不支持本机自动拉起（仅支持 http:// 回环地址）").into(),
         );
     }
     let ready = ensure_started(&primary, true)
         .await
-        .map_err(|msg| AppError::new("MCP_LAUNCH_FAILED", msg, 500))?;
+        .map_err(|e| e.into_app_error())?;
     let mut snap = status_snapshot(&state).await;
     if let Some(obj) = snap.as_object_mut() {
         obj.insert("ready".to_string(), json!(ready));
@@ -462,9 +632,7 @@ async fn post_mcp_server_stop(
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
     require_loopback_origin(&headers, "只允许本机回环操作 Unity MCP 服务")?;
-    let stopped = tokio::task::spawn_blocking(stop_managed_server)
-        .await
-        .unwrap_or(false);
+    let stopped = stop_managed_server_async().await;
     let mut snap = status_snapshot(&state).await;
     if let Some(obj) = snap.as_object_mut() {
         obj.insert("stopped".to_string(), json!(stopped));
@@ -477,7 +645,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn derive_http_base_url_allows_loopback_and_rejects_remote() {
+    fn derive_http_base_url_allows_http_loopback_and_rejects_https_or_remote() {
         assert_eq!(
             derive_http_base_url("http://127.0.0.1:8080/mcp"),
             Some(("http://127.0.0.1:8080".to_string(), "127.0.0.1".to_string(), 8080))
@@ -490,6 +658,7 @@ mod tests {
             derive_http_base_url("http://[::1]:8080/mcp"),
             Some(("http://[::1]:8080".to_string(), "::1".to_string(), 8080))
         );
+        assert_eq!(derive_http_base_url("https://127.0.0.1:8080/mcp"), None);
         assert_eq!(derive_http_base_url("http://192.168.1.50:8080/mcp"), None);
         assert_eq!(derive_http_base_url("http://user:pass@127.0.0.1:8080/mcp"), None);
         assert_eq!(derive_http_base_url("ftp://127.0.0.1:8080/mcp"), None);
@@ -503,5 +672,34 @@ mod tests {
         set_auto_launch_enabled(true);
         assert!(is_auto_launch_enabled());
         set_auto_launch_enabled(prev);
+    }
+
+    #[test]
+    fn take_managed_child_clears_stale_target_url_and_metadata() {
+        {
+            let mut st = MANAGED_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            st.target_url = Some("http://127.0.0.1:8089".to_string());
+            st.started_at = Some("2027-01-01T00:00:00Z".to_string());
+            st.stderr_tail = Some(Arc::new(Mutex::new("sample stderr".to_string())));
+        }
+        assert!(take_managed_child().is_none());
+        let st = MANAGED_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(st.target_url.is_none());
+        assert!(st.started_at.is_none());
+        assert!(st.stderr_tail.is_none());
+    }
+
+    #[test]
+    fn uvx_not_found_error_uses_503_and_dedicated_code() {
+        let err = LaunchError::uvx_not_found().into_app_error();
+        assert_eq!(err.code, "UVX_NOT_FOUND");
+        assert_eq!(err.status, 503);
+    }
+
+    #[test]
+    fn default_package_spec_falls_back_to_mcpforunityserver() {
+        if std::env::var(MCP_PACKAGE_SPEC_ENV).is_err() {
+            assert_eq!(mcp_package_spec(), "mcpforunityserver");
+        }
     }
 }

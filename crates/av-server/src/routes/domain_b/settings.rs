@@ -622,6 +622,7 @@ async fn get_settings(State(state): State<AppState>) -> ApiResult<Json<Value>> {
 
 async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>) -> ApiResult<Json<Value>> {
     let cur_allow_remote = get_setting_val(&state.db, "unity_mcp_allow_remote")?.unwrap_or_default() == "1";
+    let cur_unity_url = get_setting_val(&state.db, "unity_mcp_url")?.unwrap_or_default();
     let next_allow_remote = body
         .get("unityMcpAllowRemote")
         .and_then(|v| v.as_bool())
@@ -882,6 +883,12 @@ async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>) ->
     if let Some(enabled) = next_auto_launch {
         set_setting_val(&state.db, "unity_mcp_auto_launch", Some(if enabled { "1" } else { "0" }))?;
         crate::routes::domain_d::unity_mcp_launcher::set_auto_launch_enabled(enabled);
+    }
+    let unity_url_changed = next_unity_url
+        .as_deref()
+        .is_some_and(|u| u.trim() != cur_unity_url.trim());
+    if unity_url_changed || next_auto_launch == Some(false) {
+        crate::routes::domain_d::unity_mcp_launcher::stop_managed_server_async().await;
     }
     if let Some(ref repo) = next_update_repo {
         set_setting_val(&state.db, UPDATE_REPO_KEY, Some(repo))?;
