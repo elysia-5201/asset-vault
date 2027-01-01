@@ -593,9 +593,17 @@ export function SettingsPanel(props: {
   };
 
   useEffect(() => {
-    if (section === "unity" && !props.hidden) {
-      void refreshMcpStatus();
-    }
+    if (section !== "unity" || props.hidden) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const next = await getUnityMcpServerStatus();
+        if (!cancelled) setMcpStatus(next);
+      } catch {
+        /* ignore transient status poll error */
+      }
+    })();
+    return () => { cancelled = true; };
   }, [section, props.hidden]);
 
   const doSave = () => run(t("settings.saveBtn"), async () => {
@@ -1228,7 +1236,7 @@ export function SettingsPanel(props: {
                   <span>{t("settings.unityMcpManagedPid", { pid: String(mcpStatus.pid) })}</span>
                 )}
                 {mcpStatus.targetUrl && <code>{mcpStatus.targetUrl}</code>}
-                {!mcpStatus.uvxPath && (
+                {!mcpStatus.running && !mcpStatus.uvxPath && (
                   <span style={{ color: "var(--warn, #d97706)" }}>{t("settings.unityMcpUvxMissing")}</span>
                 )}
                 {mcpStatus.lastError && (

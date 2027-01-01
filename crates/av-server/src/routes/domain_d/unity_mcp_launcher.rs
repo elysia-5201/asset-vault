@@ -164,6 +164,7 @@ mod win_job {
             if ok == 0 {
                 tracing::debug!(
                     pid = child.id(),
+                    err = %std::io::Error::last_os_error(),
                     "AssignProcessToJobObject returned 0 (process may already be in a nested job)"
                 );
             }
@@ -301,12 +302,16 @@ fn refresh_child_alive(st: &mut ManagedMcpState) -> Option<u32> {
                 };
                 st.last_error = Some(msg);
                 st.child = None;
+                st.target_url = None;
+                st.started_at = None;
                 st.stderr_tail = None;
                 None
             }
             Ok(None) => Some(child.id()),
             Err(_) => {
                 st.child = None;
+                st.target_url = None;
+                st.started_at = None;
                 st.stderr_tail = None;
                 None
             }
