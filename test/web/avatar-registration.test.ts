@@ -13,6 +13,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { ApiError, avatarConflictOf, registerAvatar } from "../../apps/web/src/api";
+import { tDetail } from "../../apps/web/src/i18n/modules/detail";
 
 // ---------------- ① api wrapper（闭网 fetch stub） ----------------
 
@@ -151,7 +152,7 @@ function harness(name: string, opts: { name?: string; aliasesText?: string; owne
   const deps = [
     "itemId", "name", "aliasesText", "owned", "conflict",
     "setBusy", "setError", "setConflict", "setOpen", "setName", "setAliasesText", "setOwned",
-    "registerAvatar", "onRegistered", "onToast", "describeError", "avatarConflictOf",
+    "registerAvatar", "onRegistered", "onToast", "describeError", "avatarConflictOf", "td",
   ];
   const factory = buildHandler(sf, name, deps);
   const handler = factory(
@@ -175,6 +176,7 @@ function harness(name: string, opts: { name?: string; aliasesText?: string; owne
     (kind: string, text: string) => calls.push("toast:" + kind + ":" + text),
     (e: unknown) => "ERR:" + String((e as Error)?.message ?? e),
     avatarConflictOf,
+    tDetail,
   );
   return { calls, state, handler };
 }
@@ -270,7 +272,8 @@ test("owned 勾选：默认 true 写 1 语义；取消勾选传 false（不撤�
 test("ItemDetail 渲染入口 + App 刷新父列表 + 无挂载自动 POST（静态补充）", () => {
   const detail = readFileSync(ITEM_DETAIL_PATH, "utf8");
   assert.ok(detail.includes("RegisterAvatarSection"), "ItemDetail 必须渲染 RegisterAvatarSection");
-  assert.ok(detail.includes("设为模型本体"), "必须有显式「设为模型本体」入口文案");
+  const sectionSrc = readFileSync(SECTION_PATH, "utf8");
+  assert.ok(sectionSrc.includes('td("regAvatar.open")'), "必须有显式「设为模型本体」入口文案");
 
   const app = readFileSync(APP_PATH, "utf8");
   assert.ok(/onAvatarRegistered=\{\(\)\s*=>\s*\{[^}]*loadAvatars\(\)/.test(app), "App 必须在注册成功后刷新 avatars");

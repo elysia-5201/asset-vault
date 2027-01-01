@@ -13,7 +13,7 @@ test("ApiError 保留 details.code，describeError 带子码", () => {
   assert.equal(e.details?.code, "PATH_OWNED_BY_OTHER_ITEM");
   assert.equal(describeError(e), "路径已被占用（PATH_OWNED_BY_OTHER_ITEM）");
   // 旧 3 参调用兼容；无 details 时保持既有输出（旧 helper 语义不弱化）
-  assert.equal(describeError(new ApiError("INVALID_INPUT", "x", 400)), "INVALID_INPUT：x");
+  assert.equal(describeError(new ApiError("INVALID_INPUT", "x", 400)), "INVALID_INPUT: x");
 });
 
 test("包内预览超限显示文件大小和上限", async (t) => {

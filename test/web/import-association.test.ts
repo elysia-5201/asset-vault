@@ -92,7 +92,7 @@ test("ImportPanel 关联走 expected 安全登记：不用 unsafe addAsset、不
   assert.ok(src.includes("addAssetWithExpected(target, row.path, exp)"), "只提交当前行单个文件 + 该行 expected");
   assert.ok(src.includes("expectedOf(row)"), "expected 必须来自预检行真实元数据");
   assert.ok(src.includes("props.onOpenItem?.(assoc.done!.itemId)"), "登记后必须能打开真实条目建版本关系");
-  assert.ok(src.includes("关联到既有条目"), "必须有用户显式选择既有条目的入口");
+  assert.ok(src.includes('ti("import.assocSubmit")'), "必须有用户显式选择既有条目的入口");
 });
 
 test("ItemDetail 真实挂载版本关系与加入清单；App 真实传回调与两个面板入口", () => {
@@ -103,11 +103,8 @@ test("ItemDetail 真实挂载版本关系与加入清单；App 真实传回调�
 
   const app = read("App.tsx");
   assert.ok(app.includes("onOpenItem={setSelectedItemId}"), "ImportPanel 必须拿到真实 onOpenItem");
-  assert.ok(app.includes("整理待办"), "更多工具必须有整理待办入口");
+  assert.ok(app.includes('t("maintenance.tabTodos")'), "更多工具必须有整理待办入口");
   assert.ok(app.includes("<CleanupPanel"), "整理待办面板必须真实渲染");
   assert.ok(app.includes("<LoadoutPanel"), "搭配清单面板必须真实渲染");
-  assert.ok(app.includes("onOpenLoadouts={openLoadouts}"), "头像轨必须拿到搭配入口");
-
-  const rail = read("components/AvatarRail.tsx");
-  assert.ok(rail.includes("onOpenLoadouts"), "AvatarRail 必须提供搭配入口");
+  assert.ok(app.includes("onOpenLoadout=") && app.includes("setLoadoutOpen(true)"), "App 必须提供搭配清单入口并能打开 LoadoutPanel");
 });

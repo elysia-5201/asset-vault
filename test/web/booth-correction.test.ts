@@ -276,6 +276,6 @@ test("ItemDetail 有更正入口且只在已有 BOOTH 链接时渲染；section 
   assert.ok(/boothUrlFromItem\s*&&/.test(detail), "入口必须受已有 BOOTH 链接约束");
 
   const section = readFileSync(SECTION, "utf8");
-  assert.ok(section.includes("更正 BOOTH"), "section 必须有「更正 BOOTH」入口文案");
+  assert.ok(section.includes('td("booth.open")'), "section 必须有「更正 BOOTH」入口文案");
   assert.equal(/useEffect\([^)]*\)\s*=>\s*\{[^}]*api\.preview/.test(section), false, "挂载时不得自动 preview");
 });

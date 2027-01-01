@@ -54,6 +54,6 @@ describe("AvatarWorkbench 源码级防回退（N1 + 刷新按钮）", () => {
   test("focus 视图下刷新按钮不再被 avatarId === null 禁用", () => {
     const s = src();
     assert.ok(!/disabled=\{avatarId === null\}/.test(s), "focus 模式 avatarId 通常为 null，按钮不能再因此禁用");
-    assert.match(s, /launchAnalysis\(focus\.itemId\).*分析本条/);
+    assert.match(s, /launchAnalysis\(focus\.itemId\).*wb\.analyzeItem/);
   });
 });

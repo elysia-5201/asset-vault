@@ -45,7 +45,7 @@ test("F6：ImportPanel 真实 SSR 渲染（带 externalBatches props）不崩且
     mode: "live", externalBatches: [{ id: 1, paths: ["C:\\a.zip"] }], onExternalPathsConsumed: () => {},
   } as never));
   assert.ok(html.includes("导入本地素材"), "应渲染本地素材导入区");
-  assert.ok(html.includes('aria-label="本地素材路径"'), "粘贴路径输入框应有可访问名称");
+  assert.ok(html.includes('aria-label="导入本地素材"'), "粘贴路径输入框应有可访问名称");
   assert.ok(html.includes("拖到窗口中"), "拖入说明应指向窗口的统一入口");
 });
 
@@ -139,7 +139,7 @@ test("global-drop：注册 5 个 window 监听并在 cleanup 全部移除（静�
     assert.match(src, new RegExp('addEventListener\\("' + ev + '"'), "缺 addEventListener " + ev);
     assert.match(src, new RegExp('removeEventListener\\("' + ev + '"'), "缺 removeEventListener " + ev);
   }
-  assert.match(src, /松开导入/, "必须有覆盖层文案");
+  assert.match(src, /drop\.releaseToImport/, "必须有覆盖层文案");
   assert.match(src, /zIndex: 50/, "覆盖层必须低于 toast");
 });
 test("HB1：ImportPanel 用 createGateLifecycle 为每次挂载建 gate，cleanup 只 dispose 自己捕获的那个", () => {
