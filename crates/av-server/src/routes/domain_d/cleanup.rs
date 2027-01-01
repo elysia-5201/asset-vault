@@ -1178,31 +1178,33 @@ async fn post_safe_cleanup_orphans(
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     let root_id = parse_pos_i64_val(body.get("rootId"), "rootId")?;
-    let conn = state.db.conn()?;
-    let root_path: Option<(String, i64)> = conn
-        .query_row(
-            "SELECT path, enabled FROM library_roots WHERE id = ?1",
-            [root_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let Some((root_path, enabled)) = root_path else {
-        return Err(ApiError(AppError::invalid("请选择已启用的素材库目录")));
+    let (root_path, known_norms) = {
+        let conn = state.db.conn()?;
+        let root_path: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT path, enabled FROM library_roots WHERE id = ?1",
+                [root_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((root_path, enabled)) = root_path else {
+            return Err(ApiError(AppError::invalid("请选择已启用的素材库目录")));
+        };
+        if enabled == 0 {
+            return Err(ApiError(AppError::invalid("请选择已启用的素材库目录")));
+        }
+        let mut known_norms: HashSet<String> = HashSet::new();
+        {
+            let mut stmt = conn.prepare("SELECT path_norm FROM assets WHERE status <> 'trashed'")?;
+            for n in stmt.query_map([], |r| r.get::<_, String>(0))?.flatten() {
+                known_norms.insert(n);
+            }
+        }
+        (root_path, known_norms)
     };
-    if enabled == 0 {
-        return Err(ApiError(AppError::invalid("请选择已启用的素材库目录")));
-    }
     let canonical = tokio::fs::canonicalize(&root_path)
         .await
         .map_err(|_| AppError::conflict("素材库目录已变动或暂时无法访问"))?;
-
-    let mut known_norms: HashSet<String> = HashSet::new();
-    {
-        let mut stmt = conn.prepare("SELECT path_norm FROM assets WHERE status <> 'trashed'")?;
-        for n in stmt.query_map([], |r| r.get::<_, String>(0))?.flatten() {
-            known_norms.insert(n);
-        }
-    }
 
     let mut files = Vec::new();
     let mut scanned = 0usize;
@@ -1292,7 +1294,6 @@ async fn post_safe_cleanup_execute(
             .collect()
     };
 
-    let mut conn = state.db.conn()?;
     let mut results = Vec::new();
     let mut undo_ids = Vec::new();
     for (id, snap_opt) in snaps {
@@ -1326,6 +1327,7 @@ async fn post_safe_cleanup_execute(
                 continue;
             }
         }
+        let mut conn = state.db.conn()?;
         let tx = conn.transaction()?;
         let keeper_path: Option<String> = tx
             .query_row(

@@ -776,9 +776,10 @@ pub async fn extract_temp(
     let conn = state.db.conn()?;
     let a = get_asset_json(&conn, id, true)?
         .ok_or_else(|| AppError::not_found("资产不存在"))?;
-    let file_path = a.get("path").and_then(|v| v.as_str()).unwrap_or("");
-    let container = a.get("container").and_then(|v| v.as_str()).unwrap_or("");
-    if !is_archive_container(container) {
+    let file_path = a.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let container = a.get("container").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    drop(conn);
+    if !is_archive_container(&container) {
         return Err(ApiError(AppError::invalid(
             "临时解压目前仅支持 zip / rar / 7z 归档",
         )));
@@ -801,7 +802,7 @@ pub async fn extract_temp(
         Some(entry_prefix.as_str())
     };
     let (extracted, total_bytes) =
-        extract_archive_to_dir(StdPath::new(file_path), prefix_opt, &out_dir, 512 * 1024 * 1024)?;
+        extract_archive_to_dir(StdPath::new(&file_path), prefix_opt, &out_dir, 512 * 1024 * 1024)?;
     Ok(Json(json!({
         "ok": true,
         "assetId": id,
@@ -817,21 +818,23 @@ pub async fn reindex_asset(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
-    let conn = state.db.conn()?;
-    let a = get_asset_json(&conn, id, true)?
-        .ok_or_else(|| AppError::not_found("资产不存在"))?;
-    let item_id = a.get("item_id").and_then(|v| v.as_i64()).unwrap_or(0);
-    let container = a.get("container").and_then(|v| v.as_str()).unwrap_or("");
-    let file_path = a.get("path").and_then(|v| v.as_str()).unwrap_or("");
-    let p = StdPath::new(file_path);
-
-    if !p.exists() {
-        conn.execute(
-            "UPDATE assets SET status='missing', index_state='failed', index_error='文件不存在' WHERE id=?1",
-            [id],
-        )?;
-        return Ok(Json(json!({ "ok": false, "assetId": id, "status": "missing" })));
-    }
+    let (item_id, container, file_path) = {
+        let conn = state.db.conn()?;
+        let a = get_asset_json(&conn, id, true)?
+            .ok_or_else(|| AppError::not_found("资产不存在"))?;
+        let item_id = a.get("item_id").and_then(|v| v.as_i64()).unwrap_or(0);
+        let container = a.get("container").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let file_path = a.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if !StdPath::new(&file_path).exists() {
+            conn.execute(
+                "UPDATE assets SET status='missing', index_state='failed', index_error='文件不存在' WHERE id=?1",
+                [id],
+            )?;
+            return Ok(Json(json!({ "ok": false, "assetId": id, "status": "missing" })));
+        }
+        (item_id, container, file_path)
+    };
+    let p = StdPath::new(&file_path);
 
     let meta = tokio::fs::metadata(p).await?;
     let size = meta.len() as i64;
@@ -857,10 +860,11 @@ pub async fn reindex_asset(
         }
     }
 
+    let conn = state.db.conn()?;
     let mut entry_count = 0usize;
     let mut index_state = "done";
     let mut listing_json: Option<String> = None;
-    if is_archive_container(container) {
+    if is_archive_container(&container) {
         match list_archive_entries(p) {
             Ok(entries) => {
                 entry_count = entries.len();
@@ -895,7 +899,7 @@ pub async fn reindex_asset(
                                         );
                                     }
                                 }
-                                let _ = tokio::fs::remove_file(&dest).await;
+                                let _ = std::fs::remove_file(&dest);
                             }
                         }
                     }

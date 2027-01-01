@@ -232,26 +232,28 @@ pub async fn scan_item_assets(
     if item_id < 1 {
         return Err(ApiError(AppError::invalid("素材条目 ID 无效")));
     }
-    let conn = state.db.conn()?;
-    let Some(item) = item_row_json(&conn, item_id)? else {
-        return Err(ApiError(AppError::not_found("素材条目不存在")));
-    };
-    if item.get("status").and_then(|v| v.as_str()) == Some("trashed") {
-        return Err(ApiError(AppError::not_found("素材条目不存在")));
-    }
+    let (roots, assets) = {
+        let conn = state.db.conn()?;
+        let Some(item) = item_row_json(&conn, item_id)? else {
+            return Err(ApiError(AppError::not_found("素材条目不存在")));
+        };
+        if item.get("status").and_then(|v| v.as_str()) == Some("trashed") {
+            return Err(ApiError(AppError::not_found("素材条目不存在")));
+        }
 
-    let mut roots: HashMap<i64, String> = HashMap::new();
-    if let Ok(mut stmt) = conn.prepare("SELECT id, path FROM library_roots") {
-        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
-            for row in rows.flatten() {
-                roots.insert(row.0, row.1);
+        let mut roots: HashMap<i64, String> = HashMap::new();
+        if let Ok(mut stmt) = conn.prepare("SELECT id, path FROM library_roots") {
+            if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
+                for row in rows.flatten() {
+                    roots.insert(row.0, row.1);
+                }
             }
         }
-    }
+        let assets = list_assets(&conn, item_id);
+        (roots, assets)
+    };
 
     let mut dir_cache: HashMap<std::path::PathBuf, bool> = HashMap::new();
-
-    let assets = list_assets(&conn, item_id);
     let now = now_iso();
     let mut files: Vec<Value> = Vec::with_capacity(assets.len());
 
@@ -342,10 +344,13 @@ pub async fn scan_item_assets(
 
         let mut changed = false;
         if state_str != "unavailable" && state_str != old_status {
-            match conn.execute(
-                "UPDATE assets SET status=?1, last_verified_at=?2 WHERE id=?3 AND status=?4",
-                params![state_str, now, aid, old_status],
-            ) {
+            match state.db.conn().and_then(|conn| {
+                conn.execute(
+                    "UPDATE assets SET status=?1, last_verified_at=?2 WHERE id=?3 AND status=?4",
+                    params![state_str, now, aid, old_status],
+                )
+                .map_err(|e| AppError::internal(e.to_string()))
+            }) {
                 Ok(n) if n > 0 => {
                     changed = true;
                 }
@@ -371,7 +376,9 @@ pub async fn scan_item_assets(
         files.push(Value::Object(obj));
     }
 
-    auto_promote_ready_inbox_items(&conn, Some(item_id));
+    if let Ok(conn) = state.db.conn() {
+        auto_promote_ready_inbox_items(&conn, Some(item_id));
+    }
     Ok(Json(json!({ "files": files })))
 }
 

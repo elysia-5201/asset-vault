@@ -67,6 +67,38 @@ pub(super) fn prune_old_tool_results(
             report.pruned_count += 1;
             report.tokens_saved += before_tokens.saturating_sub(after_tokens);
         }
+        // Also prune any tool-injected multi-image user message immediately following an old tool group
+        // so large base64 images don't accumulate across rounds and trigger 413 Payload Too Large.
+        if let Some(&last_idx) = group.last() {
+            let next_idx = last_idx + 1;
+            if next_idx < llm_messages.len()
+                && llm_messages[next_idx].get("role").and_then(|v| v.as_str()) == Some("user")
+            {
+                if let Some(parts) = llm_messages[next_idx].get("content").and_then(|v| v.as_array()) {
+                    let img_count = parts
+                        .iter()
+                        .filter(|p| p.get("type").and_then(|v| v.as_str()) == Some("image_url"))
+                        .count();
+                    let text_header = parts
+                        .iter()
+                        .find_map(|p| p.get("text").and_then(|v| v.as_str()))
+                        .unwrap_or("");
+                    let is_tool_injected = text_header.starts_with("以下是刚才从素材压缩包提取的")
+                        || text_header.starts_with("以下是刚才从 Unity 编辑器实时拍摄的")
+                        || text_header.starts_with("以下是刚才工具返回的图片");
+                    if img_count > 0 && is_tool_injected {
+                        let saved = (img_count as u64) * 1024;
+                        let replacement = format!(
+                            "{}\n\n{PRUNE_MARKER}已裁剪 {img_count} 张较早工具图片 / 约 {saved} tokens，如需再次查看可重新调用对应只读工具]",
+                            truncate_str(text_header, 220)
+                        );
+                        llm_messages[next_idx]["content"] = Value::String(replacement);
+                        report.pruned_count += 1;
+                        report.tokens_saved += saved;
+                    }
+                }
+            }
+        }
     }
     report
 }

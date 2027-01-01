@@ -607,6 +607,29 @@ impl SnapshotStore {
         Ok(())
     }
 
+    fn publish_cas_temp(
+        &self,
+        tmp: &Path,
+        target: &Path,
+        hash: &str,
+        orig_size: u64,
+        stored_len: u64,
+    ) -> Result<u64, AppError> {
+        if target.exists() {
+            return Ok(0);
+        }
+        match std::fs::rename(tmp, target) {
+            Ok(()) => Ok(stored_len),
+            Err(e) => {
+                if target.exists() || self.resolve_object(hash, orig_size).is_ok() {
+                    Ok(0)
+                } else {
+                    Err(e.into())
+                }
+            }
+        }
+    }
+
     fn store_object_fast(
         &self,
         src_path: &Path,
@@ -650,11 +673,7 @@ impl SnapshotStore {
                     let tmp = self.objects.join(format!(".capture-{temp_id}.gz"));
                     let write_res = (|| -> Result<u64, AppError> {
                         std::fs::write(&tmp, &compressed)?;
-                        if !target.exists() {
-                            std::fs::rename(&tmp, &target)?;
-                            return Ok(compressed.len() as u64);
-                        }
-                        Ok(0)
+                        self.publish_cas_temp(&tmp, &target, &hash, size, compressed.len() as u64)
                     })();
                     if tmp.exists() {
                         let _ = std::fs::remove_file(&tmp);
@@ -668,11 +687,7 @@ impl SnapshotStore {
             let tmp = self.objects.join(format!(".capture-{temp_id}"));
             let write_res = (|| -> Result<u64, AppError> {
                 std::fs::write(&tmp, &*io_buf)?;
-                if !target.exists() {
-                    std::fs::rename(&tmp, &target)?;
-                    return Ok(size);
-                }
-                Ok(0)
+                self.publish_cas_temp(&tmp, &target, &hash, size, size)
             })();
             if tmp.exists() {
                 let _ = std::fs::remove_file(&tmp);
@@ -702,6 +717,7 @@ impl SnapshotStore {
         let temp_path = self
             .objects
             .join(format!(".capture-{temp_id}{}", if try_compress { ".gz" } else { "" }));
+        let raw_fallback_temp = self.objects.join(format!(".capture-{temp_id}-raw"));
 
         if io_buf.len() < 256 * 1024 {
             io_buf.resize(256 * 1024, 0);
@@ -723,16 +739,14 @@ impl SnapshotStore {
                 let gz_len = std::fs::metadata(&temp_path)?.len();
                 if (gz_len as f64) < (size as f64) * COMPRESS_RATIO_THRESHOLD {
                     let target = self.object_gz_path(&hash)?;
-                    if !target.exists() {
-                        std::fs::rename(&temp_path, &target)?;
-                        return Ok((hash, true, gz_len));
-                    }
-                    return Ok((hash, false, 0));
+                    let sb = self.publish_cas_temp(&temp_path, &target, &hash, size, gz_len)?;
+                    return Ok((hash, sb > 0, sb));
                 }
                 let target = self.object_path(&hash)?;
                 if !target.exists() {
-                    std::fs::copy(src_path, &target)?;
-                    return Ok((hash, true, size));
+                    std::fs::copy(src_path, &raw_fallback_temp)?;
+                    let sb = self.publish_cas_temp(&raw_fallback_temp, &target, &hash, size, size)?;
+                    return Ok((hash, sb > 0, sb));
                 }
                 return Ok((hash, false, 0));
             }
@@ -747,15 +761,15 @@ impl SnapshotStore {
             }
             drop(out_file);
             let target = self.object_path(&hash)?;
-            if !target.exists() {
-                std::fs::rename(&temp_path, &target)?;
-                return Ok((hash, true, size));
-            }
-            Ok((hash, false, 0))
+            let sb = self.publish_cas_temp(&temp_path, &target, &hash, size, size)?;
+            Ok((hash, sb > 0, sb))
         })();
 
         if temp_path.exists() {
             let _ = std::fs::remove_file(&temp_path);
+        }
+        if raw_fallback_temp.exists() {
+            let _ = std::fs::remove_file(&raw_fallback_temp);
         }
         res
     }
@@ -841,6 +855,10 @@ impl SnapshotStore {
             Ok(())
         }
 
+        // Capture racy-mtime cutoff BEFORE walking files so entries touched near/during this scan
+        // are never persisted into stat-cache.json (prevents classic racy-git same-size edits).
+        let safe_cutoff = current_safe_mtime_cutoff();
+
         for root in PROJECT_ROOTS {
             let rp = project_path.join(root);
             if !rp.exists() {
@@ -857,7 +875,6 @@ impl SnapshotStore {
         }
 
         let stat_cache = self.load_stat_cache(project_id);
-        let safe_cutoff = current_safe_mtime_cutoff();
         let existing_objects = if store {
             self.index_existing_objects()
         } else {
@@ -933,11 +950,17 @@ impl SnapshotStore {
                         match hash_res {
                             Ok(hash) => {
                                 total_bytes.fetch_add(pf.size, Ordering::Relaxed);
-                                let cache_entry = pf.mtime.map(|(ms, mn)| StatCacheEntry {
-                                    size: pf.size,
-                                    mtime_secs: ms,
-                                    mtime_nanos: mn,
-                                    sha256: hash.clone(),
+                                let cache_entry = pf.mtime.and_then(|(ms, mn)| {
+                                    if ms <= safe_cutoff {
+                                        Some(StatCacheEntry {
+                                            size: pf.size,
+                                            mtime_secs: ms,
+                                            mtime_nanos: mn,
+                                            sha256: hash.clone(),
+                                        })
+                                    } else {
+                                        None
+                                    }
                                 });
                                 let entry = ProjectFileEntry {
                                     path: pf.rel_path.clone(),
@@ -1490,7 +1513,7 @@ fn restore_snapshot(
         journal_written = true;
 
         assert_unity_closed(project_path)?;
-        let (final_check, _) = store.scan(Some(project_id), project_path, false, |_, _| {})?;
+        let (final_check, _) = store.scan(None, project_path, false, |_, _| {})?;
         if final_check.fingerprint != expected_fp {
             return Err(AppError::invalid("工程自预览后已变化，请重新比较。"));
         }
@@ -2532,6 +2555,12 @@ mod tests {
         assert_eq!(snap1.summary.files, 601); // 600 + ProjectVersion.txt
         assert!(snap1.summary.stored_bytes > 0);
         assert!(store.stat_cache_path(1).unwrap().exists());
+        // Files created moments ago are inside the racy-mtime window and must NOT be persisted in stat-cache yet.
+        let cached_after_snap1 = store.load_stat_cache(Some(1));
+        assert!(
+            cached_after_snap1.is_empty(),
+            "fresh files inside the racy-mtime window must not be cached"
+        );
 
         // Second capture with no edits: zero newly stored bytes, identical fingerprint
         let snap2 = store

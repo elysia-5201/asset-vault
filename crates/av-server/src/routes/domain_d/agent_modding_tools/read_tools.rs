@@ -123,6 +123,20 @@ pub(super) fn score_readme_image_candidate(entry_path: &str) -> i32 {
 
 const MAX_README_IMAGES: usize = 4;
 const MAX_README_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_README_IMAGES_TOTAL_BYTES: u64 = 8 * 1024 * 1024;
+
+pub(super) fn detect_image_magic_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    None
+}
 
 fn decode_text_bytes(bytes: &[u8]) -> String {
     if let Ok(s) = std::str::from_utf8(bytes) {
@@ -346,10 +360,11 @@ pub(super) async fn execute_read_tool(
                         let _ = std::fs::create_dir_all(&td);
                         let mut extracted: Vec<(String, String, Vec<u8>)> = Vec::new();
                         let mut skipped: Vec<Value> = Vec::new();
+                        let mut total_bytes: u64 = 0;
                         for (idx, (ap, ep)) in sel.iter().enumerate() {
-                            let Some(mime) = image_mime_from_path(ep) else {
+                            if image_mime_from_path(ep).is_none() {
                                 continue;
-                            };
+                            }
                             let out_file = td.join(format!("page-{idx}.bin"));
                             match archive::extract_archive_entry_to_file(
                                 StdPath::new(ap),
@@ -360,7 +375,27 @@ pub(super) async fn execute_read_tool(
                             .and_then(|_| std::fs::read(&out_file).map_err(AppError::from))
                             {
                                 Ok(bytes) if !bytes.is_empty() => {
-                                    extracted.push((ep.clone(), mime.to_string(), bytes));
+                                    let Some(actual_mime) = detect_image_magic_mime(&bytes) else {
+                                        skipped.push(json!({
+                                            "entryPath": ep,
+                                            "reason": "invalid or unsupported image header"
+                                        }));
+                                        let _ = std::fs::remove_file(&out_file);
+                                        continue;
+                                    };
+                                    let len = bytes.len() as u64;
+                                    if !extracted.is_empty()
+                                        && total_bytes.saturating_add(len) > MAX_README_IMAGES_TOTAL_BYTES
+                                    {
+                                        skipped.push(json!({
+                                            "entryPath": ep,
+                                            "reason": "total image byte budget exceeded (8 MiB)"
+                                        }));
+                                        let _ = std::fs::remove_file(&out_file);
+                                        continue;
+                                    }
+                                    total_bytes = total_bytes.saturating_add(len);
+                                    extracted.push((ep.clone(), actual_mime.to_string(), bytes));
                                 }
                                 Ok(_) => {
                                     skipped.push(json!({ "entryPath": ep, "reason": "empty file" }));

@@ -279,3 +279,19 @@ use super::read_tools::{score_readme_candidate, score_readme_image_candidate};
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn image_magic_mime_validates_png_jpeg_webp_and_rejects_corrupt_headers() {
+        use super::read_tools::detect_image_magic_mime;
+        assert_eq!(
+            detect_image_magic_mime(b"\x89PNG\r\n\x1a\n\x00\x01"),
+            Some("image/png")
+        );
+        assert_eq!(detect_image_magic_mime(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("image/jpeg"));
+        assert_eq!(
+            detect_image_magic_mime(b"RIFF\x24\x00\x00\x00WEBP"),
+            Some("image/webp")
+        );
+        assert_eq!(detect_image_magic_mime(b"<html>not an image</html>"), None);
+        assert_eq!(detect_image_magic_mime(b"PNG"), None);
+    }

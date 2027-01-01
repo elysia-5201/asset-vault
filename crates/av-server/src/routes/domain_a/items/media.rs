@@ -60,19 +60,20 @@ pub async fn post_item_images(
     Path(item_id): Path<i64>,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
-    let conn = state.db.conn()?;
-    if item_row_json(&conn, item_id)?.is_none() {
-        return Err(ApiError(AppError::not_found("条目不存在")));
-    }
-    let media_dir = state.media_dir();
-    let mut added = Vec::new();
-    let mut next_pos: i64 = conn
-        .query_row(
+    let mut next_pos: i64 = {
+        let conn = state.db.conn()?;
+        if item_row_json(&conn, item_id)?.is_none() {
+            return Err(ApiError(AppError::not_found("条目不存在")));
+        }
+        conn.query_row(
             "SELECT COALESCE(MAX(position), -1) + 1 FROM item_images WHERE item_id=?1",
             [item_id],
             |r| r.get(0),
         )
-        .unwrap_or(0);
+        .unwrap_or(0)
+    };
+    let media_dir = state.media_dir();
+    let mut added = Vec::new();
 
     if let Some(paths) = body.get("paths").and_then(|v| v.as_array()) {
         for pv in paths {
@@ -91,6 +92,7 @@ pub async fn post_item_images(
             }
             let Ok(bytes) = tokio::fs::read(p).await else { continue; };
             let (fp, tp, w, h, nbytes, sha) = save_media_image(&media_dir, item_id, &bytes, &ext)?;
+            let conn = state.db.conn()?;
             let _ = conn.execute(
                 "INSERT OR IGNORE INTO item_images(item_id, role, origin, source_url, file_path, thumb_path, width, height, bytes, sha256, position, created_at) \
                  VALUES (?1, 'user', 'user', NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -127,6 +129,7 @@ pub async fn post_item_images(
             .await
             .map_err(|e| AppError::upstream(format!("读取图片失败: {e}")))?;
         let (fp, tp, w, h, nbytes, sha) = save_media_image(&media_dir, item_id, &bytes, "jpg")?;
+        let conn = state.db.conn()?;
         let _ = conn.execute(
             "INSERT OR IGNORE INTO item_images(item_id, role, origin, source_url, file_path, thumb_path, width, height, bytes, sha256, position, created_at) \
              VALUES (?1, 'user', 'user', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
@@ -144,6 +147,7 @@ pub async fn post_item_images(
 
     if !added.is_empty() && body.get("setCover").and_then(|v| v.as_bool()) != Some(false) {
         if let Some(first_id) = added[0].get("id").and_then(|v| v.as_i64()) {
+            let conn = state.db.conn()?;
             conn.execute(
                 "UPDATE items SET cover_image_id=?1, updated_at=?2 WHERE id=?3",
                 params![first_id, now_iso(), item_id],
@@ -151,6 +155,7 @@ pub async fn post_item_images(
         }
     }
     if !added.is_empty() {
+        let conn = state.db.conn()?;
         auto_promote_ready_inbox_items(&conn, Some(item_id));
     }
     Ok(Json(Value::Array(added)))

@@ -112,6 +112,7 @@ pub(super) async fn chat_in_thread_stream(
         mut initial_thread,
         selected_item_hint,
         mut attached_items_context,
+        regen_images,
     ) = {
         let conn = state.db.conn()?;
         let cfg = load_agent_config(&conn);
@@ -145,7 +146,7 @@ pub(super) async fn chat_in_thread_stream(
             return Err(ApiError(AppError::not_found("对话不存在")));
         };
 
-        let (uid, u_created, hist) = if regenerate {
+        let (uid, u_created, hist, regen_images) = if regenerate {
             let last_user: Option<(i64, String, Option<String>, String)> = conn
                 .query_row(
                     "SELECT id, content, attachments_json, created_at FROM agent_messages \
@@ -163,6 +164,7 @@ pub(super) async fn chat_in_thread_stream(
                 )));
             }
             user_text = last_content;
+            let mut regen_images: Vec<(String, std::path::PathBuf)> = Vec::new();
             if let Some(ar) = last_att_raw.as_deref() {
                 if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(ar) {
                     for a in arr {
@@ -178,14 +180,10 @@ pub(super) async fn chat_in_thread_stream(
                                 let mime = a
                                     .get("mime")
                                     .and_then(|v| v.as_str())
-                                    .unwrap_or("image/png");
+                                    .unwrap_or("image/png")
+                                    .to_string();
                                 let fpath = state.data_dir.join("agent-attachments").join(fname);
-                                if let Ok(bytes) = tokio::fs::read(&fpath).await {
-                                    turn_image_data_urls.push(format!(
-                                        "data:{mime};base64,{}",
-                                        base64_encode(&bytes)
-                                    ));
-                                }
+                                regen_images.push((mime, fpath));
                             }
                         }
                         stored_attachments.push(a);
@@ -203,7 +201,7 @@ pub(super) async fn chat_in_thread_stream(
                 .filter_map(|r| r.ok())
                 .collect();
             h.reverse();
-            (last_uid, last_at, h)
+            (last_uid, last_at, h, regen_images)
         } else {
             let mut stmt = conn.prepare(
                 "SELECT role, content, attachments_json FROM agent_messages \
@@ -242,7 +240,7 @@ pub(super) async fn chat_in_thread_stream(
                     params![now, thread_id],
                 );
             }
-            (new_uid, now, h)
+            (new_uid, now, h, Vec::new())
         };
 
         let prior_asst_cnt: i64 = conn
@@ -288,8 +286,15 @@ pub(super) async fn chat_in_thread_stream(
             th,
             item_hint,
             attached_ctx,
+            regen_images,
         )
     };
+
+    for (mime, fpath) in regen_images {
+        if let Ok(bytes) = tokio::fs::read(&fpath).await {
+            turn_image_data_urls.push(format!("data:{mime};base64,{}", base64_encode(&bytes)));
+        }
+    }
 
     let context_window = req_context_window
         .unwrap_or_else(|| infer_model_context_window(&cfg.provider, &cfg.model));
@@ -762,7 +767,7 @@ pub(super) async fn chat_in_thread_stream(
                                     .collect();
                                 if !text_only.is_empty() {
                                     msg["content"] = json!(format!(
-                                        "{} (注：当前模型不支持视觉输入，截图已展示给用户查看)",
+                                        "{} (注：当前模型不支持视觉输入，无法直接读取图片内容；请切换支持视觉的模型，或改用文本说明/文字描述继续)",
                                         text_only.join("\n")
                                     ));
                                 }
