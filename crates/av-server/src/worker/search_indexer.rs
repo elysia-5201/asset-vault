@@ -120,7 +120,9 @@ pub(super) async fn handle_search_job(state: &AppState, job: &ClaimedJob) -> Res
                 .map_err(|e| e.to_string())?;
             return Ok(json!({ "action": "rebuild_search", "queued": queued }));
         }
-        let iid = item_id.unwrap();
+        let Some(iid) = item_id else {
+            return Err("Missing itemId for search index task".to_string());
+        };
         let mut indexed_entries = 0usize;
         if let Some(asset_id) = payload.get("assetId").and_then(|v| v.as_i64()) {
             let asset_row: Option<(String, String)> = conn

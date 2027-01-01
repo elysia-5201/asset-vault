@@ -693,8 +693,7 @@ async fn post_probe(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string()
-    } else {
-        let pid = preview_id.unwrap();
+    } else if let Some(pid) = preview_id {
         let pv = read_json_file(&preview_file(&state.data_dir, &pid)).ok_or_else(|| {
             AppError::not_found(format!("预览不存在: {pid}"))
                 .with_details(json!({ "code": "UNITY_INSTALL_PREVIEW_NOT_FOUND" }))
@@ -703,6 +702,11 @@ async fn post_probe(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string()
+    } else {
+        return Err(ApiError(
+            AppError::invalid("需要 previewId 或 operationId")
+                .with_details(json!({ "code": "UNITY_INSTALL_INVALID_ID" })),
+        ));
     };
 
     let plan = unity_endpoint_plan(&state.db);

@@ -110,7 +110,9 @@ pub(in crate::worker) async fn handle_workbench_scan_job(state: &AppState, job: 
                 .collect();
             rows
         } else {
-            let iid = item_id.unwrap();
+            let Some(iid) = item_id else {
+                return Err("Missing itemId for single-item scan".to_string());
+            };
             let mut stmt = conn
                 .prepare(
                     "SELECT id, item_id, path, container, size FROM assets \

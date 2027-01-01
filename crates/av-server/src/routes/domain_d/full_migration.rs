@@ -162,6 +162,7 @@ fn query_free_space_bytes(path: &FsPath) -> Option<u64> {
     let mut avail: u64 = 0;
     let mut total: u64 = 0;
     let mut free: u64 = 0;
+    // SAFETY: `wide` is NUL-terminated UTF-16 and all three output pointers are valid stack locals.
     let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) };
     if ok != 0 {
         Some(avail)

@@ -31,3 +31,9 @@ docs/verification/evidence/
 
 # CI 运行日志（本地产物）
 .ci-log.txt
+
+# 环境变量与 IDE 本地配置
+.env
+.env.*
+.vscode/
+.idea/

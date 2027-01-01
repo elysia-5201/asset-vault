@@ -138,6 +138,7 @@ fn show_native_error_dialog(title: &str, body: &str) {
     let title_w = to_wide(title);
     let body_w = to_wide(body);
     const MB_OK_ICONERROR: u32 = 0x0000_0010;
+    // SAFETY: `body_w` and `title_w` are NUL-terminated UTF-16 buffers valid for the duration of the modal call.
     unsafe {
         MessageBoxW(std::ptr::null_mut(), body_w.as_ptr(), title_w.as_ptr(), MB_OK_ICONERROR);
     }

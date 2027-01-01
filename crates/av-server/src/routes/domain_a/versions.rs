@@ -644,13 +644,16 @@ pub async fn rollback_version_history(
         return Err(ApiError(AppError::invalid("Invalid rollback identifiers")));
     }
     let confirmed = body.get("confirm").and_then(|v| v.as_bool()) == Some(true);
-    let expected_version = to_pos_i64_val(body.get("expectedVersion"));
-    if !confirmed || expected_version.is_none() {
+    let Some(expected_version) = to_pos_i64_val(body.get("expectedVersion")) else {
+        return Err(ApiError(AppError::invalid(
+            "confirm: true and expectedVersion are required",
+        )));
+    };
+    if !confirmed {
         return Err(ApiError(AppError::invalid(
             "confirm: true and expectedVersion are required",
         )));
     }
-    let expected_version = expected_version.unwrap();
 
     let mut conn = state.db.conn()?;
     let tx = conn.transaction()?;

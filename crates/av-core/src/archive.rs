@@ -480,6 +480,8 @@ fn decode_bsdtar_bytes(bytes: &[u8]) -> String {
         ) -> i32;
     }
     if bytes.len() <= i32::MAX as usize {
+        // SAFETY: `bytes.as_ptr()` is valid for `bytes.len()` bytes (checked <= i32::MAX),
+        // and `wide` is allocated with the exact `needed` length returned by the first call.
         unsafe {
             let needed = MultiByteToWideChar(
                 CP_ACP,

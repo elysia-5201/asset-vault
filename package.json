@@ -1,6 +1,7 @@
 {
   "name": "asset-vault",
   "version": "0.9.0",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "scripts": {

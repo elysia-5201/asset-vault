@@ -143,6 +143,7 @@ mod win_dpapi {
             cb_data: 0,
             pb_data: std::ptr::null_mut(),
         };
+        // SAFETY: `in_blob` points to `input` for its exact byte length and remains alive across the call.
         let ok = unsafe {
             CryptProtectData(
                 &in_blob,
@@ -157,8 +158,10 @@ mod win_dpapi {
         if ok == 0 || out_blob.pb_data.is_null() {
             return None;
         }
+        // SAFETY: `CryptProtectData` succeeded and returned a non-null buffer of `cb_data` bytes.
         let slice = unsafe { std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize) };
         let res = slice.to_vec();
+        // SAFETY: `out_blob.pb_data` was allocated by `CryptProtectData` and must be freed via `LocalFree` once.
         unsafe {
             LocalFree(out_blob.pb_data as *mut c_void);
         }
@@ -175,6 +178,7 @@ mod win_dpapi {
             cb_data: 0,
             pb_data: std::ptr::null_mut(),
         };
+        // SAFETY: `in_blob` points to `input` for its exact byte length and remains alive across the call.
         let ok = unsafe {
             CryptUnprotectData(
                 &in_blob,
@@ -189,8 +193,10 @@ mod win_dpapi {
         if ok == 0 || out_blob.pb_data.is_null() {
             return None;
         }
+        // SAFETY: `CryptUnprotectData` succeeded and returned a non-null buffer of `cb_data` bytes.
         let slice = unsafe { std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize) };
         let res = slice.to_vec();
+        // SAFETY: `out_blob.pb_data` was allocated by `CryptUnprotectData` and must be freed via `LocalFree` once.
         unsafe {
             LocalFree(out_blob.pb_data as *mut c_void);
         }
