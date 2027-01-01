@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   addRoot, addWatch, compactMediaLibrary, describeError, getSettings, listRoots, listWatches, removeRoot, removeWatch,
   maintainLibrary, mediaCacheCleanup, mediaCachePreview, mediaCacheUsage, stagingCleanup, stagingUsage, startTranslateLibrary,
-  testAgentConnection, updateSettings,
+  startUnityMcpServer, testAgentConnection, updateSettings,
   unityInstallApply, unityInstallCancelPreview, unityInstallOperation, unityInstallPreview, unityInstallProbe,
   unityInstallRollback, unityInstallStatus,
 } from "../api";
@@ -88,6 +88,7 @@ export function SettingsPanel(props: {
     downloadRoot: "",
     unityMcpUrl: "",
     unityMcpAllowRemote: false,
+    unityMcpAutoLaunch: true,
     updateRepo: "",
     updateToken: "",
     closeAction: "tray" as "tray" | "quit",
@@ -178,6 +179,7 @@ export function SettingsPanel(props: {
         downloadRoot: s.downloadRoot ?? "",
         unityMcpUrl: s.unityMcpUrl ?? "",
         unityMcpAllowRemote: s.unityMcpAllowRemote === true,
+        unityMcpAutoLaunch: s.unityMcpAutoLaunch !== false,
         updateRepo: s.updateRepo ?? "",
         updateToken: "",
         closeAction: s.closeAction === "quit" ? "quit" : "tray",
@@ -589,6 +591,7 @@ export function SettingsPanel(props: {
     if (draft.downloadRoot.trim() !== (settings?.downloadRoot ?? "")) patch.downloadRoot = draft.downloadRoot.trim();
     if (draft.unityMcpUrl.trim() !== (settings?.unityMcpUrl ?? "")) patch.unityMcpUrl = draft.unityMcpUrl.trim();
     if (draft.unityMcpAllowRemote !== (settings?.unityMcpAllowRemote === true)) patch.unityMcpAllowRemote = draft.unityMcpAllowRemote;
+    if (draft.unityMcpAutoLaunch !== (settings?.unityMcpAutoLaunch !== false)) patch.unityMcpAutoLaunch = draft.unityMcpAutoLaunch;
     if (draft.updateRepo.trim() !== (settings?.updateRepo ?? "")) patch.updateRepo = draft.updateRepo.trim();
     if (draft.updateToken.trim()) patch.updateToken = draft.updateToken.trim();
     if (draft.closeAction !== (settings?.closeAction === "quit" ? "quit" : "tray")) patch.closeAction = draft.closeAction;
@@ -1181,6 +1184,17 @@ export function SettingsPanel(props: {
             <label className="chk" style={{ marginTop: "6px" }}>
               <input
                 type="checkbox"
+                checked={draft.unityMcpAutoLaunch}
+                onChange={(e) => setDraft((d) => ({ ...d, unityMcpAutoLaunch: e.target.checked }))}
+              />
+              {t("settings.unityAutoLaunch")}
+            </label>
+            <div className="hint" style={{ marginTop: "2px" }}>
+              {t("settings.unityAutoLaunchHint")}
+            </div>
+            <label className="chk" style={{ marginTop: "6px" }}>
+              <input
+                type="checkbox"
                 checked={draft.unityMcpAllowRemote}
                 onChange={(e) => setDraft((d) => ({ ...d, unityMcpAllowRemote: e.target.checked }))}
               />
@@ -1189,7 +1203,31 @@ export function SettingsPanel(props: {
             <div className="hint" style={{ marginTop: "2px" }}>
               {t("settings.unityAllowRemoteWarn")}
             </div>
-            <div className="row settings-form-actions"><button type="button" className="btn primary" disabled={!!busy} onClick={doSave}>{t("settings.saveBtn")}</button></div>
+            <div className="row settings-form-actions" style={{ gap: "8px" }}>
+              <button type="button" className="btn primary" disabled={!!busy} onClick={doSave}>{t("settings.saveBtn")}</button>
+              <button
+                type="button"
+                className="btn"
+                disabled={!!busy}
+                onClick={async () => {
+                  setBusy("mcp-start");
+                  try {
+                    const res = await startUnityMcpServer();
+                    if (res.running || res.ready) {
+                      props.onToast("ok", t("settings.unityStartMcpOk"));
+                    } else {
+                      props.onToast("info", t("settings.unityStartMcpPending"));
+                    }
+                  } catch (e) {
+                    props.onToast("bad", describeError(e));
+                  } finally {
+                    setBusy("");
+                  }
+                }}
+              >
+                {t("settings.unityStartMcpBtn")}
+              </button>
+            </div>
           </div>
 
           <div className="section" data-testid="unity-install-section" aria-label={t("settings.unityInstallSection")}>

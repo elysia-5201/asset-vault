@@ -66,6 +66,7 @@ impl ServerHandle {
         if let Some(jh) = self.join_handle.take() {
             let _ = jh.await;
         }
+        routes::domain_d::unity_mcp_launcher::stop_managed_server();
         self.state.db.checkpoint_truncate();
     }
 }

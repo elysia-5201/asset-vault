@@ -138,6 +138,8 @@ export interface SettingsResponse {
   unityMcpUrl: string;
   /** 是否显式允许非回环 Unity MCP 端点（默认 false：本工具只驱动本机 Unity） */
   unityMcpAllowRemote: boolean;
+  /** 连接失败时是否自动拉起本机 Unity MCP HTTP 服务（默认 true） */
+  unityMcpAutoLaunch?: boolean;
   unityMcpCandidates: string[];
   updateRepo: string;
   updateTokenSet: boolean;

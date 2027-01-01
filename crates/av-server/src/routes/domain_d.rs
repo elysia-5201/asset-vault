@@ -10,6 +10,7 @@ mod library_health;
 mod loadouts;
 mod unity;
 mod unity_install;
+pub mod unity_mcp_launcher;
 
 use crate::state::AppState;
 use axum::Router;
@@ -22,6 +23,7 @@ pub fn router() -> Router<AppState> {
         .merge(unity::router())
         .merge(loadouts::router())
         .merge(unity_install::router())
+        .merge(unity_mcp_launcher::router())
         .merge(avatar_health::router())
         .merge(cleanup::router())
         .merge(full_migration::router())

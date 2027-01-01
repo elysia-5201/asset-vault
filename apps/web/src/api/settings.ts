@@ -64,6 +64,7 @@ export async function updateSettings(patch: Partial<{
   downloadRoot: string;
   unityMcpUrl: string;
   unityMcpAllowRemote: boolean;
+  unityMcpAutoLaunch: boolean;
   updateRepo: string;
   updateToken: string;
   closeAction: "tray" | "quit";
@@ -100,3 +101,20 @@ export async function listWatches(): Promise<{ watches: WatchEntry[]; activeCoun
 }
 export async function addWatch(path: string) { return request<{ watches: WatchEntry[] }>("POST", "/watch", { path }); }
 export async function removeWatch(path: string) { return request<{ watches: WatchEntry[] }>("DELETE", "/watch?path=" + encodeURIComponent(path)); }
+
+export interface UnityMcpServerStatus {
+  running: boolean;
+  managed: boolean;
+  pid: number | null;
+  targetUrl: string | null;
+  uvxPath: string | null;
+  startedAt: string | null;
+  lastError: string | null;
+  autoLaunch: boolean;
+  ready?: boolean;
+  stopped?: boolean;
+}
+
+export async function startUnityMcpServer(): Promise<UnityMcpServerStatus> {
+  return request<UnityMcpServerStatus>("POST", "/unity/mcp-server/start", {});
+}

@@ -522,6 +522,12 @@ pub fn unity_endpoint_plan(db: &DbPool) -> UnityEndpointPlan {
         .flatten()
         .map(|v| v == "1" || v == "true")
         .unwrap_or(false);
+    let auto_launch = get_setting(db, "unity_mcp_auto_launch")
+        .ok()
+        .flatten()
+        .map(|v| v != "0" && v != "false")
+        .unwrap_or(true);
+    super::unity_mcp_launcher::set_auto_launch_enabled(auto_launch);
 
     let mut raw_candidates = Vec::new();
     if !saved.is_empty() {
@@ -684,11 +690,7 @@ impl UnityMcpClient {
         Ok((status, parse_mcp_body(&text), out_sid))
     }
 
-    pub async fn connect(&mut self) -> Result<McpSession, AppError> {
-        if let Some(s) = self.session.clone() {
-            return Ok(s);
-        }
-        let probe_timeout = self.timeout.min(Duration::from_secs(5));
+    async fn try_connect_once(&mut self, probe_timeout: Duration) -> Result<McpSession, Vec<String>> {
         let mut errors = Vec::new();
         for url in self.urls.clone() {
             let id = self.next_id;
@@ -743,6 +745,36 @@ impl UnityMcpClient {
                 }
             }
         }
+        Err(errors)
+    }
+
+    pub async fn connect(&mut self) -> Result<McpSession, AppError> {
+        if let Some(s) = self.session.clone() {
+            return Ok(s);
+        }
+        let probe_timeout = self.timeout.min(Duration::from_secs(5));
+        let mut errors = match self.try_connect_once(probe_timeout).await {
+            Ok(session) => return Ok(session),
+            Err(errs) => errs,
+        };
+
+        if super::unity_mcp_launcher::is_auto_launch_enabled() {
+            if let Some(primary) = self.urls.first().cloned() {
+                match super::unity_mcp_launcher::ensure_started(&primary, false).await {
+                    Ok(true) => {
+                        match self.try_connect_once(probe_timeout).await {
+                            Ok(session) => return Ok(session),
+                            Err(retry_errs) => errors = retry_errs,
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(launch_err) => {
+                        errors.push(format!("自动拉起失败：{launch_err}"));
+                    }
+                }
+            }
+        }
+
         Err(AppError::new(
             "UPSTREAM_ERROR",
             format!("连不上 Unity MCP（{}）", errors.join("；")),

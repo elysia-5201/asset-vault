@@ -393,6 +393,9 @@ async fn delete_tag(State(state): State<AppState>, AxumPath(id_raw): AxumPath<St
 fn settings_payload(state: &AppState) -> ApiResult<Value> {
     let mcp_url = get_setting_val(&state.db, "unity_mcp_url")?.unwrap_or_default();
     let allow_remote = get_setting_val(&state.db, "unity_mcp_allow_remote")?.unwrap_or_default() == "1";
+    let auto_launch = get_setting_val(&state.db, "unity_mcp_auto_launch")?
+        .map(|v| v != "0" && v != "false")
+        .unwrap_or(true);
     let update_repo = get_setting_val(&state.db, UPDATE_REPO_KEY)?.unwrap_or_default().trim().to_string();
     let update_token_set = !get_setting_val(&state.db, UPDATE_TOKEN_KEY)?.unwrap_or_default().trim().is_empty();
     let watches = parse_watches(get_setting_val(&state.db, WATCH_KEY)?);
@@ -563,6 +566,7 @@ fn settings_payload(state: &AppState) -> ApiResult<Value> {
         "dbPath": state.db.path().to_string_lossy(),
         "watchPaths": watches,
         "unityMcpUrl": public_mcp_url(&mcp_url),
+        "unityMcpAutoLaunch": auto_launch,
         "unityMcpAllowRemote": allow_remote,
         "unityMcpCandidates": UNITY_MCP_URLS,
         "updateRepo": update_repo,
@@ -622,6 +626,7 @@ async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>) ->
         .get("unityMcpAllowRemote")
         .and_then(|v| v.as_bool())
         .unwrap_or(cur_allow_remote);
+    let next_auto_launch = body.get("unityMcpAutoLaunch").and_then(|v| v.as_bool());
 
     let next_unity_url: Option<String> = match body.get("unityMcpUrl").and_then(|v| v.as_str()) {
         Some(raw) => Some(validate_unity_mcp_url(raw, next_allow_remote)?),
@@ -873,6 +878,10 @@ async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>) ->
                 set_setting_val(&state.db, "unity_mcp_url", Some(""))?;
             }
         }
+    }
+    if let Some(enabled) = next_auto_launch {
+        set_setting_val(&state.db, "unity_mcp_auto_launch", Some(if enabled { "1" } else { "0" }))?;
+        crate::routes::domain_d::unity_mcp_launcher::set_auto_launch_enabled(enabled);
     }
     if let Some(ref repo) = next_update_repo {
         set_setting_val(&state.db, UPDATE_REPO_KEY, Some(repo))?;
