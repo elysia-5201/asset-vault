@@ -1,20 +1,18 @@
 import { safeExternalUrl } from "../shared/safe-url";
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { AvatarMatch, ItemAssetScanResult, UnitySelectionSource } from "@core/contracts";
 import { COMPONENTS, COMPOSITION, COMPOSITIONS, CONTENTS, FEATURE } from "@core/categories/facets";
 import {
-  addAsset, addImages, addItemAvatars, addItemTags, addToCollection, apiMode, boothPeek, checkUpdate, createCollection, deleteImage, deleteItem, describeError,
-  deleteCollection, getCollection, getItem, getItemDuplicates, getRelatedItems, linkBooth, listItems, matchAvatars, mediaUrl, mergeItems, patchItem, pruneItemAvatars, refreshItemImages, removeFromCollection, removeItemAvatar, reorderImages, restoreItem, setCover, translateItem,
+  addItemAvatars, addItemTags, addToCollection, apiMode, boothPeek, checkUpdate, createCollection, deleteItem, describeError,
+  getCollection, getItem, getItemDuplicates, getRelatedItems, linkBooth, matchAvatars, mediaUrl, mergeItems, patchItem, pruneItemAvatars, refreshItemImages, removeItemAvatar, reorderImages, restoreItem, translateItem,
   type CollectionMember,
-  itemUsage, listImportPlans, request, scanItemFiles, scanProjectUsage,
+  itemUsage, scanItemFiles, scanProjectUsage,
   type EntryPreview,
 } from "../api";
-import type { AssetRow, AvatarCard, DuplicateFileDiff, DuplicateLevel, DuplicateMatch, ImportPlan, ItemDependencyReport, ItemDetailWeb, ProjectRefUsage, RelatedMatch } from "../types";
+import type { AvatarCard, DuplicateMatch, ItemDetailWeb, ProjectRefUsage, RelatedMatch } from "../types";
 import type { WorkbenchFocus } from "../workbench-focus";
-import { formatBytes, formatDate, formatYen, shortenPath } from "../util";
-import { ArchiveView } from "./ArchiveView";
-import { ImportResult } from "./AvatarWorkbench";
+import { formatBytes, formatDate, formatYen } from "../util";
 import { MissingAssetActions } from "./MissingAssetActions";
 import { MergePreview } from "./MergePreview";
 import { VersionLinksSection } from "./VersionLinksSection";
@@ -31,154 +29,19 @@ import {
   shouldShowTranslatedSubtitle, useI18n,
 } from "../i18n";
 import { tDetail, useDetailT } from "../i18n/modules/detail";
+import {
+  DetailDisclosure, DetailFile, isEditableElement, ItemRecycleCheck,
+  ItemUnityImportHistory, renderLinkedDescription,
+} from "./item-detail/ItemDetailHelpers";
+import { ItemDetailHeader, type InboxTodoItem } from "./item-detail/ItemDetailHeader";
+import { ItemDetailMediaSections } from "./item-detail/ItemDetailMediaTab";
+import { ItemDetailOrganizeTab } from "./item-detail/ItemDetailOrganizeTab";
 
 const ITEM_DETAIL_ESC_LAYER = "item-detail";
-
-function isEditableElement(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
-  if (target.isContentEditable) return true;
-  const tag = target.tagName;
-  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
-}
 
 export interface ProjectLite { id: number; name: string; path: string }
 
 const orderKey = (id: number) => "av.imgorder." + id;
-
-/** 「疑似重复」的 level 徽章文案 / 色调（契约：exact | same-content | near）。 */
-const DUP_LEVEL_KEY: Record<DuplicateLevel, Parameters<typeof tDetail>[0]> = { exact: "dup.exact", "same-content": "dup.sameContent", near: "dup.near" };
-const DUP_LEVEL_TONE: Record<DuplicateLevel, "bad" | "warn" | "muted"> = { exact: "bad", "same-content": "warn", near: "muted" };
-
-/** 差异三组里的一组：最多铺 10 条，其余折成 "+N 更多"（避免大包差异把面板淹掉）。 */
-function DiffGroup(props: { label: string; items: DuplicateFileDiff[] }) {
-  const td = useDetailT();
-  if (!props.items.length) return null;
-  const shown = props.items.slice(0, 10);
-  return (
-    <div>
-      <div className="k">{props.label} {props.items.length}</div>
-      {shown.map((x, i) => (
-        <div className="dup-file" key={props.label + i + x.path} title={x.path}>
-          <span className="p">{shortenPath(x.path, 64)}</span>
-          <span className="sz">{formatBytes(x.size)}</span>
-        </div>
-      ))}
-      {props.items.length > shown.length && <div className="hint">{td("dup.moreCount", { count: props.items.length - shown.length })}</div>}
-    </div>
-  );
-}
-
-function DetailDisclosure({ label, meta, children, onOpen, defaultOpen = false }: {
-  label: ReactNode; meta?: ReactNode; children: ReactNode; onOpen?: () => void; defaultOpen?: boolean;
-}) {
-  const [opened, setOpened] = useState(defaultOpen);
-  return (
-    <details className="detail-disclosure" open={defaultOpen || undefined} onToggle={(event) => {
-      if (event.currentTarget.open && !opened) {
-        setOpened(true);
-        onOpen?.();
-      }
-    }}>
-      <summary>
-        {label}
-        {meta != null && <span className="detail-disclosure-meta">{meta}</span>}
-      </summary>
-      {opened && <div className="detail-disclosure-body">{children}</div>}
-    </details>
-  );
-}
-
-function ItemRecycleCheck({ itemId, disabled, onConfirm, buttonClass = "btn tiny danger", label }: {
-  itemId: number;
-  disabled: boolean;
-  onConfirm: (force: boolean) => void;
-  buttonClass?: string;
-  label?: string;
-}) {
-  const { t } = useI18n();
-  const td = useDetailT();
-  const [usage, setUsage] = useState<ItemDependencyReport>();
-  const [pending, setPending] = useState(false);
-  const [error, setError] = useState("");
-
-  async function checkDependencies() {
-    setPending(true);
-    setError("");
-    try {
-      setUsage(await request<ItemDependencyReport>("GET", `/items/${itemId}/dependencies`));
-    } catch (err) {
-      setError(describeError(err));
-    } finally {
-      setPending(false);
-    }
-  }
-
-  const projectCount = usage ? new Set([...usage.projectRefs, ...usage.projectImports].map((entry) => entry.projectId)).size : 0;
-  const loadoutCount = usage?.loadouts.length ?? 0;
-  const blocked = projectCount > 0 || loadoutCount > 0;
-
-  return <div>
-    {!usage && <button type="button" className={buttonClass} disabled={disabled || pending} onClick={() => void checkDependencies()}>
-      {pending ? td("recycle.checking") : (label ?? td("recycle.deleteItem"))}
-    </button>}
-    {error && <p className="err" role="alert">{error}</p>}
-    {usage && <div className="row wrap" style={{ gap: "6px", alignItems: "center" }}>
-      <span className="hint" role="status">{blocked
-        ? td("recycle.blocked", { projects: projectCount, loadouts: loadoutCount })
-        : td("recycle.unblocked")}</span>
-      <button type="button" className="btn tiny danger" disabled={disabled} onClick={() => { setUsage(undefined); onConfirm(blocked); }}>
-        {blocked ? td("recycle.forceTrash") : t("detail.trash")}
-      </button>
-      <button type="button" className="btn tiny" disabled={disabled} onClick={() => setUsage(undefined)}>{t("common.cancel")}</button>
-    </div>}
-  </div>;
-}
-
-function ItemUnityImportHistory({ itemId }: { itemId: number }) {
-  const { t } = useI18n();
-  const [records, setRecords] = useState<ImportPlan[] | null>(null);
-  const [error, setError] = useState("");
-  useEffect(() => {
-    let active = true;
-    listImportPlans(itemId).then((plans) => {
-      if (active) setRecords(plans.filter((plan) => plan.runId !== null));
-    }).catch((failure) => {
-      if (active) setError(describeError(failure));
-    });
-    return () => { active = false; };
-  }, [itemId]);
-  return <Section title={t("detail.unityImportHistory")}>
-    {error ? <div className="err" role="alert">{error}</div>
-      : records === null ? <Spinner />
-      : records.length === 0 ? <div className="hint">{t("detail.noUnityImportHistory")}</div>
-      : records.map((plan) => <ImportResult key={plan.id} plan={plan} />)}
-  </Section>;
-}
-
-function renderLinkedDescription(text: string): ReactNode[] {
-  const urlRe = /(https?:\/\/[^\s<>"'`]+)/g;
-  const parts = text.split(urlRe);
-  return parts.map((part, idx) =>
-    idx % 2 === 1 ? (
-      <a key={idx} href={part} target="_blank" rel="noreferrer">{part}</a>
-    ) : part,
-  );
-}
-
-function DetailFile({ asset, onToast, unityConnected, defaultOpen = false }: {
-  asset: AssetRow; onToast: (kind: "ok" | "bad" | "info", text: string) => void; unityConnected?: boolean; defaultOpen?: boolean;
-}) {
-  const fileName = asset.path.split(/[\\/]/).filter(Boolean).at(-1) ?? asset.path;
-  return (
-    <DetailDisclosure
-      label={<span className="detail-file-name" title={asset.path}>{fileName}</span>}
-      meta={formatBytes(asset.size)}
-      defaultOpen={defaultOpen}
-    >
-      <ArchiveView asset={asset} onToast={onToast} unityConnected={unityConnected} />
-    </DetailDisclosure>
-  );
-}
 
 export function ItemDetail(props: {
   itemId: number;
@@ -760,7 +623,7 @@ export function ItemDetail(props: {
   const visibleFiles = 4;
   const availableFiles = detail.assets.filter((asset) => asset.status === "present");
   const missingFiles = detail.assets.filter((asset) => asset.status === "missing");
-  const inboxTodos: Array<{ key: string; label: string; tab?: "meta" | "media" | "source" | "organize" }> = [];
+  const inboxTodos: InboxTodoItem[] = [];
   if (detail.status === "inbox") {
     if (!detail.category?.categoryId) {
       inboxTodos.push({ key: "category", label: td("detail.inboxTodoCategory"), tab: "meta" });
@@ -847,101 +710,23 @@ export function ItemDetail(props: {
   return (
     <div {...backdropProps} onClick={requestClose}>
       <div className="drawer" role="dialog" aria-labelledby="item-detail-title" onClick={(e) => e.stopPropagation()}>
-        <div className="drawer-head item-detail-head">
-          <div className="item-detail-head-title">
-            <h3 id="item-detail-title" title={detail.title}>{detail.title}</h3>
-            {displayTitleZh && <div className="detail-title-zh" title={displayTitleZh}>{displayTitleZh}</div>}
-          </div>
-          {detail.status === "inbox" ? (
-            <div className="item-detail-status-wrap">
-              <button
-                type="button"
-                className="item-detail-status-trigger"
-                aria-label={td("detail.inboxTipTitle")}
-              >
-                <Badge tone="warn">
-                  {statusBadgeText}
-                  {inboxTodos.length > 0 ? ` · ${inboxTodos.length}` : ""}
-                </Badge>
-              </button>
-              <div className="item-detail-inbox-popover" role="tooltip">
-                <div className="item-detail-inbox-card">
-                  <div className="item-detail-inbox-head">
-                    <span>{td("detail.inboxTipTitle")}</span>
-                    {inboxTodos.length > 0 && <span className="hint">{inboxTodos.length}</span>}
-                  </div>
-                  {inboxTodos.length > 0 ? (
-                    <ul className="item-detail-inbox-list">
-                      {inboxTodos.map((todo) => (
-                        <li key={todo.key}>
-                          {todo.tab ? (
-                            <button
-                              type="button"
-                              className="item-detail-inbox-item clickable"
-                              onClick={() => jumpToDetailTab(todo.tab!)}
-                            >
-                              <span className="item-detail-inbox-dot warn" aria-hidden="true" />
-                              <span>{todo.label}</span>
-                              <span className="item-detail-inbox-arrow" aria-hidden="true">›</span>
-                            </button>
-                          ) : (
-                            <div className="item-detail-inbox-item">
-                              <span className="item-detail-inbox-dot warn" aria-hidden="true" />
-                              <span>{todo.label}</span>
-                            </div>
-                          )}
-                        </li>
-                      ))}
-                    </ul>
-                  ) : (
-                    <div className="item-detail-inbox-ready">
-                      <span className="item-detail-inbox-dot ok" aria-hidden="true" />
-                      <span>{td("detail.inboxAllReady")}</span>
-                    </div>
-                  )}
-                  <div className="item-detail-inbox-foot">
-                    <button
-                      type="button"
-                      className="btn tiny primary"
-                      disabled={busy}
-                      onClick={() => guard(patchItem(itemId, { status: "active" }), td("detail.inboxMarkedActiveToast"))}
-                    >✓ {td("detail.inboxMarkActiveBtn")}</button>
-                  </div>
-                </div>
-              </div>
-            </div>
-          ) : (
-            <Badge tone="muted">{statusBadgeText}</Badge>
-          )}
-          {imported && <Badge tone="ok">{t("card.imported")}</Badge>}
-          {busy && <Spinner />}
-          {hasNav && (
-            <div className="detail-nav" role="group" aria-label={td("detail.navGroup")}>
-              <button
-                type="button"
-                className="btn tiny"
-                disabled={props.prevItemId == null}
-                title={td("detail.prevItemTitle")}
-                aria-label={td("detail.prevItem")}
-                onClick={() => props.prevItemId != null && requestOpenItem(props.prevItemId)}
-              >‹</button>
-              {props.itemPosition && (
-                <span className="detail-nav-pos" title={td("detail.navPosTitle")}>
-                  {props.itemPosition.index}/{props.itemPosition.total}
-                </span>
-              )}
-              <button
-                type="button"
-                className="btn tiny"
-                disabled={props.nextItemId == null}
-                title={td("detail.nextItemTitle")}
-                aria-label={td("detail.nextItem")}
-                onClick={() => props.nextItemId != null && requestOpenItem(props.nextItemId)}
-              >›</button>
-            </div>
-          )}
-          <button className="btn" data-dialog-close title={t("common.close")} onClick={requestClose}>{t("common.close")}</button>
-        </div>
+        <ItemDetailHeader
+          title={detail.title}
+          displayTitleZh={displayTitleZh}
+          status={detail.status}
+          statusBadgeText={statusBadgeText}
+          inboxTodos={inboxTodos}
+          imported={imported}
+          busy={busy}
+          hasNav={hasNav}
+          prevItemId={props.prevItemId}
+          nextItemId={props.nextItemId}
+          itemPosition={props.itemPosition}
+          onJumpToTab={jumpToDetailTab}
+          onMarkActive={() => guard(patchItem(itemId, { status: "active" }), td("detail.inboxMarkedActiveToast"))}
+          onOpenItem={requestOpenItem}
+          onClose={requestClose}
+        />
         <div className="item-detail-body">
           {err && <div className="err" role="status">{td("detail.refreshFailed", { err })}</div>}
           {(() => {
@@ -1415,63 +1200,28 @@ export function ItemDetail(props: {
 
               {detailTab === "media" && (
                 <div className="item-detail-tab-stack">
-                  <Section
-                    title={t("detail.images")}
-                    right={order ? <span className="hint">{td("detail.usingLocalOrder")}</span> : undefined}
-                  >
-                    <div className="img-grid">
-                      {images.map((im, i) => (
-                        <div className={"img-cell" + (detail.coverImageId === im.id ? " cover" : "")} key={im.id}>
-                          <img
-                            src={refreshedImageUrl(im.thumbUrl ?? mediaUrl(im.id, 240))}
-                            alt={im.role}
-                            loading="lazy"
-                            style={{ cursor: "zoom-in" }}
-                            title={td("detail.clickToZoom")}
-                            onClick={() => setLightboxIndex(i)}
-                          />
-                          <div className="tags">
-                            {detail.coverImageId === im.id && <Badge tone="ok">{td("detail.coverBadge")}</Badge>}
-                            <Badge tone="muted">{im.role}</Badge>
-                          </div>
-                          <div className="ops">
-                            <button className="btn tiny" disabled={busy || i === 0} onClick={() => moveImage(im.id, -1)} title={td("detail.moveUp")}>↑</button>
-                            <button className="btn tiny" disabled={busy || i === images.length - 1} onClick={() => moveImage(im.id, 1)} title={td("detail.moveDown")}>↓</button>
-                            <button className="btn tiny" disabled={busy} onClick={() => guard(setCover(itemId, im.id), td("detail.coverSetToast"))}>{t("detail.setCover")}</button>
-                            <button className="btn tiny danger" disabled={busy} onClick={() => guard(deleteImage(itemId, im.id), td("detail.imageDeletedToast"))}>{td("detail.deleteShort")}</button>
-                          </div>
-                        </div>
-                      ))}
-                      {!images.length && <div className="hint">{td("detail.noImages")}</div>}
-                    </div>
-                    <div className="hr" />
-                    <label className="hint">{td("detail.addImgUrlLabel")}</label>
-                    <div className="row">
-                      <input type="url" placeholder="https://booth.pximg.net/…" value={imgUrl} onChange={(e) => setImgUrl(e.target.value)} style={{ flex: 1, minWidth: 0 }} />
-                      <button className="btn" disabled={busy || !imgUrl.trim()} onClick={() => { guard(addImages(itemId, { url: imgUrl.trim(), origin: "user", role: "user" }), td("detail.addImgUrlToast")); setImgUrl(""); }}>{td("detail.addImgUrlBtn")}</button>
-                    </div>
-                    <label className="hint" style={{ display: "block", marginTop: "6px" }}>{td("detail.addLocalImgLabel")}</label>
-                    <textarea rows={2} placeholder={td("detail.addLocalImgPlaceholder")} value={imgPaths} onChange={(e) => setImgPaths(e.target.value)} />
-                    <div className="row wrap">
-                      {canPickLocalFiles && (
-                        <button type="button" className="btn tiny" onClick={() => void chooseLocalImages()}>{td("detail.chooseImages")}</button>
-                      )}
-                      <span className="spacer" />
-                      <button className="btn" disabled={busy || !imgPaths.trim()} onClick={() => { guard(addImages(itemId, { paths: imgPaths.split(/[\r\n]+/).map((s) => s.trim()).filter(Boolean), origin: "user", role: "user" }), td("detail.addLocalImgToast")); setImgPaths(""); }}>{td("detail.addBtn")}</button>
-                    </div>
-                  </Section>
-
-                  <Section title={t("detail.attachFiles")}>
-                    <div className="col" style={{ gap: "6px" }}>
-                      <input type="text" aria-label={td("detail.attachPathLabel")} placeholder={td("detail.attachPathPlaceholder")} value={assetPath} onChange={(e) => setAssetPath(e.target.value)} style={{ width: "100%" }} />
-                      <div className="row wrap">
-                        {canPickLocalFiles && <button type="button" className="btn tiny" onClick={() => void chooseAssetFile()}>{td("detail.chooseFile")}</button>}
-                        {canPickLocalFolder && <button type="button" className="btn tiny" onClick={() => void chooseAssetFolder()}>{td("detail.chooseFolder")}</button>}
-                        <span className="spacer" />
-                        <button className="btn" disabled={busy || !assetPath.trim()} onClick={() => { guard(addAsset(itemId, assetPath.trim()), td("detail.attachedToast")); setAssetPath(""); }}>{td("detail.attachBtn")}</button>
-                      </div>
-                    </div>
-                  </Section>
+                  <ItemDetailMediaSections
+                    itemId={itemId}
+                    coverImageId={detail.coverImageId}
+                    images={images}
+                    order={order}
+                    busy={busy}
+                    imgUrl={imgUrl}
+                    imgPaths={imgPaths}
+                    assetPath={assetPath}
+                    canPickLocalFiles={canPickLocalFiles}
+                    canPickLocalFolder={canPickLocalFolder}
+                    refreshedImageUrl={refreshedImageUrl}
+                    onSetLightboxIndex={setLightboxIndex}
+                    onMoveImage={moveImage}
+                    onSetImgUrl={setImgUrl}
+                    onSetImgPaths={setImgPaths}
+                    onSetAssetPath={setAssetPath}
+                    onChooseLocalImages={() => void chooseLocalImages()}
+                    onChooseAssetFile={() => void chooseAssetFile()}
+                    onChooseAssetFolder={() => void chooseAssetFolder()}
+                    onGuard={guard}
+                  />
 
                   <Section title={t("detail.versionsHistory")}>
                     <VersionLinksSection itemId={itemId} onToast={props.onToast} onChanged={() => { load(); props.onChanged(); }} />
@@ -1584,141 +1334,35 @@ export function ItemDetail(props: {
               )}
 
               {detailTab === "organize" && (
-                <div className="item-detail-tab-stack">
-                  <Section title={t("detail.collectionsMerge")}>
-                    <div className="row wrap" style={{ gap: "6px", alignItems: "center" }}>
-                      {(detail.collections ?? []).length === 0 && <span className="hint">{td("detail.noCollections")}</span>}
-                      {(detail.collections ?? []).map((c) => (
-                        <span key={c.id} className="row" style={{ gap: "2px", alignItems: "center" }}>
-                          <Badge tone="violet">{c.name}</Badge>
-                          <button className="btn tiny" disabled={busy} title={td("detail.removeFromCollTitle")} onClick={() => guard(removeFromCollection(c.id, itemId), td("detail.removedFromCollToast"))}>×</button>
-                          <button className="btn tiny danger" disabled={busy} title={td("detail.deleteCollTitle")} onClick={() => { if (window.confirm(td("detail.confirmDeleteColl", { name: c.name }))) guard(deleteCollection(c.id), td("detail.deletedCollToast", { name: c.name })); }}>🗑</button>
-                        </span>
-                      ))}
-                    </div>
-                    <div className="row wrap" style={{ gap: "6px", alignItems: "center", marginTop: "4px" }}>
-                      <button
-                        className="btn tiny"
-                        disabled={relatedBusy}
-                        title={td("detail.findRelatedTitle")}
-                        onClick={() => findRelated(relatedLoose)}
-                      >{relatedBusy ? td("detail.findingRelated") : related === null ? td("detail.findRelated") : td("detail.refindRelated")}</button>
-                      <label className="row" style={{ gap: "4px", alignItems: "center", cursor: "pointer" }} title={td("detail.relatedLooseTitle")}>
-                        <input
-                          type="checkbox"
-                          checked={relatedLoose}
-                          onChange={(e) => { const v = e.target.checked; setRelatedLoose(v); if (related !== null) findRelated(v); }}
-                        />
-                        <span className="hint">{td("detail.relatedLooseLabel")}</span>
-                      </label>
-                      {related !== null && !relatedBusy && (
-                        <span className="hint">{related.length ? td("detail.relatedFound", { count: related.length }) : td("detail.relatedNone")}</span>
-                      )}
-                    </div>
-                    {related !== null && related.length > 0 && (
-                      <div style={{ marginTop: "4px" }}>
-                        {related.map((m) => (
-                          <div key={m.itemId} className="row wrap" style={{ gap: "6px", alignItems: "center", marginTop: "2px" }}>
-                            {m.score < 0.75 && <span className="badge warn" title={td("detail.similarityTitle", { pct: (m.score * 100).toFixed(0) })}>{td("detail.weakBadge")}</span>}
-                            <span className="hint">{td("detail.relatedRow", { id: m.itemId, title: m.title, shared: m.shared[0] ?? m.reason })}</span>
-                            <button className="btn tiny" disabled={busy} title={td("detail.addToCollTitle", { id: m.itemId })} onClick={() => doRelateCollect(m)}>{td("detail.addToCollBtn")}</button>
-                            <button className="btn tiny" disabled={busy} title={td("dup.mergeIntoThisTitle", { id: m.itemId })} onClick={() => doRelateMerge(m)}>{td("detail.mergeIntoBtn")}</button>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                    {(detail.collections ?? []).map((c) => {
-                      const others = (collMembers[c.id] ?? []).filter((m) => m.id !== itemId && m.status !== "trashed");
-                      if (!others.length) return null;
-                      return (
-                        <div key={"m" + c.id} className="row wrap" style={{ gap: "4px", alignItems: "center", marginTop: "4px" }}>
-                          <span className="hint">{td("detail.collOthers", { name: c.name })}</span>
-                          {others.map((m) => (
-                            <button
-                              key={m.id}
-                              className="btn tiny"
-                              disabled={busy}
-                              title={td("detail.collMergeTitle", { id: m.id, title: m.title })}
-                              onClick={() => setMergePreview({ sourceId: m.id, targetId: itemId })}
-                            >{td("detail.collMergeBtn", { id: m.id, title: m.title.slice(0, 20) })}</button>
-                          ))}
-                        </div>
-                      );
-                    })}
-                    <div className="row" style={{ marginTop: "6px" }}>
-                      <input placeholder={td("detail.collNamePlaceholder")} value={collName} onChange={(e) => setCollName(e.target.value)} style={{ flex: 1 }} />
-                      <button className="btn tiny" disabled={!collName.trim() || busy} onClick={() => guard(createCollection(collName.trim(), [itemId]), td("detail.addedToCollToast", { name: collName.trim() }))}>{td("detail.addToCollBtn")}</button>
-                    </div>
-                    <div className="hint">{td("detail.collExplanation")}</div>
-                    <div className="hr" />
-                    <label className="hint">
-                      {td("detail.mergeExplainLead")}<b>{td("detail.mergeExplainDir")}</b>{td("detail.mergeExplainTail")}
-                    </label>
-                    <div className="row">
-                      <input placeholder={td("detail.mergeSearchPlaceholder")} value={mergeQ} onChange={(e) => {
-                        const raw = e.target.value;
-                        setMergeQ(raw);
-                        const q = raw.trim();
-                        const seq = ++mergeSearchSeq.current;
-                        if (q.length >= 2) {
-                          listItems({ q, limit: 6 })
-                            .then((r) => {
-                              if (mergeSearchSeq.current !== seq) return;
-                              setMergeHits(r.items.filter((x) => x.id !== itemId).map((x) => ({ id: x.id, title: x.title })));
-                            })
-                            .catch(() => { if (mergeSearchSeq.current === seq) setMergeHits([]); });
-                        } else {
-                          setMergeHits([]);
-                        }
-                      }} style={{ flex: 1 }} />
-                    </div>
-                    {mergeQ.trim().length >= 2 && mergeHits.length === 0 && (
-                      <div className="hint">{td("detail.mergeNoHits")}</div>
-                    )}
-                    {mergeHits.length > 0 && (
-                      <div className="row wrap" style={{ gap: "4px", marginTop: "4px" }}>
-                        {mergeHits.map((h) => (
-                          <button key={h.id} className="btn tiny" onClick={() => setMergePreview({ sourceId: itemId, targetId: h.id })}>#{h.id} {h.title.slice(0, 24)}</button>
-                        ))}
-                      </div>
-                    )}
-                  </Section>
-
-                  {dups.length > 0 && (
-                    <Section
-                      title={td("dup.suspectedTitle", { count: dups.length })}
-                      right={<button className="btn tiny" disabled={dupBusy} onClick={loadDups}>{dupBusy ? td("dup.checking") : td("dup.recheck")}</button>}
-                    >
-                      {dups.map((m) => {
-                        const open = dupOpen.has(m.otherAssetId);
-                        return (
-                          <div className="dup-card" key={m.otherAssetId}>
-                            <div className="row wrap" style={{ gap: "6px", alignItems: "center" }}>
-                              <span>{td("dup.overlapWith", { title: m.otherTitle })}<b>{(m.similarity * 100).toFixed(1)}%</b></span>
-                              <Badge tone={DUP_LEVEL_TONE[m.level]}>{td(DUP_LEVEL_KEY[m.level])}</Badge>
-                              <span className="spacer" />
-                              <button className="btn tiny" onClick={() => toggleDup(m.otherAssetId)}>{open ? td("dup.hideDiff") : td("dup.showDiff")}</button>
-                              <button className="btn tiny" disabled={busy} title={td("dup.mergeIntoThisTitle", { id: m.otherItemId })} onClick={() => doMergeDuplicate(m)}>{td("dup.mergeIntoThis")}</button>
-                              <button className="btn tiny" title={td("dup.openOtherTitle", { id: m.otherItemId })} onClick={() => requestOpenItem(m.otherItemId)}>{td("dup.openOther", { id: m.otherItemId })}</button>
-                            </div>
-                            <div className="hint">{m.reason}{m.otherVersionKey ? td("dup.versionSuffix", { key: m.otherVersionKey }) : ""}</div>
-                            <div className="hint mono dup-path" title={m.otherPath}>{shortenPath(m.otherPath)}</div>
-                            {open && (
-                              <div className="dup-diff">
-                                <DiffGroup label={td("dup.diffAdded")} items={m.diff.added} />
-                                <DiffGroup label={td("dup.diffRemoved")} items={m.diff.removed} />
-                                <DiffGroup label={td("dup.diffChanged")} items={m.diff.changed} />
-                                {!m.diff.added.length && !m.diff.removed.length && !m.diff.changed.length && (
-                                  <div className="hint">{td("dup.noFileDiff")}</div>
-                                )}
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </Section>
-                  )}
-                </div>
+                <ItemDetailOrganizeTab
+                  itemId={itemId}
+                  collections={detail.collections ?? []}
+                  collMembers={collMembers}
+                  collName={collName}
+                  busy={busy}
+                  related={related}
+                  relatedBusy={relatedBusy}
+                  relatedLoose={relatedLoose}
+                  mergeQ={mergeQ}
+                  mergeHits={mergeHits}
+                  mergeSearchSeq={mergeSearchSeq}
+                  dups={dups}
+                  dupBusy={dupBusy}
+                  dupOpen={dupOpen}
+                  onSetCollName={setCollName}
+                  onSetRelatedLoose={setRelatedLoose}
+                  onFindRelated={findRelated}
+                  onRelateCollect={doRelateCollect}
+                  onRelateMerge={doRelateMerge}
+                  onSetMergeQ={setMergeQ}
+                  onSetMergeHits={setMergeHits}
+                  onSetMergePreview={setMergePreview}
+                  onLoadDups={loadDups}
+                  onToggleDup={toggleDup}
+                  onMergeDuplicate={doMergeDuplicate}
+                  onOpenItem={requestOpenItem}
+                  onGuard={guard}
+                />
               )}
             </div>
           </div>
