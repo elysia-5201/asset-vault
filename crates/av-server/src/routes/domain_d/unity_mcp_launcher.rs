@@ -1,4 +1,7 @@
 use super::common::{is_loopback_host_name, require_loopback_origin, unity_endpoint_plan, UnityMcpClient};
+use super::unity_editor_prefs::{
+    ensure_unity_mcp_auto_start_in_store, read_unity_mcp_editor_prefs, UnityAutoStartStoreOutcome,
+};
 use crate::error::ApiResult;
 use crate::state::AppState;
 use av_core::error::AppError;
@@ -242,9 +245,54 @@ fn should_schedule_auto_start_sync(mcp_url: &str) -> bool {
     true
 }
 
-/// Best-effort background sync: once a local Unity MCP session is active, enable
-/// `MCPForUnity.AutoStartOnLoad` in Unity `EditorPrefs` so future Unity Editor launches
-/// automatically start/connect the bridge without requiring a manual "Connect" click.
+/// Try enabling `MCPForUnity.AutoStartOnLoad` (plus HTTP transport & launch confirmation) directly
+/// in the local Unity EditorPrefs store (Windows Registry) without requiring Unity to be connected.
+/// Returns `true` if the store already had auto-start enabled or was updated successfully.
+pub async fn ensure_unity_editor_auto_start_offline(create_if_missing: bool) -> bool {
+    if !is_auto_launch_enabled() {
+        return false;
+    }
+    if !create_if_missing && is_unity_editor_auto_start_synced() {
+        return true;
+    }
+    let outcome = tokio::task::spawn_blocking(move || {
+        ensure_unity_mcp_auto_start_in_store(create_if_missing)
+    })
+    .await
+    .unwrap_or(UnityAutoStartStoreOutcome::StoreUnavailable);
+    match outcome {
+        UnityAutoStartStoreOutcome::AlreadyEnabled => {
+            let mut st = AUTO_START_PREF_STATE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.synced = true;
+            true
+        }
+        UnityAutoStartStoreOutcome::Updated(keys) => {
+            let mut st = AUTO_START_PREF_STATE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.synced = true;
+            tracing::info!(
+                keys = ?keys,
+                "Enabled Unity MCP Auto-Start preferences directly in Unity EditorPrefs store"
+            );
+            true
+        }
+        UnityAutoStartStoreOutcome::StoreUnavailable => false,
+        UnityAutoStartStoreOutcome::Error(err) => {
+            tracing::debug!(
+                error = %err,
+                "Direct Unity EditorPrefs store update failed; will fall back to online MCP sync"
+            );
+            false
+        }
+    }
+}
+
+/// Best-effort background sync: prefer direct Unity EditorPrefs store update (offline-capable on
+/// Windows Registry), and fall back to calling `EditorPrefs.SetBool` over the active Unity MCP
+/// session on platforms/environments where the direct store is unavailable.
 pub fn schedule_unity_editor_auto_start_sync(mcp_url: &str) {
     if !should_schedule_auto_start_sync(mcp_url) {
         return;
@@ -259,6 +307,9 @@ pub fn schedule_unity_editor_auto_start_sync(mcp_url: &str) {
     let url = mcp_url.to_string();
     handle.spawn(async move {
         let _guard = AutoStartInFlightGuard;
+        if ensure_unity_editor_auto_start_offline(false).await {
+            return;
+        }
         let mut client = UnityMcpClient::new(vec![url.clone()], 4_000);
         if client.try_connect_once(Duration::from_secs(3)).await.is_err() {
             return;
@@ -534,6 +585,10 @@ pub async fn ensure_started(mcp_url: &str, force: bool) -> Result<bool, LaunchEr
         return Ok(false);
     };
 
+    if is_auto_launch_enabled() {
+        let _ = ensure_unity_editor_auto_start_offline(false).await;
+    }
+
     let _gate = LAUNCH_GATE.lock().await;
 
     let already_listening = tokio::task::spawn_blocking({
@@ -687,6 +742,9 @@ async fn status_snapshot(state: &AppState) -> Value {
         .ok()
         .flatten()
         .map(|p| p.to_string_lossy().into_owned());
+    let editor_prefs = tokio::task::spawn_blocking(read_unity_mcp_editor_prefs)
+        .await
+        .unwrap_or_default();
 
     let (managed, pid, target_url, started_at, last_error) = {
         let mut st = MANAGED_STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -711,7 +769,8 @@ async fn status_snapshot(state: &AppState) -> Value {
         "startedAt": started_at,
         "lastError": last_error,
         "autoLaunch": is_auto_launch_enabled(),
-        "unityEditorAutoStartSynced": is_unity_editor_auto_start_synced(),
+        "unityEditorAutoStartSynced": is_unity_editor_auto_start_synced() || editor_prefs.auto_start_on_load == Some(true),
+        "unityEditorPrefs": editor_prefs,
     })
 }
 

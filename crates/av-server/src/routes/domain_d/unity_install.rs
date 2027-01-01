@@ -580,6 +580,7 @@ async fn post_apply(
     if change == "none" {
         preview["used"] = json!(true);
         write_json_atomic(&p_path, &preview)?;
+        let _ = super::unity_mcp_launcher::ensure_unity_editor_auto_start_offline(true).await;
         return Ok(Json(json!({
             "operationId": null,
             "status": "already_installed",
@@ -652,6 +653,7 @@ async fn post_apply(
     write_json_atomic(&operation_file(&state.data_dir, &op_id), &op)?;
     preview["used"] = json!(true);
     write_json_atomic(&p_path, &preview)?;
+    let _ = super::unity_mcp_launcher::ensure_unity_editor_auto_start_offline(true).await;
 
     Ok(Json(json!({
         "operationId": op_id,

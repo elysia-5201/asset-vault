@@ -9,6 +9,7 @@ mod full_migration;
 mod library_health;
 mod loadouts;
 mod unity;
+pub mod unity_editor_prefs;
 mod unity_install;
 pub mod unity_mcp_launcher;
 

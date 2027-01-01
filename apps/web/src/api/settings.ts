@@ -102,6 +102,16 @@ export async function listWatches(): Promise<{ watches: WatchEntry[]; activeCoun
 export async function addWatch(path: string) { return request<{ watches: WatchEntry[] }>("POST", "/watch", { path }); }
 export async function removeWatch(path: string) { return request<{ watches: WatchEntry[] }>("DELETE", "/watch?path=" + encodeURIComponent(path)); }
 
+export interface UnityMcpEditorPrefsStatus {
+  detected: boolean;
+  store: string;
+  autoStartOnLoad: boolean | null;
+  useHttpTransport: boolean | null;
+  httpServerLaunchConfirmed: boolean | null;
+  httpUrl: string | null;
+  mcpEndpoint: string | null;
+}
+
 export interface UnityMcpServerStatus {
   running: boolean;
   managed: boolean;
@@ -112,6 +122,7 @@ export interface UnityMcpServerStatus {
   lastError: string | null;
   autoLaunch: boolean;
   unityEditorAutoStartSynced?: boolean;
+  unityEditorPrefs?: UnityMcpEditorPrefsStatus;
   ready?: boolean;
   stopped?: boolean;
 }

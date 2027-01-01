@@ -532,9 +532,11 @@ pub fn unity_endpoint_plan(db: &DbPool) -> UnityEndpointPlan {
     let mut raw_candidates = Vec::new();
     if !saved.is_empty() {
         raw_candidates.push(saved.clone());
+    } else if let Some(detected) = super::unity_editor_prefs::cached_detected_mcp_endpoint() {
+        raw_candidates.push(detected);
     }
     for &u in UNITY_MCP_URLS {
-        if u != saved {
+        if !raw_candidates.iter().any(|existing| existing == u) {
             raw_candidates.push(u.to_string());
         }
     }
