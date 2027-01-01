@@ -28,7 +28,7 @@ export type { CategoriesResponse, CategoryConfig, CategoryNode, BatchCategoryRes
  */
 function itemFilterParams(q: ItemQuery): Record<string, unknown> {
   return {
-    q: q.q, avatar: q.avatar, avatarMatch: q.avatarMatch, includeUniversal: q.includeUniversal ? 1 : undefined, ownedOnly: q.ownedOnly ? 1 : undefined,
+    q: q.q, avatar: q.avatar, avatarMatch: q.avatarMatch, includeUniversal: q.includeUniversal ? 1 : undefined, universalOnly: q.universalOnly ? 1 : undefined, ownedOnly: q.ownedOnly ? 1 : undefined,
     site: q.site, status: q.status, tag: q.tag, container: q.container, imported: q.imported,
     // 标签多选（docs/categories-v3.md §4）：tags=a,b + tagsMatch=any|all；旧单值 tag 保持原样
     tags: q.tags && q.tags.length ? q.tags.join(",") : undefined,

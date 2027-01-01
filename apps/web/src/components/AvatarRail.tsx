@@ -25,6 +25,8 @@ export function AvatarRail(props: {
   onOwnedOnly: (v: boolean) => void;
   includeUniversal: boolean;
   onIncludeUniversal: (v: boolean) => void;
+  universalOnly: boolean;
+  onUniversalOnly: (v: boolean) => void;
   match: AvatarMatch;
   onMatch: (m: AvatarMatch) => void;
   hits: number;
@@ -114,6 +116,11 @@ export function AvatarRail(props: {
           <label className="chk" title={t("avatarRail.includeUniversalTitle")}>
             <input type="checkbox" checked={props.includeUniversal} onChange={(e) => props.onIncludeUniversal(e.target.checked)} />
             {t("avatarRail.includeUniversal")}
+          </label>
+          <span className="spacer" />
+          <label className="chk" title={t("avatarRail.universalOnlyTitle")}>
+            <input type="checkbox" checked={props.universalOnly} onChange={(e) => props.onUniversalOnly(e.target.checked)} />
+            {t("avatarRail.universalOnly")}
           </label>
         </div>
         <div className="row">

@@ -71,6 +71,8 @@ export const jaJP: MessageCatalog = {
   "avatarRail.owned": "所持済み",
   "avatarRail.includeUniversal": "汎用素材を含む",
   "avatarRail.includeUniversalTitle": "アバター選択時に全アバター汎用素材も一緒に表示",
+  "avatarRail.universalOnly": "汎用のみ",
+  "avatarRail.universalOnlyTitle": "全アバター汎用素材のみ表示",
   "avatarRail.sortName": "名前順",
   "avatarRail.sortCount": "件数順",
   "avatarRail.matchAny": "いずれか",

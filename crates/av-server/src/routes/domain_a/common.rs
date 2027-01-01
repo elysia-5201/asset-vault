@@ -145,6 +145,7 @@ pub struct ItemQuery {
     pub avatar_ids: Vec<i64>,
     pub avatar_match: String,
     pub include_universal: bool,
+    pub universal_only: bool,
     pub owned_only: bool,
     pub site: Option<String>,
     pub status: Option<String>,
@@ -204,6 +205,7 @@ pub fn parse_item_query(raw: &HashMap<String, String>) -> ItemQuery {
             "any".into()
         },
         include_universal: is_true_str(raw.get("includeUniversal").map(|s| s.as_str())),
+        universal_only: is_true_str(raw.get("universalOnly").map(|s| s.as_str())),
         owned_only: is_true_str(raw.get("ownedOnly").map(|s| s.as_str())),
         site: raw.get("site").cloned().filter(|s| !s.is_empty()),
         status: raw.get("status").cloned().filter(|s| !s.is_empty()),
@@ -1165,6 +1167,9 @@ pub fn build_where_with_meta(
         for tn in &q.tag_names {
             params.push(SqlVal::Text(tn.clone()));
         }
+    }
+    if q.universal_only {
+        w.push("i.is_universal = 1".to_string());
     }
     if q.favorite_only {
         w.push("i.favorite = 1".to_string());

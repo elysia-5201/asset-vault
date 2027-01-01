@@ -131,6 +131,14 @@ export function ModdingWorkspace(props: {
   const debouncedQ = useDebounced(query, 220);
   const [categoryId, setCategoryId] = useState<string>("");
   const [onlyNotInstalled, setOnlyNotInstalled] = useState(false);
+  const [includeUniversal, setIncludeUniversal] = useState<boolean>(() => {
+    try { return localStorage.getItem("av.includeUniversal") !== "0"; } catch { return true; }
+  });
+  const [universalOnly, setUniversalOnly] = useState(false);
+  const toggleIncludeUniversal = (v: boolean) => {
+    setIncludeUniversal(v);
+    try { localStorage.setItem("av.includeUniversal", v ? "1" : "0"); } catch { /* ignore */ }
+  };
   const leftBodyRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     if (leftBodyRef.current) leftBodyRef.current.scrollTop = 0;
@@ -177,7 +185,8 @@ export function ModdingWorkspace(props: {
         q: debouncedQ.trim() || undefined,
         avatar: scope === "avatar" && activeAvatarId ? [activeAvatarId] : undefined,
         avatarMatch: scope === "avatar" && activeAvatarId ? "any" : undefined,
-        includeUniversal: scope === "avatar" && activeAvatarId ? true : undefined,
+        includeUniversal: scope === "avatar" && activeAvatarId ? includeUniversal : undefined,
+        universalOnly: scope === "all" && universalOnly ? true : undefined,
         categoryIds: categoryId ? [categoryId] : undefined,
         limit: (scope === "installed" || onlyNotInstalled) ? 500 : 240,
         sort: "updated",
@@ -197,7 +206,7 @@ export function ModdingWorkspace(props: {
         if (!ctl.signal.aborted) setItemsLoading(false);
       });
     return () => ctl.abort();
-  }, [scope, debouncedQ, activeAvatarId, categoryId, onlyNotInstalled]);
+  }, [scope, debouncedQ, activeAvatarId, categoryId, onlyNotInstalled, includeUniversal, universalOnly]);
 
   const visibleItems = useMemo(() => {
     let list = items;
@@ -966,6 +975,26 @@ export function ModdingWorkspace(props: {
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
                   />
+                  {scope === "avatar" && activeAvatarId && (
+                    <label className="chk" style={{ whiteSpace: "nowrap" }} title={t("avatarRail.includeUniversalTitle")}>
+                      <input
+                        type="checkbox"
+                        checked={includeUniversal}
+                        onChange={(e) => toggleIncludeUniversal(e.target.checked)}
+                      />
+                      {t("avatarRail.includeUniversal")}
+                    </label>
+                  )}
+                  {scope === "all" && (
+                    <label className="chk" style={{ whiteSpace: "nowrap" }} title={t("avatarRail.universalOnlyTitle")}>
+                      <input
+                        type="checkbox"
+                        checked={universalOnly}
+                        onChange={(e) => setUniversalOnly(e.target.checked)}
+                      />
+                      {t("avatarRail.universalOnly")}
+                    </label>
+                  )}
                   {scope !== "installed" && installedIds.size > 0 && (
                     <label className="chk" style={{ whiteSpace: "nowrap" }}>
                       <input

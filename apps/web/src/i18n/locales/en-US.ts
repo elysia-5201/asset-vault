@@ -71,6 +71,8 @@ export const enUS: MessageCatalog = {
   "avatarRail.owned": "Owned",
   "avatarRail.includeUniversal": "Incl. Universal",
   "avatarRail.includeUniversalTitle": "Also show items marked as universal for all avatars",
+  "avatarRail.universalOnly": "Universal only",
+  "avatarRail.universalOnlyTitle": "Show only items marked as universal for all avatars",
   "avatarRail.sortName": "Name",
   "avatarRail.sortCount": "Count",
   "avatarRail.matchAny": "Any",

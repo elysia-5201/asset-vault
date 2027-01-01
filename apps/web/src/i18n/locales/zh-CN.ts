@@ -69,6 +69,8 @@ export const zhCN = {
   "avatarRail.owned": "已有",
   "avatarRail.includeUniversal": "含通用素材",
   "avatarRail.includeUniversalTitle": "选中模型时一并显示标记为全模型通用的素材",
+  "avatarRail.universalOnly": "仅看通用",
+  "avatarRail.universalOnlyTitle": "仅显示标记为全模型通用的素材",
   "avatarRail.sortName": "按名",
   "avatarRail.sortCount": "按数",
   "avatarRail.matchAny": "任一",

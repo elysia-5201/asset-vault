@@ -185,6 +185,11 @@ export default function App() {
     setIncludeUniversal(v);
     try { localStorage.setItem("av.includeUniversal", v ? "1" : "0"); } catch { /* ignore */ }
   }, []);
+  const [universalOnly, setUniversalOnly] = useState(false);
+  const updateUniversalOnly = useCallback((v: boolean) => {
+    setUniversalOnly(v);
+    if (v) setSelectedAvatarIds([]);
+  }, []);
   const [filters, setFilters] = useState<FilterState>(() => savedHome?.filters ?? { ...EMPTY_FILTERS });
   /** 分类树 + 统计（供筛选区与管理页用）；catErr 非空时显式提示后端未提供分类接口 */
   const [categories, setCategories] = useState<CategoryNode[]>([]);
@@ -485,12 +490,13 @@ export default function App() {
     avatar: scopedAvatars.length ? scopedAvatars : undefined,
     avatarMatch, ownedOnly,
     includeUniversal: scopedAvatars.length ? includeUniversal : undefined,
+    universalOnly: universalOnly || undefined,
     site: filters.site, status: filters.status,
     container: filters.container,
     composition: filters.composition, component: filters.component,
     favoriteOnly: filters.favoriteOnly || undefined,
     imported: (filters.imported === "any" ? undefined : filters.imported === "yes" ? 1 : 0) as 1 | 0 | undefined,
-  }), [searchText, scopedAvatars.join(","), avatarMatch, ownedOnly, includeUniversal, filters.site, filters.status, filters.container, filters.favoriteOnly, filters.imported, filters.composition, filters.component]);
+  }), [searchText, scopedAvatars.join(","), avatarMatch, ownedOnly, includeUniversal, universalOnly, filters.site, filters.status, filters.container, filters.favoriteOnly, filters.imported, filters.composition, filters.component]);
   const searchScope = useMemo(() => ({
     ...commonQuery, categoryIds: catQuery.categoryIds, uncategorized: catQuery.uncategorized || undefined,
     pendingCategory: filters.pendingCategory || undefined,
@@ -757,7 +763,7 @@ export default function App() {
     [items, selectedIds],
   );
 
-  const toggleAvatar = (id: number) => setSelectedAvatarIds((s) => (s.includes(id) ? s.filter((x) => x !== id) : [...s, id]));
+  const toggleAvatar = (id: number) => { setUniversalOnly(false); setSelectedAvatarIds((s) => (s.includes(id) ? s.filter((x) => x !== id) : [...s, id])); }
 
   const removeAtName = (name: string) => {
     const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -1034,7 +1040,7 @@ export default function App() {
           <AvatarRail
             avatars={avatars} loading={avatarsLoading} selected={effAvatarIds} onToggle={toggleAvatar}
             onClear={() => { setSelectedAvatarIds([]); setText((t) => t.replace(/@(?:"[^"]+"|'[^']+'|[^\s@]+)/g, "").replace(/\s+/g, " ").trim()); }}
-            ownedOnly={ownedOnly} onOwnedOnly={setOwnedOnly} includeUniversal={includeUniversal} onIncludeUniversal={updateIncludeUniversal} match={avatarMatch} onMatch={setAvatarMatch} hits={total}
+            ownedOnly={ownedOnly} onOwnedOnly={setOwnedOnly} includeUniversal={includeUniversal} onIncludeUniversal={updateIncludeUniversal} universalOnly={universalOnly} onUniversalOnly={updateUniversalOnly} match={avatarMatch} onMatch={setAvatarMatch} hits={total}
             onAliasesChanged={loadAvatars}
           />
         </div>

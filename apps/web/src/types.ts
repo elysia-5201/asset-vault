@@ -379,6 +379,7 @@ export interface ItemQuery {
   avatarMatch?: AvatarMatch;
   /** Include items with no avatar association in avatar-scoped material picking. */
   includeUniversal?: boolean;
+  universalOnly?: boolean;
   ownedOnly?: boolean;
   site?: SourceSite | "";
   status?: ItemStatus | "";
