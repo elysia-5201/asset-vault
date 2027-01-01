@@ -1,4 +1,4 @@
-use super::common::{is_loopback_headers, is_loopback_host_name, unity_endpoint_plan};
+use super::common::{is_loopback_host_name, require_loopback_origin, unity_endpoint_plan};
 use crate::error::ApiResult;
 use crate::state::AppState;
 use av_core::error::AppError;
@@ -8,11 +8,12 @@ use axum::http::HeaderMap;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
+use std::io::Read;
 use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use url::Url;
 
@@ -30,6 +31,7 @@ struct ManagedMcpState {
     started_at: Option<String>,
     last_attempt: Option<Instant>,
     last_error: Option<String>,
+    stderr_tail: Option<Arc<Mutex<String>>>,
 }
 
 static MANAGED_STATE: LazyLock<Mutex<ManagedMcpState>> =
@@ -63,13 +65,17 @@ pub fn derive_http_base_url(mcp_url: &str) -> Option<(String, String, u16)> {
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return None;
     }
-    let host = parsed.host_str()?.to_string();
-    if !is_loopback_host_name(&host) {
+    let host_raw = parsed.host_str()?;
+    if !is_loopback_host_name(host_raw) {
         return None;
     }
     let port = parsed.port_or_known_default()?;
-    let base = format!("{}://{}:{}", parsed.scheme(), host, port);
-    Some((base, host, port))
+    let base = format!("{}://{}:{}", parsed.scheme(), host_raw, port);
+    let dial_host = host_raw
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    Some((base, dial_host, port))
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -142,8 +148,19 @@ fn refresh_child_alive(st: &mut ManagedMcpState) -> Option<u32> {
     if let Some(child) = st.child.as_mut() {
         match child.try_wait() {
             Ok(Some(status)) => {
-                st.last_error = Some(format!("Unity MCP 服务进程已退出（{status}）"));
+                let tail = st
+                    .stderr_tail
+                    .as_ref()
+                    .and_then(|buf| buf.lock().ok().map(|g| g.trim().to_string()))
+                    .unwrap_or_default();
+                let msg = if tail.is_empty() {
+                    format!("Unity MCP 服务进程已退出（{status}）")
+                } else {
+                    format!("Unity MCP 服务进程已退出（{status}）：{tail}")
+                };
+                st.last_error = Some(msg);
                 st.child = None;
+                st.stderr_tail = None;
                 None
             }
             Ok(None) => Some(child.id()),
@@ -157,7 +174,56 @@ fn refresh_child_alive(st: &mut ManagedMcpState) -> Option<u32> {
     }
 }
 
-fn spawn_mcp_process(uvx: &Path, http_base_url: &str) -> Result<Child, String> {
+fn kill_child_tree(child: &mut Child) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let pid = child.id().to_string();
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid, "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn spawn_stderr_drain(mut stderr: std::process::ChildStderr) -> Arc<Mutex<String>> {
+    const MAX_TAIL_BYTES: usize = 512;
+    let buf = Arc::new(Mutex::new(String::new()));
+    let buf_clone = Arc::clone(&buf);
+    let _ = std::thread::Builder::new()
+        .name("unity-mcp-stderr".to_string())
+        .spawn(move || {
+            let mut chunk = [0u8; 512];
+            while let Ok(n) = stderr.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                let text = String::from_utf8_lossy(&chunk[..n]);
+                if let Ok(mut guard) = buf_clone.lock() {
+                    guard.push_str(&text);
+                    if guard.len() > MAX_TAIL_BYTES {
+                        let mut cut = guard.len() - MAX_TAIL_BYTES;
+                        while !guard.is_char_boundary(cut) {
+                            cut += 1;
+                        }
+                        guard.drain(..cut);
+                    }
+                }
+            }
+        });
+    buf
+}
+
+fn spawn_mcp_process(
+    uvx: &Path,
+    http_base_url: &str,
+) -> Result<(Child, Option<Arc<Mutex<String>>>), String> {
     let mut cmd = Command::new(uvx);
     cmd.args([
         "--from",
@@ -170,7 +236,7 @@ fn spawn_mcp_process(uvx: &Path, http_base_url: &str) -> Result<Child, String> {
     ])
     .stdin(Stdio::null())
     .stdout(Stdio::null())
-    .stderr(Stdio::null());
+    .stderr(Stdio::piped());
 
     #[cfg(windows)]
     {
@@ -179,8 +245,11 @@ fn spawn_mcp_process(uvx: &Path, http_base_url: &str) -> Result<Child, String> {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    cmd.spawn()
-        .map_err(|e| format!("启动 Unity MCP 服务失败（{}）：{e}", uvx.display()))
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动 Unity MCP 服务失败（{}）：{e}", uvx.display()))?;
+    let tail = child.stderr.take().map(spawn_stderr_drain);
+    Ok((child, tail))
 }
 
 /// Ensure a local Unity MCP HTTP server is running for `mcp_url`.
@@ -220,8 +289,8 @@ pub async fn ensure_started(mcp_url: &str, force: bool) -> Result<bool, String> 
                 }
             }
             if let Some(mut old) = st.child.take() {
-                let _ = old.kill();
-                let _ = old.wait();
+                kill_child_tree(&mut old);
+                st.stderr_tail = None;
             }
             st.last_attempt = Some(Instant::now());
             true
@@ -252,7 +321,7 @@ pub async fn ensure_started(mcp_url: &str, force: bool) -> Result<bool, String> 
         .map_err(|e| format!("启动线程异常：{e}"))?;
 
         match spawn_res {
-            Ok(child) => {
+            Ok((child, stderr_tail)) => {
                 let pid = child.id();
                 tracing::info!(
                     pid,
@@ -262,6 +331,7 @@ pub async fn ensure_started(mcp_url: &str, force: bool) -> Result<bool, String> 
                 );
                 let mut st = MANAGED_STATE.lock().unwrap_or_else(|e| e.into_inner());
                 st.child = Some(child);
+                st.stderr_tail = stderr_tail;
                 st.target_url = Some(base_url.clone());
                 st.uvx_path = Some(uvx_display);
                 st.started_at = Some(now_iso());
@@ -306,9 +376,9 @@ pub async fn ensure_started(mcp_url: &str, force: bool) -> Result<bool, String> 
 pub fn stop_managed_server() -> bool {
     let mut st = MANAGED_STATE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(mut child) = st.child.take() {
-        let _ = child.kill();
-        let _ = child.wait();
+        kill_child_tree(&mut child);
         st.started_at = None;
+        st.stderr_tail = None;
         true
     } else {
         false
@@ -367,9 +437,7 @@ async fn post_mcp_server_start(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    if !is_loopback_headers(&headers) {
-        return Err(AppError::invalid("只允许本机回环操作 Unity MCP 服务").into());
-    }
+    require_loopback_origin(&headers, "只允许本机回环操作 Unity MCP 服务")?;
     let plan = unity_endpoint_plan(&state.db);
     let Some(primary) = plan.urls.first().cloned() else {
         return Err(AppError::invalid("未配置有效的本机 Unity MCP 地址").into());
@@ -393,9 +461,7 @@ async fn post_mcp_server_stop(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    if !is_loopback_headers(&headers) {
-        return Err(AppError::invalid("只允许本机回环操作 Unity MCP 服务").into());
-    }
+    require_loopback_origin(&headers, "只允许本机回环操作 Unity MCP 服务")?;
     let stopped = tokio::task::spawn_blocking(stop_managed_server)
         .await
         .unwrap_or(false);
@@ -419,6 +485,10 @@ mod tests {
         assert_eq!(
             derive_http_base_url("http://localhost:8081/mcp/"),
             Some(("http://localhost:8081".to_string(), "localhost".to_string(), 8081))
+        );
+        assert_eq!(
+            derive_http_base_url("http://[::1]:8080/mcp"),
+            Some(("http://[::1]:8080".to_string(), "::1".to_string(), 8080))
         );
         assert_eq!(derive_http_base_url("http://192.168.1.50:8080/mcp"), None);
         assert_eq!(derive_http_base_url("http://user:pass@127.0.0.1:8080/mcp"), None);
