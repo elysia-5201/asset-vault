@@ -965,53 +965,56 @@ export function ItemDetail(props: {
                       )}
                     </div>
                   </Section>
-                  {props.onLocateInUnity && (
-                    <button
-                      className="btn"
-                      disabled={locateBusy || !props.currentUnityProjectPath || detail.status === "trashed"}
-                      title={t("inv.locateInUnity")}
-                      onClick={async () => {
-                        if (!props.currentUnityProjectPath || locateBusy) return;
-                        setLocateBusy(true);
-                        try {
-                          const result = await props.onLocateInUnity!(itemId, props.currentUnityProjectPath);
-                          props.onToast("ok", `${t("inv.locateInUnity")}: ${result.path}`);
-                        } catch (error) {
-                          props.onToast("bad", describeError(error));
-                        } finally {
-                          setLocateBusy(false);
-                        }
-                      }}
-                    >{locateBusy ? t("inv.locating") : t("inv.locateInUnity")}</button>
-                  )}
                 </div>
 
                 {descText && (
-                  <aside className={"item-detail-desc-card" + (descExpanded ? " expanded" : "")} aria-label={t("detail.description")}>
-                    <div className="item-detail-desc-head">
-                      <span>{t("detail.description")}{showDescZh && resolvedDescForLang ? ` (${getTranslateTargetLabel(translateTargetLang)})` : ""}</span>
-                      <div className="item-detail-desc-actions">
-                        <button
-                          type="button"
-                          className={"btn tiny" + (showDescZh ? " primary" : "")}
-                          disabled={translating}
-                          onClick={() => void toggleTranslateDesc()}
-                        >
-                          {translating ? t("modding.translating") : showDescZh ? t("modding.showOriginal") : t("modding.translateDesc")}
-                        </button>
-                        {descLong && (
+                  <div className={"item-detail-desc-slot" + (descExpanded ? " expanded" : "")}>
+                    <aside className={"item-detail-desc-card" + (descExpanded ? " expanded" : "")} aria-label={t("detail.description")}>
+                      <div className="item-detail-desc-head">
+                        <span>{t("detail.description")}{showDescZh && resolvedDescForLang ? ` (${getTranslateTargetLabel(translateTargetLang)})` : ""}</span>
+                        <div className="item-detail-desc-actions">
                           <button
                             type="button"
-                            className="btn tiny"
-                            onClick={() => setDescExpanded((v) => !v)}
-                          >{descExpanded ? t("modding.collapse") : t("modding.expandAll")}</button>
-                        )}
+                            className={"btn tiny" + (showDescZh ? " primary" : "")}
+                            disabled={translating}
+                            onClick={() => void toggleTranslateDesc()}
+                          >
+                            {translating ? t("modding.translating") : showDescZh ? t("modding.showOriginal") : t("modding.translateDesc")}
+                          </button>
+                          {descLong && (
+                            <button
+                              type="button"
+                              className="btn tiny"
+                              onClick={() => setDescExpanded((v) => !v)}
+                            >{descExpanded ? t("modding.collapse") : t("modding.expandAll")}</button>
+                          )}
+                        </div>
                       </div>
-                    </div>
-                    <div className="item-detail-desc-scroll">
-                      <div className="item-detail-description">{renderLinkedDescription(shownDesc)}</div>
-                    </div>
-                  </aside>
+                      <div className="item-detail-desc-scroll">
+                        <div className="item-detail-description">{renderLinkedDescription(shownDesc)}</div>
+                      </div>
+                    </aside>
+                  </div>
+                )}
+
+                {props.onLocateInUnity && (
+                  <button
+                    className="btn item-detail-locate-btn"
+                    disabled={locateBusy || !props.currentUnityProjectPath || detail.status === "trashed"}
+                    title={t("inv.locateInUnity")}
+                    onClick={async () => {
+                      if (!props.currentUnityProjectPath || locateBusy) return;
+                      setLocateBusy(true);
+                      try {
+                        const result = await props.onLocateInUnity!(itemId, props.currentUnityProjectPath);
+                        props.onToast("ok", `${t("inv.locateInUnity")}: ${result.path}`);
+                      } catch (error) {
+                        props.onToast("bad", describeError(error));
+                      } finally {
+                        setLocateBusy(false);
+                      }
+                    }}
+                  >{locateBusy ? t("inv.locating") : t("inv.locateInUnity")}</button>
                 )}
               </div>
             );
