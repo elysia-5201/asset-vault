@@ -4259,3 +4259,51 @@ body.mod-dragging-cursor, body.mod-dragging-cursor * { cursor: grabbing !importa
 .agent-steer-submit:hover:not(:disabled) {
   background: rgba(235, 176, 56, 0.28);
 }
+
+/* Scene backups drawer in ModdingAgentPanel */
+.agent-backups-body {
+  padding: 8px 10px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+.agent-backups-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.agent-backup-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-soft, rgba(255, 255, 255, 0.02));
+}
+.agent-backup-meta {
+  min-width: 0;
+  flex: 1;
+}
+.agent-backup-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
+}
+.agent-backup-sub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.agent-backup-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}

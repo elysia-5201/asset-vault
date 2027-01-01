@@ -48,6 +48,7 @@ import {
 import { useAgentStream } from "./modding/useAgentStream";
 import { AgentHeader } from "./modding/AgentHeader";
 import { AgentSkillsDrawer } from "./modding/AgentSkillsDrawer";
+import { AgentSceneBackupsDrawer } from "./modding/AgentSceneBackupsDrawer";
 import { AgentGoalBar } from "./modding/AgentGoalBar";
 import { AgentMessageList } from "./modding/AgentMessageList";
 import { AgentComposer } from "./modding/AgentComposer";
@@ -116,6 +117,7 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
   const [skills, setSkills] = useState<AgentSkill[]>([]);
   const [pinnedSkillIds, setPinnedSkillIds] = useState<string[]>(readPinnedSkills);
   const [skillsOpen, setSkillsOpen] = useState(false);
+  const [sceneBackupsOpen, setSceneBackupsOpen] = useState(false);
 
   // Quota & usage
   const [quota, setQuota] = useState<AgentQuotaResponse | null>(null);
@@ -859,6 +861,18 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
           const next = !skillsOpen;
           setSkillsOpen(next);
           if (next) {
+            setSceneBackupsOpen(false);
+            setPrefsOpen(false);
+            setModelMenuOpen(false);
+            setQuotaOpen(false);
+          }
+        }}
+        sceneBackupsOpen={sceneBackupsOpen}
+        onToggleSceneBackupsOpen={() => {
+          const next = !sceneBackupsOpen;
+          setSceneBackupsOpen(next);
+          if (next) {
+            setSkillsOpen(false);
             setPrefsOpen(false);
             setModelMenuOpen(false);
             setQuotaOpen(false);
@@ -916,6 +930,16 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
           onSkillSaved={handleSkillSaved}
           onSkillDeleted={handleSkillDeleted}
           onClose={() => setSkillsOpen(false)}
+          onToast={onToast}
+        />
+      )}
+
+      {/* Scene backups drawer */}
+      {sceneBackupsOpen && (
+        <AgentSceneBackupsDrawer
+          projectPath={projectPath}
+          unityConnected={unityConnected}
+          onClose={() => setSceneBackupsOpen(false)}
           onToast={onToast}
         />
       )}

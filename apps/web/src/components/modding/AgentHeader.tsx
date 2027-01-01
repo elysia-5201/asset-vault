@@ -41,6 +41,9 @@ export type AgentHeaderProps = {
   pinnedSkillCount: number;
   skillsOpen: boolean;
   onToggleSkillsOpen: () => void;
+  // Scene backups drawer toggle
+  sceneBackupsOpen: boolean;
+  onToggleSceneBackupsOpen: () => void;
   // Prefs popover
   prefsOpen: boolean;
   prefsMenuRef: RefObject<HTMLDivElement | null>;
@@ -99,6 +102,8 @@ export function AgentHeader(props: AgentHeaderProps) {
     pinnedSkillCount,
     skillsOpen,
     onToggleSkillsOpen,
+    sceneBackupsOpen,
+    onToggleSceneBackupsOpen,
     prefsOpen,
     prefsMenuRef,
     autoSnapshot,
@@ -284,6 +289,15 @@ export function AgentHeader(props: AgentHeaderProps) {
           title={t("agent.skills")}
         >
           📚 {t("agent.skills")}{pinnedSkillCount > 0 ? ` (${pinnedSkillCount})` : ` · ${skillsCount}`}
+        </button>
+        <button
+          type="button"
+          className={"btn tiny" + (sceneBackupsOpen ? " primary" : " ghost")}
+          disabled={!unityConnected && !projectPath.trim()}
+          onClick={onToggleSceneBackupsOpen}
+          title={tw("ag.sceneBackupsBtnTip")}
+        >
+          💾 {tw("ag.sceneBackupsBtn")}
         </button>
 
         <div className="agent-prefs-wrap" ref={prefsMenuRef}>

@@ -781,4 +781,15 @@ export const {
     "ja-JP": "以下のアバター診断の問題を優先順に診断・修復してください：\n- アバター：{avatar}（プロジェクト：{project}、対象：{platform}、場所：{location}）\n{issues}\n\nまずアップロード阻害項目とエラーから確認し、書き込み前にシーン内非表示バックアップを作成、Ctrl+Z 対応の安全なツールで修復後に再確認してください。"
   },
   "ag.healthHandoffToast": { "zh-CN": "已从模型体检带入修复上下文并自动固定相关技能", "en-US": "Loaded Avatar Health fix context & pinned matching skills", "ja-JP": "アバター診断の修復コンテキストを取り込み、関連スキルを固定しました" },
+  "ag.sceneBackupsBtn": { "zh-CN": "场景备份", "en-US": "Backups", "ja-JP": "バックアップ" },
+  "ag.sceneBackupsBtnTip": { "zh-CN": "查看、回滚或清理当前 Unity 场景中的隐藏时间戳备份", "en-US": "List, restore, or clean hidden timestamped backups in the active Unity scene", "ja-JP": "現在の Unity シーン内の非表示バックアップ一覧・復元・整理" },
+  "ag.sceneBackupsTitle": { "zh-CN": "场景隐藏备份", "en-US": "Scene Hidden Backups", "ja-JP": "シーン非表示バックアップ" },
+  "ag.sceneBackupsRefresh": { "zh-CN": "刷新", "en-US": "Refresh", "ja-JP": "更新" },
+  "ag.sceneBackupsCleanAll": { "zh-CN": "清理全部", "en-US": "Clean All", "ja-JP": "すべて削除" },
+  "ag.sceneBackupsCleanAllConfirm": { "zh-CN": "确认清理 {count} 个备份（可 Ctrl+Z）", "en-US": "Confirm delete {count} backups (Ctrl+Z undoable)", "ja-JP": "{count} 件のバックアップを削除（Ctrl+Z 可）" },
+  "ag.sceneBackupsNoUnity": { "zh-CN": "请先连接 Unity 工程后再查看场景备份。", "en-US": "Connect a Unity project first to inspect scene backups.", "ja-JP": "Unity プロジェクトに接続してからシーンバックアップを確認してください。" },
+  "ag.sceneBackupsEmpty": { "zh-CN": "当前活动场景中暂无隐藏时间戳备份。", "en-US": "No hidden timestamped backups found in the active scene.", "ja-JP": "現在のシーンに非表示バックアップはありません。" },
+  "ag.sceneBackupsChildCount": { "zh-CN": "{count} 个节点", "en-US": "{count} objects", "ja-JP": "{count} オブジェクト" },
+  "ag.sceneBackupsDeleteTip": { "zh-CN": "删除此隐藏备份（支持 Unity Ctrl+Z 撤销）", "en-US": "Delete this hidden backup (Unity Ctrl+Z undoable)", "ja-JP": "この非表示バックアップを削除（Unity Ctrl+Z で戻せます）" },
+  "ag.sceneBackupsDeleteOk": { "zh-CN": "已清理 {count} 个场景隐藏备份（支持 Unity Ctrl+Z 撤销）", "en-US": "Deleted {count} hidden scene backup(s) (Unity Ctrl+Z undoable)", "ja-JP": "{count} 件のシーンバックアップを削除しました（Unity Ctrl+Z で戻せます）" },
 } as const);

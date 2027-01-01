@@ -5,6 +5,7 @@ import {
   extractAgentChangelog,
   parseSceneBackupFromSummary,
 } from "../../apps/web/src/components/modding/agentChangelog";
+import { formatSceneBackupTimestamp } from "../../apps/web/src/components/modding/AgentSceneBackupsDrawer";
 import type { AgentMessage } from "../../apps/web/src/types";
 
 function makeAssistantMsg(overrides: Partial<AgentMessage> = {}): AgentMessage {
@@ -95,5 +96,12 @@ describe("extractAgentChangelog", () => {
       "Assets/Outfits/Coat.prefab",
     ]);
     assert.deepEqual(cl.scenePaths, ["Manuka", "Manuka/Body"]);
+  });
+});
+
+describe("formatSceneBackupTimestamp", () => {
+  test("formats 14-digit backup timestamps cleanly and preserves non-matching input", () => {
+    assert.equal(formatSceneBackupTimestamp("20261231012045"), "2026-12-31 01:20:45");
+    assert.equal(formatSceneBackupTimestamp("invalid"), "invalid");
   });
 });

@@ -1758,7 +1758,7 @@ pub(super) async fn post_unity_ping(
     )))
 }
 
-fn parse_scene_backup_original_name(backup_name: &str) -> Option<String> {
+fn parse_scene_backup_meta(backup_name: &str) -> Option<(String, String)> {
     let trimmed = backup_name.trim();
     if trimmed.is_empty()
         || trimmed.len() > 200
@@ -1783,7 +1783,242 @@ fn parse_scene_backup_original_name(backup_name: &str) -> Option<String> {
     if orig_trimmed.is_empty() {
         return None;
     }
-    Some(orig_trimmed.to_string())
+    Some((orig_trimmed.to_string(), ts.to_string()))
+}
+
+fn parse_scene_backup_original_name(backup_name: &str) -> Option<String> {
+    parse_scene_backup_meta(backup_name).map(|(orig, _)| orig)
+}
+
+pub(super) async fn get_unity_scene_backups(
+    State(state): State<AppState>,
+    Query(params): Query<HashMap<String, String>>,
+) -> ApiResult<Json<Value>> {
+    let project_path = params
+        .get("projectPath")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_control()))
+        .ok_or_else(|| {
+            AppError::invalid("缺少目标 Unity 工程路径，请先连接对应的 Unity 工程后再查看场景备份。")
+        })?;
+
+    let plan = unity_endpoint_plan(&state.db);
+    let mut client = UnityMcpClient::new(plan.urls, 20_000);
+    if client.connect().await.is_err() {
+        return Err(ApiError(AppError::new(
+            "UPSTREAM_ERROR",
+            "连不上 Unity。请打开编辑器并确认 Unity MCP 已连接。",
+            503,
+        )));
+    }
+
+    let proj_b64 = base64_encode(project_path.as_bytes());
+    let code = format!(
+        r#"
+var expectedProj = System.Text.Encoding.UTF8.GetString(System.Convert.FromBase64String("{proj_b64}")).Trim();
+if (string.IsNullOrEmpty(expectedProj)) return "INVALID_PROJECT_PATH";
+try {{
+  var actualProj = System.IO.Path.GetFullPath(System.IO.Path.Combine(UnityEngine.Application.dataPath, "..")).TrimEnd('/', '\');
+  var normExpected = System.IO.Path.GetFullPath(expectedProj).TrimEnd('/', '\');
+  if (!string.Equals(actualProj, normExpected, System.StringComparison.OrdinalIgnoreCase)) return "PROJECT_MISMATCH";
+}} catch {{
+  return "INVALID_PROJECT_PATH";
+}}
+var scene = UnityEngine.SceneManagement.SceneManager.GetActiveScene();
+var entries = new System.Collections.Generic.List<string>();
+foreach (var root in scene.GetRootGameObjects()) {{
+  if (root.activeSelf) continue;
+  var childCount = root.GetComponentsInChildren<UnityEngine.Transform>(true).Length;
+  var nb = System.Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(root.name ?? ""));
+  entries.Add(nb + ":" + childCount);
+}}
+var sn = System.Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(scene.name ?? ""));
+var sp = System.Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(scene.path ?? ""));
+return "OK|" + sn + "|" + sp + "|" + string.Join(",", entries);
+"#
+    );
+
+    let raw = client
+        .csharp(&code)
+        .await
+        .map_err(|_| AppError::new("UPSTREAM_ERROR", "读取 Unity 场景备份列表失败。", 502))?;
+    let trimmed = raw.trim();
+    if trimmed == "INVALID_PROJECT_PATH" {
+        return Err(ApiError(AppError::invalid("目标 Unity 工程路径格式无效。")));
+    }
+    if trimmed == "PROJECT_MISMATCH" {
+        return Err(ApiError(AppError::new(
+            "PROJECT_MISMATCH",
+            "当前打开的 Unity 工程与目标工程不一致。",
+            409,
+        )));
+    }
+    if let Some(rest) = trimmed.strip_prefix("OK|") {
+        let mut parts = rest.splitn(3, '|');
+        let scene_name = parts.next().and_then(base64_decode_utf8).unwrap_or_default();
+        let scene_path = parts.next().and_then(base64_decode_utf8).unwrap_or_default();
+        let entries_raw = parts.next().unwrap_or("");
+        let mut backups: Vec<(String, Value)> = Vec::new();
+        for item in entries_raw.split(',') {
+            if item.is_empty() {
+                continue;
+            }
+            let Some((nb64, cnt_str)) = item.split_once(':') else {
+                continue;
+            };
+            let Some(name) = base64_decode_utf8(nb64) else {
+                continue;
+            };
+            let Some((original_name, timestamp)) = parse_scene_backup_meta(&name) else {
+                continue;
+            };
+            let child_count = cnt_str.parse::<u64>().unwrap_or(0);
+            backups.push((
+                timestamp.clone(),
+                json!({
+                    "backupName": name,
+                    "originalName": original_name,
+                    "timestamp": timestamp,
+                    "childCount": child_count,
+                }),
+            ));
+        }
+        backups.sort_by(|a, b| b.0.cmp(&a.0));
+        let list: Vec<Value> = backups.into_iter().map(|(_, v)| v).collect();
+        return Ok(Json(json!({
+            "ok": true,
+            "sceneName": scene_name,
+            "scenePath": scene_path,
+            "backups": list,
+        })));
+    }
+    Err(ApiError(AppError::new(
+        "UPSTREAM_ERROR",
+        format!("读取场景备份返回异常结果：{trimmed}"),
+        502,
+    )))
+}
+
+pub(super) async fn post_unity_delete_scene_backups(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let project_path = body
+        .get("projectPath")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_control()))
+        .ok_or_else(|| {
+            AppError::invalid("缺少目标 Unity 工程路径，请先连接对应的 Unity 工程后再清理场景备份。")
+        })?;
+    let raw_names = body
+        .get("backupNames")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| AppError::invalid("缺少要清理的场景备份列表 backupNames"))?;
+    if raw_names.is_empty() || raw_names.len() > 50 {
+        return Err(ApiError(AppError::invalid("一次最多清理 1 到 50 个场景备份。")));
+    }
+    let mut validated: Vec<String> = Vec::with_capacity(raw_names.len());
+    for v in raw_names {
+        let name = v.as_str().map(str::trim).unwrap_or("");
+        if parse_scene_backup_original_name(name).is_none() {
+            return Err(ApiError(AppError::invalid(format!(
+                "包含无效的场景备份名称：{name}"
+            ))));
+        }
+        if !validated.iter().any(|existing| existing == name) {
+            validated.push(name.to_string());
+        }
+    }
+
+    let plan = unity_endpoint_plan(&state.db);
+    let mut client = UnityMcpClient::new(plan.urls, 30_000);
+    if client.connect().await.is_err() {
+        return Err(ApiError(AppError::new(
+            "UPSTREAM_ERROR",
+            "连不上 Unity。请打开编辑器并确认 Unity MCP 已连接。",
+            503,
+        )));
+    }
+
+    let proj_b64 = base64_encode(project_path.as_bytes());
+    let names_b64_csv = validated
+        .iter()
+        .map(|n| base64_encode(n.as_bytes()))
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let code = format!(
+        r#"
+var expectedProj = System.Text.Encoding.UTF8.GetString(System.Convert.FromBase64String("{proj_b64}")).Trim();
+if (string.IsNullOrEmpty(expectedProj)) return "INVALID_PROJECT_PATH";
+try {{
+  var actualProj = System.IO.Path.GetFullPath(System.IO.Path.Combine(UnityEngine.Application.dataPath, "..")).TrimEnd('/', '\');
+  var normExpected = System.IO.Path.GetFullPath(expectedProj).TrimEnd('/', '\');
+  if (!string.Equals(actualProj, normExpected, System.StringComparison.OrdinalIgnoreCase)) return "PROJECT_MISMATCH";
+}} catch {{
+  return "INVALID_PROJECT_PATH";
+}}
+var targets = new System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal);
+foreach (var b64 in "{names_b64_csv}".Split(',')) {{
+  if (!string.IsNullOrEmpty(b64)) targets.Add(System.Text.Encoding.UTF8.GetString(System.Convert.FromBase64String(b64)));
+}}
+var scene = UnityEngine.SceneManagement.SceneManager.GetActiveScene();
+var toDelete = new System.Collections.Generic.List<UnityEngine.GameObject>();
+foreach (var root in scene.GetRootGameObjects()) {{
+  if (!root.activeSelf && targets.Contains(root.name)) toDelete.Add(root);
+}}
+var deleted = new System.Collections.Generic.List<string>();
+if (toDelete.Count > 0) {{
+  var undoGroup = UnityEditor.Undo.GetCurrentGroup();
+  UnityEditor.Undo.SetCurrentGroupName("AssetVault Clean Scene Backups");
+  foreach (var go in toDelete) {{
+    deleted.Add(System.Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(go.name)));
+    UnityEditor.Undo.DestroyObjectImmediate(go);
+  }}
+  UnityEditor.Undo.CollapseUndoOperations(undoGroup);
+  UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(scene);
+}}
+return "OK|" + string.Join(",", deleted);
+"#
+    );
+
+    let raw = client
+        .csharp(&code)
+        .await
+        .map_err(|_| AppError::new("UPSTREAM_ERROR", "清理 Unity 场景备份失败。", 502))?;
+    let trimmed = raw.trim();
+    if trimmed == "INVALID_PROJECT_PATH" {
+        return Err(ApiError(AppError::invalid("目标 Unity 工程路径格式无效。")));
+    }
+    if trimmed == "PROJECT_MISMATCH" {
+        return Err(ApiError(AppError::new(
+            "PROJECT_MISMATCH",
+            "当前打开的 Unity 工程与目标工程不一致，已拦截清理操作。",
+            409,
+        )));
+    }
+    if let Some(rest) = trimmed.strip_prefix("OK|") {
+        let deleted: Vec<String> = rest
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .filter_map(base64_decode_utf8)
+            .collect();
+        let not_found: Vec<String> = validated
+            .into_iter()
+            .filter(|n| !deleted.contains(n))
+            .collect();
+        return Ok(Json(json!({
+            "ok": true,
+            "deleted": deleted,
+            "notFound": not_found,
+        })));
+    }
+    Err(ApiError(AppError::new(
+        "UPSTREAM_ERROR",
+        format!("清理场景备份返回异常结果：{trimmed}"),
+        502,
+    )))
 }
 
 pub(super) async fn post_unity_restore_scene_backup(
@@ -1907,7 +2142,7 @@ return "OK|" + (deactivated ? "1" : "0") + "|" + System.Convert.ToBase64String(S
 
 #[cfg(test)]
 mod scene_backup_restore_tests {
-    use super::parse_scene_backup_original_name;
+    use super::{parse_scene_backup_meta, parse_scene_backup_original_name};
 
     #[test]
     fn parses_valid_timestamped_backup_names_and_rejects_arbitrary_objects() {
@@ -1933,6 +2168,10 @@ mod scene_backup_restore_tests {
         assert_eq!(
             parse_scene_backup_original_name("Manuka\n(20261231012045)"),
             None
+        );
+        assert_eq!(
+            parse_scene_backup_meta("Kikyo(20261231012045)_3"),
+            Some(("Kikyo".to_string(), "20261231012045".to_string()))
         );
     }
 }

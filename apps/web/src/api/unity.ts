@@ -874,6 +874,38 @@ export function restoreUnitySceneBackup(body: {
   return request("POST", "/unity/restore-scene-backup", body, { timeoutMs: 32000 });
 }
 
+export interface UnitySceneBackupItem {
+  backupName: string;
+  originalName: string;
+  timestamp: string;
+  childCount: number;
+}
+
+export interface UnitySceneBackupsResult {
+  ok: boolean;
+  sceneName: string;
+  scenePath: string;
+  backups: UnitySceneBackupItem[];
+}
+
+export interface UnityDeleteSceneBackupsResult {
+  ok: boolean;
+  deleted: string[];
+  notFound: string[];
+}
+
+export function listUnitySceneBackups(projectPath: string): Promise<UnitySceneBackupsResult> {
+  const qs = new URLSearchParams({ projectPath }).toString();
+  return request("GET", `/unity/scene-backups?${qs}`, undefined, { timeoutMs: 22000 });
+}
+
+export function deleteUnitySceneBackups(body: {
+  projectPath: string;
+  backupNames: string[];
+}): Promise<UnityDeleteSceneBackupsResult> {
+  return request("POST", "/unity/delete-scene-backups", body, { timeoutMs: 32000 });
+}
+
 export function extractUnityAvatarLoadout(): Promise<UnityAvatarLoadoutExtractResult> {
   return request("POST", "/unity/avatar-loadout-extract", {}, { timeoutMs: 25000 });
 }
