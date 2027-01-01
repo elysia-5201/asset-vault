@@ -344,32 +344,37 @@ fn preflight_internal(data_dir: &Path, raw_id: &str) -> Result<(Value, String), 
 
 async fn list_backups(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let root = state.backups_dir();
-    if !root.exists() {
-        return Ok(Json(json!({ "backups": [] })));
-    }
-    if is_symlink(&root) {
-        return Err(ApiError(AppError::invalid("Backup storage directory is a symbolic link")));
-    }
-    let mut backups = Vec::new();
-    for entry in std::fs::read_dir(&root)? {
-        let entry = entry?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let dir = entry.path();
-        if !UUID_RE.is_match(&name) || is_symlink(&dir) || !dir.is_dir() {
-            continue;
+    let backups = tokio::task::spawn_blocking(move || -> Result<Vec<Value>, AppError> {
+        if !root.exists() {
+            return Ok(Vec::new());
         }
-        let sp = dir.join(SUMMARY_NAME);
-        if is_symlink(&sp) || !sp.is_file() {
-            continue;
+        if is_symlink(&root) {
+            return Err(AppError::invalid("Backup storage directory is a symbolic link"));
         }
-        if let Ok(raw) = std::fs::read_to_string(&sp) {
-            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                if val.get("id").and_then(|v| v.as_str()) == Some(name.as_str()) {
-                    backups.push(val);
+        let mut backups = Vec::new();
+        for entry in std::fs::read_dir(&root)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let dir = entry.path();
+            if !UUID_RE.is_match(&name) || is_symlink(&dir) || !dir.is_dir() {
+                continue;
+            }
+            let sp = dir.join(SUMMARY_NAME);
+            if is_symlink(&sp) || !sp.is_file() {
+                continue;
+            }
+            if let Ok(raw) = std::fs::read_to_string(&sp) {
+                if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                    if val.get("id").and_then(|v| v.as_str()) == Some(name.as_str()) {
+                        backups.push(val);
+                    }
                 }
             }
         }
-    }
+        Ok(backups)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("list_backups task failed: {e}")))??;
     Ok(Json(json!({ "backups": backups })))
 }
 
@@ -733,7 +738,7 @@ async fn cancel_restore(State(state): State<AppState>, headers: HeaderMap) -> Re
         ))
         .into_response();
     }
-    let _ = std::fs::remove_file(&path);
+    let _ = tokio::fs::remove_file(&path).await;
     (StatusCode::OK, Json(json!({ "cancelled": true }))).into_response()
 }
 

@@ -408,7 +408,7 @@ async fn post_preview(
     let target_url = build_package_url(&norm_ver)?;
 
     let project = canonical_project(proj_raw)?;
-    let before_bytes = std::fs::read(&project.manifest_path)?;
+    let before_bytes = tokio::fs::read(&project.manifest_path).await?;
     let before_hash = sha256_bytes(&before_bytes);
     let before_text = String::from_utf8_lossy(&before_bytes);
     let stripped = before_text.strip_prefix('\u{feff}').unwrap_or(&before_text);
@@ -596,7 +596,7 @@ async fn post_apply(
     }
 
     let manifest_path = FsPath::new(&manifest_path_str);
-    let current_bytes = std::fs::read(manifest_path)?;
+    let current_bytes = tokio::fs::read(manifest_path).await?;
     let current_hash = sha256_bytes(&current_bytes);
     if current_hash != expected_hash {
         return Err(ApiError(
@@ -606,8 +606,8 @@ async fn post_apply(
     }
 
     let backup_dir = FsPath::new(&backup_dir_str);
-    std::fs::create_dir_all(backup_dir)?;
-    std::fs::write(backup_dir.join("manifest.json"), &current_bytes)?;
+    tokio::fs::create_dir_all(backup_dir).await?;
+    tokio::fs::write(backup_dir.join("manifest.json"), &current_bytes).await?;
 
     let text = String::from_utf8_lossy(&current_bytes);
     let stripped = text.strip_prefix('\u{feff}').unwrap_or(&text);
@@ -621,8 +621,8 @@ async fn post_apply(
         .map_err(|e| AppError::internal(e.to_string()))?;
     let after_hash = sha256_bytes(&new_bytes);
     let tmp = manifest_path.with_extension("json.av-tmp");
-    std::fs::write(&tmp, &new_bytes)?;
-    std::fs::rename(&tmp, manifest_path)?;
+    tokio::fs::write(&tmp, &new_bytes).await?;
+    tokio::fs::rename(&tmp, manifest_path).await?;
 
     let op_id = Uuid::new_v4().to_string();
     let at = now_iso();
@@ -829,7 +829,7 @@ async fn post_rollback(
                 .with_details(json!({ "code": "UNITY_INSTALL_BACKUP_MISSING" })),
         ));
     }
-    let bytes = std::fs::read(&backup_manifest)?;
+    let bytes = tokio::fs::read(&backup_manifest).await?;
     let backup_sha = sha256_bytes(&bytes);
     if let Some(before_hash) = op.get("beforeHash").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
         if !backup_sha.eq_ignore_ascii_case(before_hash) {
@@ -841,7 +841,7 @@ async fn post_rollback(
     }
     let target = FsPath::new(project_path).join("Packages").join("manifest.json");
     if target.is_file() {
-        let live_bytes = std::fs::read(&target)?;
+        let live_bytes = tokio::fs::read(&target).await?;
         let live_sha = sha256_bytes(&live_bytes);
         let allowed_hashes: Vec<&str> = [
             op.get("afterHash").and_then(|v| v.as_str()),
@@ -862,8 +862,8 @@ async fn post_rollback(
         }
     }
     let tmp = target.with_extension("json.av-rollback");
-    std::fs::write(&tmp, &bytes)?;
-    std::fs::rename(&tmp, &target)?;
+    tokio::fs::write(&tmp, &bytes).await?;
+    tokio::fs::rename(&tmp, &target).await?;
     op["status"] = json!("rolled_back");
     op["updatedAt"] = json!(now_iso());
     write_json_atomic(&op_path, &op)?;
@@ -908,7 +908,7 @@ async fn get_status(
         .unwrap_or_else(|| UNITY_MCP_PACKAGE_VERSION.to_string());
     let target_url = build_package_url(&target_ver)?;
     let project = canonical_project(proj_raw)?;
-    let raw_bytes = std::fs::read(&project.manifest_path)?;
+    let raw_bytes = tokio::fs::read(&project.manifest_path).await?;
     let text = String::from_utf8_lossy(&raw_bytes);
     let manifest: Value = serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text))
         .unwrap_or(json!({}));

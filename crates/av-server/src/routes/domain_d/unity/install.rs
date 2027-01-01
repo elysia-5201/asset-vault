@@ -1204,20 +1204,23 @@ pub(super) async fn post_staging_cleanup(
     let cutoff_iso = cutoff.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let staging_dir = state.staging_dir().to_string_lossy().to_string();
 
-    let conn = state.db.conn()?;
-    let mut stmt = conn.prepare(
-        "SELECT id, path, size, last_used_at FROM staging_files \
-         WHERE state <> 'in_use' AND last_used_at <= ?1",
-    )?;
-    let candidates: Vec<(i64, String, i64, String)> = stmt
-        .query_map([&cutoff_iso], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-        .filter_map(|x| x.ok())
-        .collect();
-    drop(stmt);
+    let candidates: Vec<(i64, String, i64, String)> = {
+        let conn = state.db.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, path, size, last_used_at FROM staging_files \
+             WHERE state <> 'in_use' AND last_used_at <= ?1",
+        )?;
+        let out = stmt.query_map([&cutoff_iso], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .filter_map(|x| x.ok())
+            .collect();
+        out
+    };
 
     let mut removed = 0usize;
     let mut freed_bytes = 0i64;
     let mut errors = Vec::new();
+    let mut deleted_ids: Vec<i64> = Vec::new();
+    let mut failed_ids: Vec<i64> = Vec::new();
     for (id, path, size, _) in &candidates {
         if !pathnorm::is_sub_path(&staging_dir, path) {
             continue;
@@ -1229,7 +1232,8 @@ pub(super) async fn post_staging_cleanup(
         }
         let fs_path = FsPath::new(path);
         let del_ok = if fs_path.exists() {
-            std::fs::remove_file(fs_path)
+            tokio::fs::remove_file(fs_path)
+                .await
                 .map(|_| true)
                 .unwrap_or_else(|e| {
                     errors.push(json!({ "id": id, "path": path, "error": e.to_string() }));
@@ -1239,10 +1243,19 @@ pub(super) async fn post_staging_cleanup(
             true
         };
         if del_ok {
-            let _ = conn.execute("DELETE FROM staging_files WHERE id = ?1", [id]);
+            deleted_ids.push(*id);
             removed += 1;
             freed_bytes += *size;
         } else {
+            failed_ids.push(*id);
+        }
+    }
+    if !deleted_ids.is_empty() || !failed_ids.is_empty() {
+        let conn = state.db.conn()?;
+        for id in deleted_ids {
+            let _ = conn.execute("DELETE FROM staging_files WHERE id = ?1", [id]);
+        }
+        for id in failed_ids {
             let _ = conn.execute(
                 "UPDATE staging_files SET cleanup_attempts = cleanup_attempts + 1 WHERE id = ?1",
                 [id],

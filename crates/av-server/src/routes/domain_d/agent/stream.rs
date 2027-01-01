@@ -180,7 +180,7 @@ pub(super) async fn chat_in_thread_stream(
                                     .and_then(|v| v.as_str())
                                     .unwrap_or("image/png");
                                 let fpath = state.data_dir.join("agent-attachments").join(fname);
-                                if let Ok(bytes) = std::fs::read(&fpath) {
+                                if let Ok(bytes) = tokio::fs::read(&fpath).await {
                                     turn_image_data_urls.push(format!(
                                         "data:{mime};base64,{}",
                                         base64_encode(&bytes)

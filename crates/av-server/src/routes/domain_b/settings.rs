@@ -858,7 +858,7 @@ async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>) ->
 
     if let Some(ref dr) = next_download_root {
         if !dr.is_empty() {
-            std::fs::create_dir_all(dr)?;
+            tokio::fs::create_dir_all(dr).await?;
         }
         set_setting_val(&state.db, "download_root", Some(dr))?;
     }

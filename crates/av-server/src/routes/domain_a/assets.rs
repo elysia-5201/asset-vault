@@ -724,7 +724,7 @@ pub async fn get_asset_entry(
             let td = tempfile::tempdir()?;
             let dest = td.path().join("entry.bin");
             extract_archive_entry_to_file(&nested_file, entry_path, &dest, 16 * 1024 * 1024)?;
-            let buf = std::fs::read(&dest)?;
+            let buf = tokio::fs::read(&dest).await?;
             return Ok(entry_bytes_response(ct, buf));
         }
 
@@ -739,7 +739,7 @@ pub async fn get_asset_entry(
         let dest = td.path().join("entry.bin");
         match extract_archive_entry_to_file(StdPath::new(file_path), entry_path, &dest, 16 * 1024 * 1024) {
             Ok(_) => {
-                let buf = std::fs::read(&dest)?;
+                let buf = tokio::fs::read(&dest).await?;
                 return Ok(entry_bytes_response(ct, buf));
             }
             Err(first_err) if first_err.code == "NOT_FOUND" => {
@@ -791,9 +791,9 @@ pub async fn extract_temp(
         .unwrap_or_default();
 
     let staging = state.staging_dir();
-    std::fs::create_dir_all(&staging)?;
+    tokio::fs::create_dir_all(&staging).await?;
     let out_dir = staging.join(format!("temp-{id}-{}", uuid::Uuid::new_v4().simple()));
-    std::fs::create_dir_all(&out_dir)?;
+    tokio::fs::create_dir_all(&out_dir).await?;
 
     let prefix_opt = if entry_prefix.is_empty() {
         None
@@ -833,7 +833,7 @@ pub async fn reindex_asset(
         return Ok(Json(json!({ "ok": false, "assetId": id, "status": "missing" })));
     }
 
-    let meta = std::fs::metadata(p)?;
+    let meta = tokio::fs::metadata(p).await?;
     let size = meta.len() as i64;
     let mtime = meta
         .modified()
@@ -895,7 +895,7 @@ pub async fn reindex_asset(
                                         );
                                     }
                                 }
-                                let _ = std::fs::remove_file(&dest);
+                                let _ = tokio::fs::remove_file(&dest).await;
                             }
                         }
                     }

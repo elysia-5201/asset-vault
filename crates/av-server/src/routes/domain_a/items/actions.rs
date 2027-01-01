@@ -57,7 +57,7 @@ pub async fn post_item_assets(
                     .with_details(json!({ "code": "PRECHECK_STALE" })),
             ));
         }
-        let meta = std::fs::metadata(p).map_err(|_| {
+        let meta = tokio::fs::metadata(p).await.map_err(|_| {
             ApiError(
                 AppError::conflict("预检后源文件发生变化，请重新预检")
                     .with_details(json!({ "code": "PRECHECK_STALE" })),
@@ -250,14 +250,6 @@ pub async fn scan_item_assets(
     }
 
     let mut dir_cache: HashMap<std::path::PathBuf, bool> = HashMap::new();
-    let mut is_dir_accessible = |dir: &StdPath| -> bool {
-        if let Some(&cached) = dir_cache.get(dir) {
-            return cached;
-        }
-        let ok = std::fs::metadata(dir).map(|m| m.is_dir()).unwrap_or(false);
-        dir_cache.insert(dir.to_path_buf(), ok);
-        ok
-    };
 
     let assets = list_assets(&conn, item_id);
     let now = now_iso();
@@ -276,7 +268,7 @@ pub async fn scan_item_assets(
             ("unavailable", Some("登记路径不是当前系统的完整路径".to_string()))
         } else {
             let p = StdPath::new(path_s);
-            match std::fs::metadata(p) {
+            match tokio::fs::metadata(p).await {
                 Ok(meta) => {
                     let type_ok = if container == "dir" { meta.is_dir() } else { meta.is_file() };
                     if !type_ok {
@@ -307,13 +299,35 @@ pub async fn scan_item_assets(
                         Some(rr) if is_within_root(p, rr, container == "dir") => Some(rr),
                         _ => drive.as_deref(),
                     };
-                    let drive_ok = drive.as_deref().map(&mut is_dir_accessible).unwrap_or(false);
-                    let parent_ok = parent_root.map(&mut is_dir_accessible).unwrap_or(false);
+                    let drive_ok = match drive.as_deref() {
+                        Some(d) => {
+                            if let Some(&cached) = dir_cache.get(d) {
+                                cached
+                            } else {
+                                let ok = tokio::fs::metadata(d).await.map(|m| m.is_dir()).unwrap_or(false);
+                                dir_cache.insert(d.to_path_buf(), ok);
+                                ok
+                            }
+                        }
+                        None => false,
+                    };
+                    let parent_ok = match parent_root {
+                        Some(pr) => {
+                            if let Some(&cached) = dir_cache.get(pr) {
+                                cached
+                            } else {
+                                let ok = tokio::fs::metadata(pr).await.map(|m| m.is_dir()).unwrap_or(false);
+                                dir_cache.insert(pr.to_path_buf(), ok);
+                                ok
+                            }
+                        }
+                        None => false,
+                    };
                     if !drive_ok || !parent_ok {
                         ("unavailable", Some("库根或磁盘不可访问".to_string()))
                     } else {
                         let absent = matches!(
-                            std::fs::symlink_metadata(p),
+                            tokio::fs::symlink_metadata(p).await,
                             Err(e) if e.kind() == std::io::ErrorKind::NotFound
                         );
                         if absent {

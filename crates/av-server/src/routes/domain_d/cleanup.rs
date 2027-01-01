@@ -1192,7 +1192,8 @@ async fn post_safe_cleanup_orphans(
     if enabled == 0 {
         return Err(ApiError(AppError::invalid("请选择已启用的素材库目录")));
     }
-    let canonical = std::fs::canonicalize(&root_path)
+    let canonical = tokio::fs::canonicalize(&root_path)
+        .await
         .map_err(|_| AppError::conflict("素材库目录已变动或暂时无法访问"))?;
 
     let mut known_norms: HashSet<String> = HashSet::new();
@@ -1312,7 +1313,8 @@ async fn post_safe_cleanup_execute(
             }
         }
         if let Some(ref exp_mtime) = snap.mtime {
-            let cur_mtime = std::fs::symlink_metadata(&snap.path)
+            let cur_mtime = tokio::fs::symlink_metadata(&snap.path)
+                .await
                 .ok()
                 .and_then(|m| m.modified().ok())
                 .map(system_time_iso);

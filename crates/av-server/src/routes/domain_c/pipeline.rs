@@ -671,17 +671,20 @@ async fn pipeline_gc(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let cutoff = (chrono::Utc::now() - chrono::Duration::days(max_age_days))
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
 
-    let conn = state.db.conn()?;
-    let mut stmt = conn.prepare(
-        "SELECT key, file_path, bytes, last_used_at FROM cache_entries ORDER BY last_used_at DESC",
-    )?;
-    let rows: Vec<(String, String, i64, String)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-        .filter_map(|r| r.ok())
-        .collect();
+    let rows: Vec<(String, String, i64, String)> = {
+        let conn = state.db.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT key, file_path, bytes, last_used_at FROM cache_entries ORDER BY last_used_at DESC",
+        )?;
+        let out = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .filter_map(|r| r.ok())
+            .collect();
+        out
+    };
     let mut total_bytes: i64 = rows.iter().map(|r| r.2).sum();
     let mut removed: i64 = 0;
     let mut freed_bytes: i64 = 0;
+    let mut removed_keys: Vec<String> = Vec::new();
     for (idx, (key, file_path, bytes, last_used)) in rows.into_iter().enumerate() {
         if (idx as i64) < keep_entries {
             continue;
@@ -689,11 +692,17 @@ async fn pipeline_gc(State(state): State<AppState>) -> ApiResult<Json<Value>> {
         let expired = last_used < cutoff;
         let over_cap = total_bytes > max_bytes;
         if expired || over_cap {
-            let _ = std::fs::remove_file(&file_path);
-            let _ = conn.execute("DELETE FROM cache_entries WHERE key = ?1", [key]);
+            let _ = tokio::fs::remove_file(&file_path).await;
+            removed_keys.push(key);
             total_bytes -= bytes;
             freed_bytes += bytes;
             removed += 1;
+        }
+    }
+    if !removed_keys.is_empty() {
+        let conn = state.db.conn()?;
+        for key in removed_keys {
+            let _ = conn.execute("DELETE FROM cache_entries WHERE key = ?1", [key]);
         }
     }
     Ok(Json(json!({

@@ -89,7 +89,7 @@ pub async fn post_item_images(
             if !IMAGE_EXTS.contains(&ext.as_str()) {
                 continue;
             }
-            let Ok(bytes) = std::fs::read(p) else { continue; };
+            let Ok(bytes) = tokio::fs::read(p).await else { continue; };
             let (fp, tp, w, h, nbytes, sha) = save_media_image(&media_dir, item_id, &bytes, &ext)?;
             let _ = conn.execute(
                 "INSERT OR IGNORE INTO item_images(item_id, role, origin, source_url, file_path, thumb_path, width, height, bytes, sha256, position, created_at) \

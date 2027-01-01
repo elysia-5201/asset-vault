@@ -650,7 +650,8 @@ pub(super) async fn get_attachment_handler(
         return Err(ApiError(AppError::invalid("无效的附件文件名")));
     }
     let path = state.data_dir.join("agent-attachments").join(&filename);
-    let bytes = std::fs::read(&path)
+    let bytes = tokio::fs::read(&path)
+        .await
         .map_err(|_| ApiError(AppError::not_found("附件不存在")))?;
     let mime = mime_guess::from_path(&path)
         .first_or_octet_stream()

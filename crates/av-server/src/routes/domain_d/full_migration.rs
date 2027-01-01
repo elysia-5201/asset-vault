@@ -323,71 +323,77 @@ async fn post_full_migration_plan(
     let dest_str = checked_absolute_path(raw_dest)?;
     let dest_pb = PathBuf::from(&dest_str);
 
-    let conn = state.db.conn()?;
-    let source_path: Option<String> = conn
-        .query_row(
-            "SELECT path FROM library_roots WHERE id = ?1",
-            [source_root_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let Some(source_path) = source_path else {
-        return Err(ApiError(AppError::invalid("所选源库目录不存在")));
-    };
+    let (source_path, raw_rows): (
+        String,
+        Vec<(i64, i64, String, String, i64, Option<String>, Option<i64>)>,
+    ) = {
+        let conn = state.db.conn()?;
+        let source_path: Option<String> = conn
+            .query_row(
+                "SELECT path FROM library_roots WHERE id = ?1",
+                [source_root_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(source_path) = source_path else {
+            return Err(ApiError(AppError::invalid("所选源库目录不存在")));
+        };
 
-    let canonical_or_ancestor = |p: &std::path::Path| -> String {
-        if let Ok(c) = std::fs::canonicalize(p) {
-            return pathnorm::path_key(&c.to_string_lossy());
-        }
-        let mut cur = p.to_path_buf();
-        let mut tail = Vec::new();
-        while !cur.exists() {
-            let Some(name) = cur.file_name() else { break };
-            tail.push(name.to_os_string());
-            if !cur.pop() {
-                break;
+        let canonical_or_ancestor = |p: &std::path::Path| -> String {
+            if let Ok(c) = std::fs::canonicalize(p) {
+                return pathnorm::path_key(&c.to_string_lossy());
             }
+            let mut cur = p.to_path_buf();
+            let mut tail = Vec::new();
+            while !cur.exists() {
+                let Some(name) = cur.file_name() else { break };
+                tail.push(name.to_os_string());
+                if !cur.pop() {
+                    break;
+                }
+            }
+            let mut base = std::fs::canonicalize(&cur).unwrap_or(cur);
+            for seg in tail.into_iter().rev() {
+                base.push(seg);
+            }
+            pathnorm::path_key(&base.to_string_lossy())
+        };
+        let src_norm = canonical_or_ancestor(std::path::Path::new(&source_path));
+        let dst_norm = canonical_or_ancestor(&dest_pb);
+        if src_norm == dst_norm
+            || pathnorm::is_sub_path(&src_norm, &dst_norm)
+            || pathnorm::is_sub_path(&dst_norm, &src_norm)
+        {
+            return Err(ApiError(AppError::invalid(
+                "目标目录不能与源库目录相同，也不能互相嵌套",
+            )));
         }
-        let mut base = std::fs::canonicalize(&cur).unwrap_or(cur);
-        for seg in tail.into_iter().rev() {
-            base.push(seg);
+        if dest_pb.exists() && !dest_pb.is_dir() {
+            return Err(ApiError(AppError::invalid("目标路径已存在但不是文件夹")));
         }
-        pathnorm::path_key(&base.to_string_lossy())
-    };
-    let src_norm = canonical_or_ancestor(std::path::Path::new(&source_path));
-    let dst_norm = canonical_or_ancestor(&dest_pb);
-    if src_norm == dst_norm
-        || pathnorm::is_sub_path(&src_norm, &dst_norm)
-        || pathnorm::is_sub_path(&dst_norm, &src_norm)
-    {
-        return Err(ApiError(AppError::invalid(
-            "目标目录不能与源库目录相同，也不能互相嵌套",
-        )));
-    }
-    if dest_pb.exists() && !dest_pb.is_dir() {
-        return Err(ApiError(AppError::invalid("目标路径已存在但不是文件夹")));
-    }
 
-    let mut stmt = conn.prepare(
-        "SELECT a.id, a.item_id, COALESCE(i.title, ''), a.path, a.size, a.sha256, a.root_id \
-         FROM assets a JOIN items i ON i.id = a.item_id \
-         WHERE i.status <> 'trashed' AND a.status <> 'trashed' AND a.container <> 'dir' \
-         ORDER BY a.id ASC",
-    )?;
-    let raw_rows: Vec<(i64, i64, String, String, i64, Option<String>, Option<i64>)> = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-                r.get(6)?,
-            ))
-        })?
-        .filter_map(|x| x.ok())
-        .collect();
+        let mut stmt = conn.prepare(
+            "SELECT a.id, a.item_id, COALESCE(i.title, ''), a.path, a.size, a.sha256, a.root_id \
+             FROM assets a JOIN items i ON i.id = a.item_id \
+             WHERE i.status <> 'trashed' AND a.status <> 'trashed' AND a.container <> 'dir' \
+             ORDER BY a.id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })?
+            .filter_map(|x| x.ok())
+            .collect();
+        (source_path, rows)
+    };
 
     let src_base = FsPath::new(&source_path);
     let mut planned: Vec<PlannedAsset> = Vec::new();
@@ -417,7 +423,7 @@ async fn post_full_migration_plan(
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| is_hex64(s));
 
-        let src_meta = std::fs::metadata(&old_path).ok().filter(|m| m.is_file());
+        let src_meta = tokio::fs::metadata(&old_path).await.ok().filter(|m| m.is_file());
         let (size, action) = match src_meta {
             Some(m) => {
                 let sz = m.len();
