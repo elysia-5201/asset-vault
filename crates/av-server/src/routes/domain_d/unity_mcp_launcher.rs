@@ -265,12 +265,13 @@ pub fn schedule_unity_editor_auto_start_sync(mcp_url: &str) {
         }
         match client.csharp(UNITY_AUTO_START_PREF_CSHARP).await {
             Ok(out) => {
-                if out.contains("enabled") {
+                let status = out.trim().trim_matches('"');
+                if matches!(status, "enabled" | "already_enabled") {
                     let mut st = AUTO_START_PREF_STATE
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     st.synced = true;
-                    if !out.contains("already_enabled") {
+                    if status == "enabled" {
                         tracing::info!(
                             key = UNITY_AUTO_START_PREF_KEY,
                             "Enabled Unity MCP Auto-Start Server on Editor Load in Unity EditorPrefs"
@@ -759,6 +760,8 @@ async fn post_mcp_server_stop(
 mod tests {
     use super::*;
 
+    static TEST_GLOBAL_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
     #[test]
     fn derive_http_base_url_allows_http_loopback_and_rejects_https_or_remote() {
         assert_eq!(
@@ -781,6 +784,7 @@ mod tests {
 
     #[test]
     fn auto_launch_flag_toggles_cleanly() {
+        let _lock = TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev = is_auto_launch_enabled();
         set_auto_launch_enabled(false);
         assert!(!is_auto_launch_enabled());
@@ -820,6 +824,7 @@ mod tests {
 
     #[test]
     fn unity_auto_start_pref_sync_guards_remote_disabled_and_resets_on_reenable() {
+        let _lock = TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert!(UNITY_AUTO_START_PREF_CSHARP.contains(UNITY_AUTO_START_PREF_KEY));
         assert!(UNITY_AUTO_START_PREF_CSHARP.contains("EditorPrefs.SetBool"));
 
@@ -850,6 +855,14 @@ mod tests {
         set_auto_launch_enabled(true);
         assert!(!is_unity_editor_auto_start_synced());
 
+        {
+            let mut st = AUTO_START_PREF_STATE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.synced = false;
+            st.in_flight = false;
+            st.last_attempt = None;
+        }
         set_auto_launch_enabled(prev);
     }
 }
