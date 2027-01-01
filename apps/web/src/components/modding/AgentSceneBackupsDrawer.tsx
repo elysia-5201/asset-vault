@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   deleteUnitySceneBackups,
   describeError,
@@ -33,25 +33,43 @@ export function AgentSceneBackupsDrawer(props: AgentSceneBackupsDrawerProps) {
   const [error, setError] = useState("");
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [confirmAction, setConfirmAction] = useState<{ kind: "restore" | "delete" | "cleanAll"; target?: string } | null>(null);
+  const loadGenRef = useRef(0);
+  const mountedRef = useRef(true);
+  const canOperate = unityConnected && Boolean(projectPath.trim());
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadGenRef.current += 1;
+    };
+  }, []);
 
   const loadBackups = useCallback(async () => {
-    if (!projectPath.trim()) {
+    const gen = ++loadGenRef.current;
+    if (!unityConnected || !projectPath.trim()) {
       setBackups([]);
       setSceneName("");
+      setError("");
+      setLoading(false);
       return;
     }
     setLoading(true);
     setError("");
     try {
       const res = await listUnitySceneBackups(projectPath);
+      if (!mountedRef.current || loadGenRef.current !== gen) return;
       setSceneName(res.sceneName || "");
       setBackups(res.backups ?? []);
     } catch (e) {
+      if (!mountedRef.current || loadGenRef.current !== gen) return;
       setError(describeError(e));
     } finally {
-      setLoading(false);
+      if (mountedRef.current && loadGenRef.current === gen) {
+        setLoading(false);
+      }
     }
-  }, [projectPath]);
+  }, [projectPath, unityConnected]);
 
   useEffect(() => {
     void loadBackups();
@@ -110,7 +128,7 @@ export function AgentSceneBackupsDrawer(props: AgentSceneBackupsDrawerProps) {
           <button
             type="button"
             className="btn tiny ghost"
-            disabled={loading || !!busyKey || !projectPath.trim()}
+            disabled={loading || !!busyKey || !canOperate}
             onClick={() => void loadBackups()}
           >
             {loading ? t("common.loading") : tw("ag.sceneBackupsRefresh")}
@@ -153,7 +171,7 @@ export function AgentSceneBackupsDrawer(props: AgentSceneBackupsDrawerProps) {
       </div>
 
       <div className="agent-backups-body">
-        {!unityConnected && !projectPath.trim() ? (
+        {!canOperate ? (
           <div className="hint">{tw("ag.sceneBackupsNoUnity")}</div>
         ) : error ? (
           <div className="err">{error}</div>

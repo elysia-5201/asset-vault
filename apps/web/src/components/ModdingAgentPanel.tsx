@@ -307,9 +307,15 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
     requestAnimationFrame(() => textareaRef.current?.focus());
   }, [pendingAttachItem, onClearPendingAttachItem, onToast]);
 
+  const skillsRef = useRef(skills);
+  skillsRef.current = skills;
+  const lastConsumedPromptSeqRef = useRef<number | null>(null);
+
   // Consume structured fix prompt handed off from AvatarHealthPanel
   useEffect(() => {
     if (!pendingPrompt) return;
+    if (lastConsumedPromptSeqRef.current === pendingPrompt.seq) return;
+    lastConsumedPromptSeqRef.current = pendingPrompt.seq;
     const incoming = pendingPrompt.prompt.trim();
     if (incoming) {
       setInput((prev) => {
@@ -318,19 +324,21 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
       });
     }
     if (pendingPrompt.skillIds && pendingPrompt.skillIds.length > 0) {
-      setPinnedSkillIds((prev) => {
-        const knownIds = skills.length > 0 ? new Set(skills.map((s) => s.id)) : null;
-        const toAdd = pendingPrompt.skillIds!.filter((id) => !knownIds || knownIds.has(id));
-        if (toAdd.length === 0) return prev;
-        const next = Array.from(new Set([...prev, ...toAdd]));
-        savePinnedSkills(next);
-        return next;
-      });
+      const currentSkills = skillsRef.current;
+      const knownIds = currentSkills.length > 0 ? new Set(currentSkills.map((s) => s.id)) : null;
+      const toAdd = pendingPrompt.skillIds.filter((id) => !knownIds || knownIds.has(id));
+      if (toAdd.length > 0) {
+        setPinnedSkillIds((prev) => {
+          const next = Array.from(new Set([...prev, ...toAdd]));
+          if (next.length !== prev.length) savePinnedSkills(next);
+          return next;
+        });
+      }
     }
     onClearPendingPrompt?.();
     onToast("info", twRef.current("ag.healthHandoffToast"));
     requestAnimationFrame(() => textareaRef.current?.focus());
-  }, [pendingPrompt, onClearPendingPrompt, onToast, skills]);
+  }, [pendingPrompt, onClearPendingPrompt, onToast]);
 
   useEffect(() => {
     setConfirmDelete(false);

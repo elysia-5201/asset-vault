@@ -1790,6 +1790,22 @@ fn parse_scene_backup_original_name(backup_name: &str) -> Option<String> {
     parse_scene_backup_meta(backup_name).map(|(orig, _)| orig)
 }
 
+fn build_project_path_guard_csharp(proj_b64: &str) -> String {
+    format!(
+        r#"
+var expectedProj = System.Text.Encoding.UTF8.GetString(System.Convert.FromBase64String("{proj_b64}")).Trim();
+if (string.IsNullOrEmpty(expectedProj)) return "INVALID_PROJECT_PATH";
+try {{
+  var actualProj = System.IO.Path.GetFullPath(System.IO.Path.Combine(UnityEngine.Application.dataPath, "..")).TrimEnd('/', '\\');
+  var normExpected = System.IO.Path.GetFullPath(expectedProj).TrimEnd('/', '\\');
+  if (!string.Equals(actualProj, normExpected, System.StringComparison.OrdinalIgnoreCase)) return "PROJECT_MISMATCH";
+}} catch {{
+  return "INVALID_PROJECT_PATH";
+}}
+"#
+    )
+}
+
 pub(super) async fn get_unity_scene_backups(
     State(state): State<AppState>,
     Query(params): Query<HashMap<String, String>>,
@@ -1813,17 +1829,9 @@ pub(super) async fn get_unity_scene_backups(
     }
 
     let proj_b64 = base64_encode(project_path.as_bytes());
+    let proj_guard = build_project_path_guard_csharp(&proj_b64);
     let code = format!(
-        r#"
-var expectedProj = System.Text.Encoding.UTF8.GetString(System.Convert.FromBase64String("{proj_b64}")).Trim();
-if (string.IsNullOrEmpty(expectedProj)) return "INVALID_PROJECT_PATH";
-try {{
-  var actualProj = System.IO.Path.GetFullPath(System.IO.Path.Combine(UnityEngine.Application.dataPath, "..")).TrimEnd('/', '\');
-  var normExpected = System.IO.Path.GetFullPath(expectedProj).TrimEnd('/', '\');
-  if (!string.Equals(actualProj, normExpected, System.StringComparison.OrdinalIgnoreCase)) return "PROJECT_MISMATCH";
-}} catch {{
-  return "INVALID_PROJECT_PATH";
-}}
+        r#"{proj_guard}
 var scene = UnityEngine.SceneManagement.SceneManager.GetActiveScene();
 var entries = new System.Collections.Generic.List<string>();
 foreach (var root in scene.GetRootGameObjects()) {{
@@ -1942,6 +1950,7 @@ pub(super) async fn post_unity_delete_scene_backups(
     }
 
     let proj_b64 = base64_encode(project_path.as_bytes());
+    let proj_guard = build_project_path_guard_csharp(&proj_b64);
     let names_b64_csv = validated
         .iter()
         .map(|n| base64_encode(n.as_bytes()))
@@ -1949,16 +1958,7 @@ pub(super) async fn post_unity_delete_scene_backups(
         .join(",");
 
     let code = format!(
-        r#"
-var expectedProj = System.Text.Encoding.UTF8.GetString(System.Convert.FromBase64String("{proj_b64}")).Trim();
-if (string.IsNullOrEmpty(expectedProj)) return "INVALID_PROJECT_PATH";
-try {{
-  var actualProj = System.IO.Path.GetFullPath(System.IO.Path.Combine(UnityEngine.Application.dataPath, "..")).TrimEnd('/', '\');
-  var normExpected = System.IO.Path.GetFullPath(expectedProj).TrimEnd('/', '\');
-  if (!string.Equals(actualProj, normExpected, System.StringComparison.OrdinalIgnoreCase)) return "PROJECT_MISMATCH";
-}} catch {{
-  return "INVALID_PROJECT_PATH";
-}}
+        r#"{proj_guard}
 var targets = new System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal);
 foreach (var b64 in "{names_b64_csv}".Split(',')) {{
   if (!string.IsNullOrEmpty(b64)) targets.Add(System.Text.Encoding.UTF8.GetString(System.Convert.FromBase64String(b64)));
@@ -2055,18 +2055,10 @@ pub(super) async fn post_unity_restore_scene_backup(
     let backup_b64 = base64_encode(backup_name.as_bytes());
     let orig_b64 = base64_encode(original_name.as_bytes());
     let proj_b64 = base64_encode(project_path.as_bytes());
+    let proj_guard = build_project_path_guard_csharp(&proj_b64);
 
     let code = format!(
-        r#"
-var expectedProj = System.Text.Encoding.UTF8.GetString(System.Convert.FromBase64String("{proj_b64}")).Trim();
-if (string.IsNullOrEmpty(expectedProj)) return "INVALID_PROJECT_PATH";
-try {{
-  var actualProj = System.IO.Path.GetFullPath(System.IO.Path.Combine(UnityEngine.Application.dataPath, "..")).TrimEnd('/', '\\');
-  var normExpected = System.IO.Path.GetFullPath(expectedProj).TrimEnd('/', '\\');
-  if (!string.Equals(actualProj, normExpected, System.StringComparison.OrdinalIgnoreCase)) return "PROJECT_MISMATCH";
-}} catch {{
-  return "INVALID_PROJECT_PATH";
-}}
+        r#"{proj_guard}
 var backupName = System.Text.Encoding.UTF8.GetString(System.Convert.FromBase64String("{backup_b64}"));
 var origName = System.Text.Encoding.UTF8.GetString(System.Convert.FromBase64String("{orig_b64}"));
 var scene = UnityEngine.SceneManagement.SceneManager.GetActiveScene();
@@ -2142,7 +2134,16 @@ return "OK|" + (deactivated ? "1" : "0") + "|" + System.Convert.ToBase64String(S
 
 #[cfg(test)]
 mod scene_backup_restore_tests {
-    use super::{parse_scene_backup_meta, parse_scene_backup_original_name};
+    use super::{
+        build_project_path_guard_csharp, parse_scene_backup_meta, parse_scene_backup_original_name,
+    };
+
+    #[test]
+    fn project_path_guard_csharp_escapes_backslash_char_literal() {
+        let code = build_project_path_guard_csharp("QzpcUHJvamVjdA==");
+        assert!(code.contains("TrimEnd('/', '\\\\')"));
+        assert!(!code.contains("TrimEnd('/', '\\')"));
+    }
 
     #[test]
     fn parses_valid_timestamped_backup_names_and_rejects_arbitrary_objects() {

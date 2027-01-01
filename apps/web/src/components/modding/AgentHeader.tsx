@@ -293,7 +293,7 @@ export function AgentHeader(props: AgentHeaderProps) {
         <button
           type="button"
           className={"btn tiny" + (sceneBackupsOpen ? " primary" : " ghost")}
-          disabled={!unityConnected && !projectPath.trim()}
+          disabled={!unityConnected || !projectPath.trim()}
           onClick={onToggleSceneBackupsOpen}
           title={tw("ag.sceneBackupsBtnTip")}
         >

@@ -334,7 +334,10 @@ async fn apply_undo(
         let Some(key_obj) = c.get("key").and_then(|v| v.as_object()) else {
             return Err(ApiError(AppError::invalid("Undo record missing key object")));
         };
-        let key_vals: Vec<SqlVal> = expected_keys.iter().map(|k| json_to_sql(&key_obj[*k])).collect();
+        let key_vals: Vec<SqlVal> = expected_keys
+            .iter()
+            .map(|k| json_to_sql(key_obj.get(*k).unwrap_or(&Value::Null)))
+            .collect();
         let predicate = expected_keys.iter().map(|k| format!("{k} = ?")).collect::<Vec<_>>().join(" AND ");
         let before = c.get("before").unwrap_or(&Value::Null);
         let after = c.get("after").unwrap_or(&Value::Null);
