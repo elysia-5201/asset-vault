@@ -711,3 +711,314 @@ async fn e2e_trashed_assets_hidden_and_safe_cleanup_keeper_disk_guard() {
 
     handle.shutdown().await;
 }
+
+/// 7. Universal assets E2E: `includeUniversal`, `universalOnly`, explicit `exclude` guard,
+///    `POST /api/items/batch-universal`, and manual lock protection against auto re-classification.
+#[tokio::test]
+async fn e2e_universal_assets_filtering_exclude_guard_batch_and_manual_lock() {
+    let tmp = TempDir::new().unwrap();
+    let handle = boot_test_server(tmp.path()).await;
+    let c = client();
+    let base = handle.url.clone();
+
+    let av_kikyo: Value = c
+        .post(format!("{base}/api/avatars"))
+        .json(&json!({ "name": "Kikyo", "aliases": ["桔梗"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let kikyo_id = av_kikyo["id"].as_i64().expect("kikyo_id");
+
+    let av_manuka: Value = c
+        .post(format!("{base}/api/avatars"))
+        .json(&json!({ "name": "Manuka", "aliases": ["マヌカ"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let manuka_id = av_manuka["id"].as_i64().expect("manuka_id");
+
+    let (item_av, item_univ, item_excluded) = {
+        let conn = handle.state.db.conn().unwrap();
+        let now = av_db::repo::now_iso();
+        conn.execute(
+            "INSERT INTO items(uid, source_site, title, status, is_universal, universal_source, created_at, updated_at) \
+             VALUES ('u-av', 'local', 'Kikyo Dress', 'active', 0, NULL, ?1, ?1)",
+            [&now],
+        )
+        .unwrap();
+        let item_av = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO item_avatars(item_id, avatar_id, source, confidence) VALUES (?1, ?2, 'manual', 1.0)",
+            rusqlite::params![item_av, kikyo_id],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO items(uid, source_site, title, description, status, cat_id, is_universal, universal_source, created_at, updated_at) \
+             VALUES ('u-univ', 'local', 'lilToon Shader Pack', '通用全模型可用 Shader', 'active', 'tools', 1, 'auto', ?1, ?1)",
+            [&now],
+        )
+        .unwrap();
+        let item_univ = conn.last_insert_rowid();
+
+        conn.execute(
+            "INSERT INTO items(uid, source_site, title, status, cat_id, is_universal, universal_source, created_at, updated_at) \
+             VALUES ('u-excl', 'local', 'Universal Ring (No Kikyo)', 'active', 'accessories', 1, 'auto', ?1, ?1)",
+            [&now],
+        )
+        .unwrap();
+        let item_excluded = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO item_avatars(item_id, avatar_id, match, source, confidence) VALUES (?1, ?2, 'exclude', 'manual', 1.0)",
+            rusqlite::params![item_excluded, kikyo_id],
+        )
+        .unwrap();
+        (item_av, item_univ, item_excluded)
+    };
+
+    let fetch_ids = |query: String| {
+        let c = c.clone();
+        let base = base.clone();
+        async move {
+            let res: Value = c
+                .get(format!("{base}/api/items?{query}"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let mut ids: Vec<i64> = res["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|it| it["id"].as_i64())
+                .collect();
+            ids.sort_unstable();
+            ids
+        }
+    };
+
+    // 1. avatarId without includeUniversal -> only Kikyo's item
+    assert_eq!(
+        fetch_ids(format!("avatar={kikyo_id}&includeUniversal=0")).await,
+        vec![item_av]
+    );
+
+    // 2. avatarId with includeUniversal=1 -> Kikyo's item + item_univ, but NOT item_excluded!
+    let mut expected_kikyo_plus_univ = vec![item_av, item_univ];
+    expected_kikyo_plus_univ.sort_unstable();
+    assert_eq!(
+        fetch_ids(format!("avatar={kikyo_id}&includeUniversal=1")).await,
+        expected_kikyo_plus_univ
+    );
+
+    // 3. Manuka with includeUniversal=1 -> both universal items (exclude was Kikyo-specific)
+    let mut expected_manuka = vec![item_univ, item_excluded];
+    expected_manuka.sort_unstable();
+    assert_eq!(
+        fetch_ids(format!("avatar={manuka_id}&includeUniversal=1")).await,
+        expected_manuka
+    );
+
+    // 4. universalOnly=1 -> only universal items
+    assert_eq!(fetch_ids("universalOnly=1".to_string()).await, expected_manuka);
+
+    // 5. Batch set item_av as universal via POST /api/items/batch-universal
+    let batch_res: Value = c
+        .post(format!("{base}/api/items/batch-universal"))
+        .json(&json!({ "itemIds": [item_av], "isUniversal": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(batch_res["updated"].as_u64(), Some(1), "batch_res={batch_res}");
+    assert_eq!(batch_res["isUniversal"].as_bool(), Some(true));
+
+    let mut all_three = vec![item_av, item_univ, item_excluded];
+    all_three.sort_unstable();
+    assert_eq!(fetch_ids("universalOnly=1".to_string()).await, all_three);
+
+    // 6. Manual lock: PATCH item_univ to is_universal=0, then run reclassify -> must stay 0!
+    let patch_res = c
+        .patch(format!("{base}/api/items/{item_univ}"))
+        .json(&json!({ "is_universal": 0 }))
+        .send()
+        .await
+        .unwrap();
+    assert!(patch_res.status().is_success());
+
+    let detail_after_patch: Value = c
+        .get(format!("{base}/api/items/{item_univ}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail_after_patch["item"]["is_universal"].as_i64(), Some(0));
+    assert_eq!(
+        detail_after_patch["item"]["universal_source"].as_str(),
+        Some("manual")
+    );
+
+    let reclassify_res = c
+        .post(format!("{base}/api/categories/reclassify"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert!(reclassify_res.status().is_success());
+
+    let detail_after_reclassify: Value = c
+        .get(format!("{base}/api/items/{item_univ}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        detail_after_reclassify["item"]["is_universal"].as_i64(),
+        Some(0),
+        "manual is_universal=0 lock must survive admin/reclassify"
+    );
+
+    handle.shutdown().await;
+}
+
+/// 8. Inbox auto-promote E2E: an `inbox` item stays `inbox` while missing any of the 5 core fields,
+///    and automatically promotes to `active` once completed (via universal toggle or cover upload).
+#[tokio::test]
+async fn e2e_inbox_auto_promote_on_complete_metadata_and_universal_synergy() {
+    let tmp = TempDir::new().unwrap();
+    let handle = boot_test_server(tmp.path()).await;
+    let c = client();
+    let base = handle.url.clone();
+
+    let files_dir = tmp.path().join("inbox-files");
+    std::fs::create_dir_all(&files_dir).unwrap();
+    let zip1 = files_dir.join("shader.zip");
+    let zip2 = files_dir.join("outfit.zip");
+    let png_path = files_dir.join("cover.png");
+    write_minimal_zip(&zip1, "shader.txt", b"shader");
+    write_minimal_zip(&zip2, "outfit.txt", b"outfit");
+    write_test_png(&png_path);
+
+    let av: Value = c
+        .post(format!("{base}/api/avatars"))
+        .json(&json!({ "name": "Shinano" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let av_id = av["id"].as_i64().expect("av_id");
+
+    let (item_missing_univ, item_missing_cover) = {
+        let conn = handle.state.db.conn().unwrap();
+        let now = av_db::repo::now_iso();
+        conn.execute(
+            "INSERT INTO library_roots(path, path_norm, mode, enabled, created_at) VALUES (?1, ?2, 'index_in_place', 1, ?3)",
+            rusqlite::params![
+                files_dir.to_string_lossy().to_string(),
+                av_core::pathnorm::normalize_path(&files_dir.to_string_lossy()),
+                now
+            ],
+        )
+        .unwrap();
+        let root_id = conn.last_insert_rowid();
+
+        // Item 1: has category, source_url, present asset, and cover image; missing avatar/universal
+        conn.execute(
+            "INSERT INTO items(uid, source_site, source_url, title, status, cat_id, is_universal, created_at, updated_at) \
+             VALUES ('inbox-1', 'booth', 'https://booth.pm/en/items/900001', 'Shader Pack', 'inbox', 'tools', 0, ?1, ?1)",
+            [&now],
+        )
+        .unwrap();
+        let item1 = conn.last_insert_rowid();
+        let z1 = zip1.to_string_lossy().to_string();
+        conn.execute(
+            "INSERT INTO assets(item_id, kind, container, path, path_norm, root_id, size, status, discovered_by, first_seen, index_state) \
+             VALUES (?1, 'archive', 'zip', ?2, ?3, ?4, 128, 'present', 'manual', ?5, 'done')",
+            rusqlite::params![item1, z1, av_core::pathnorm::normalize_path(&z1), root_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO item_images(item_id, role, origin, file_path, bytes, position, created_at) \
+             VALUES (?1, 'cover', 'user', 'dummy/cover.png', 100, 0, ?2)",
+            rusqlite::params![item1, now],
+        )
+        .unwrap();
+
+        // Item 2: has category, avatar, source_url, present asset; missing cover image
+        conn.execute(
+            "INSERT INTO items(uid, source_site, source_url, title, status, cat_id, is_universal, created_at, updated_at) \
+             VALUES ('inbox-2', 'booth', 'https://booth.pm/en/items/900002', 'Shinano Dress', 'inbox', 'clothing', 0, ?1, ?1)",
+            [&now],
+        )
+        .unwrap();
+        let item2 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO item_avatars(item_id, avatar_id, source, confidence) VALUES (?1, ?2, 'manual', 1.0)",
+            rusqlite::params![item2, av_id],
+        )
+        .unwrap();
+        let z2 = zip2.to_string_lossy().to_string();
+        conn.execute(
+            "INSERT INTO assets(item_id, kind, container, path, path_norm, root_id, size, status, discovered_by, first_seen, index_state) \
+             VALUES (?1, 'archive', 'zip', ?2, ?3, ?4, 128, 'present', 'manual', ?5, 'done')",
+            rusqlite::params![item2, z2, av_core::pathnorm::normalize_path(&z2), root_id, now],
+        )
+        .unwrap();
+
+        (item1, item2)
+    };
+
+    // Confirm both start as `inbox`
+    let d1_before: Value = c.get(format!("{base}/api/items/{item_missing_univ}")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(d1_before["item"]["status"].as_str(), Some("inbox"));
+    let d2_before: Value = c.get(format!("{base}/api/items/{item_missing_cover}")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(d2_before["item"]["status"].as_str(), Some("inbox"));
+
+    // Completing item 1 by marking it universal auto-promotes inbox -> active
+    let patch_res = c
+        .patch(format!("{base}/api/items/{item_missing_univ}"))
+        .json(&json!({ "is_universal": 1 }))
+        .send()
+        .await
+        .unwrap();
+    assert!(patch_res.status().is_success());
+    let d1_after: Value = c.get(format!("{base}/api/items/{item_missing_univ}")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(
+        d1_after["item"]["status"].as_str(),
+        Some("active"),
+        "marking complete inbox item as universal must auto-promote it to active"
+    );
+
+    // Completing item 2 by adding a local cover image auto-promotes inbox -> active
+    let img_res = c
+        .post(format!("{base}/api/items/{item_missing_cover}/images"))
+        .json(&json!({ "paths": [png_path.to_string_lossy()] }))
+        .send()
+        .await
+        .unwrap();
+    assert!(img_res.status().is_success());
+    let d2_after: Value = c.get(format!("{base}/api/items/{item_missing_cover}")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(
+        d2_after["item"]["status"].as_str(),
+        Some("active"),
+        "adding cover image to otherwise-complete inbox item must auto-promote it to active"
+    );
+
+    handle.shutdown().await;
+}
