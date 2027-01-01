@@ -222,7 +222,7 @@ export function AgentChangelogCard(props: AgentChangelogCardProps) {
 
   const handlePreviewTmRollback = async () => {
     const snap = changelog.timeMachineSnapshot;
-    if (!snap || tmPhase !== "idle" || tmBusyRef.current) return;
+    if (!snap || tmPhase !== "idle" || tmBusyRef.current || rollingBack) return;
     tmBusyRef.current = true;
     tmAbortRef.current?.abort();
     const controller = new AbortController();
@@ -312,7 +312,7 @@ export function AgentChangelogCard(props: AgentChangelogCardProps) {
 
   const handleConfirmTmRollback = async () => {
     const snap = changelog.timeMachineSnapshot;
-    if (!snap || tmPhase !== "confirming" || !tmDiff?.token || tmBusyRef.current) return;
+    if (!snap || tmPhase !== "confirming" || !tmDiff?.token || tmBusyRef.current || rollingBack) return;
     tmBusyRef.current = true;
     tmAbortRef.current?.abort();
     const controller = new AbortController();
@@ -473,6 +473,7 @@ export function AgentChangelogCard(props: AgentChangelogCardProps) {
                 <button
                   type="button"
                   className="btn tiny"
+                  disabled={rollingBack}
                   title={tw("ag.changelogTmRollbackTip", { name: tmSnap.name })}
                   onClick={() => void handlePreviewTmRollback()}
                 >
@@ -527,6 +528,7 @@ export function AgentChangelogCard(props: AgentChangelogCardProps) {
                   <button
                     type="button"
                     className="btn tiny danger"
+                    disabled={rollingBack}
                     onClick={() => void handleConfirmTmRollback()}
                   >
                     {t("common.confirm")}
@@ -567,7 +569,7 @@ export function AgentChangelogCard(props: AgentChangelogCardProps) {
                   <button
                     type="button"
                     className="btn tiny danger"
-                    disabled={rollingBack}
+                    disabled={rollingBack || tmPhase !== "idle"}
                     onClick={() => void handleRestoreBackup()}
                   >
                     {rollingBack ? t("common.loading") : t("common.confirm")}
@@ -585,7 +587,7 @@ export function AgentChangelogCard(props: AgentChangelogCardProps) {
                 <button
                   type="button"
                   className="btn tiny"
-                  disabled={!canRollback || rollingBack}
+                  disabled={!canRollback || rollingBack || tmPhase !== "idle"}
                   title={
                     canRollback
                       ? tw("ag.changelogRollbackTip", { backup: changelog.sceneBackup.backupName })

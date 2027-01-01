@@ -2010,6 +2010,16 @@ pub async fn create_ai_prewrite_snapshot(
         }
     };
 
+    struct ActiveJobGuard(String);
+    impl Drop for ActiveJobGuard {
+        fn drop(&mut self) {
+            let mut rt = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
+            if rt.active_job_id.as_deref() == Some(self.0.as_str()) {
+                rt.active_job_id = None;
+            }
+        }
+    }
+
     let guard_id = format!("ai-snap-{}", Uuid::new_v4());
     {
         let mut rt = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
@@ -2018,6 +2028,7 @@ pub async fn create_ai_prewrite_snapshot(
         }
         rt.active_job_id = Some(guard_id.clone());
     }
+    let _active_guard = ActiveJobGuard(guard_id);
 
     let data_dir = state.data_dir.clone();
     let snap_name = name.to_string();
@@ -2035,13 +2046,7 @@ pub async fn create_ai_prewrite_snapshot(
         )
     })
     .await;
-
-    {
-        let mut rt = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
-        if rt.active_job_id.as_deref() == Some(guard_id.as_str()) {
-            rt.active_job_id = None;
-        }
-    }
+    drop(_active_guard);
 
     match res {
         Ok(Ok(stored)) => Ok(json!({

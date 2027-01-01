@@ -157,8 +157,7 @@ pub(super) fn load_image_manual(data_dir: &Path, key: &str) -> Option<CachedImag
         Ok(parsed) if parsed.version == CACHE_SCHEMA_VERSION && !parsed.images.is_empty() => {
             Some(parsed)
         }
-        Ok(_) => None,
-        Err(_) => {
+        Ok(_) | Err(_) => {
             remove_cache_file_if_same(&path, &meta);
             None
         }
@@ -170,8 +169,7 @@ pub(super) fn load_text_manual(data_dir: &Path, key: &str) -> Option<CachedTextM
     let (raw, meta) = read_bounded_cache_file(&path, MAX_CACHE_FILE_BYTES)?;
     match serde_json::from_slice::<CachedTextManual>(&raw) {
         Ok(parsed) if parsed.version == CACHE_SCHEMA_VERSION => Some(parsed),
-        Ok(_) => None,
-        Err(_) => {
+        Ok(_) | Err(_) => {
             remove_cache_file_if_same(&path, &meta);
             None
         }
