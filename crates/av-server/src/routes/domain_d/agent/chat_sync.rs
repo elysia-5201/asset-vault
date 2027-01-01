@@ -1,0 +1,507 @@
+use super::config::{
+    load_agent_config, locale_prompt_rule, resolve_agent_locale, UnityWritePolicy,
+};
+use super::llm_client::call_llm_chat_stream;
+use super::super::agent_modding_tools::{self, SystemPromptContext};
+use super::super::agent_skills;
+use super::threads::{save_data_url_image, thread_json};
+use super::tools::{agent_tool_definitions, execute_agent_tool, tool_display_label, truncate_str};
+use crate::error::{ApiError, ApiResult};
+use crate::state::AppState;
+use av_core::error::AppError;
+use av_db::repo::now_iso;
+use axum::extract::{Path, State};
+use axum::Json;
+use rusqlite::{params, OptionalExtension};
+use serde_json::{json, Value};
+use std::time::Instant;
+
+pub(super) async fn chat_in_thread(
+    State(state): State<AppState>,
+    Path(thread_id): Path<i64>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let user_text = body
+        .get("message")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::invalid("message 必填"))?;
+
+    let ctx = body.get("context");
+    let req_locale = body.get("locale").and_then(|v| v.as_str());
+    let ctx_item_id = ctx.and_then(|c| c.get("selectedItemId")).and_then(|v| v.as_i64());
+    let ctx_avatar = ctx.and_then(|c| c.get("avatarName")).and_then(|v| v.as_str()).map(|s| s.to_string());
+    let ctx_project_path = ctx
+        .and_then(|c| c.get("projectPath"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let (cfg, locale, thread_proj_name, history_msgs, user_msg_id, user_msg_at, selected_item_hint) = {
+        let conn = state.db.conn()?;
+        let cfg = load_agent_config(&conn);
+        let locale = resolve_agent_locale(&conn, req_locale);
+        if !cfg.is_ready() {
+            return Err(ApiError(AppError::invalid(
+                "尚未配置 AI 模型接口：请点击右上角「⚙ 配置模型」填写 OpenAI 兼容 API 地址（如 DeepSeek / 硅基流动 / 本地 Ollama）与模型名称。",
+            )));
+        }
+        let thread_row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT project_name, title FROM agent_threads WHERE id = ?1",
+                [thread_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((proj_name, cur_title)) = thread_row else {
+            return Err(ApiError(AppError::not_found("对话不存在")));
+        };
+
+        let mut stmt = conn.prepare(
+            "SELECT role, content FROM agent_messages WHERE thread_id = ?1 ORDER BY id DESC LIMIT 20",
+        )?;
+        let mut hist: Vec<(String, String)> = stmt
+            .query_map([thread_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .filter_map(|r| r.ok())
+            .collect();
+        hist.reverse();
+
+        let now = now_iso();
+        conn.execute(
+            "INSERT INTO agent_messages(thread_id, role, content, tool_calls_json, created_at) VALUES (?1, 'user', ?2, NULL, ?3)",
+            params![thread_id, user_text, now],
+        )?;
+        let uid = conn.last_insert_rowid();
+
+        if cur_title == "新对话" || cur_title.trim().is_empty() {
+            let auto_title = truncate_str(user_text.lines().next().unwrap_or(user_text).trim(), 26);
+            let _ = conn.execute(
+                "UPDATE agent_threads SET title = ?1, updated_at = ?2 WHERE id = ?3",
+                params![auto_title, now, thread_id],
+            );
+        } else {
+            let _ = conn.execute(
+                "UPDATE agent_threads SET updated_at = ?1 WHERE id = ?2",
+                params![now, thread_id],
+            );
+        }
+
+        let item_hint: Option<String> = ctx_item_id.and_then(|iid| {
+            conn.query_row(
+                "SELECT COALESCE(title,''), COALESCE(title_zh,'') FROM items WHERE id=?1",
+                [iid],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .ok()
+            .map(|(t, tz)| {
+                if tz.trim().is_empty() || tz.trim() == t.trim() {
+                    format!("itemId={iid}「{t}」")
+                } else {
+                    format!("itemId={iid}「{t} / {tz}」")
+                }
+            })
+        });
+
+        (cfg, locale, proj_name, hist, uid, now, item_hint)
+    };
+
+    let auto_skill_ids = agent_skills::match_triggered_skills(
+        &state.data_dir,
+        user_text,
+        &[],
+        cfg.allow_unity_write,
+        2,
+    );
+    let system_prompt = agent_modding_tools::build_agent_system_prompt(
+        &state.data_dir,
+        &SystemPromptContext {
+            allow_unity_write: cfg.allow_unity_write,
+            require_write_approval: cfg.write_policy == UnityWritePolicy::Approve,
+            custom_instructions: &cfg.custom_instructions,
+            thread_proj_name: &thread_proj_name,
+            project_path: ctx_project_path.as_deref(),
+            avatar_name: ctx_avatar.as_deref(),
+            selected_item_hint: selected_item_hint.as_deref(),
+            locale,
+            locale_rule: locale_prompt_rule(locale),
+            pinned_skill_ids: &[],
+            auto_skill_ids: &auto_skill_ids,
+            context_summary: "",
+            goal_json: None,
+        },
+    );
+
+    let mut llm_messages: Vec<Value> = Vec::with_capacity(history_msgs.len() + 2);
+    llm_messages.push(json!({ "role": "system", "content": system_prompt }));
+    for (r, c) in history_msgs {
+        if r == "user" || r == "assistant" {
+            llm_messages.push(json!({ "role": r, "content": truncate_str(&c, 2500) }));
+        }
+    }
+    llm_messages.push(json!({ "role": "user", "content": user_text }));
+
+    let client = state.booth.client();
+    let tools = agent_tool_definitions(cfg.allow_unity_write);
+    let mut tool_log: Vec<Value> = Vec::new();
+    let mut thinking_all = String::new();
+    let mut final_reply = String::new();
+    let mut use_tools = true;
+    let mut snapshot_taken_this_turn = false;
+
+    for _round in 0..10 {
+        let mut round_thinking = String::new();
+        let mut round_content = String::new();
+        let turn = match call_llm_chat_stream(
+            &client,
+            &cfg,
+            &llm_messages,
+            if use_tools { Some(&tools) } else { None },
+            false,
+            |t| round_thinking.push_str(t),
+            |c| round_content.push_str(c),
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(e)
+                if use_tools
+                    && e.status == 400
+                    && (e.message.to_ascii_lowercase().contains("tool")
+                        || e.message.to_ascii_lowercase().contains("function")) =>
+            {
+                use_tools = false;
+                round_thinking.clear();
+                round_content.clear();
+                call_llm_chat_stream(
+                    &client,
+                    &cfg,
+                    &llm_messages,
+                    None,
+                    false,
+                    |t| round_thinking.push_str(t),
+                    |c| round_content.push_str(c),
+                )
+                .await?
+            }
+            Err(e) => return Err(ApiError(e)),
+        };
+
+        if !turn.thinking.trim().is_empty() {
+            if !thinking_all.is_empty() {
+                thinking_all.push_str("\n\n");
+            }
+            thinking_all.push_str(turn.thinking.trim());
+        }
+
+        if !turn.tool_calls.is_empty() {
+            let mut assistant_msg = json!({
+                "role": "assistant",
+                "content": if turn.content.is_empty() { Value::Null } else { json!(turn.content) },
+                "tool_calls": turn.tool_calls,
+            });
+            if !turn.thinking.trim().is_empty() {
+                assistant_msg["reasoning_content"] = json!(turn.thinking.trim());
+            }
+            llm_messages.push(assistant_msg);
+            for tc in turn.tool_calls {
+                let tc_id = tc
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("call_0")
+                    .to_string();
+                let fn_name = tc
+                    .pointer("/function/name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let raw_args = tc
+                    .pointer("/function/arguments")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("{}");
+                let parsed_args =
+                    serde_json::from_str::<Value>(raw_args).unwrap_or_else(|_| json!({}));
+                let label = tool_display_label(&fn_name, &parsed_args, locale);
+                let t0 = Instant::now();
+                let is_write = agent_modding_tools::is_unity_write_tool(&fn_name);
+                if is_write && cfg.write_policy != UnityWritePolicy::Auto {
+                    let msg = match cfg.write_policy {
+                        UnityWritePolicy::Approve => {
+                            "Unity write policy is set to 'approve', which requires the interactive streaming UI for user approval. Use the interactive streaming UI or switch write policy to 'auto'."
+                        }
+                        UnityWritePolicy::ReadOnly => {
+                            "Unity write tools are disabled in 'readonly' policy mode. Switch write policy to 'auto' to execute write tools."
+                        }
+                        UnityWritePolicy::Auto => unreachable!(),
+                    };
+                    let err_json = json!({
+                        "error": "WRITE_POLICY_DENIED",
+                        "policy": cfg.write_policy.as_str(),
+                        "message": msg,
+                    });
+                    let preview = truncate_str(&err_json.to_string(), 600);
+                    tool_log.push(json!({
+                        "name": fn_name,
+                        "label": label,
+                        "args": parsed_args,
+                        "ok": false,
+                        "status": "error",
+                        "summary": msg,
+                        "durationMs": t0.elapsed().as_millis() as u64,
+                        "preview": preview,
+                    }));
+                    llm_messages.push(json!({
+                        "role": "tool",
+                        "tool_call_id": tc_id,
+                        "content": truncate_str(&err_json.to_string(), 6000),
+                    }));
+                    continue;
+                }
+
+                if is_write && cfg.auto_snapshot && !snapshot_taken_this_turn {
+                    let Some(spp) = ctx_project_path
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        let msg = "Auto-snapshot failed: Unity projectPath is required before writing in auto-snapshot mode";
+                        let err_json = json!({
+                            "error": "AUTO_SNAPSHOT_FAILED",
+                            "message": msg,
+                        });
+                        tool_log.push(json!({
+                            "name": fn_name,
+                            "label": label,
+                            "args": parsed_args,
+                            "ok": false,
+                            "status": "error",
+                            "summary": msg,
+                            "durationMs": t0.elapsed().as_millis() as u64,
+                            "preview": truncate_str(&err_json.to_string(), 600),
+                        }));
+                        llm_messages.push(json!({
+                            "role": "tool",
+                            "tool_call_id": tc_id,
+                            "content": truncate_str(&err_json.to_string(), 6000),
+                        }));
+                        continue;
+                    };
+                    let ts_short = chrono::Local::now().format("%m-%d %H:%M").to_string();
+                    let snap_name = format!("AI 修改前 · {ts_short}");
+                    let snap_note = format!("Auto snapshot before AI tool `{fn_name}`");
+                    match crate::routes::domain_b::timeline::create_ai_prewrite_snapshot(
+                        &state,
+                        spp,
+                        &snap_name,
+                        &snap_note,
+                    )
+                    .await
+                    {
+                        Ok(_) => {
+                            snapshot_taken_this_turn = true;
+                        }
+                        Err(err_msg) => {
+                            let msg = format!("Auto-snapshot failed; blocked Unity write: {err_msg}");
+                            let err_json = json!({
+                                "error": "AUTO_SNAPSHOT_FAILED",
+                                "message": msg,
+                            });
+                            tool_log.push(json!({
+                                "name": fn_name,
+                                "label": label,
+                                "args": parsed_args,
+                                "ok": false,
+                                "status": "error",
+                                "summary": msg,
+                                "durationMs": t0.elapsed().as_millis() as u64,
+                                "preview": truncate_str(&err_json.to_string(), 600),
+                            }));
+                            llm_messages.push(json!({
+                                "role": "tool",
+                                "tool_call_id": tc_id,
+                                "content": truncate_str(&err_json.to_string(), 6000),
+                            }));
+                            continue;
+                        }
+                    }
+                }
+
+                let outcome = execute_agent_tool(
+                    &state,
+                    &cfg,
+                    &fn_name,
+                    &parsed_args,
+                    ctx_project_path.as_deref(),
+                    locale,
+                )
+                .await;
+                let duration_ms = t0.elapsed().as_millis() as u64;
+                let preview = truncate_str(&outcome.result_json.to_string(), 600);
+
+                let mut step_entry = json!({
+                    "name": fn_name,
+                    "label": label,
+                    "args": parsed_args,
+                    "ok": outcome.ok,
+                    "status": if outcome.ok { "done" } else { "error" },
+                    "summary": outcome.summary,
+                    "durationMs": duration_ms,
+                    "preview": preview,
+                });
+                if let Some(ref surl) = outcome.screenshot_url {
+                    step_entry["screenshotUrl"] = json!(surl);
+                }
+                tool_log.push(step_entry);
+
+                let tool_content = truncate_str(&outcome.result_json.to_string(), 6000);
+                llm_messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": tc_id,
+                    "content": tool_content,
+                }));
+            }
+            continue;
+        }
+
+        final_reply = if turn.content.trim().is_empty() {
+            "（AI 返回了空内容）".to_string()
+        } else {
+            turn.content.trim().to_string()
+        };
+        break;
+    }
+
+    if final_reply.is_empty() {
+        llm_messages.push(json!({
+            "role": "user",
+            "content": "工具调用轮次已达上限。请不要再调用工具，直接基于上面已获得的诊断结果，给出清晰的简体中文总结与排查建议。"
+        }));
+        if let Ok(summary_turn) = call_llm_chat_stream(
+            &client,
+            &cfg,
+            &llm_messages,
+            None,
+            false,
+            |_| {},
+            |_| {},
+        )
+        .await
+        {
+            if !summary_turn.thinking.trim().is_empty() {
+                if !thinking_all.is_empty() {
+                    thinking_all.push_str("\n\n");
+                }
+                thinking_all.push_str(summary_turn.thinking.trim());
+            }
+            if !summary_turn.content.trim().is_empty() {
+                final_reply = summary_turn.content.trim().to_string();
+            }
+        }
+    }
+    if final_reply.is_empty() {
+        final_reply = "已执行完多轮工具诊断，但模型未生成最终总结，请再追问一句以继续。".to_string();
+    }
+
+    let thinking_opt = if thinking_all.trim().is_empty() {
+        None
+    } else {
+        Some(thinking_all.trim().to_string())
+    };
+
+    let (assistant_id, assistant_at, updated_thread) = {
+        let conn = state.db.conn()?;
+        let now = now_iso();
+        let tc_json = if tool_log.is_empty() {
+            None
+        } else {
+            Some(Value::Array(tool_log.clone()).to_string())
+        };
+        conn.execute(
+            "INSERT INTO agent_messages(thread_id, role, content, thinking, tool_calls_json, created_at) VALUES (?1, 'assistant', ?2, ?3, ?4, ?5)",
+            params![thread_id, final_reply, thinking_opt, tc_json, now],
+        )?;
+        let aid = conn.last_insert_rowid();
+        let _ = conn.execute(
+            "UPDATE agent_threads SET updated_at = ?1 WHERE id = ?2",
+            params![now, thread_id],
+        );
+        let th = thread_json(&conn, thread_id)?
+            .ok_or_else(|| AppError::internal("读取对话失败"))?;
+        (aid, now, th)
+    };
+
+    Ok(Json(json!({
+        "ok": true,
+        "thread": updated_thread,
+        "userMessage": {
+            "id": user_msg_id,
+            "threadId": thread_id,
+            "role": "user",
+            "content": user_text,
+            "thinking": Value::Null,
+            "toolCalls": [],
+            "createdAt": user_msg_at,
+        },
+        "assistantMessage": {
+            "id": assistant_id,
+            "threadId": thread_id,
+            "role": "assistant",
+            "content": final_reply,
+            "thinking": thinking_opt,
+            "toolCalls": tool_log,
+            "createdAt": assistant_at,
+        },
+    })))
+}
+
+pub(super) fn process_raw_attachments(
+    data_dir: &std::path::Path,
+    raw_attachments: Vec<Value>,
+) -> Result<(Vec<Value>, Vec<String>, Vec<i64>), AppError> {
+    let mut stored_attachments: Vec<Value> = Vec::new();
+    let mut turn_image_data_urls: Vec<String> = Vec::new();
+    let mut attached_item_ids: Vec<i64> = Vec::new();
+    for att in raw_attachments.into_iter().take(8) {
+        let kind = att.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+        if kind == "image" {
+            let data_url = att
+                .get("dataUrl")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if data_url.is_empty() {
+                continue;
+            }
+            let name = att
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("image.png")
+                .trim()
+                .to_string();
+            let (filename, mime) = save_data_url_image(data_dir, data_url)?;
+            stored_attachments.push(json!({
+                "kind": "image",
+                "name": name,
+                "mime": mime,
+                "filename": filename,
+                "url": format!("/api/agent/attachments/{filename}"),
+            }));
+            turn_image_data_urls.push(data_url.to_string());
+        } else if kind == "item" {
+            if let Some(iid) = att.get("itemId").and_then(|v| v.as_i64()) {
+                if iid > 0 && !attached_item_ids.contains(&iid) {
+                    attached_item_ids.push(iid);
+                    stored_attachments.push(json!({
+                        "kind": "item",
+                        "itemId": iid,
+                        "title": att.get("title").and_then(|v| v.as_str()).unwrap_or(""),
+                        "titleZh": att.get("titleZh").and_then(|v| v.as_str()),
+                        "coverUrl": att.get("coverUrl").and_then(|v| v.as_str()),
+                    }));
+                }
+            }
+        }
+    }
+    Ok((stored_attachments, turn_image_data_urls, attached_item_ids))
+}
+

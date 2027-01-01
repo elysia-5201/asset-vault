@@ -1,5 +1,7 @@
+mod chat_sync;
 mod compaction;
 pub mod config;
+mod llm_client;
 mod mcp;
 mod prompt_optimizer;
 pub mod runtime;
@@ -18,7 +20,8 @@ use self::runtime::{
     enqueue_followup_handler, get_run_status_handler, resolve_interaction_handler,
     steer_run_handler,
 };
-use self::stream::{chat_in_thread, chat_in_thread_stream};
+use self::chat_sync::chat_in_thread;
+use self::stream::chat_in_thread_stream;
 use self::threads::{
     create_thread, delete_skill_handler, delete_thread, delete_thread_goal,
     get_attachment_handler, list_messages, list_skills_handler, list_threads, put_thread_goal,

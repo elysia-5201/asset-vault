@@ -24,6 +24,8 @@ import { formatBytes, shortenPath } from "../util";
 import { dropEscLayer, isTopEscLayer, pushEscLayer } from "../ui-state";
 import { Badge, Spinner } from "./ui";
 import { BackupPanel } from "./BackupPanel";
+import { SettingsAiSection } from "./settings/SettingsAiSection";
+import { SettingsTranslateSection } from "./settings/SettingsTranslateSection";
 import { DesktopVersion } from "./DesktopVersion";
 import { useCoreT } from "../i18n/modules/categories_core";
 
@@ -861,374 +863,46 @@ export function SettingsPanel(props: {
               </div>
             </section>
 
-            <section className="settings-group" id="settings-ai" hidden={section !== "ai"} aria-label={t("settings.tabAi")}>
-              <div className="section" id="settings-ai-providers">
-                <div className="row wrap" style={{ gap: "6px", alignItems: "center", marginBottom: "6px" }}>
-                  <h4 style={{ margin: 0 }}>{t("settings.aiSection")}</h4>
-                  {settings?.agentProvider && (
-                    <Badge tone={settings?.agentApiKeySet || (settings.agentProvider === "ollama" && settings.agentApiBase) ? "ok" : "muted"}>
-                      {t("settings.aiActive")}{localizeAiProvider(getAiProviderPreset(settings.agentProvider), locale).name}{settings.agentModel ? ` · ${settings.agentModel}` : ""}
-                    </Badge>
-                  )}
-                </div>
-                <div className="hint">
-                  {t("settings.aiHint")}
-                </div>
-                <div className="row" style={{ gap: "8px", alignItems: "center", marginTop: "8px" }}>
-                  <select
-                    id="settings-ai-vendor"
-                    aria-label={t("settings.aiSection")}
-                    style={{ flex: 1, minWidth: "220px" }}
-                    value={selectedVendor}
-                    disabled={!!busy}
-                    onChange={(e) => {
-                      setSelectedVendor(e.target.value);
-                      setAiTestResult(null);
-                    }}
-                  >
-                    {AI_PROVIDER_PRESETS.map((p) => {
-                      const configured = isVendorConfigured(p.id);
-                      const loc = localizeAiProvider(p, locale);
-                      return (
-                        <option key={p.id} value={p.id}>
-                          {loc.name}{configured ? ` · ✓ ${t("common.configured")}` : ""}
-                        </option>
-                      );
-                    })}
-                  </select>
-                  {isVendorConfigured(selectedVendor) && (
-                    <Badge tone="ok">{t("common.configured")}</Badge>
-                  )}
-                </div>
-                <div className="hint" style={{ marginTop: "6px" }}>
-                  {localizeAiProvider(activeVendorPreset, locale).name}: {localizeAiProvider(activeVendorPreset, locale).hint}
-                </div>
-                <div style={{ display: "grid", gap: "8px", marginTop: "8px" }}>
-                  <div>
-                    <label className="hint" htmlFor="settings-ai-api-base">{t("settings.aiApiBase")}</label>
-                    <input
-                      id="settings-ai-api-base"
-                      type="text"
-                      style={{ width: "100%", marginTop: "2px" }}
-                      value={activeVendorDraft.apiBase}
-                      disabled={!!busy}
-                      onChange={(e) => patchVendorDraft(selectedVendor, { apiBase: e.target.value })}
-                      placeholder={activeVendorPreset.defaultBase || "https://api.example.com/v1"}
-                    />
-                  </div>
-                  <div>
-                    <label className="hint" htmlFor="settings-ai-model">{t("settings.aiModel")}</label>
-                    <input
-                      id="settings-ai-model"
-                      type="text"
-                      style={{ width: "100%", marginTop: "2px" }}
-                      value={activeVendorDraft.model}
-                      disabled={!!busy}
-                      onChange={(e) => patchVendorDraft(selectedVendor, { model: e.target.value })}
-                      placeholder={activeVendorPreset.models[0] || t("settings.aiModel")}
-                    />
-                    {activeVendorPreset.models.length > 0 && (
-                      <div className="ai-model-chips">
-                        {activeVendorPreset.models.map((m) => (
-                          <button
-                            key={m}
-                            type="button"
-                            className={"ai-model-chip" + (activeVendorDraft.model === m ? " active" : "")}
-                            onClick={() => patchVendorDraft(selectedVendor, { model: m })}
-                          >
-                            {m}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                  <div>
-                    <div className="row" style={{ gap: "6px", alignItems: "center" }}>
-                      <label className="hint" htmlFor="settings-ai-api-key">
-                        {t("settings.aiApiKey")}{activeVendorSaved?.apiKeySet ? ` (${t("common.configured")})` : ""}
-                      </label>
-                      <span className="spacer" />
-                      {activeVendorSaved?.apiKeySet && (
-                        <button
-                          type="button"
-                          className="btn tiny ghost"
-                          disabled={!!busy}
-                          onClick={doClearAiKey}
-                        >
-                          {t("settings.aiClearKey")}
-                        </button>
-                      )}
-                    </div>
-                    <input
-                      id="settings-ai-api-key"
-                      type="password"
-                      style={{ width: "100%", marginTop: "2px" }}
-                      value={activeVendorDraft.apiKey}
-                      disabled={!!busy}
-                      onChange={(e) => patchVendorDraft(selectedVendor, { apiKey: e.target.value })}
-                      placeholder={
-                        activeVendorSaved?.apiKeySet
-                          ? t("settings.aiKeyPlaceholderSet")
-                          : activeVendorPreset.needsKey
-                            ? t("settings.aiKeyPlaceholderReq")
-                            : t("settings.aiKeyPlaceholderOpt")
-                      }
-                    />
-                  </div>
-                </div>
-                <div style={{ marginTop: "8px" }}>
-                  <div className="row wrap" style={{ gap: "8px", alignItems: "center" }}>
-                    <span style={{ fontSize: "12.5px", fontWeight: 550 }}>{t("settings.aiWritePolicy")}</span>
-                    <div className="agent-policy-seg" role="group" aria-label={t("settings.aiWritePolicy")}>
-                      {(
-                        [
-                          ["readonly", t("agent.policyReadonly"), t("agent.policyReadonlyTip")],
-                          ["approve", t("agent.policyApprove"), t("agent.policyApproveTip")],
-                          ["auto", t("agent.policyAuto"), t("agent.policyAutoTip")],
-                        ] as const
-                      ).map(([val, label, tip]) => (
-                        <button
-                          key={val}
-                          type="button"
-                          className={`agent-policy-btn tone-${val}${aiWritePolicy === val ? " active" : ""}`}
-                          disabled={!!busy}
-                          aria-pressed={aiWritePolicy === val}
-                          title={tip}
-                          onClick={() => doChangeAiWritePolicy(val)}
-                        >
-                          {label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                  <div className="hint" style={{ marginTop: "3px" }}>{t("settings.aiWritePolicyHint")}</div>
-                </div>
-                <label className="chk" style={{ marginTop: "6px" }}>
-                  <input
-                    type="checkbox"
-                    checked={aiAutoSnapshot}
-                    disabled={!!busy}
-                    onChange={(e) => doToggleAiAutoSnapshot(e.target.checked)}
-                  />
-                  {t("settings.aiAutoSnapshot")}
-                </label>
-                <div style={{ marginTop: "8px" }}>
-                  <label className="hint" htmlFor="settings-ai-custom-instructions">
-                    {t("settings.aiCustomInstructions")}
-                  </label>
-                  <textarea
-                    id="settings-ai-custom-instructions"
-                    rows={3}
-                    style={{ width: "100%", marginTop: "2px", resize: "vertical" }}
-                    value={aiCustomInstructions}
-                    disabled={!!busy}
-                    onChange={(e) => setAiCustomInstructions(e.target.value)}
-                    placeholder={t("settings.aiCustomInstructionsPlaceholder")}
-                  />
-                  <div className="row wrap" style={{ gap: "8px", alignItems: "center", marginTop: "4px" }}>
-                    <span className="hint" style={{ flex: 1, minWidth: 0 }}>
-                      {t("settings.aiCustomInstructionsHint")}
-                    </span>
-                    <button
-                      type="button"
-                      className="btn tiny"
-                      disabled={!!busy || aiCustomInstructions === (settings?.agentCustomInstructions ?? "")}
-                      onClick={doSaveAiCustomInstructions}
-                    >
-                      {t("agent.prefsSave")}
-                    </button>
-                  </div>
-                </div>
-                {aiTestResult && (
-                  <div className={"notice " + (aiTestResult.ok ? "ok" : "bad")} style={{ marginTop: "8px" }}>
-                    {aiTestResult.text}
-                  </div>
-                )}
-                <div className="row wrap settings-form-actions" style={{ gap: "8px" }}>
-                  <button type="button" className="btn primary" disabled={!!busy} onClick={doSaveAiProvider}>
-                    {t("settings.aiSaveEnable")}
-                  </button>
-                  <button type="button" className="btn" disabled={!!busy || aiTesting} onClick={() => void doTestAiConnection()}>
-                    {aiTesting ? t("settings.aiTesting") : `🔌 ${t("settings.aiTest")}`}
-                  </button>
-                </div>
-                <div
-                  style={{
-                    marginTop: "12px",
-                    paddingTop: "10px",
-                    borderTop: "1px solid var(--line)",
-                    display: "grid",
-                    gap: "6px",
-                  }}
-                >
-                  <div style={{ fontWeight: 600, fontSize: "13px" }}>{t("settings.mcpServerTitle")}</div>
-                  <div className="hint">{t("settings.mcpServerHint")}</div>
-                  <div className="row wrap" style={{ gap: "6px", alignItems: "center" }}>
-                    <input
-                      type="text"
-                      readOnly
-                      className="mono"
-                      aria-label={t("settings.mcpServerTitle")}
-                      style={{ flex: 1, minWidth: "220px" }}
-                      value={mcpUrl}
-                      onFocus={(e) => e.currentTarget.select()}
-                    />
-                    <button
-                      type="button"
-                      className="btn tiny"
-                      onClick={() => void doCopyMcpText(mcpUrl)}
-                    >
-                      {t("settings.mcpCopyUrl")}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn tiny"
-                      onClick={() => void doCopyMcpText(
-                        JSON.stringify({ mcpServers: { "asset-vault": { type: "http", url: mcpUrl } } }, null, 2),
-                      )}
-                    >
-                      {t("settings.mcpCopyConfig")}
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </section>
+            <SettingsAiSection
+              hidden={section !== "ai"}
+              busy={!!busy}
+              settings={settings}
+              selectedVendor={selectedVendor}
+              onSelectVendor={(vendorId) => {
+                setSelectedVendor(vendorId);
+                setAiTestResult(null);
+              }}
+              isVendorConfigured={isVendorConfigured}
+              activeVendorPreset={activeVendorPreset}
+              activeVendorDraft={activeVendorDraft}
+              activeVendorSaved={activeVendorSaved}
+              patchVendorDraft={patchVendorDraft}
+              onClearAiKey={doClearAiKey}
+              aiWritePolicy={aiWritePolicy}
+              onChangeAiWritePolicy={doChangeAiWritePolicy}
+              aiAutoSnapshot={aiAutoSnapshot}
+              onToggleAiAutoSnapshot={doToggleAiAutoSnapshot}
+              aiCustomInstructions={aiCustomInstructions}
+              onChangeAiCustomInstructions={setAiCustomInstructions}
+              onSaveAiCustomInstructions={doSaveAiCustomInstructions}
+              aiTestResult={aiTestResult}
+              aiTesting={aiTesting}
+              onSaveAiProvider={doSaveAiProvider}
+              onTestAiConnection={() => void doTestAiConnection()}
+              mcpUrl={mcpUrl}
+              onCopyMcpText={(text) => void doCopyMcpText(text)}
+            />
 
-            <section className="settings-group" id="settings-translate" hidden={section !== "translate"} aria-label={t("settings.tabTranslate")}>
-              <div className="section" id="settings-synonyms">
-                <div className="row wrap" style={{ gap: "6px", alignItems: "center", marginBottom: "6px" }}>
-                  <h4 style={{ margin: 0 }}>{t("settings.translateSection")}</h4>
-                  {settings?.translateStats && (
-                    <Badge tone="ok">
-                      {t("settings.translateStats", { done: settings.translateStats.translatedTitles, total: settings.translateStats.total })}
-                    </Badge>
-                  )}
-                  {settings && (
-                    <Badge tone="muted">{t("settings.synonymsBuiltin", { count: settings.searchSynonymsBuiltinCount ?? 0 })}</Badge>
-                  )}
-                  <span className="spacer" />
-                  <button
-                    type="button"
-                    className="btn tiny primary"
-                    disabled={!!busy}
-                    onClick={() => doTranslateLibrary(false)}
-                  >
-                    {t("settings.translateAllBtn")}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn tiny ghost"
-                    disabled={!!busy}
-                    onClick={() => doTranslateLibrary(true)}
-                  >
-                    {t("settings.retranslateAllBtn")}
-                  </button>
-                </div>
-                <label className="chk" style={{ marginTop: "4px" }}>
-                  <input
-                    type="checkbox"
-                    checked={draft.translateEnabled}
-                    disabled={!!busy}
-                    onChange={(e) => setDraft((d) => ({ ...d, translateEnabled: e.target.checked }))}
-                  />
-                  {t("settings.autoTranslateLabel")}
-                </label>
-                <label className="hint" htmlFor="settings-translate-target" style={{ display: "block", marginTop: "8px" }}>
-                  {t("settings.translateTargetLang")}
-                </label>
-                <select
-                  id="settings-translate-target"
-                  value={draft.translateTargetLang}
-                  disabled={!!busy}
-                  onChange={(e) => doChangeTranslateTarget(normalizeTranslateTargetPref(e.target.value))}
-                >
-                  <option value="auto">{t("settings.translateTargetAuto")}</option>
-                  {TRANSLATE_TARGET_OPTIONS.map((opt) => (
-                    <option key={opt.code} value={opt.code}>{opt.label} ({opt.code})</option>
-                  ))}
-                </select>
-                <div className="hint" style={{ marginTop: "4px" }}>
-                  {t("settings.translateTargetHint")}
-                </div>
-                <label className="hint" htmlFor="settings-translate-provider" style={{ display: "block", marginTop: "8px" }}>
-                  {t("settings.translateEngine")}
-                </label>
-                <select
-                  id="settings-translate-provider"
-                  value={draft.translateProvider}
-                  disabled={!!busy}
-                  onChange={(e) => setDraft((d) => ({
-                    ...d,
-                    translateProvider: e.target.value === "openai" ? "openai" : "google",
-                  }))}
-                >
-                  <option value="google">{t("settings.translateGoogle")}</option>
-                  <option value="openai">{t("settings.translateOpenAi")}</option>
-                </select>
-                {draft.translateProvider === "openai" && (
-                  <div style={{ display: "grid", gap: "6px", marginTop: "8px" }}>
-                    <div className="hint">
-                      {t("settings.translateReuseHint")}
-                    </div>
-                    <div>
-                      <label className="hint" htmlFor="settings-translate-api-base">{t("settings.aiApiBase")}</label>
-                      <input
-                        id="settings-translate-api-base"
-                        type="text"
-                        style={{ width: "100%", marginTop: "2px" }}
-                        value={draft.translateApiBase}
-                        disabled={!!busy}
-                        onChange={(e) => setDraft((d) => ({ ...d, translateApiBase: e.target.value }))}
-                        placeholder="https://api.deepseek.com/v1 / http://127.0.0.1:11434/v1"
-                      />
-                    </div>
-                    <div className="row wrap" style={{ gap: "8px" }}>
-                      <div style={{ flex: 1, minWidth: "180px" }}>
-                        <label className="hint" htmlFor="settings-translate-model">{t("settings.aiModel")}</label>
-                        <input
-                          id="settings-translate-model"
-                          type="text"
-                          style={{ width: "100%", marginTop: "2px" }}
-                          value={draft.translateModel}
-                          disabled={!!busy}
-                          onChange={(e) => setDraft((d) => ({ ...d, translateModel: e.target.value }))}
-                          placeholder="deepseek-chat / qwen2.5:7b"
-                        />
-                      </div>
-                      <div style={{ flex: 1, minWidth: "180px" }}>
-                        <label className="hint" htmlFor="settings-translate-api-key">{t("settings.aiApiKey")}</label>
-                        <input
-                          id="settings-translate-api-key"
-                          type="password"
-                          style={{ width: "100%", marginTop: "2px" }}
-                          value={draft.translateApiKey}
-                          disabled={!!busy}
-                          onChange={(e) => setDraft((d) => ({ ...d, translateApiKey: e.target.value }))}
-                          placeholder={settings?.translateApiKeySet ? t("settings.aiKeyPlaceholderSet") : t("settings.aiKeyPlaceholderOpt")}
-                        />
-                      </div>
-                    </div>
-                  </div>
-                )}
-                <div className="hint" style={{ marginTop: "10px" }}>
-                  {t("settings.synonymsHint")}
-                </div>
-                <textarea
-                  id="settings-search-synonyms-custom"
-                  rows={4}
-                  style={{ width: "100%", marginTop: "6px" }}
-                  value={draft.searchSynonymsCustom}
-                  disabled={!!busy}
-                  onChange={(e) => setDraft((d) => ({ ...d, searchSynonymsCustom: e.target.value }))}
-                  placeholder={"salt, solt\nblack tights, pantyhose"}
-                />
-                <div className="row settings-form-actions">
-                  <button type="button" className="btn primary" disabled={!!busy} onClick={doSaveTranslateAndSynonyms}>
-                    {t("settings.saveTranslateBtn")}
-                  </button>
-                </div>
-              </div>
-            </section>
+            <SettingsTranslateSection
+              hidden={section !== "translate"}
+              busy={!!busy}
+              settings={settings}
+              draft={draft}
+              onPatchDraft={(patch) => setDraft((d) => ({ ...d, ...patch }))}
+              onChangeTranslateTarget={doChangeTranslateTarget}
+              onTranslateLibrary={doTranslateLibrary}
+              onSaveTranslateAndSynonyms={doSaveTranslateAndSynonyms}
+            />
             <section className="settings-group" id="settings-backup" hidden={section !== "backup"} aria-label={t("settings.secBackup")}>
               <BackupPanel onToast={props.onToast} />
               <div className="section">

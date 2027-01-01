@@ -1,7 +1,7 @@
 use super::config::{
     build_openai_endpoint, load_agent_config, record_usage_log, resolve_agent_locale, AgentConfig,
 };
-use super::stream::{extract_usage_from_value, ThinkTagSplitter, TurnUsage};
+use super::llm_client::{extract_usage_from_value, ThinkTagSplitter, TurnUsage};
 use super::tools::truncate_str;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
