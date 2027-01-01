@@ -23,6 +23,8 @@ export function AvatarRail(props: {
   onClear: () => void;
   ownedOnly: boolean;
   onOwnedOnly: (v: boolean) => void;
+  includeUniversal: boolean;
+  onIncludeUniversal: (v: boolean) => void;
   match: AvatarMatch;
   onMatch: (m: AvatarMatch) => void;
   hits: number;
@@ -107,6 +109,12 @@ export function AvatarRail(props: {
             <button type="button" className={sortBy === "name" ? "on" : ""} aria-pressed={sortBy === "name"} onClick={() => updateSort("name")}>{t("avatarRail.sortName")}</button>
             <button type="button" className={sortBy === "count" ? "on" : ""} aria-pressed={sortBy === "count"} onClick={() => updateSort("count")}>{t("avatarRail.sortCount")}</button>
           </div>
+        </div>
+        <div className="row">
+          <label className="chk" title={t("avatarRail.includeUniversalTitle")}>
+            <input type="checkbox" checked={props.includeUniversal} onChange={(e) => props.onIncludeUniversal(e.target.checked)} />
+            {t("avatarRail.includeUniversal")}
+          </label>
         </div>
         <div className="row">
           <div className="seg">

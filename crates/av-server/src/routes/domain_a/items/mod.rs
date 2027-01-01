@@ -13,7 +13,7 @@ pub use media::{
     reorder_item_images, set_item_cover, BoothImageDownloadStats,
 };
 pub use mutations::{
-    add_collection_items, batch_delete_items, batch_restore_items, create_collection, create_item,
+    add_collection_items, batch_delete_items, batch_restore_items, batch_set_universal, create_collection, create_item,
     delete_collection, delete_item, delete_item_tag, merge_items, patch_item, post_item_tags,
     remove_collection_item, restore_item,
 };

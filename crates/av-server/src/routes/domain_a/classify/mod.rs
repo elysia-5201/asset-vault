@@ -48,7 +48,8 @@ mod tests {
               cat_id TEXT, cat_sub_id TEXT, cat_source TEXT, cat_confidence REAL,
               cat_reason TEXT, cat_evidence TEXT, cat_assigned_at TEXT,
               cat_suggest_id TEXT, cat_suggest_sub_id TEXT, cat_suggest_confidence REAL,
-              cat_suggest_reason TEXT, cat_suggest_evidence TEXT, cat_suggest_at TEXT
+              cat_suggest_reason TEXT, cat_suggest_evidence TEXT, cat_suggest_at TEXT,
+              is_universal INTEGER NOT NULL DEFAULT 0, universal_source TEXT
             );
             CREATE TABLE assets (
               id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -222,6 +223,39 @@ mod tests {
         let av_res = match_item_avatars_db(&conn, item_id).unwrap();
         let hits = av_res["hits"].as_array().unwrap();
         assert!(hits.is_empty(), "expected no false matches, got {hits:?}");
+    }
+
+    #[test]
+    fn universal_inference_respects_category_text_and_manual_lock() {
+        assert!(engine::infer_universal(Some("shaders"), "lilToon Preset", None, None, &[], true));
+        assert!(engine::infer_universal(Some("tools"), "Modular Avatar Helper", None, None, &[], true));
+        assert!(engine::infer_universal(
+            Some("accessories"),
+            "Cute Ribbon [全アバター対応]",
+            None,
+            Some("Demo model: Manuka"),
+            &[],
+            true
+        ));
+        assert!(engine::infer_universal(Some("animation"), "AFK Pose", None, None, &[], false));
+        assert!(!engine::infer_universal(Some("animation"), "Manuka Face Gesture", None, None, &[], true));
+        assert!(!engine::infer_universal(Some("clothing"), "Casual Dress", None, None, &[], false));
+
+        let conn = setup_db();
+        conn.execute(
+            "INSERT INTO items(title, cat_id, cat_source, is_universal, universal_source) VALUES ('lilToon Shader', 'shaders', 'manual', 0, 'manual')",
+            [],
+        )
+        .unwrap();
+        let id = conn.last_insert_rowid();
+        engine::apply_category_evidence(&conn, id, true).unwrap();
+        let (is_u, src): (i64, Option<String>) = conn
+            .query_row("SELECT is_universal, universal_source FROM items WHERE id=?1", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(is_u, 0, "manual universal=0 must not be overwritten by auto classify");
+        assert_eq!(src.as_deref(), Some("manual"));
     }
 
     #[test]

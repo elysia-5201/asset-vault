@@ -691,7 +691,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         av_db::migrate::migrate(&conn).unwrap();
 
-        assert_eq!(av_db::migrate::SCHEMA_VERSION, 15);
+        assert_eq!(av_db::migrate::SCHEMA_VERSION, 16);
         let schema_ver: String = conn
             .query_row(
                 "SELECT value FROM schema_meta WHERE key = 'version'",
@@ -699,7 +699,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(schema_ver, "15");
+        assert_eq!(schema_ver, "16");
 
         let has_goal_rev_col: i64 = conn
             .query_row(

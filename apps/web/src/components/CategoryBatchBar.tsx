@@ -4,7 +4,7 @@
  */
 import { useEffect, useMemo, useState } from "react";
 import type { CategoryNode } from "@core/contracts";
-import { addLoadoutItems, batchDeleteItems, batchRestoreItems, batchSetItemCategory, batchSetItemTags, categoryApiMessage, createLoadout, describeError, listAvatarLoadouts, listTags } from "../api";
+import { addLoadoutItems, batchDeleteItems, batchRestoreItems, batchSetItemCategory, batchSetItemTags, batchSetItemUniversal, categoryApiMessage, createLoadout, describeError, listAvatarLoadouts, listTags } from "../api";
 import type { AvatarCard, Loadout, TagListRow } from "../types";
 import type { ToastAction } from "./ui";
 import { UndoBar } from "./UndoBar";
@@ -277,6 +277,27 @@ export function CategoryBatchBar(props: {
     }
   };
 
+  const runBatchUniversal = async (isUniversal: boolean) => {
+    const ids = props.selectedIds;
+    if (anyBusy || !ids.length) return;
+    setBusy(true);
+    setFailed(null);
+    setNote("");
+    try {
+      const r = await batchSetItemUniversal({ itemIds: ids, isUniversal });
+      setFailed(r.failed);
+      props.onToast(
+        r.failed.length ? "bad" : "ok",
+        tc2(isUniversal ? "batch.universalToastOn" : "batch.universalToastOff", { ok: r.updated, req: r.requested }),
+      );
+      props.onDone(r.failed.map((f) => f.itemId));
+    } catch (e) {
+      props.onToast("bad", tc2("batch.universalFail", { err: describeError(e) }));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const hasAvatars = Boolean(props.avatars && props.avatars.length > 0);
 
   return (
@@ -310,6 +331,22 @@ export function CategoryBatchBar(props: {
             onClick={() => togglePanel("tags")}
           >
             {tc2("batch.tagsTitle")}
+          </button>
+          <button
+            type="button"
+            className="batch-pill"
+            disabled={anyBusy || !props.selectedIds.length}
+            onClick={() => void runBatchUniversal(true)}
+          >
+            {tc2("batch.universalSetBtn")}
+          </button>
+          <button
+            type="button"
+            className="batch-pill"
+            disabled={anyBusy || !props.selectedIds.length}
+            onClick={() => void runBatchUniversal(false)}
+          >
+            {tc2("batch.universalUnsetBtn")}
           </button>
           {hasAvatars && (
             <button

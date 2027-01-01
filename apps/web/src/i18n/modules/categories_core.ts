@@ -289,6 +289,31 @@ export const { messages: coreMessages, tm: tCore, useModuleT: useCoreT } = creat
   "batch.toastFailSuffix": { "zh-CN": "，失败 {fail} 条（见下方明细）", "en-US": ", {fail} failed (see details below)", "ja-JP": "、失敗 {fail} 件（下の詳細を参照）" },
   "batch.undo": { "zh-CN": "撤销", "en-US": "Undo", "ja-JP": "元に戻す" },
   "batch.catFailAction": { "zh-CN": "批量分类", "en-US": "Batch categorize", "ja-JP": "一括カテゴリ変更" },
+  "batch.universalSetBtn": {
+    "zh-CN": "设为通用",
+    "en-US": "Set Universal",
+    "ja-JP": "汎用にする",
+  },
+  "batch.universalUnsetBtn": {
+    "zh-CN": "取消通用",
+    "en-US": "Unset Universal",
+    "ja-JP": "汎用解除",
+  },
+  "batch.universalToastOn": {
+    "zh-CN": "已将 {ok}/{req} 项设为全模型通用",
+    "en-US": "Marked {ok}/{req} items as universal",
+    "ja-JP": "{ok}/{req} 件を全アバター汎用に設定しました",
+  },
+  "batch.universalToastOff": {
+    "zh-CN": "已取消 {ok}/{req} 项的全模型通用标记",
+    "en-US": "Removed universal mark from {ok}/{req} items",
+    "ja-JP": "{ok}/{req} 件の全アバター汎用を解除しました",
+  },
+  "batch.universalFail": {
+    "zh-CN": "批量更新通用标记失败：{err}",
+    "en-US": "Failed to update universal flag: {err}",
+    "ja-JP": "汎用フラグの一括更新に失敗：{err}",
+  },
   "batch.tagsTitle": { "zh-CN": "批量标签", "en-US": "Batch tags", "ja-JP": "一括タグ" },
   "batch.pickTagAria": { "zh-CN": "选择标签", "en-US": "Select tag", "ja-JP": "タグを選択" },
   "batch.pickExistingTag": { "zh-CN": "选择已有标签", "en-US": "Select existing tag", "ja-JP": "既存タグを選択" },

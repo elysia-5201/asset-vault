@@ -2,7 +2,7 @@ use av_core::error::{AppError, AppResult};
 use rusqlite::Connection;
 use std::collections::HashSet;
 
-pub const SCHEMA_VERSION: i64 = 15;
+pub const SCHEMA_VERSION: i64 = 16;
 pub const SCHEMA_SQL: &str = include_str!("schema.sql");
 
 fn table_columns(conn: &Connection, table: &str) -> AppResult<HashSet<String>> {
@@ -38,6 +38,8 @@ const COLUMN_MIGRATIONS: &[(&str, &str, &str)] = &[
     ("items", "cat_suggest_at", "TEXT"),
     ("items", "title_zh", "TEXT"),
     ("items", "description_zh", "TEXT"),
+    ("items", "is_universal", "INTEGER NOT NULL DEFAULT 0"),
+    ("items", "universal_source", "TEXT"),
     ("assets", "index_state", "TEXT NOT NULL DEFAULT 'pending'"),
     ("assets", "index_error", "TEXT"),
     ("assets", "indexed_at", "TEXT"),
@@ -161,6 +163,27 @@ pub fn migrate(conn: &Connection) -> AppResult<()> {
         )
         .map_err(|e| AppError::internal(format!("seed category {}: {e}", cat.id)))?;
     }
+
+    // Idempotent backfill for universal assets (only touches items never manually decided).
+    conn.execute_batch(
+        r#"
+        UPDATE items
+        SET is_universal = 1, universal_source = 'auto'
+        WHERE universal_source IS NULL
+          AND is_universal = 0
+          AND (
+            cat_id IN ('shaders', 'tools', 'effects', 'audio', 'ui')
+            OR (
+              cat_id IN ('animation', 'avatar_features')
+              AND NOT EXISTS (
+                SELECT 1 FROM item_avatars ia
+                WHERE ia.item_id = items.id AND ia.match <> 'exclude'
+              )
+            )
+          );
+        "#,
+    )
+    .map_err(|e| AppError::internal(format!("backfill universal assets: {e}")))?;
 
     conn.execute(
         "INSERT INTO schema_meta(key, value) VALUES ('version', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",

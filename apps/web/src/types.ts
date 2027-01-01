@@ -37,6 +37,8 @@ export interface CompatAvatar {
 export interface ItemCardWeb extends Omit<ItemCard, "avatars"> {
   avatars: CompatAvatar[];
   titleZh?: string | null;
+  isUniversal?: boolean;
+  universalSource?: string | null;
 }
 
 /** /items/:id —— ItemDetail（item/images/assets/avatars/tags/updates），images 额外带可用的媒体 URL。 */
@@ -55,7 +57,7 @@ export interface UpdateRow {
 }
 
 export interface ItemDetailWeb extends ItemCardWeb { collections?: { id: number; name: string }[];
-  item: ItemRow & { title_zh?: string | null; description_zh?: string | null };
+  item: ItemRow & { title_zh?: string | null; description_zh?: string | null; is_universal?: number; universal_source?: string | null };
   titleZh?: string | null;
   descriptionZh?: string | null;
   images: ImageRowWeb[];

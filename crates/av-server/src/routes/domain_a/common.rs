@@ -1067,19 +1067,25 @@ pub fn build_where_with_meta(
     if !q.avatar_ids.is_empty() {
         let ph = vec!["?"; q.avatar_ids.len()].join(",");
         let universal = if q.include_universal {
-            " OR NOT EXISTS (SELECT 1 FROM item_avatars ux WHERE ux.item_id=i.id)"
+            " OR i.is_universal = 1"
         } else {
             ""
         };
+        let exclude_guard = format!(
+            " AND NOT EXISTS (SELECT 1 FROM item_avatars ex WHERE ex.item_id=i.id AND ex.match='exclude' AND ex.avatar_id IN ({ph}))"
+        );
         if q.avatar_match == "all" {
             w.push(format!(
-                "((SELECT COUNT(DISTINCT ia.avatar_id) FROM item_avatars ia WHERE ia.item_id=i.id AND ia.match<>'exclude' AND ia.avatar_id IN ({ph})) = {}{universal})",
+                "(((SELECT COUNT(DISTINCT ia.avatar_id) FROM item_avatars ia WHERE ia.item_id=i.id AND ia.match<>'exclude' AND ia.avatar_id IN ({ph})) = {}{universal}){exclude_guard})",
                 q.avatar_ids.len()
             ));
         } else {
             w.push(format!(
-                "(EXISTS (SELECT 1 FROM item_avatars ia WHERE ia.item_id=i.id AND ia.match<>'exclude' AND ia.avatar_id IN ({ph})){universal})"
+                "((EXISTS (SELECT 1 FROM item_avatars ia WHERE ia.item_id=i.id AND ia.match<>'exclude' AND ia.avatar_id IN ({ph})){universal}){exclude_guard})"
             ));
+        }
+        for id in &q.avatar_ids {
+            params.push(SqlVal::Integer(*id));
         }
         for id in &q.avatar_ids {
             params.push(SqlVal::Integer(*id));
@@ -1228,6 +1234,8 @@ pub fn to_card(defs: &[CatDef], r: &Value, avatars: Vec<Value>, tags: Vec<String
         "status": r.get("status").cloned().unwrap_or(json!("inbox")),
         "favorite": r.get("favorite").cloned().unwrap_or(json!(0)),
         "adult": r.get("adult").cloned().unwrap_or(json!(0)),
+        "isUniversal": r.get("is_universal").and_then(|v| v.as_i64()).unwrap_or(0) != 0,
+        "universalSource": r.get("universal_source").cloned().unwrap_or(Value::Null),
         "coverImageId": cover_id,
         "coverUrl": cover_url,
         "imageCount": r.get("image_count").and_then(|v| v.as_i64()).unwrap_or(0),

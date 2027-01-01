@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS items (
   cat_reason TEXT, cat_evidence TEXT, cat_assigned_at TEXT,
   cat_suggest_id TEXT, cat_suggest_sub_id TEXT, cat_suggest_confidence REAL,
   cat_suggest_reason TEXT, cat_suggest_evidence TEXT, cat_suggest_at TEXT,
+  is_universal INTEGER NOT NULL DEFAULT 0, universal_source TEXT,
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ux_items_source ON items(source_site, source_item_id) WHERE source_item_id IS NOT NULL;
@@ -64,6 +65,7 @@ CREATE INDEX IF NOT EXISTS ix_items_updated ON items(updated_at DESC);
 CREATE INDEX IF NOT EXISTS ix_items_cat ON items(cat_id);
 CREATE INDEX IF NOT EXISTS ix_items_cat_sub ON items(cat_sub_id);
 CREATE INDEX IF NOT EXISTS ix_items_cat_suggest ON items(cat_suggest_id);
+CREATE INDEX IF NOT EXISTS ix_items_universal ON items(is_universal) WHERE is_universal = 1;
 
 -- 物品分类树（两层：parent_id IS NULL = 主分类）。初始内容由 migrate 从 DEFAULT_TAXONOMY 幂等播种。
 CREATE TABLE IF NOT EXISTS categories (
