@@ -21,8 +21,9 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 const PROJECT_ROOTS: &[&str] = &["Assets", "Packages", "ProjectSettings"];
@@ -39,6 +40,10 @@ const MIN_COMPRESS_BYTES: u64 = 512;
 const COMPRESS_RATIO_THRESHOLD: f64 = 0.95;
 const CONFIRM_TTL_SECS: u64 = 15 * 60;
 const RESTORE_JOURNAL: &str = ".assetvault-restore-journal.json";
+const STAT_CACHE_FILE: &str = "stat-cache.json";
+const IN_MEMORY_FILE_LIMIT: u64 = 4 * 1024 * 1024;
+const PROGRESS_STEP_BATCH: usize = 128;
+const RACY_MTIME_GUARD_SECS: u64 = 2;
 
 const INCOMPRESSIBLE_EXTS: &[&str] = &[
     "png", "jpg", "jpeg", "webp", "gif", "zip", "7z", "rar", "gz", "bz2", "xz",
@@ -90,6 +95,65 @@ struct ProjectFileEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     sha256: Option<String>,
     size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StatCacheEntry {
+    size: u64,
+    mtime_secs: i64,
+    mtime_nanos: u32,
+    sha256: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ManifestHashesOnly {
+    tree: TreeHashesOnly,
+}
+
+#[derive(Debug, Deserialize)]
+struct TreeHashesOnly {
+    entries: Vec<EntryHashOnly>,
+}
+
+#[derive(Debug, Deserialize)]
+struct EntryHashOnly {
+    sha256: Option<String>,
+}
+
+fn snapshot_worker_count(item_count: usize) -> usize {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 12);
+    cores.min(item_count.max(1))
+}
+
+fn metadata_mtime_parts(st: &std::fs::Metadata) -> Option<(i64, u32)> {
+    let mt = st.modified().ok()?;
+    match mt.duration_since(UNIX_EPOCH) {
+        Ok(d) => Some((d.as_secs() as i64, d.subsec_nanos())),
+        Err(e) => {
+            let d = e.duration();
+            Some((-(d.as_secs() as i64), d.subsec_nanos()))
+        }
+    }
+}
+
+fn current_safe_mtime_cutoff() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs().saturating_sub(RACY_MTIME_GUARD_SECS) as i64)
+        .unwrap_or(0)
+}
+
+fn hex_shard_index(hash: &str) -> Option<usize> {
+    let b = hash.as_bytes();
+    if b.len() < 2 {
+        return None;
+    }
+    let hi = (b[0] as char).to_digit(16)?;
+    let lo = (b[1] as char).to_digit(16)?;
+    Some(((hi << 4) | lo) as usize)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -462,47 +526,200 @@ impl SnapshotStore {
         self.read_manifest(&dir, id)
     }
 
-    fn store_object(&self, src_path: &Path, rel_path: &str, size: u64) -> Result<(String, bool, u64), AppError> {
-        let mut f = File::open(src_path)?;
-        let mut hasher = Sha256::new();
+    fn stat_cache_path(&self, project_id: i64) -> Option<PathBuf> {
+        self.project_dir(project_id)
+            .ok()
+            .map(|d| d.join(STAT_CACHE_FILE))
+    }
+
+    fn load_stat_cache(&self, project_id: Option<i64>) -> HashMap<String, StatCacheEntry> {
+        let Some(pid) = project_id else {
+            return HashMap::new();
+        };
+        let Some(path) = self.stat_cache_path(pid) else {
+            return HashMap::new();
+        };
+        let Ok(bytes) = std::fs::read(&path) else {
+            return HashMap::new();
+        };
+        serde_json::from_slice(&bytes).unwrap_or_default()
+    }
+
+    fn save_stat_cache(&self, project_id: Option<i64>, cache: &HashMap<String, StatCacheEntry>) {
+        let Some(pid) = project_id else {
+            return;
+        };
+        let Some(path) = self.stat_cache_path(pid) else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            if !parent.is_dir() {
+                return;
+            }
+            let tmp = parent.join(format!(".stat-cache-{}.tmp", Uuid::new_v4()));
+            if let Ok(bytes) = serde_json::to_vec(cache) {
+                if std::fs::write(&tmp, bytes).is_ok() {
+                    if std::fs::rename(&tmp, &path).is_err() {
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                } else {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
+        }
+    }
+
+    fn index_existing_objects(&self) -> HashSet<String> {
+        let mut set = HashSet::new();
+        let Ok(shards) = std::fs::read_dir(&self.objects) else {
+            return set;
+        };
+        for shard in shards.flatten() {
+            let sname = shard.file_name();
+            let sstr = sname.to_string_lossy();
+            if sstr.len() != 2 || !sstr.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(shard.path()) else {
+                continue;
+            };
+            for ent in entries.flatten() {
+                let fname = ent.file_name();
+                let fstr = fname.to_string_lossy();
+                let hash = fstr.strip_suffix(".gz").unwrap_or(&fstr);
+                if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    set.insert(hash.to_string());
+                }
+            }
+        }
+        set
+    }
+
+    fn ensure_shard_dir(&self, hash: &str, shard_flags: &[AtomicBool; 256]) -> Result<(), AppError> {
+        if let Some(idx) = hex_shard_index(hash) {
+            if !shard_flags[idx].load(Ordering::Relaxed) {
+                std::fs::create_dir_all(self.objects.join(&hash[..2]))?;
+                shard_flags[idx].store(true, Ordering::Relaxed);
+            }
+        } else {
+            std::fs::create_dir_all(self.objects.join(&hash[..2]))?;
+        }
+        Ok(())
+    }
+
+    fn store_object_fast(
+        &self,
+        src_path: &Path,
+        rel_path: &str,
+        size: u64,
+        existing_objects: &HashSet<String>,
+        claimed_hashes: &Mutex<HashSet<String>>,
+        shard_flags: &[AtomicBool; 256],
+        io_buf: &mut Vec<u8>,
+    ) -> Result<(String, bool, u64), AppError> {
+        if size <= IN_MEMORY_FILE_LIMIT {
+            io_buf.clear();
+            let mut f = File::open(src_path)?;
+            if size > 0 {
+                io_buf.reserve(size as usize);
+                f.read_to_end(io_buf)?;
+            }
+            let hash = hex::encode(Sha256::digest(&*io_buf));
+            if existing_objects.contains(&hash) {
+                return Ok((hash, false, 0));
+            }
+            {
+                let mut claimed = claimed_hashes.lock().unwrap_or_else(|e| e.into_inner());
+                if !claimed.insert(hash.clone()) {
+                    return Ok((hash, false, 0));
+                }
+            }
+            if self.resolve_object(&hash, size).is_ok() {
+                return Ok((hash, false, 0));
+            }
+            self.ensure_shard_dir(&hash, shard_flags)?;
+
+            let try_compress = should_compress(rel_path, size);
+            let temp_id = Uuid::new_v4();
+            if try_compress {
+                let mut enc = GzEncoder::new(Vec::with_capacity((size as usize / 2).max(256)), Compression::fast());
+                enc.write_all(io_buf)?;
+                let compressed = enc.finish()?;
+                if (compressed.len() as f64) < (size as f64) * COMPRESS_RATIO_THRESHOLD {
+                    let target = self.object_gz_path(&hash)?;
+                    let tmp = self.objects.join(format!(".capture-{temp_id}.gz"));
+                    let write_res = (|| -> Result<u64, AppError> {
+                        std::fs::write(&tmp, &compressed)?;
+                        if !target.exists() {
+                            std::fs::rename(&tmp, &target)?;
+                            return Ok(compressed.len() as u64);
+                        }
+                        Ok(0)
+                    })();
+                    if tmp.exists() {
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                    let sb = write_res?;
+                    return Ok((hash, sb > 0, sb));
+                }
+            }
+
+            let target = self.object_path(&hash)?;
+            let tmp = self.objects.join(format!(".capture-{temp_id}"));
+            let write_res = (|| -> Result<u64, AppError> {
+                std::fs::write(&tmp, &*io_buf)?;
+                if !target.exists() {
+                    std::fs::rename(&tmp, &target)?;
+                    return Ok(size);
+                }
+                Ok(0)
+            })();
+            if tmp.exists() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            let sb = write_res?;
+            return Ok((hash, sb > 0, sb));
+        }
+
+        // Large file (> 4 MiB): stream-hash first so already-stored blobs do ZERO disk writes or compression.
+        let hash = SnapshotStore::hash_file_with_buf(src_path, io_buf)?;
+        if existing_objects.contains(&hash) {
+            return Ok((hash, false, 0));
+        }
+        {
+            let mut claimed = claimed_hashes.lock().unwrap_or_else(|e| e.into_inner());
+            if !claimed.insert(hash.clone()) {
+                return Ok((hash, false, 0));
+            }
+        }
+        if self.resolve_object(&hash, size).is_ok() {
+            return Ok((hash, false, 0));
+        }
+        self.ensure_shard_dir(&hash, shard_flags)?;
+
         let try_compress = should_compress(rel_path, size);
         let temp_id = Uuid::new_v4();
-        let temp_path = self.objects.join(format!(".capture-{temp_id}{}", if try_compress { ".gz" } else { "" }));
+        let temp_path = self
+            .objects
+            .join(format!(".capture-{temp_id}{}", if try_compress { ".gz" } else { "" }));
 
+        if io_buf.len() < 256 * 1024 {
+            io_buf.resize(256 * 1024, 0);
+        }
         let res = (|| -> Result<(String, bool, u64), AppError> {
-            let mut buf = [0u8; 64 * 1024];
+            let mut f = File::open(src_path)?;
             if try_compress {
                 let out_file = File::create(&temp_path)?;
-                let mut enc = GzEncoder::new(out_file, Compression::new(6));
+                let mut enc = GzEncoder::new(out_file, Compression::fast());
                 loop {
-                    let n = f.read(&mut buf)?;
+                    let n = f.read(io_buf)?;
                     if n == 0 {
                         break;
                     }
-                    hasher.update(&buf[..n]);
-                    enc.write_all(&buf[..n])?;
+                    enc.write_all(&io_buf[..n])?;
                 }
                 let out_file = enc.finish()?;
                 drop(out_file);
-            } else {
-                let mut out_file = File::create(&temp_path)?;
-                loop {
-                    let n = f.read(&mut buf)?;
-                    if n == 0 {
-                        break;
-                    }
-                    hasher.update(&buf[..n]);
-                    out_file.write_all(&buf[..n])?;
-                }
-            }
-            let hash = hex::encode(hasher.finalize());
-            if let Ok((_, _, _)) = self.resolve_object(&hash, size) {
-                return Ok((hash, false, 0));
-            }
-            let shard_dir = self.objects.join(&hash[..2]);
-            std::fs::create_dir_all(&shard_dir)?;
-
-            if try_compress {
                 let gz_len = std::fs::metadata(&temp_path)?.len();
                 if (gz_len as f64) < (size as f64) * COMPRESS_RATIO_THRESHOLD {
                     let target = self.object_gz_path(&hash)?;
@@ -512,7 +729,6 @@ impl SnapshotStore {
                     }
                     return Ok((hash, false, 0));
                 }
-                // Compression ratio not good enough: store raw
                 let target = self.object_path(&hash)?;
                 if !target.exists() {
                     std::fs::copy(src_path, &target)?;
@@ -521,6 +737,15 @@ impl SnapshotStore {
                 return Ok((hash, false, 0));
             }
 
+            let mut out_file = File::create(&temp_path)?;
+            loop {
+                let n = f.read(io_buf)?;
+                if n == 0 {
+                    break;
+                }
+                out_file.write_all(&io_buf[..n])?;
+            }
+            drop(out_file);
             let target = self.object_path(&hash)?;
             if !target.exists() {
                 std::fs::rename(&temp_path, &target)?;
@@ -535,45 +760,51 @@ impl SnapshotStore {
         res
     }
 
-    fn hash_file(src_path: &Path) -> Result<String, AppError> {
+    fn hash_file_with_buf(src_path: &Path, io_buf: &mut Vec<u8>) -> Result<String, AppError> {
+        if io_buf.len() < 256 * 1024 {
+            io_buf.resize(256 * 1024, 0);
+        }
         let mut f = File::open(src_path)?;
         let mut hasher = Sha256::new();
-        let mut buf = [0u8; 64 * 1024];
         loop {
-            let n = f.read(&mut buf)?;
+            let n = f.read(io_buf)?;
             if n == 0 {
                 break;
             }
-            hasher.update(&buf[..n]);
+            hasher.update(&io_buf[..n]);
         }
         Ok(hex::encode(hasher.finalize()))
     }
 
     fn scan(
         &self,
+        project_id: Option<i64>,
         project_path: &Path,
         store: bool,
-        mut progress: impl FnMut(&str, usize),
+        mut progress: impl FnMut(&str, usize) + Send,
     ) -> Result<(ProjectTree, u64), AppError> {
         if store {
             std::fs::create_dir_all(&self.objects)?;
         }
-        let mut entries = Vec::new();
-        let mut total_bytes = 0u64;
-        let mut stored_bytes = 0u64;
 
-        fn walk(
-            store_ref: &SnapshotStore,
+        struct PendingFile {
+            abs_path: PathBuf,
+            rel_path: String,
+            size: u64,
+            mtime: Option<(i64, u32)>,
+        }
+
+        let mut dir_entries: Vec<ProjectFileEntry> = Vec::new();
+        let mut pending_files: Vec<PendingFile> = Vec::new();
+
+        fn walk_meta(
             path: &Path,
             rel: &str,
-            do_store: bool,
-            entries: &mut Vec<ProjectFileEntry>,
-            total_bytes: &mut u64,
-            stored_bytes: &mut u64,
-            progress: &mut dyn FnMut(&str, usize),
+            dir_entries: &mut Vec<ProjectFileEntry>,
+            pending_files: &mut Vec<PendingFile>,
         ) -> Result<(), AppError> {
             validate_entry_path(rel)?;
-            if entries.len() >= MAX_ENTRIES {
+            if dir_entries.len() + pending_files.len() >= MAX_ENTRIES {
                 return Err(AppError::invalid("此工程的快照条目超过 100 万项。"));
             }
             let st = std::fs::symlink_metadata(path)?;
@@ -581,7 +812,7 @@ impl SnapshotStore {
                 return Err(AppError::invalid(format!("快照只支持普通文件与目录。{rel}")));
             }
             if st.is_dir() {
-                entries.push(ProjectFileEntry {
+                dir_entries.push(ProjectFileEntry {
                     path: rel.to_string(),
                     kind: "dir".to_string(),
                     sha256: None,
@@ -594,31 +825,19 @@ impl SnapshotStore {
                 for child in children {
                     let cp = path.join(&child);
                     let crel = format!("{rel}/{child}");
-                    walk(store_ref, &cp, &crel, do_store, entries, total_bytes, stored_bytes, progress)?;
+                    walk_meta(&cp, &crel, dir_entries, pending_files)?;
                 }
                 return Ok(());
             }
             if !st.is_file() {
                 return Err(AppError::invalid(format!("快照只支持普通文件与目录。{rel}")));
             }
-            let size = st.len();
-            let hash = if do_store {
-                let (h, stored, sb) = store_ref.store_object(path, rel, size)?;
-                if stored {
-                    *stored_bytes += sb;
-                }
-                h
-            } else {
-                SnapshotStore::hash_file(path)?
-            };
-            entries.push(ProjectFileEntry {
-                path: rel.to_string(),
-                kind: "file".to_string(),
-                sha256: Some(hash),
-                size,
+            pending_files.push(PendingFile {
+                abs_path: path.to_path_buf(),
+                rel_path: rel.to_string(),
+                size: st.len(),
+                mtime: metadata_mtime_parts(&st),
             });
-            *total_bytes += size;
-            progress("scan", entries.len());
             Ok(())
         }
 
@@ -634,7 +853,146 @@ impl SnapshotStore {
             if !st.is_dir() || st.file_type().is_symlink() {
                 return Err(AppError::invalid(format!("Unity 工程目录缺失或无效。{root}")));
             }
-            walk(self, &rp, root, store, &mut entries, &mut total_bytes, &mut stored_bytes, &mut progress)?;
+            walk_meta(&rp, root, &mut dir_entries, &mut pending_files)?;
+        }
+
+        let stat_cache = self.load_stat_cache(project_id);
+        let safe_cutoff = current_safe_mtime_cutoff();
+        let existing_objects = if store {
+            self.index_existing_objects()
+        } else {
+            HashSet::new()
+        };
+        let claimed_hashes: Mutex<HashSet<String>> = Mutex::new(HashSet::new());
+        let shard_flags: [AtomicBool; 256] = std::array::from_fn(|_| AtomicBool::new(false));
+
+        let dir_count = dir_entries.len();
+        let file_count = pending_files.len();
+        let next_idx = AtomicUsize::new(0);
+        let completed_files = AtomicUsize::new(0);
+        let total_bytes = AtomicU64::new(0);
+        let stored_bytes = AtomicU64::new(0);
+        let aborted = AtomicBool::new(false);
+        let first_err: Mutex<Option<AppError>> = Mutex::new(None);
+        let results: Vec<Mutex<Option<(ProjectFileEntry, Option<StatCacheEntry>)>>> =
+            (0..file_count).map(|_| Mutex::new(None)).collect();
+
+        let progress_lock = Mutex::new((&mut progress, Instant::now()));
+        let workers = snapshot_worker_count(file_count);
+
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    let mut io_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
+                    loop {
+                        if aborted.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if idx >= file_count {
+                            break;
+                        }
+                        let pf = &pending_files[idx];
+                        let mut reused_hash: Option<String> = None;
+                        if let Some((ms, mn)) = pf.mtime {
+                            if ms <= safe_cutoff {
+                                if let Some(cached) = stat_cache.get(&pf.rel_path) {
+                                    if cached.size == pf.size
+                                        && cached.mtime_secs == ms
+                                        && cached.mtime_nanos == mn
+                                        && (!store || existing_objects.contains(&cached.sha256))
+                                    {
+                                        reused_hash = Some(cached.sha256.clone());
+                                    }
+                                }
+                            }
+                        }
+
+                        let hash_res = if let Some(h) = reused_hash {
+                            Ok(h)
+                        } else if store {
+                            self.store_object_fast(
+                                &pf.abs_path,
+                                &pf.rel_path,
+                                pf.size,
+                                &existing_objects,
+                                &claimed_hashes,
+                                &shard_flags,
+                                &mut io_buf,
+                            )
+                            .map(|(h, stored, sb)| {
+                                if stored {
+                                    stored_bytes.fetch_add(sb, Ordering::Relaxed);
+                                }
+                                h
+                            })
+                        } else {
+                            SnapshotStore::hash_file_with_buf(&pf.abs_path, &mut io_buf)
+                        };
+
+                        match hash_res {
+                            Ok(hash) => {
+                                total_bytes.fetch_add(pf.size, Ordering::Relaxed);
+                                let cache_entry = pf.mtime.map(|(ms, mn)| StatCacheEntry {
+                                    size: pf.size,
+                                    mtime_secs: ms,
+                                    mtime_nanos: mn,
+                                    sha256: hash.clone(),
+                                });
+                                let entry = ProjectFileEntry {
+                                    path: pf.rel_path.clone(),
+                                    kind: "file".to_string(),
+                                    sha256: Some(hash),
+                                    size: pf.size,
+                                };
+                                *results[idx].lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some((entry, cache_entry));
+
+                                let done = completed_files.fetch_add(1, Ordering::Relaxed) + 1;
+                                if done.is_multiple_of(PROGRESS_STEP_BATCH) || done == file_count {
+                                    if let Ok(mut pg) = progress_lock.try_lock() {
+                                        if done == file_count
+                                            || pg.1.elapsed() >= Duration::from_millis(80)
+                                        {
+                                            (pg.0)("scan", dir_count + done);
+                                            pg.1 = Instant::now();
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                aborted.store(true, Ordering::Relaxed);
+                                let mut guard = first_err.lock().unwrap_or_else(|x| x.into_inner());
+                                if guard.is_none() {
+                                    *guard = Some(e);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            return Err(err);
+        }
+
+        let mut entries = Vec::with_capacity(dir_count + file_count);
+        entries.extend(dir_entries);
+        let mut next_cache: HashMap<String, StatCacheEntry> = HashMap::with_capacity(file_count);
+        for slot in results {
+            if let Some((entry, cache_opt)) = slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                if let Some(ce) = cache_opt {
+                    next_cache.insert(entry.path.clone(), ce);
+                }
+                entries.push(entry);
+            }
+        }
+        progress("scan", entries.len());
+
+        if project_id.is_some() {
+            self.save_stat_cache(project_id, &next_cache);
         }
 
         entries.sort_by(|a, b| a.path.cmp(&b.path));
@@ -643,10 +1001,31 @@ impl SnapshotStore {
             ProjectTree {
                 entries,
                 fingerprint: fp,
-                bytes: total_bytes,
+                bytes: total_bytes.load(Ordering::Relaxed),
             },
-            stored_bytes,
+            stored_bytes.load(Ordering::Relaxed),
         ))
+    }
+
+    fn read_manifest_hashes(&self, dir: &Path, id: &str) -> Result<Vec<String>, AppError> {
+        if !UUID_RE.is_match(id) {
+            return Err(AppError::invalid("快照编号无效。"));
+        }
+        let path = dir.join(format!("{id}.json"));
+        let st = std::fs::symlink_metadata(&path)
+            .map_err(|_| AppError::invalid("快照清单不存在或无法读取。"))?;
+        if !st.is_file() || st.len() > MANIFEST_LIMIT {
+            return Err(AppError::invalid("快照清单不存在或无法读取。"));
+        }
+        let f = File::open(&path)?;
+        let parsed: ManifestHashesOnly = serde_json::from_reader(std::io::BufReader::new(f))
+            .map_err(|_| AppError::invalid("快照清单解析失败。"))?;
+        Ok(parsed
+            .tree
+            .entries
+            .into_iter()
+            .filter_map(|e| e.sha256)
+            .collect())
     }
 
     fn save(
@@ -656,13 +1035,13 @@ impl SnapshotStore {
         name: &str,
         note: &str,
         kind: &str,
-        progress: impl FnMut(&str, usize),
+        progress: impl FnMut(&str, usize) + Send,
         expected_fp: Option<&str>,
     ) -> Result<StoredSnapshot, AppError> {
         let snapshots_dir = self
             .snapshot_dir(project_id, project_path, true)?
             .ok_or_else(|| AppError::internal("无法创建快照目录"))?;
-        let (tree, stored_bytes) = self.scan(project_path, true, progress)?;
+        let (tree, stored_bytes) = self.scan(Some(project_id), project_path, true, progress)?;
         if let Some(exp) = expected_fp {
             if tree.fingerprint != exp {
                 return Err(AppError::invalid("工程自预览后已变化，请重新比较。"));
@@ -697,7 +1076,7 @@ impl SnapshotStore {
         project_id: i64,
         project_path: &Path,
         id: &str,
-        mut progress: impl FnMut(&str, usize),
+        mut progress: impl FnMut(&str, usize) + Send,
     ) -> Result<Value, AppError> {
         let Some(dir) = self.snapshot_dir(project_id, project_path, false)? else {
             return Err(AppError::not_found("找不到此工程快照。"));
@@ -741,11 +1120,9 @@ impl SnapshotStore {
                         if other_dir == dir && oid == id {
                             continue;
                         }
-                        if let Ok(other) = self.read_manifest(&other_dir, oid) {
-                            for e in &other.tree.entries {
-                                if let Some(ref h) = e.sha256 {
-                                    unused.remove(h);
-                                }
+                        if let Ok(hashes) = self.read_manifest_hashes(&other_dir, oid) {
+                            for h in hashes {
+                                unused.remove(&h);
                             }
                         }
                         checked += 1;
@@ -788,7 +1165,9 @@ impl SnapshotStore {
             }
             let _ = removed_any;
             processed += 1;
-            progress("delete_reclaiming", processed);
+            if processed.is_multiple_of(PROGRESS_STEP_BATCH) {
+                progress("delete_reclaiming", processed);
+            }
         }
 
         Ok(json!({
@@ -969,7 +1348,7 @@ fn restore_snapshot(
     project_path: &Path,
     snap: &StoredSnapshot,
     expected_fp: &str,
-    mut progress: impl FnMut(&str, usize),
+    mut progress: impl FnMut(&str, usize) + Send,
 ) -> Result<StoredSnapshot, AppError> {
     if has_interrupted_restore(project_path) {
         return Err(AppError::invalid("发现中断的恢复，请先撤销这次恢复。"));
@@ -1001,7 +1380,8 @@ fn restore_snapshot(
         std::fs::create_dir_all(&new_root)?;
         std::fs::create_dir_all(&old_root)?;
 
-        let mut staged = 0usize;
+        let mut staged_dirs = 0usize;
+        let mut file_entries: Vec<&ProjectFileEntry> = Vec::new();
         for entry in &snap.tree.entries {
             if entry.kind == "dir" {
                 let mut dst = new_root.clone();
@@ -1009,26 +1389,80 @@ fn restore_snapshot(
                     dst.push(seg);
                 }
                 std::fs::create_dir_all(&dst)?;
-                staged += 1;
-                progress("staging", staged);
+                staged_dirs += 1;
+            } else if entry.kind == "file" {
+                file_entries.push(entry);
             }
         }
-        for entry in &snap.tree.entries {
-            if entry.kind == "file" {
-                let hash = entry.sha256.as_deref().ok_or_else(|| AppError::invalid("快照文件元数据无效。"))?;
-                let data = store.read_object_bytes(hash, entry.size, None)?;
-                let mut dst = new_root.clone();
-                for seg in entry.path.split('/') {
-                    dst.push(seg);
-                }
-                if let Some(parent) = dst.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::write(&dst, data)?;
-                staged += 1;
-                progress("staging", staged);
+        progress("staging", staged_dirs);
+
+        let file_total = file_entries.len();
+        let next_idx = AtomicUsize::new(0);
+        let staged_files = AtomicUsize::new(0);
+        let aborted = AtomicBool::new(false);
+        let first_err: Mutex<Option<AppError>> = Mutex::new(None);
+        let progress_lock = Mutex::new((&mut progress, Instant::now()));
+        let workers = snapshot_worker_count(file_total);
+
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    if aborted.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= file_total {
+                        break;
+                    }
+                    let entry = file_entries[idx];
+                    let res = (|| -> Result<(), AppError> {
+                        let hash = entry
+                            .sha256
+                            .as_deref()
+                            .ok_or_else(|| AppError::invalid("快照文件元数据无效。"))?;
+                        let data = store.read_object_bytes(hash, entry.size, None)?;
+                        let mut dst = new_root.clone();
+                        for seg in entry.path.split('/') {
+                            dst.push(seg);
+                        }
+                        if let Some(parent) = dst.parent() {
+                            if !parent.exists() {
+                                std::fs::create_dir_all(parent)?;
+                            }
+                        }
+                        std::fs::write(&dst, data)?;
+                        Ok(())
+                    })();
+                    match res {
+                        Ok(()) => {
+                            let done = staged_files.fetch_add(1, Ordering::Relaxed) + 1;
+                            if done.is_multiple_of(PROGRESS_STEP_BATCH) || done == file_total {
+                                if let Ok(mut pg) = progress_lock.try_lock() {
+                                    if done == file_total
+                                        || pg.1.elapsed() >= Duration::from_millis(80)
+                                    {
+                                        (pg.0)("staging", staged_dirs + done);
+                                        pg.1 = Instant::now();
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            aborted.store(true, Ordering::Relaxed);
+                            let mut guard = first_err.lock().unwrap_or_else(|x| x.into_inner());
+                            if guard.is_none() {
+                                *guard = Some(e);
+                            }
+                            break;
+                        }
+                    }
+                });
             }
+        });
+        if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            return Err(err);
         }
+        progress("staging", staged_dirs + file_total);
 
         let roots_state: Vec<Value> = PROJECT_ROOTS
             .iter()
@@ -1056,7 +1490,7 @@ fn restore_snapshot(
         journal_written = true;
 
         assert_unity_closed(project_path)?;
-        let (final_check, _) = store.scan(project_path, false, |_, _| {})?;
+        let (final_check, _) = store.scan(Some(project_id), project_path, false, |_, _| {})?;
         if final_check.fingerprint != expected_fp {
             return Err(AppError::invalid("工程自预览后已变化，请重新比较。"));
         }
@@ -1084,7 +1518,7 @@ fn restore_snapshot(
         }
 
         progress("verifying", 0);
-        let (installed, _) = store.scan(project_path, false, |_, _| {})?;
+        let (installed, _) = store.scan(None, project_path, false, |_, _| {})?;
         if installed.fingerprint != snap.tree.fingerprint {
             return Err(AppError::invalid("恢复后的工程校验失败。"));
         }
@@ -1938,7 +2372,7 @@ async fn start_job(
             Operation::Compare { from, to } => (|| {
                 let load_tree = |id: &str| -> Result<ProjectTree, AppError> {
                     if id == "current" {
-                        store.scan(&project.path, false, progress).map(|(t, _)| t)
+                        store.scan(Some(project.id), &project.path, false, progress).map(|(t, _)| t)
                     } else {
                         store.read(project.id, &project.path, id).map(|s| s.tree)
                     }
@@ -2050,4 +2484,97 @@ async fn start_job(
     });
 
     Ok((StatusCode::ACCEPTED, Json(job_val)).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_project(label: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("av-timeline-{label}-{nanos}"));
+        let data_dir = root.join("data");
+        let proj = root.join("project");
+        std::fs::create_dir_all(proj.join("Assets")).unwrap();
+        std::fs::create_dir_all(proj.join("Packages")).unwrap();
+        std::fs::create_dir_all(proj.join("ProjectSettings")).unwrap();
+        std::fs::write(
+            proj.join("ProjectSettings").join("ProjectVersion.txt"),
+            "m_EditorVersion: 2022.3.22f1\n",
+        )
+        .unwrap();
+        (root, data_dir, proj)
+    }
+
+    #[test]
+    fn parallel_snapshot_capture_incremental_cache_dedup_and_restore() {
+        let (root, data_dir, proj) = make_temp_project("parallel");
+        // Create 600 files including duplicate contents (simulating Unity .meta / prefabs)
+        for i in 0..600usize {
+            let sub = proj.join("Assets").join(format!("Group_{:02}", i % 12));
+            std::fs::create_dir_all(&sub).unwrap();
+            let body = if i % 5 == 0 {
+                "duplicate-content-payload-for-dedup-verification-0123456789".repeat(20)
+            } else {
+                format!("asset-content-{i}-{}", "x".repeat(600))
+            };
+            std::fs::write(sub.join(format!("item_{i:04}.mat")), body).unwrap();
+        }
+
+        let store = SnapshotStore::new(&data_dir);
+        let snap1 = store
+            .save(1, &proj, "Initial", "cold capture", "manual", |_, _| {}, None)
+            .expect("snap1");
+        assert_eq!(snap1.summary.files, 601); // 600 + ProjectVersion.txt
+        assert!(snap1.summary.stored_bytes > 0);
+        assert!(store.stat_cache_path(1).unwrap().exists());
+
+        // Second capture with no edits: zero newly stored bytes, identical fingerprint
+        let snap2 = store
+            .save(1, &proj, "Second", "unchanged", "manual", |_, _| {}, None)
+            .expect("snap2");
+        assert_eq!(snap2.tree.fingerprint, snap1.tree.fingerprint);
+        assert_eq!(snap2.summary.stored_bytes, 0);
+
+        // Modify 1 file immediately (inside the 2s racy-mtime window) — must be detected!
+        let edited_file = proj.join("Assets").join("Group_00").join("item_0000.mat");
+        std::fs::write(&edited_file, "modified-within-racy-window").unwrap();
+        let (live_after_edit, _) = store.scan(Some(1), &proj, false, |_, _| {}).unwrap();
+        assert_ne!(live_after_edit.fingerprint, snap1.tree.fingerprint);
+
+        // Parallel restore back to snap1 must restore exact content and pass full verification
+        let _backup = restore_snapshot(
+            &store,
+            1,
+            &proj,
+            &snap1,
+            &live_after_edit.fingerprint,
+            |_, _| {},
+        )
+        .expect("restore");
+        let restored_body = std::fs::read_to_string(&edited_file).unwrap();
+        assert!(restored_body.starts_with("duplicate-content-payload"));
+
+        // Self-healing check: if a CAS object is deleted externally, next save re-stores it
+        let target_entry = snap1
+            .tree
+            .entries
+            .iter()
+            .find(|e| e.path == "ProjectSettings/ProjectVersion.txt")
+            .unwrap();
+        let h = target_entry.sha256.as_ref().unwrap();
+        let _ = std::fs::remove_file(store.object_path(h).unwrap());
+        let _ = std::fs::remove_file(store.object_gz_path(h).unwrap());
+        let snap3 = store
+            .save(1, &proj, "SelfHeal", "", "manual", |_, _| {}, None)
+            .expect("snap3");
+        assert!(snap3.summary.stored_bytes > 0);
+        assert!(store.resolve_object(h, target_entry.size).is_ok());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
