@@ -393,6 +393,17 @@ export const {
     "ja-JP": "BOOTH {id} を紐付け: 取得 {downloaded} / 追加 {added} / 再利用 {reused} / 重複 {duplicates} / 失敗 {failed}",
   },
   "detail.updateLog": { "zh-CN": "更新记录", "en-US": "Update log", "ja-JP": "更新履歴" },
+  "detail.inboxTipTitle": { "zh-CN": "待整理清单", "en-US": "Needs organizing", "ja-JP": "整理が必要な項目" },
+  "detail.inboxTodoCategory": { "zh-CN": "未设置主分类", "en-US": "No primary category assigned", "ja-JP": "メインカテゴリ未設定" },
+  "detail.inboxTodoAvatar": { "zh-CN": "未关联适配模型", "en-US": "No compatible avatar linked", "ja-JP": "対応アバター未設定" },
+  "detail.inboxTodoCover": { "zh-CN": "缺少封面图", "en-US": "Missing cover image", "ja-JP": "カバー画像なし" },
+  "detail.inboxTodoSource": { "zh-CN": "缺少来源链接（如 BOOTH）", "en-US": "Missing source URL (e.g. BOOTH)", "ja-JP": "配布元リンク未設定（BOOTH等）" },
+  "detail.inboxTodoMissingFiles": { "zh-CN": "{count} 个本地文件记录缺失", "en-US": "{count} missing local file record(s)", "ja-JP": "ローカルファイル欠損 {count} 件" },
+  "detail.inboxTodoNoFiles": { "zh-CN": "尚未关联本地文件", "en-US": "No local files attached", "ja-JP": "ローカルファイル未紐付け" },
+  "detail.inboxTodoDuplicates": { "zh-CN": "检测到 {count} 项疑似重复素材", "en-US": "{count} possible duplicate(s) detected", "ja-JP": "重複の可能性がある素材 {count} 件" },
+  "detail.inboxAllReady": { "zh-CN": "基础信息已齐全，确认无误后可标记为已整理", "en-US": "All metadata looks complete — ready to mark as organized", "ja-JP": "基本情報は揃っています。整理済みにマークできます" },
+  "detail.inboxMarkActiveBtn": { "zh-CN": "标记为已整理", "en-US": "Mark as organized", "ja-JP": "整理済みにする" },
+  "detail.inboxMarkedActiveToast": { "zh-CN": "已标记为「已整理」", "en-US": "Marked as organized", "ja-JP": "「整理済み」にしました" },
 
   // --- ArchiveView ---
   "archive.unknownType": { "zh-CN": "(未知)", "en-US": "(unknown)", "ja-JP": "(不明)" },

@@ -296,6 +296,7 @@ export function ItemDetail(props: {
   const [relatedBusy, setRelatedBusy] = useState(false);
   const [locateBusy, setLocateBusy] = useState(false);
   const [descExpanded, setDescExpanded] = useState(false);
+  const tabsRef = useRef<HTMLDivElement | null>(null);
   const [localTitleZh, setLocalTitleZh] = useState<string | null>(null);
   const [descByLang, setDescByLang] = useState<Record<string, string>>({});
   const [showDescZh, setShowDescZh] = useState(false);
@@ -759,6 +760,33 @@ export function ItemDetail(props: {
   const visibleFiles = 4;
   const availableFiles = detail.assets.filter((asset) => asset.status === "present");
   const missingFiles = detail.assets.filter((asset) => asset.status === "missing");
+  const inboxTodos: Array<{ key: string; label: string; tab?: "meta" | "media" | "source" | "organize" }> = [];
+  if (detail.status === "inbox") {
+    if (!detail.category?.categoryId) {
+      inboxTodos.push({ key: "category", label: td("detail.inboxTodoCategory"), tab: "meta" });
+    }
+    if (detail.avatars.length === 0) {
+      inboxTodos.push({ key: "avatar", label: td("detail.inboxTodoAvatar"), tab: "meta" });
+    }
+    if (!coverUrl && images.length === 0) {
+      inboxTodos.push({ key: "cover", label: td("detail.inboxTodoCover"), tab: "media" });
+    }
+    if (!(it.source_url ?? "").trim() && !it.source_gone) {
+      inboxTodos.push({ key: "source", label: td("detail.inboxTodoSource"), tab: "source" });
+    }
+    if (missingFiles.length > 0) {
+      inboxTodos.push({ key: "missing_files", label: td("detail.inboxTodoMissingFiles", { count: missingFiles.length }) });
+    } else if (availableFiles.length === 0) {
+      inboxTodos.push({ key: "no_files", label: td("detail.inboxTodoNoFiles") });
+    }
+    if (dups.length > 0) {
+      inboxTodos.push({ key: "duplicates", label: td("detail.inboxTodoDuplicates", { count: dups.length }), tab: "organize" });
+    }
+  }
+  const jumpToDetailTab = (tab: "meta" | "media" | "source" | "organize") => {
+    setDetailTab(tab);
+    requestAnimationFrame(() => tabsRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" }));
+  };
   const unavailable = fileScan?.files.filter((file) => file.state === "unavailable") ?? [];
   const canPickLocalFiles = typeof window !== "undefined" && typeof window.assetVaultDesktop?.chooseLocalFiles === "function";
   const canPickLocalFolder = typeof window !== "undefined" && typeof window.assetVaultDesktop?.chooseImportFolder === "function";
@@ -824,7 +852,67 @@ export function ItemDetail(props: {
             <h3 id="item-detail-title" title={detail.title}>{detail.title}</h3>
             {displayTitleZh && <div className="detail-title-zh" title={displayTitleZh}>{displayTitleZh}</div>}
           </div>
-          <Badge tone={detail.status === "inbox" ? "warn" : "muted"}>{statusBadgeText}</Badge>
+          {detail.status === "inbox" ? (
+            <div className="item-detail-status-wrap">
+              <button
+                type="button"
+                className="item-detail-status-trigger"
+                aria-label={td("detail.inboxTipTitle")}
+              >
+                <Badge tone="warn">
+                  {statusBadgeText}
+                  {inboxTodos.length > 0 ? ` · ${inboxTodos.length}` : ""}
+                </Badge>
+              </button>
+              <div className="item-detail-inbox-popover" role="tooltip">
+                <div className="item-detail-inbox-card">
+                  <div className="item-detail-inbox-head">
+                    <span>{td("detail.inboxTipTitle")}</span>
+                    {inboxTodos.length > 0 && <span className="hint">{inboxTodos.length}</span>}
+                  </div>
+                  {inboxTodos.length > 0 ? (
+                    <ul className="item-detail-inbox-list">
+                      {inboxTodos.map((todo) => (
+                        <li key={todo.key}>
+                          {todo.tab ? (
+                            <button
+                              type="button"
+                              className="item-detail-inbox-item clickable"
+                              onClick={() => jumpToDetailTab(todo.tab!)}
+                            >
+                              <span className="item-detail-inbox-dot warn" aria-hidden="true" />
+                              <span>{todo.label}</span>
+                              <span className="item-detail-inbox-arrow" aria-hidden="true">›</span>
+                            </button>
+                          ) : (
+                            <div className="item-detail-inbox-item">
+                              <span className="item-detail-inbox-dot warn" aria-hidden="true" />
+                              <span>{todo.label}</span>
+                            </div>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <div className="item-detail-inbox-ready">
+                      <span className="item-detail-inbox-dot ok" aria-hidden="true" />
+                      <span>{td("detail.inboxAllReady")}</span>
+                    </div>
+                  )}
+                  <div className="item-detail-inbox-foot">
+                    <button
+                      type="button"
+                      className="btn tiny primary"
+                      disabled={busy}
+                      onClick={() => guard(patchItem(itemId, { status: "active" }), td("detail.inboxMarkedActiveToast"))}
+                    >✓ {td("detail.inboxMarkActiveBtn")}</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <Badge tone="muted">{statusBadgeText}</Badge>
+          )}
           {imported && <Badge tone="ok">{t("card.imported")}</Badge>}
           {busy && <Spinner />}
           {hasNav && (
@@ -1081,7 +1169,7 @@ export function ItemDetail(props: {
               )}
             </div>
 
-            <div className="item-detail-tabs" role="tablist" aria-label={td("detail.tabsAria")}>
+            <div ref={tabsRef} className="item-detail-tabs" role="tablist" aria-label={td("detail.tabsAria")}>
               <button
                 type="button"
                 role="tab"
