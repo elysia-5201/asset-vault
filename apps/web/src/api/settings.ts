@@ -111,6 +111,7 @@ export interface UnityMcpServerStatus {
   startedAt: string | null;
   lastError: string | null;
   autoLaunch: boolean;
+  unityEditorAutoStartSynced?: boolean;
   ready?: boolean;
   stopped?: boolean;
 }

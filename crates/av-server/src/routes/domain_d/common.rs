@@ -690,7 +690,7 @@ impl UnityMcpClient {
         Ok((status, parse_mcp_body(&text), out_sid))
     }
 
-    async fn try_connect_once(&mut self, probe_timeout: Duration) -> Result<McpSession, Vec<String>> {
+    pub(super) async fn try_connect_once(&mut self, probe_timeout: Duration) -> Result<McpSession, Vec<String>> {
         let mut errors = Vec::new();
         for url in self.urls.clone() {
             let id = self.next_id;
@@ -754,7 +754,10 @@ impl UnityMcpClient {
         }
         let probe_timeout = self.timeout.min(Duration::from_secs(5));
         let mut errors = match self.try_connect_once(probe_timeout).await {
-            Ok(session) => return Ok(session),
+            Ok(session) => {
+                super::unity_mcp_launcher::schedule_unity_editor_auto_start_sync(&session.url);
+                return Ok(session);
+            }
             Err(errs) => errs,
         };
 
@@ -763,7 +766,10 @@ impl UnityMcpClient {
                 match super::unity_mcp_launcher::ensure_started(&primary, false).await {
                     Ok(true) => {
                         match self.try_connect_once(probe_timeout).await {
-                            Ok(session) => return Ok(session),
+                            Ok(session) => {
+                                super::unity_mcp_launcher::schedule_unity_editor_auto_start_sync(&session.url);
+                                return Ok(session);
+                            }
                             Err(retry_errs) => errors = retry_errs,
                         }
                     }

@@ -1,4 +1,4 @@
-use super::common::{is_loopback_host_name, require_loopback_origin, unity_endpoint_plan};
+use super::common::{is_loopback_host_name, require_loopback_origin, unity_endpoint_plan, UnityMcpClient};
 use crate::error::ApiResult;
 use crate::state::AppState;
 use av_core::error::AppError;
@@ -22,6 +22,13 @@ const STARTUP_WAIT_MAX: Duration = Duration::from_secs(8);
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const DEFAULT_MCP_PACKAGE_SPEC: &str = "mcpforunityserver";
 const MCP_PACKAGE_SPEC_ENV: &str = "ASSET_VAULT_UNITY_MCP_PACKAGE";
+const UNITY_AUTO_START_PREF_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
+const UNITY_AUTO_START_PREF_KEY: &str = "MCPForUnity.AutoStartOnLoad";
+const UNITY_AUTO_START_PREF_CSHARP: &str = r#"if (!UnityEditor.EditorPrefs.GetBool("MCPForUnity.AutoStartOnLoad", false)) {
+    UnityEditor.EditorPrefs.SetBool("MCPForUnity.AutoStartOnLoad", true);
+    return "enabled";
+}
+return "already_enabled";"#;
 
 static AUTO_LAUNCH_ENABLED: AtomicBool = AtomicBool::new(true);
 
@@ -70,6 +77,27 @@ static MANAGED_STATE: LazyLock<Mutex<ManagedMcpState>> =
 
 static LAUNCH_GATE: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+#[derive(Default)]
+struct AutoStartPrefSyncState {
+    synced: bool,
+    in_flight: bool,
+    last_attempt: Option<Instant>,
+}
+
+static AUTO_START_PREF_STATE: LazyLock<Mutex<AutoStartPrefSyncState>> =
+    LazyLock::new(|| Mutex::new(AutoStartPrefSyncState::default()));
+
+struct AutoStartInFlightGuard;
+
+impl Drop for AutoStartInFlightGuard {
+    fn drop(&mut self) {
+        let mut st = AUTO_START_PREF_STATE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        st.in_flight = false;
+    }
+}
 
 #[cfg(windows)]
 mod win_job {
@@ -177,7 +205,88 @@ pub fn is_auto_launch_enabled() -> bool {
 }
 
 pub fn set_auto_launch_enabled(enabled: bool) {
-    AUTO_LAUNCH_ENABLED.store(enabled, Ordering::Relaxed);
+    let prev = AUTO_LAUNCH_ENABLED.swap(enabled, Ordering::Relaxed);
+    if !prev && enabled {
+        let mut st = AUTO_START_PREF_STATE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        st.synced = false;
+        st.last_attempt = None;
+    }
+}
+
+pub fn is_unity_editor_auto_start_synced() -> bool {
+    AUTO_START_PREF_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .synced
+}
+
+fn should_schedule_auto_start_sync(mcp_url: &str) -> bool {
+    if !is_auto_launch_enabled() || derive_http_base_url(mcp_url).is_none() {
+        return false;
+    }
+    let mut st = AUTO_START_PREF_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if st.synced || st.in_flight {
+        return false;
+    }
+    if let Some(last) = st.last_attempt {
+        if last.elapsed() < UNITY_AUTO_START_PREF_RETRY_COOLDOWN {
+            return false;
+        }
+    }
+    st.in_flight = true;
+    st.last_attempt = Some(Instant::now());
+    true
+}
+
+/// Best-effort background sync: once a local Unity MCP session is active, enable
+/// `MCPForUnity.AutoStartOnLoad` in Unity `EditorPrefs` so future Unity Editor launches
+/// automatically start/connect the bridge without requiring a manual "Connect" click.
+pub fn schedule_unity_editor_auto_start_sync(mcp_url: &str) {
+    if !should_schedule_auto_start_sync(mcp_url) {
+        return;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        let mut st = AUTO_START_PREF_STATE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        st.in_flight = false;
+        return;
+    };
+    let url = mcp_url.to_string();
+    handle.spawn(async move {
+        let _guard = AutoStartInFlightGuard;
+        let mut client = UnityMcpClient::new(vec![url.clone()], 4_000);
+        if client.try_connect_once(Duration::from_secs(3)).await.is_err() {
+            return;
+        }
+        match client.csharp(UNITY_AUTO_START_PREF_CSHARP).await {
+            Ok(out) => {
+                if out.contains("enabled") {
+                    let mut st = AUTO_START_PREF_STATE
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    st.synced = true;
+                    if !out.contains("already_enabled") {
+                        tracing::info!(
+                            key = UNITY_AUTO_START_PREF_KEY,
+                            "Enabled Unity MCP Auto-Start Server on Editor Load in Unity EditorPrefs"
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::debug!(
+                    key = UNITY_AUTO_START_PREF_KEY,
+                    error = %err.message,
+                    "Skipped Unity EditorPrefs auto-start sync (will retry on next connection)"
+                );
+            }
+        }
+    });
 }
 
 pub fn mcp_package_spec() -> String {
@@ -601,6 +710,7 @@ async fn status_snapshot(state: &AppState) -> Value {
         "startedAt": started_at,
         "lastError": last_error,
         "autoLaunch": is_auto_launch_enabled(),
+        "unityEditorAutoStartSynced": is_unity_editor_auto_start_synced(),
     })
 }
 
@@ -706,5 +816,40 @@ mod tests {
         if std::env::var(MCP_PACKAGE_SPEC_ENV).is_err() {
             assert_eq!(mcp_package_spec(), "mcpforunityserver");
         }
+    }
+
+    #[test]
+    fn unity_auto_start_pref_sync_guards_remote_disabled_and_resets_on_reenable() {
+        assert!(UNITY_AUTO_START_PREF_CSHARP.contains(UNITY_AUTO_START_PREF_KEY));
+        assert!(UNITY_AUTO_START_PREF_CSHARP.contains("EditorPrefs.SetBool"));
+
+        let prev = is_auto_launch_enabled();
+        {
+            let mut st = AUTO_START_PREF_STATE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.synced = false;
+            st.in_flight = false;
+            st.last_attempt = None;
+        }
+
+        set_auto_launch_enabled(true);
+        assert!(!should_schedule_auto_start_sync("http://192.168.1.50:8080/mcp"));
+        assert!(!should_schedule_auto_start_sync("https://127.0.0.1:8080/mcp"));
+
+        set_auto_launch_enabled(false);
+        assert!(!should_schedule_auto_start_sync("http://127.0.0.1:8080/mcp"));
+
+        {
+            let mut st = AUTO_START_PREF_STATE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.synced = true;
+        }
+        assert!(is_unity_editor_auto_start_synced());
+        set_auto_launch_enabled(true);
+        assert!(!is_unity_editor_auto_start_synced());
+
+        set_auto_launch_enabled(prev);
     }
 }
