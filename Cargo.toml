@@ -21,15 +21,15 @@ tokio = { version = "1", features = ["full"] }
 axum = { version = "0.8", features = ["multipart", "macros"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["fs", "cors", "limit", "trace"] }
-rusqlite = { version = "0.32", features = ["bundled", "modern_sqlite", "serde_json", "backup"] }
+rusqlite = { version = "0.44", features = ["bundled", "modern_sqlite", "serde_json", "backup"] }
 r2d2 = "0.8"
-r2d2_sqlite = "0.25"
+r2d2_sqlite = "0.39"
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
 sha2 = "0.10"
 hex = "0.4"
 flate2 = "1"
-zip = { version = "2", default-features = false, features = ["deflate", "bzip2", "zstd"] }
+zip = { version = "9", default-features = false, features = ["deflate", "bzip2", "zstd"] }
 sevenz-rust2 = { version = "0.28", default-features = false, features = ["util", "bzip2", "deflate", "zstd", "ppmd", "brotli", "aes256"] }
 unrar = "0.5"
 tar = "0.4"

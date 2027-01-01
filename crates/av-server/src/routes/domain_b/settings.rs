@@ -1505,7 +1505,7 @@ async fn export_items_json(State(state): State<AppState>) -> ApiResult<Response>
     let conn = state.db.conn()?;
     let items = query_all_json(&conn, "SELECT * FROM items ORDER BY id", &[])?;
     let mut av_stmt = conn.prepare("SELECT * FROM avatars ORDER BY sort, id")?;
-    let av_cols: Vec<String> = av_stmt.column_names().iter().map(|s| s.to_string()).collect();
+    let av_cols: Vec<String> = av_stmt.column_names().map(|s| s.to_string()).collect();
     let avatars: Vec<Value> = av_stmt
         .query_map([], |r| row_to_json(r, &av_cols))?
         .filter_map(|r| r.ok())

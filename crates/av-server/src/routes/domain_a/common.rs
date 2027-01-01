@@ -117,7 +117,7 @@ pub fn row_to_json(row: &Row<'_>, col_names: &[String]) -> rusqlite::Result<Valu
 }
 
 pub fn col_names_of(stmt: &rusqlite::Statement<'_>) -> Vec<String> {
-    stmt.column_names().iter().map(|s| s.to_string()).collect()
+    stmt.column_names().map(|s| s.to_string()).collect()
 }
 
 pub fn get_setting(conn: &Connection, key: &str) -> Option<String> {

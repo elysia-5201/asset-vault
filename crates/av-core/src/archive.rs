@@ -42,7 +42,10 @@ pub fn list_zip_entries(path: &Path) -> AppResult<Vec<ArchiveEntryInfo>> {
         if is_zip_symlink(entry.unix_mode()) {
             continue;
         }
-        let name = entry.name().replace('\\', "/");
+        let name = entry
+            .name()
+            .map_err(|e| AppError::invalid(format!("zip entry {i} name: {e}")))?
+            .replace('\\', "/");
         out.push(ArchiveEntryInfo {
             entry_path: name,
             is_dir: entry.is_dir(),
@@ -108,7 +111,7 @@ pub fn extract_zip_entry_to_file(
     let mut found_idx = None;
     for i in 0..zip.len() {
         if let Ok(e) = zip.by_index_raw(i) {
-            if e.name().replace('\\', "/") == target_norm {
+            if e.name().is_ok_and(|n| n.replace('\\', "/") == target_norm) {
                 found_idx = Some(i);
                 break;
             }

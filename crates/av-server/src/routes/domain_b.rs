@@ -164,7 +164,7 @@ pub fn query_all_json(
     params: &[&dyn rusqlite::ToSql],
 ) -> rusqlite::Result<Vec<Value>> {
     let mut stmt = conn.prepare(sql)?;
-    let col_names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+    let col_names: Vec<String> = stmt.column_names().map(|s| s.to_string()).collect();
     let rows = stmt.query_map(params, |r| row_to_json(r, &col_names))?;
     let mut out = Vec::new();
     for r in rows {
