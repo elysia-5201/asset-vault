@@ -228,6 +228,36 @@ export const {
   "detail.noEvidenceField": { "zh-CN": "无证据字段", "en-US": "No evidence field", "ja-JP": "根拠フィールドなし" },
   "detail.removedAvatarToast": { "zh-CN": "已移除适配模型 @{name}", "en-US": "Removed avatar @{name}", "ja-JP": "対応アバター @{name} を削除しました" },
   "detail.removeBtn": { "zh-CN": "移除", "en-US": "Remove", "ja-JP": "削除" },
+  "detail.universalBadge": {
+    "zh-CN": "全模型通用",
+    "en-US": "Universal",
+    "ja-JP": "全アバター汎用",
+  },
+  "detail.universalMarkBtn": {
+    "zh-CN": "设为全模型通用",
+    "en-US": "Mark Universal",
+    "ja-JP": "汎用にする",
+  },
+  "detail.universalOnTitle": {
+    "zh-CN": "当前为全模型通用（点击取消并锁定为非通用）",
+    "en-US": "Marked universal for all avatars (click to unset & lock)",
+    "ja-JP": "全アバター汎用（クリックで解除して固定）",
+  },
+  "detail.universalOffTitle": {
+    "zh-CN": "标记为全模型通用后，筛选任意 Avatar 时都会一并显示",
+    "en-US": "Mark as universal so it appears under any selected avatar",
+    "ja-JP": "全アバター汎用としてマークすると、任意のアバター絞り込み時に表示されます",
+  },
+  "detail.universalOnToast": {
+    "zh-CN": "已设为全模型通用",
+    "en-US": "Marked as universal",
+    "ja-JP": "全アバター汎用として設定しました",
+  },
+  "detail.universalOffToast": {
+    "zh-CN": "已取消全模型通用",
+    "en-US": "Removed universal mark",
+    "ja-JP": "全アバター汎用を解除しました",
+  },
   "detail.noCompatAvatars": { "zh-CN": "未标注适配模型", "en-US": "No compatible avatars tagged", "ja-JP": "対応アバター未登録" },
   "detail.compatEvidence": { "zh-CN": "适配证据", "en-US": "Compatibility evidence", "ja-JP": "対応根拠" },
   "detail.noEvidenceRows": { "zh-CN": "没有证据行（先跑「重跑头像匹配」）", "en-US": "No evidence rows (run avatar matching first)", "ja-JP": "根拠データがありません（先にアバター照合を実行してください）" },

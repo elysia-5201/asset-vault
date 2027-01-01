@@ -19,6 +19,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/items", get(items::list_items).post(items::create_item))
         .route("/api/items/batch-delete", post(items::batch_delete_items))
         .route("/api/items/batch-restore", post(items::batch_restore_items))
+        .route("/api/items/batch-universal", post(items::batch_set_universal))
         .route("/api/items/merge", post(items::merge_items))
         .route("/api/items/translate-library", post(items::start_translate_library))
         .route("/api/translate/text", post(items::translate_text_handler))

@@ -589,6 +589,70 @@ pub(super) fn load_item_assets_and_paths(
 /// Collect evidence from DB (`items`, `item_tags`/`tags`, `assets`, `archive_entries`,
 /// `unitypackage_assets`), score against enabled categories in DB, and apply/suggest
 /// while strictly protecting `cat_source IN ('manual', 'confirmed')`.
+fn matches_universal_text(text: &str) -> bool {
+    static UNIVERSAL_TEXT_RE: OnceLock<Regex> = OnceLock::new();
+    static NEG_BEFORE_RE: OnceLock<Regex> = OnceLock::new();
+    static NEG_AFTER_RE: OnceLock<Regex> = OnceLock::new();
+    let re = UNIVERSAL_TEXT_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(全アバター対応|アバター不問|どのアバターでも|全モデル対応|全模型通用|通用素材|all\s+avatars?|any\s+avatar|avatar[\s-]?agnostic|universal\s+(?:tool|asset|gimmick|accessory|shader|pose|prop))",
+        )
+        .unwrap()
+    });
+    let neg_before = NEG_BEFORE_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:非|不是|并非|不适用|不適用|not\s+(?:for\s+)?|non-|no\s+|list\s+of\s+)\s*$").unwrap()
+    });
+    let neg_after = NEG_AFTER_RE.get_or_init(|| {
+        Regex::new(r"(?i)^\s*(?:では(?:あり)?ません|じゃ(?:あり)?ません|非対応|不可|なし|ではない|じゃない|:\s*\S|supported\s*:)").unwrap()
+    });
+    for m in re.find_iter(text) {
+        let before: String = text[..m.start()]
+            .chars()
+            .rev()
+            .take(24)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let after: String = text[m.end()..].chars().take(24).collect();
+        if !neg_before.is_match(&before) && !neg_after.is_match(&after) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Infer whether an item is universal across all avatars from its category, text signals, and tags.
+pub fn infer_universal(
+    cat_id: Option<&str>,
+    title: &str,
+    title_ja: Option<&str>,
+    description: Option<&str>,
+    tags: &[String],
+    has_positive_avatars: bool,
+) -> bool {
+    if matches_universal_text(title)
+        || title_ja.is_some_and(matches_universal_text)
+        || description.is_some_and(matches_universal_text)
+    {
+        return true;
+    }
+    if tags.iter().any(|t| {
+        let low = t.trim().to_lowercase();
+        matches!(
+            low.as_str(),
+            "汎用" | "通用" | "全アバター対応" | "全模型通用" | "universal" | "all avatars" | "generic"
+        )
+    }) {
+        return true;
+    }
+    match cat_id {
+        Some("shaders" | "tools" | "effects" | "audio" | "ui") => true,
+        Some("animation" | "avatar_features") => !has_positive_avatars,
+        _ => false,
+    }
+}
+
 pub fn apply_category_evidence(
     conn: &Connection,
     item_id: i64,
@@ -607,10 +671,11 @@ pub fn apply_category_evidence(
         Option<String>,
         Option<String>,
         Option<String>,
+        Option<String>,
     )> = conn
         .query_row(
             "SELECT title, title_ja, description, notes, shop_name, category_parent, category_name, \
-             cat_id, cat_sub_id, cat_source, cat_suggest_id \
+             cat_id, cat_sub_id, cat_source, cat_suggest_id, universal_source \
              FROM items WHERE id = ?1",
             [item_id],
             |r| {
@@ -626,6 +691,7 @@ pub fn apply_category_evidence(
                     r.get(8)?,
                     r.get(9)?,
                     r.get(10)?,
+                    r.get(11)?,
                 ))
             },
         )
@@ -644,6 +710,7 @@ pub fn apply_category_evidence(
         cur_cat_sub_id,
         cur_cat_source,
         cur_suggest_id,
+        cur_universal_source,
     )) = row
     else {
         return Err(AppError::not_found(format!("条目不存在: {item_id}")));
@@ -758,6 +825,40 @@ pub fn apply_category_evidence(
         write_suggest(conn)?;
         suggested = true;
         protected = user_decided;
+    }
+
+    // Sync auto-inferred universal flag while strictly protecting manual overrides.
+    if cur_universal_source.as_deref() != Some("manual") {
+        let effective_cat = if applied {
+            rec.category_id.as_deref()
+        } else {
+            cur_cat_id.as_deref().or(rec.category_id.as_deref())
+        };
+        let has_pos_avatars: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM item_avatars WHERE item_id=?1 AND match<>'exclude')",
+                [item_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            != 0;
+        let inferred = infer_universal(
+            effective_cat,
+            input.title.as_deref().unwrap_or(""),
+            input.title_ja.as_deref(),
+            input.description.as_deref(),
+            &input.tags,
+            has_pos_avatars,
+        );
+        let flag: i64 = if inferred { 1 } else { 0 };
+        let src: Option<&str> = if inferred { Some("auto") } else { None };
+        let _ = conn.execute(
+            "UPDATE items SET is_universal=?1, universal_source=?2 WHERE id=?3",
+            params![flag, src, item_id],
+        );
+        if inferred {
+            super::super::common::auto_promote_ready_inbox_items(conn, Some(item_id));
+        }
     }
 
     Ok(CategoryApplyOutcome {

@@ -765,7 +765,7 @@ export function ItemDetail(props: {
     if (!detail.category?.categoryId) {
       inboxTodos.push({ key: "category", label: td("detail.inboxTodoCategory"), tab: "meta" });
     }
-    if (detail.avatars.length === 0) {
+    if (detail.avatars.length === 0 && !detail.isUniversal && !it.is_universal) {
       inboxTodos.push({ key: "avatar", label: td("detail.inboxTodoAvatar"), tab: "meta" });
     }
     if (!coverUrl && images.length === 0) {
@@ -1254,14 +1254,28 @@ export function ItemDetail(props: {
 
                   <Section
                     title={<>{t("detail.avatars")} {detail.avatars.length}</>}
-                    right={weakAvatars.length > 0 ? (
-                      <button
-                        className="btn tiny"
-                        disabled={busy}
-                        title={td("detail.pruneAvatarsTitle", { names: weakAvatars.map((a) => "@" + a.name).join(", ") })}
-                        onClick={doPruneAvatars}
-                      >{td("detail.pruneAvatarsBtn", { count: weakAvatars.length })}</button>
-                    ) : undefined}
+                    right={
+                      <div className="row" style={{ gap: "6px" }}>
+                        <button
+                          type="button"
+                          className={"btn tiny" + (it.is_universal ? " primary" : "")}
+                          disabled={busy}
+                          title={it.is_universal ? td("detail.universalOnTitle") : td("detail.universalOffTitle")}
+                          onClick={() => guard(
+                            patchItem(itemId, { is_universal: it.is_universal ? 0 : 1 }),
+                            it.is_universal ? td("detail.universalOffToast") : td("detail.universalOnToast"),
+                          )}
+                        >{it.is_universal ? td("detail.universalBadge") : td("detail.universalMarkBtn")}</button>
+                        {weakAvatars.length > 0 && (
+                          <button
+                            className="btn tiny"
+                            disabled={busy}
+                            title={td("detail.pruneAvatarsTitle", { names: weakAvatars.map((a) => "@" + a.name).join(", ") })}
+                            onClick={doPruneAvatars}
+                          >{td("detail.pruneAvatarsBtn", { count: weakAvatars.length })}</button>
+                        )}
+                      </div>
+                    }
                   >
                     <div className="row wrap" style={{ marginBottom: "6px" }}>
                       {detail.avatars.map((a) => (

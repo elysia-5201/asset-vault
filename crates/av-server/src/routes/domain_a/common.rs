@@ -535,7 +535,7 @@ pub fn set_item_category_db(
 }
 
 /// Automatically promote `inbox` items to `active` once all core metadata is present:
-/// primary category, at least one non-excluded compatible avatar, cover/gallery image,
+/// primary category, universal flag or at least one non-excluded compatible avatar, cover/gallery image,
 /// source URL (or `source_gone = 1`), and at least one present local asset with no missing assets.
 pub fn auto_promote_ready_inbox_items(conn: &Connection, item_id: Option<i64>) -> usize {
     let ts = now_iso();
@@ -547,7 +547,7 @@ pub fn auto_promote_ready_inbox_items(conn: &Connection, item_id: Option<i64>) -
                AND status = 'inbox' \
                AND TRIM(COALESCE(cat_id, '')) <> '' \
                AND (TRIM(COALESCE(source_url, '')) <> '' OR source_gone = 1) \
-               AND EXISTS (SELECT 1 FROM item_avatars ia WHERE ia.item_id = items.id AND ia.match <> 'exclude') \
+               AND (items.is_universal = 1 OR EXISTS (SELECT 1 FROM item_avatars ia WHERE ia.item_id = items.id AND ia.match <> 'exclude')) \
                AND EXISTS (SELECT 1 FROM item_images im WHERE im.item_id = items.id) \
                AND EXISTS (SELECT 1 FROM assets a WHERE a.item_id = items.id AND a.status = 'present') \
                AND NOT EXISTS (SELECT 1 FROM assets a WHERE a.item_id = items.id AND a.status = 'missing')",
@@ -559,7 +559,7 @@ pub fn auto_promote_ready_inbox_items(conn: &Connection, item_id: Option<i64>) -
              WHERE status = 'inbox' \
                AND TRIM(COALESCE(cat_id, '')) <> '' \
                AND (TRIM(COALESCE(source_url, '')) <> '' OR source_gone = 1) \
-               AND EXISTS (SELECT 1 FROM item_avatars ia WHERE ia.item_id = items.id AND ia.match <> 'exclude') \
+               AND (items.is_universal = 1 OR EXISTS (SELECT 1 FROM item_avatars ia WHERE ia.item_id = items.id AND ia.match <> 'exclude')) \
                AND EXISTS (SELECT 1 FROM item_images im WHERE im.item_id = items.id) \
                AND EXISTS (SELECT 1 FROM assets a WHERE a.item_id = items.id AND a.status = 'present') \
                AND NOT EXISTS (SELECT 1 FROM assets a WHERE a.item_id = items.id AND a.status = 'missing')",
@@ -1105,19 +1105,25 @@ pub fn build_where_with_meta(
     if !q.avatar_ids.is_empty() {
         let ph = vec!["?"; q.avatar_ids.len()].join(",");
         let universal = if q.include_universal {
-            " OR NOT EXISTS (SELECT 1 FROM item_avatars ux WHERE ux.item_id=i.id)"
+            " OR i.is_universal = 1"
         } else {
             ""
         };
+        let exclude_guard = format!(
+            " AND NOT EXISTS (SELECT 1 FROM item_avatars ex WHERE ex.item_id=i.id AND ex.match='exclude' AND ex.avatar_id IN ({ph}))"
+        );
         if q.avatar_match == "all" {
             w.push(format!(
-                "((SELECT COUNT(DISTINCT ia.avatar_id) FROM item_avatars ia WHERE ia.item_id=i.id AND ia.match<>'exclude' AND ia.avatar_id IN ({ph})) = {}{universal})",
+                "(((SELECT COUNT(DISTINCT ia.avatar_id) FROM item_avatars ia WHERE ia.item_id=i.id AND ia.match<>'exclude' AND ia.avatar_id IN ({ph})) = {}{universal}){exclude_guard})",
                 q.avatar_ids.len()
             ));
         } else {
             w.push(format!(
-                "(EXISTS (SELECT 1 FROM item_avatars ia WHERE ia.item_id=i.id AND ia.match<>'exclude' AND ia.avatar_id IN ({ph})){universal})"
+                "((EXISTS (SELECT 1 FROM item_avatars ia WHERE ia.item_id=i.id AND ia.match<>'exclude' AND ia.avatar_id IN ({ph})){universal}){exclude_guard})"
             ));
+        }
+        for id in &q.avatar_ids {
+            params.push(SqlVal::Integer(*id));
         }
         for id in &q.avatar_ids {
             params.push(SqlVal::Integer(*id));
@@ -1266,6 +1272,8 @@ pub fn to_card(defs: &[CatDef], r: &Value, avatars: Vec<Value>, tags: Vec<String
         "status": r.get("status").cloned().unwrap_or(json!("inbox")),
         "favorite": r.get("favorite").cloned().unwrap_or(json!(0)),
         "adult": r.get("adult").cloned().unwrap_or(json!(0)),
+        "isUniversal": r.get("is_universal").and_then(|v| v.as_i64()).unwrap_or(0) != 0,
+        "universalSource": r.get("universal_source").cloned().unwrap_or(Value::Null),
         "coverImageId": cover_id,
         "coverUrl": cover_url,
         "imageCount": r.get("image_count").and_then(|v| v.as_i64()).unwrap_or(0),
@@ -1852,5 +1860,27 @@ mod inbox_auto_promote_tests {
         assert_eq!(auto_promote_ready_inbox_items(&conn, None), 1);
         assert_eq!(status_of(&conn, item2), "active");
         assert_eq!(status_of(&conn, item3), "archived");
+
+        // Universal item promotes without any item_avatars row
+        conn.execute(
+            "INSERT INTO items(uid, source_site, title, status, cat_id, source_url, is_universal, created_at, updated_at) \
+             VALUES ('u4', 'booth', 'lilToon Shader', 'inbox', 'shaders', 'https://booth.pm/ja/items/2', 1, ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        let item4 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO item_images(item_id, role, origin, position, created_at) VALUES (?1, 'cover', 'booth', 0, ?2)",
+            params![item4, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO assets(item_id, kind, container, path, path_norm, root_id, status, discovered_by, first_seen) \
+             VALUES (?1, 'archive', 'zip', 'D:\\lib\\d.zip', 'd:/lib/d.zip', ?2, 'present', 'scan', ?3)",
+            params![item4, root_id, now],
+        )
+        .unwrap();
+        assert_eq!(auto_promote_ready_inbox_items(&conn, Some(item4)), 1);
+        assert_eq!(status_of(&conn, item4), "active");
     }
 }

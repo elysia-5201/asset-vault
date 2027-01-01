@@ -353,6 +353,15 @@ export function batchRestoreItems(body: { itemIds: number[] }): Promise<{
 }> {
   return request("POST", "/items/batch-restore", body);
 }
+export function batchSetItemUniversal(body: { itemIds: number[]; isUniversal: boolean }): Promise<{
+  ok: boolean;
+  requested: number;
+  updated: number;
+  isUniversal: boolean;
+  failed: { itemId: number; reason: string }[];
+}> {
+  return request("POST", "/items/batch-universal", body);
+}
 export function addImages(id: number, body: { paths?: string[]; url?: string; role?: string; origin?: string }): Promise<unknown> {
   return request("POST", "/items/" + id + "/images", body);
 }

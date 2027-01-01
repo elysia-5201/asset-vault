@@ -48,7 +48,7 @@ const BLANK_SOURCE: &str =
 const PRED_MISSING_COVER: &str = "NOT EXISTS (SELECT 1 FROM item_images im WHERE im.id = i.cover_image_id) \
     AND NOT EXISTS (SELECT 1 FROM item_images im2 WHERE im2.item_id = i.id)";
 const PRED_UNLINKED_MODEL: &str =
-    "NOT EXISTS (SELECT 1 FROM item_avatars ia WHERE ia.item_id = i.id AND ia.match <> 'exclude')";
+    "i.is_universal = 0 AND NOT EXISTS (SELECT 1 FROM item_avatars ia WHERE ia.item_id = i.id AND ia.match <> 'exclude')";
 const PRED_MISSING_FILE: &str =
     "EXISTS (SELECT 1 FROM assets a WHERE a.item_id = i.id AND a.status = 'missing')";
 

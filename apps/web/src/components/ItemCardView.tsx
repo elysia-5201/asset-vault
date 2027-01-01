@@ -234,6 +234,7 @@ export const ItemCardView = memo(function ItemCardView(props: {
           })()}
           {composition.includes("合集") && <Badge tone="ok">{composition.includes("套装") ? t("card.bundleMulti") : t("card.bundle")}</Badge>}
           {composition.includes("套装") && !composition.includes("合集") && <Badge tone="ok">{t("card.set")}</Badge>}
+          {item.isUniversal && <Badge tone="ok" title={t("card.universalTitle")}>{t("card.universal")}</Badge>}
           {item.avatars.slice(0, 2).map((a) => <Badge key={a.id} tone="violet" title={a.evidence ?? ""}>@{a.name}</Badge>)}
           {item.avatars.length > 2 && (
             <Badge tone="muted" title={item.avatars.slice(2).map((a) => "@" + a.name).join(", ")}>

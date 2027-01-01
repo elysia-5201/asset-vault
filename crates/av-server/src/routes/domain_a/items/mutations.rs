@@ -197,6 +197,50 @@ pub async fn batch_delete_items(
     Ok(Json(json!({ "requested": ids.len(), "deleted": deleted, "failed": failed })))
 }
 
+pub async fn batch_set_universal(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let ids = parse_batch_ids(body.get("itemIds"))?;
+    let Some(is_universal) = body.get("isUniversal").and_then(|v| v.as_bool()) else {
+        return Err(ApiError(AppError::invalid("isUniversal (boolean) is required")));
+    };
+    let conn = state.db.conn()?;
+    let now = now_iso();
+    let flag: i64 = if is_universal { 1 } else { 0 };
+    let mut updated = 0usize;
+    let mut failed = Vec::new();
+    for id in &ids {
+        let changed = conn.execute(
+            "UPDATE items SET is_universal=?1, universal_source='manual', updated_at=?2 WHERE id=?3",
+            params![flag, now, id],
+        )?;
+        if changed > 0 {
+            log_audit(
+                &conn,
+                "item.universal",
+                "item",
+                Some(&id.to_string()),
+                None,
+                Some(json!({ "isUniversal": is_universal, "source": "manual" })),
+            );
+            if is_universal {
+                auto_promote_ready_inbox_items(&conn, Some(*id));
+            }
+            updated += 1;
+        } else {
+            failed.push(json!({ "itemId": id, "reason": "条目不存在" }));
+        }
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "requested": ids.len(),
+        "updated": updated,
+        "isUniversal": is_universal,
+        "failed": failed
+    })))
+}
+
 pub async fn batch_restore_items(
     State(state): State<AppState>,
     Json(body): Json<Value>,
@@ -248,7 +292,7 @@ pub async fn patch_item(
     const ALLOWED: &[&str] = &[
         "title", "title_ja", "shop_name", "shop_subdomain", "author", "price_text", "price_yen",
         "purchased", "published_at", "category_name", "category_parent", "description", "adult",
-        "status", "rating", "favorite", "notes", "cover_image_id", "compat_declared_count",
+        "status", "rating", "favorite", "notes", "cover_image_id", "compat_declared_count", "is_universal",
         "id_confidence", "id_match_method", "source_url", "canonical_url", "source_item_id",
         "source_site", "source_gone", "last_checked_at",
     ];
@@ -261,6 +305,22 @@ pub async fn patch_item(
         }
         if k == "status" && v.as_str() == Some("trashed") {
             setting_trashed = true;
+        }
+        if k == "is_universal" {
+            let flag = match v {
+                Value::Bool(b) => i64::from(*b),
+                Value::Number(n) if n.as_i64() == Some(0) || n.as_i64() == Some(1) => {
+                    n.as_i64().unwrap_or(0)
+                }
+                _ => {
+                    return Err(ApiError(AppError::invalid(
+                        "is_universal 必须为布尔值或 0/1",
+                    )));
+                }
+            };
+            sets.push("is_universal = ?".to_string());
+            vals.push(SqlVal::Integer(flag));
+            continue;
         }
         let sql_v = match v {
             Value::Null => SqlVal::Null,
@@ -293,6 +353,10 @@ pub async fn patch_item(
                     .with_details(json!({ "code": "ITEM_HAS_DEPENDENCIES" })),
             ));
         }
+    }
+    if obj.contains_key("is_universal") {
+        sets.push("universal_source = ?".into());
+        vals.push(SqlVal::Text("manual".into()));
     }
     if !sets.is_empty() {
         sets.push("updated_at = ?".into());
