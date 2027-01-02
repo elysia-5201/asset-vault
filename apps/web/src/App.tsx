@@ -135,21 +135,41 @@ export default function App() {
   const currentEditor = unity.status?.ok ? unity.status.editor : undefined;
   const unityPhase = currentEditor?.isCompiling ? tc2("app.unityCompiling") : currentEditor?.isPlaying ? tc2("app.unityPlaying") : "";
   const [toasts, setToasts] = useState<Toast[]>([]);
+  const [undoVersion, setUndoVersion] = useState(0);
   const toastSeq = useRef(1);
-  const toastTimers = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
+  const toastTimers = useRef<Map<number, ReturnType<typeof setTimeout>>>(new Map());
   useEffect(() => () => {
-    for (const timer of toastTimers.current) clearTimeout(timer);
+    for (const timer of toastTimers.current.values()) clearTimeout(timer);
     toastTimers.current.clear();
+  }, []);
+  const dismissToast = useCallback((id: number) => {
+    const timer = toastTimers.current.get(id);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      toastTimers.current.delete(id);
+    }
+    setToasts((t) => t.filter((x) => x.id !== id));
   }, []);
   const toast = useCallback((kind: "ok" | "bad" | "info", text: string, action?: ToastAction) => {
     const id = toastSeq.current++;
-    setToasts((t) => [...t.slice(-4), { id, kind, text, action }]);
-    const ttl = kind === "bad" ? 9000 : action ? 7500 : 4500;
+    const ttl = kind === "bad" ? 9000 : action ? 8000 : 4500;
+    const countdownMs = action ? ttl : undefined;
+    setToasts((t) => {
+      const evicted = t.length >= 5 ? t.slice(0, t.length - 4) : [];
+      for (const old of evicted) {
+        const oldTimer = toastTimers.current.get(old.id);
+        if (oldTimer !== undefined) {
+          clearTimeout(oldTimer);
+          toastTimers.current.delete(old.id);
+        }
+      }
+      return [...t.slice(-4), { id, kind, text, action, countdownMs }];
+    });
     const timer = setTimeout(() => {
-      toastTimers.current.delete(timer);
+      toastTimers.current.delete(id);
       setToasts((t) => t.filter((x) => x.id !== id));
     }, ttl);
-    toastTimers.current.add(timer);
+    toastTimers.current.set(id, timer);
   }, []);
 
   // 全局拖入/粘贴批次（N2）：带单调 id 的队列。ImportPanel 按 id 消费，App 按 id CAS 移除，
@@ -779,19 +799,26 @@ export default function App() {
       .catch((e) => toast("bad", describeError(e)));
   }, [loadItems, toast]);
 
+  const runUndoById = useCallback(async (undoId: number, fallbackLabel?: string) => {
+    try {
+      await undoOperation(undoId);
+      setUndoVersion((v) => v + 1);
+      refreshCategoryResults.current.loadItems();
+      refreshCategoryResults.current.loadCounts();
+      loadCategories();
+      loadMeta();
+      toast("ok", tCore("app.undone", { label: fallbackLabel || `#${undoId}` }));
+    } catch (e) { toast("bad", describeError(e)); }
+  }, [loadCategories, loadMeta, toast]);
+
   const undoLatest = useCallback(async () => {
     try {
       const { operations } = await listUndoOperations();
       const latest = operations.find((op) => op.status === "available");
       if (!latest) { toast("info", tCore("app.noUndo")); return; }
-      await undoOperation(latest.id);
-      refreshCategoryResults.current.loadItems();
-      refreshCategoryResults.current.loadCounts();
-      loadCategories();
-      loadMeta();
-      toast("ok", tCore("app.undone", { label: latest.label }));
+      await runUndoById(latest.id, latest.label);
     } catch (e) { toast("bad", describeError(e)); }
-  }, [loadCategories, loadMeta, toast]);
+  }, [runUndoById, toast]);
 
   const openCardWorkbench = useCallback((item: ItemCardWeb) => {
     setWorkbenchLoadout(null);
@@ -1258,7 +1285,9 @@ export default function App() {
             onClearSelection={clearBatchSelection}
             onExitSelectMode={() => { setSelectMode(false); clearBatchSelection(); }}
             onToast={toast}
+            onUndoById={runUndoById}
             onUndoLatest={undoLatest}
+            undoVersion={undoVersion}
             onUndone={() => {
               refreshCategoryResults.current.loadItems();
               refreshCategoryResults.current.loadCounts();
@@ -1589,7 +1618,7 @@ export default function App() {
         </Suspense>
       )}
 
-      <ToastHost toasts={toasts} onClose={(id) => setToasts((t) => t.filter((x) => x.id !== id))} />
+      <ToastHost toasts={toasts} onClose={dismissToast} />
     </div>
   );
 }

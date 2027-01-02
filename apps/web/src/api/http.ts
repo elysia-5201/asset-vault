@@ -15,7 +15,12 @@ import type { HealthResponse, JobIdResponse, ViewMode } from "../types";
 export const API_BASE = "/api";
 
 export class ApiError extends Error {
-  constructor(public code: AppErrorCode, message: string, public status: number, public details?: { code?: string }) {
+  constructor(
+    public code: AppErrorCode,
+    message: string,
+    public status: number,
+    public details?: { code?: string; applicable?: number; skipped?: number; conflicts?: unknown[] },
+  ) {
     super(message);
     this.name = "ApiError";
   }
@@ -133,13 +138,13 @@ function fromMock<T>(method: string, path: string, body?: unknown): T {
 }
 
 export async function readHttpError(res: Response, message: string, code: AppErrorCode = "INVALID_INPUT"): Promise<ApiError> {
-  let details: { code?: string } | undefined;
+  let details: ApiError["details"];
   try {
     const body = rec(await res.json());
     const error = rec(body.error);
     if (typeof error.code === "string") code = error.code as AppErrorCode;
     if (typeof error.message === "string") message = error.message;
-    if (error.details && typeof error.details === "object") details = error.details as { code?: string };
+    if (error.details && typeof error.details === "object") details = error.details as ApiError["details"];
   } catch { /* 非 JSON 错误体，保留默认文案 */ }
   return new ApiError(code, message, res.status, details);
 }
@@ -213,6 +218,14 @@ const BACKEND_ERROR_MAP: ReadonlyArray<readonly [string, string, string]> = [
   ["条目不存在", "Item not found.", "アイテムが見つかりません。"],
   ["压缩包文件不存在", "Archive file not found on disk.", "アーカイブファイルがディスク上に見つかりません。"],
   ["需要 BOOTH 登录", "BOOTH login is required.", "BOOTH へのログインが必要です。"],
+  ["拆分归属撤销必须整体执行", "Ownership split undo must be applied atomically and cannot skip conflicts.", "分割の取り消しは一括実行が必要で、競合スキップには対応していません。"],
+  ["这条记录当前不可重做", "This record cannot be redone right now.", "この履歴は現在やり直しできません。"],
+  ["这条撤销记录已不可用", "This undo record is no longer available.", "この取り消し履歴はすでに利用できません。"],
+  ["记录已有更新，未执行重做", "Records have changed since then; redo was not applied.", "記録が更新されているためやり直しを実行しませんでした。"],
+  ["记录已有更新，未执行撤销", "Records have changed since then; undo was not applied.", "記録が更新されているため取り消しを実行しませんでした。"],
+  ["选中的文件与未选中文件存在版本关联", "Selected files have version links with unselected files; split the whole group or unlink first.", "選択ファイルと未選択ファイルの間にバージョン関連があります。まとめて分割するか関連を解除してください。"],
+  ["关联条目已删除或已移入回收站", "A related item was deleted or moved to trash; cannot apply split undo/redo.", "関連アイテムが削除またはゴミ箱へ移動されているため、分割履歴を操作できません。"],
+  ["分类预览选项包含重复的条目", "Category review choices contain duplicate items.", "カテゴリプレビューの選択肢に重複するアイテムが含まれています。"],
 ];
 
 /** 可读错误文案（含 409 状态机提示）。 */

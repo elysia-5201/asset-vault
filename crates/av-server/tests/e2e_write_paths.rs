@@ -1075,3 +1075,774 @@ async fn e2e_inbox_auto_promote_on_complete_metadata_and_universal_synergy() {
 
     handle.shutdown().await;
 }
+
+
+/// 9. Phase 1 Undo regression E2E: ownership_split moves and undoes all 5 tables
+///    (assets, asset_units, project_imports, project_refs, asset_version_links).
+#[tokio::test]
+async fn e2e_ownership_split_undo_restores_all_five_tables() {
+    let tmp = TempDir::new().unwrap();
+    let handle = boot_test_server(tmp.path()).await;
+    let c = client();
+    let base = handle.url.clone();
+
+    let (src_item, dst_item, a1, a2, unit_id, pi_id, link_id, proj_id) = {
+        let conn = handle.state.db.conn().unwrap();
+        let now = av_db::repo::now_iso();
+        let root_dir = tmp.path().join("split-root");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        conn.execute(
+            "INSERT INTO library_roots(path, path_norm, mode, enabled, created_at) VALUES (?1, ?2, 'index_in_place', 1, ?3)",
+            rusqlite::params![
+                root_dir.to_string_lossy().to_string(),
+                av_core::pathnorm::normalize_path(&root_dir.to_string_lossy()),
+                now
+            ],
+        )
+        .unwrap();
+        let root_id = conn.last_insert_rowid();
+
+        conn.execute(
+            "INSERT INTO items(uid, source_site, title, status, created_at, updated_at) VALUES ('split-src', 'local', 'Source Pack', 'active', ?1, ?1)",
+            [&now],
+        )
+        .unwrap();
+        let src_item = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO items(uid, source_site, title, status, created_at, updated_at) VALUES ('split-dst', 'local', 'Target Pack', 'active', ?1, ?1)",
+            [&now],
+        )
+        .unwrap();
+        let dst_item = conn.last_insert_rowid();
+
+        let p1 = root_dir.join("alpha_coat_v1.zip").to_string_lossy().to_string();
+        let p2 = root_dir.join("alpha_coat_v2.zip").to_string_lossy().to_string();
+        let p3 = root_dir.join("beta_hair.zip").to_string_lossy().to_string();
+        conn.execute(
+            "INSERT INTO assets(item_id, kind, container, path, path_norm, root_id, size, status, discovered_by, first_seen, index_state) \
+             VALUES (?1, 'archive', 'zip', ?2, ?3, ?4, 100, 'present', 'manual', ?5, 'done')",
+            rusqlite::params![src_item, p1, av_core::pathnorm::normalize_path(&p1), root_id, now],
+        )
+        .unwrap();
+        let a1 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO assets(item_id, kind, container, path, path_norm, root_id, size, status, discovered_by, first_seen, index_state) \
+             VALUES (?1, 'archive', 'zip', ?2, ?3, ?4, 100, 'present', 'manual', ?5, 'done')",
+            rusqlite::params![src_item, p2, av_core::pathnorm::normalize_path(&p2), root_id, now],
+        )
+        .unwrap();
+        let a2 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO assets(item_id, kind, container, path, path_norm, root_id, size, status, discovered_by, first_seen, index_state) \
+             VALUES (?1, 'archive', 'zip', ?2, ?3, ?4, 100, 'present', 'manual', ?5, 'done')",
+            rusqlite::params![src_item, p3, av_core::pathnorm::normalize_path(&p3), root_id, now],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO asset_units(asset_id, item_id, rel_path, format, kind, name, size, created_at, updated_at) \
+             VALUES (?1, ?2, 'inner.unitypackage', 'unitypackage', 'package', 'Inner', 50, ?3, ?3)",
+            rusqlite::params![a1, src_item, now],
+        )
+        .unwrap();
+        let unit_id = conn.last_insert_rowid();
+
+        let proj_dir = tmp.path().join("unity-proj");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        conn.execute(
+            "INSERT INTO projects(name, path, path_norm, created_at) VALUES ('TestProj', ?1, ?2, ?3)",
+            rusqlite::params![
+                proj_dir.to_string_lossy().to_string(),
+                av_core::pathnorm::normalize_path(&proj_dir.to_string_lossy()),
+                now
+            ],
+        )
+        .unwrap();
+        let proj_id = conn.last_insert_rowid();
+
+        conn.execute(
+            "INSERT INTO project_imports(project_id, item_id, asset_id, imported_at) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![proj_id, src_item, a1, now],
+        )
+        .unwrap();
+        let pi_id = conn.last_insert_rowid();
+
+        conn.execute(
+            "INSERT INTO project_refs(project_id, item_id, asset_id, guid, file_path, scanned_at) VALUES (?1, ?2, ?3, 'guid-abc-123', 'Assets/Foo.prefab', ?4)",
+            rusqlite::params![proj_id, src_item, a1, now],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO asset_version_links(item_id, asset_a_id, asset_b_id, relation, basis, state, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, 'b_newer', 'manual', 'confirmed', ?4, ?4)",
+            rusqlite::params![src_item, a1, a2, now],
+        )
+        .unwrap();
+        let link_id = conn.last_insert_rowid();
+
+        (src_item, dst_item, a1, a2, unit_id, pi_id, link_id, proj_id)
+    };
+
+    // Fetch ownership revision first
+    let own_info: Value = c
+        .get(format!("{base}/api/library-health/ownership"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let revision = own_info["candidates"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|x| x["itemId"].as_i64() == Some(src_item)))
+        .and_then(|x| x["revision"].as_str())
+        .unwrap_or_else(|| panic!("ownership revision not found in {own_info}"))
+        .to_string();
+
+    // Execute ownership_split
+    let split_res = c
+        .post(format!("{base}/api/library-health/ownership"))
+        .json(&json!({
+            "itemId": src_item,
+            "revision": revision,
+            "assetIds": [a1, a2],
+            "destination": { "mode": "existing", "itemId": dst_item }
+        }))
+        .send()
+        .await
+        .unwrap();
+    let split_status = split_res.status();
+    let split_text = split_res.text().await.unwrap();
+    assert!(split_status.is_success(), "split failed: {split_status} body={split_text}");
+    let split_body: Value = serde_json::from_str(&split_text).unwrap();
+    let undo_id = split_body["undoId"].as_i64().expect("undoId");
+
+    // Verify all 5 tables moved to dst_item
+    {
+        let conn = handle.state.db.conn().unwrap();
+        let a1_item: i64 = conn.query_row("SELECT item_id FROM assets WHERE id=?1", [a1], |r| r.get(0)).unwrap();
+        let u_item: i64 = conn.query_row("SELECT item_id FROM asset_units WHERE id=?1", [unit_id], |r| r.get(0)).unwrap();
+        let pi_item: i64 = conn.query_row("SELECT item_id FROM project_imports WHERE id=?1", [pi_id], |r| r.get(0)).unwrap();
+        let pref_item: i64 = conn.query_row("SELECT item_id FROM project_refs WHERE project_id=?1 AND guid='guid-abc-123'", [proj_id], |r| r.get(0)).unwrap();
+        let link_item: i64 = conn.query_row("SELECT item_id FROM asset_version_links WHERE id=?1", [link_id], |r| r.get(0)).unwrap();
+        assert_eq!(a1_item, dst_item);
+        assert_eq!(u_item, dst_item);
+        assert_eq!(pi_item, dst_item);
+        assert_eq!(pref_item, dst_item);
+        assert_eq!(link_item, dst_item);
+    }
+
+    // Verify ownership_split rejects skip_conflicts (UNDO_ATOMIC_ONLY)
+    let split_skip = c
+        .post(format!("{base}/api/undo/{undo_id}"))
+        .json(&json!({ "confirm": true, "mode": "skip_conflicts" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(split_skip.status(), reqwest::StatusCode::CONFLICT);
+    let split_skip_body: Value = split_skip.json().await.unwrap();
+    assert_eq!(split_skip_body["error"]["details"]["code"].as_str(), Some("UNDO_ATOMIC_ONLY"));
+
+    // Undo the split
+    let undo_res = c
+        .post(format!("{base}/api/undo/{undo_id}"))
+        .json(&json!({ "confirm": true }))
+        .send()
+        .await
+        .unwrap();
+    assert!(undo_res.status().is_success(), "undo failed: {:?}", undo_res.text().await);
+
+    // Verify all 5 tables restored to src_item
+    {
+        let conn = handle.state.db.conn().unwrap();
+        let a1_item: i64 = conn.query_row("SELECT item_id FROM assets WHERE id=?1", [a1], |r| r.get(0)).unwrap();
+        let a2_item: i64 = conn.query_row("SELECT item_id FROM assets WHERE id=?1", [a2], |r| r.get(0)).unwrap();
+        let u_item: i64 = conn.query_row("SELECT item_id FROM asset_units WHERE id=?1", [unit_id], |r| r.get(0)).unwrap();
+        let pi_item: i64 = conn.query_row("SELECT item_id FROM project_imports WHERE id=?1", [pi_id], |r| r.get(0)).unwrap();
+        let pref_item: i64 = conn.query_row("SELECT item_id FROM project_refs WHERE project_id=?1 AND guid='guid-abc-123'", [proj_id], |r| r.get(0)).unwrap();
+        let link_item: i64 = conn.query_row("SELECT item_id FROM asset_version_links WHERE id=?1", [link_id], |r| r.get(0)).unwrap();
+        assert_eq!(a1_item, src_item);
+        assert_eq!(a2_item, src_item);
+        assert_eq!(u_item, src_item);
+        assert_eq!(pi_item, src_item);
+        assert_eq!(pref_item, src_item);
+        assert_eq!(link_item, src_item);
+    }
+
+    // Trashing dst_item must block redo with 409 REDO_STALE instead of moving assets into a trashed item
+    {
+        let conn = handle.state.db.conn().unwrap();
+        conn.execute("UPDATE items SET status = 'trashed' WHERE id = ?1", [dst_item]).unwrap();
+    }
+    let blocked_redo = c
+        .post(format!("{base}/api/undo/{undo_id}/redo"))
+        .json(&json!({ "confirm": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked_redo.status(), reqwest::StatusCode::CONFLICT);
+    let blocked_redo_body: Value = blocked_redo.json().await.unwrap();
+    assert_eq!(blocked_redo_body["error"]["details"]["code"].as_str(), Some("REDO_STALE"));
+
+    // Restore dst_item -> redo succeeds cleanly across all 5 tables
+    {
+        let conn = handle.state.db.conn().unwrap();
+        conn.execute("UPDATE items SET status = 'active' WHERE id = ?1", [dst_item]).unwrap();
+    }
+    let redo_res = c
+        .post(format!("{base}/api/undo/{undo_id}/redo"))
+        .json(&json!({ "confirm": true }))
+        .send()
+        .await
+        .unwrap();
+    assert!(redo_res.status().is_success(), "ownership_split redo failed: {:?}", redo_res.text().await);
+    {
+        let conn = handle.state.db.conn().unwrap();
+        let a1_item: i64 = conn.query_row("SELECT item_id FROM assets WHERE id=?1", [a1], |r| r.get(0)).unwrap();
+        let link_item: i64 = conn.query_row("SELECT item_id FROM asset_version_links WHERE id=?1", [link_id], |r| r.get(0)).unwrap();
+        assert_eq!(a1_item, dst_item);
+        assert_eq!(link_item, dst_item);
+    }
+
+    handle.shutdown().await;
+}
+
+/// 10. Phase 1 Undo regression E2E: batch_item_tags & post_category_review tag undo.
+#[tokio::test]
+async fn e2e_batch_item_tags_and_category_review_undo() {
+    let tmp = TempDir::new().unwrap();
+    let handle = boot_test_server(tmp.path()).await;
+    let c = client();
+    let base = handle.url.clone();
+
+    let (item_id, tag_id) = {
+        let conn = handle.state.db.conn().unwrap();
+        let now = av_db::repo::now_iso();
+        conn.execute(
+            "INSERT INTO items(uid, source_site, title, status, created_at, updated_at) VALUES ('tag-undo-1', 'local', 'Tag Test Outfit', 'active', ?1, ?1)",
+            [&now],
+        )
+        .unwrap();
+        let item_id = conn.last_insert_rowid();
+        conn.execute("INSERT INTO tags(name) VALUES ('summer')", []).unwrap();
+        let tag_id = conn.last_insert_rowid();
+        (item_id, tag_id)
+    };
+
+    // 1. batch_item_tags add -> undo -> tag removed
+    let add_res: Value = c
+        .post(format!("{base}/api/items/tags/batch"))
+        .json(&json!({ "itemIds": [item_id], "tagId": tag_id, "mode": "add" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let add_undo_id = add_res["undoId"].as_i64().unwrap_or_else(|| panic!("batch add must return undoId, got: {add_res}"));
+
+    let undo_add = c
+        .post(format!("{base}/api/undo/{add_undo_id}"))
+        .json(&json!({ "confirm": true }))
+        .send()
+        .await
+        .unwrap();
+    assert!(undo_add.status().is_success(), "batch_item_tags add undo failed");
+    {
+        let conn = handle.state.db.conn().unwrap();
+        let cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM item_tags WHERE item_id=?1 AND tag_id=?2", rusqlite::params![item_id, tag_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cnt, 0, "tag should be removed after undo");
+    }
+
+    // 2. post_category_review with category + tags -> undo -> both category and tag reverted
+    let rev_res: Value = c
+        .post(format!("{base}/api/categories/review"))
+        .json(&json!({
+            "choices": [{
+                "itemId": item_id,
+                "categoryId": "clothing",
+                "tags": ["winter-coat"]
+            }]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rev_undo_id = rev_res["undoId"].as_i64().expect("category review must return undoId");
+
+    let undo_rev = c
+        .post(format!("{base}/api/undo/{rev_undo_id}"))
+        .json(&json!({ "confirm": true }))
+        .send()
+        .await
+        .unwrap();
+    assert!(undo_rev.status().is_success(), "category review undo failed");
+    {
+        let conn = handle.state.db.conn().unwrap();
+        let cat_id: Option<String> = conn
+            .query_row("SELECT cat_id FROM items WHERE id=?1", [item_id], |r| r.get(0))
+            .unwrap();
+        let tag_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM item_tags WHERE item_id=?1", [item_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cat_id, None, "category should be reverted");
+        assert_eq!(tag_cnt, 0, "tags added during category review should be reverted");
+    }
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_batch_universal_and_undo() {
+    let tmp = TempDir::new().unwrap();
+    let handle = boot_test_server(tmp.path()).await;
+    let c = client();
+    let base = handle.url.clone();
+
+    let item_id = {
+        let conn = handle.state.db.conn().unwrap();
+        let now = av_db::repo::now_iso();
+        conn.execute(
+            "INSERT INTO items(uid, title, status, is_universal, universal_source, created_at, updated_at) \
+             VALUES ('univ-undo-1', 'Universal Test Asset', 'active', 0, NULL, ?1, ?1)",
+            [&now],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    };
+
+    let res: Value = c
+        .post(format!("{base}/api/items/batch-universal"))
+        .json(&json!({ "itemIds": [item_id], "isUniversal": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(res["updated"].as_u64(), Some(1));
+    let undo_id = res["undoId"].as_i64().expect("batch-universal must return undoId");
+
+    {
+        let conn = handle.state.db.conn().unwrap();
+        let (univ, src): (i64, Option<String>) = conn
+            .query_row(
+                "SELECT is_universal, universal_source FROM items WHERE id = ?1",
+                [item_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(univ, 1);
+        assert_eq!(src.as_deref(), Some("manual"));
+    }
+
+    let undo_resp = c
+        .post(format!("{base}/api/undo/{undo_id}"))
+        .json(&json!({ "confirm": true }))
+        .send()
+        .await
+        .unwrap();
+    assert!(undo_resp.status().is_success(), "undo of batch-universal must succeed");
+
+    {
+        let conn = handle.state.db.conn().unwrap();
+        let (univ, src): (i64, Option<String>) = conn
+            .query_row(
+                "SELECT is_universal, universal_source FROM items WHERE id = ?1",
+                [item_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(univ, 0, "is_universal must be restored to 0");
+        assert_eq!(src, None, "universal_source must be restored to NULL");
+    }
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_reclassify_categories_and_undo() {
+    let tmp = TempDir::new().unwrap();
+    let handle = boot_test_server(tmp.path()).await;
+    let c = client();
+    let base = handle.url.clone();
+
+    let item_id = {
+        let conn = handle.state.db.conn().unwrap();
+        let now = av_db::repo::now_iso();
+        conn.execute(
+            "INSERT INTO items(uid, title, status, cat_id, created_at, updated_at) \
+             VALUES ('reclass-undo-1', '【VRChat】ロングヘア髪型 Hairstyle Hair', 'active', NULL, ?1, ?1)",
+            [&now],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    };
+
+    let res: Value = c
+        .post(format!("{base}/api/categories/reclassify"))
+        .json(&json!({ "itemIds": [item_id], "apply": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(res["scanned"].as_u64(), Some(1));
+    let undo_id = res["undoId"]
+        .as_i64()
+        .unwrap_or_else(|| panic!("reclassify must return undoId, got: {res}"));
+
+    {
+        let conn = handle.state.db.conn().unwrap();
+        let (cat_id, sug_id): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT cat_id, cat_suggest_id FROM items WHERE id = ?1",
+                [item_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(
+            cat_id.is_some() || sug_id.is_some(),
+            "reclassify must actually classify or suggest before testing undo"
+        );
+    }
+
+    let undo_resp = c
+        .post(format!("{base}/api/undo/{undo_id}"))
+        .json(&json!({ "confirm": true }))
+        .send()
+        .await
+        .unwrap();
+    assert!(undo_resp.status().is_success(), "undo of category reclassify must succeed");
+
+    {
+        let conn = handle.state.db.conn().unwrap();
+        let (cat_id, sug_id): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT cat_id, cat_suggest_id FROM items WHERE id = ?1",
+                [item_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(cat_id, None, "cat_id must be restored to NULL after undo");
+        assert_eq!(sug_id, None, "cat_suggest_id must be restored to NULL after undo");
+    }
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_partial_undo_redo_and_retention_pruning() {
+    let tmp = TempDir::new().unwrap();
+    let handle = boot_test_server(tmp.path()).await;
+    let c = client();
+    let base = handle.url.clone();
+
+    let (item1, item2, item3) = {
+        let conn = handle.state.db.conn().unwrap();
+        let now = av_db::repo::now_iso();
+        conn.execute(
+            "INSERT INTO items(uid, title, status, is_universal, created_at, updated_at) VALUES ('p3-1', 'A', 'active', 0, ?1, ?1)",
+            [&now],
+        ).unwrap();
+        let i1 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO items(uid, title, status, is_universal, created_at, updated_at) VALUES ('p3-2', 'B', 'active', 0, ?1, ?1)",
+            [&now],
+        ).unwrap();
+        let i2 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO items(uid, title, status, is_universal, created_at, updated_at) VALUES ('p3-3', 'C', 'active', 0, ?1, ?1)",
+            [&now],
+        ).unwrap();
+        let i3 = conn.last_insert_rowid();
+        (i1, i2, i3)
+    };
+
+    // Batch set universal on all 3 items
+    let batch: Value = c
+        .post(format!("{base}/api/items/batch-universal"))
+        .json(&json!({ "itemIds": [item1, item2, item3], "isUniversal": true }))
+        .send().await.unwrap().json().await.unwrap();
+    let undo_id = batch["undoId"].as_i64().expect("undoId");
+
+    // Mutate item2 externally so it conflicts on undo
+    {
+        let conn = handle.state.db.conn().unwrap();
+        conn.execute("UPDATE items SET is_universal = 0, universal_source = 'auto' WHERE id = ?1", [item2]).unwrap();
+    }
+
+    // Strict undo must fail 409 UNDO_STALE with applicable=2 & skipped=1
+    let strict_resp = c
+        .post(format!("{base}/api/undo/{undo_id}"))
+        .json(&json!({ "confirm": true, "mode": "strict" }))
+        .send().await.unwrap();
+    assert_eq!(strict_resp.status(), reqwest::StatusCode::CONFLICT);
+    let strict_body: Value = strict_resp.json().await.unwrap();
+    assert_eq!(strict_body["error"]["details"]["code"].as_str(), Some("UNDO_STALE"));
+    assert_eq!(strict_body["error"]["details"]["applicable"].as_u64(), Some(2));
+    assert_eq!(strict_body["error"]["details"]["skipped"].as_u64(), Some(1));
+
+    // Partial undo (skip_conflicts) must restore item1 & item3, skip item2
+    let partial_resp: Value = c
+        .post(format!("{base}/api/undo/{undo_id}"))
+        .json(&json!({ "confirm": true, "mode": "skip_conflicts" }))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(partial_resp["undone"].as_bool(), Some(true));
+    assert_eq!(partial_resp["restored"].as_u64(), Some(2));
+    assert_eq!(partial_resp["skipped"].as_u64(), Some(1));
+
+    // GET /api/undo?includeUndone=1 must include the undone operation
+    let hist: Value = c
+        .get(format!("{base}/api/undo?includeUndone=1"))
+        .send().await.unwrap().json().await.unwrap();
+    assert!(hist["operations"].as_array().unwrap().iter().any(|op| op["id"].as_i64() == Some(undo_id) && op["status"].as_str() == Some("undone")));
+
+    // Verify items_fts still indexes item1 after undo (regression check for sync_items_fts)
+    {
+        let conn = handle.state.db.conn().unwrap();
+        let fts_hits: i64 = conn
+            .query_row("SELECT COUNT(*) FROM items_fts WHERE rowid = ?1", [item1], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fts_hits, 1, "item1 must remain in items_fts after undo");
+    }
+
+    // Mutate item3 before redo -> partial redo (skip_conflicts) applies ONLY item1, preserving applied_indices=[0]
+    {
+        let conn = handle.state.db.conn().unwrap();
+        conn.execute("UPDATE items SET is_universal = 1, universal_source = 'auto' WHERE id = ?1", [item3]).unwrap();
+    }
+    let strict_redo = c
+        .post(format!("{base}/api/undo/{undo_id}/redo"))
+        .json(&json!({ "confirm": true, "mode": "strict" }))
+        .send().await.unwrap();
+    assert_eq!(strict_redo.status(), reqwest::StatusCode::CONFLICT);
+    let strict_redo_body: Value = strict_redo.json().await.unwrap();
+    assert_eq!(strict_redo_body["error"]["details"]["code"].as_str(), Some("REDO_STALE"));
+    assert_eq!(strict_redo_body["error"]["details"]["applicable"].as_u64(), Some(1));
+
+    let partial_redo: Value = c
+        .post(format!("{base}/api/undo/{undo_id}/redo"))
+        .json(&json!({ "confirm": true, "mode": "skip_conflicts" }))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(partial_redo["redone"].as_bool(), Some(true));
+    assert_eq!(partial_redo["restored"].as_u64(), Some(1));
+    assert_eq!(partial_redo["skipped"].as_u64(), Some(1));
+
+    // Subsequent strict undo must ONLY undo item1 (not fail on diverged item2/item3!)
+    let second_undo: Value = c
+        .post(format!("{base}/api/undo/{undo_id}"))
+        .json(&json!({ "confirm": true, "mode": "strict" }))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(second_undo["undone"].as_bool(), Some(true));
+    assert_eq!(second_undo["restored"].as_u64(), Some(1));
+    assert_eq!(second_undo["skipped"].as_u64(), Some(0));
+
+    {
+        let conn = handle.state.db.conn().unwrap();
+        let u1: i64 = conn.query_row("SELECT is_universal FROM items WHERE id=?1", [item1], |r| r.get(0)).unwrap();
+        let u2: i64 = conn.query_row("SELECT is_universal FROM items WHERE id=?1", [item2], |r| r.get(0)).unwrap();
+        let u3: i64 = conn.query_row("SELECT is_universal FROM items WHERE id=?1", [item3], |r| r.get(0)).unwrap();
+        assert_eq!((u1, u2, u3), (0, 0, 1));
+    }
+
+    // All-conflict redo returns 409 REDO_STALE with applicable=0
+    {
+        let conn = handle.state.db.conn().unwrap();
+        conn.execute("UPDATE items SET is_universal = 1, universal_source = 'auto' WHERE id = ?1", [item1]).unwrap();
+    }
+    let zero_applicable = c
+        .post(format!("{base}/api/undo/{undo_id}/redo"))
+        .json(&json!({ "confirm": true, "mode": "strict" }))
+        .send().await.unwrap();
+    assert_eq!(zero_applicable.status(), reqwest::StatusCode::CONFLICT);
+    let zero_body: Value = zero_applicable.json().await.unwrap();
+    assert_eq!(zero_body["error"]["details"]["applicable"].as_u64(), Some(0));
+
+    // Retention pruning & >200-change chunking
+    {
+        let conn = handle.state.db.conn().unwrap();
+        let old_ts = "2020-01-01T00:00:00.000Z";
+        conn.execute(
+            "INSERT INTO undo_operations(kind, label, created_at, status, payload_json, applied_by) \
+             VALUES ('test_old', 'expired', ?1, 'available', '{\"version\":1,\"changes\":[]}', 'user')",
+            [old_ts],
+        ).unwrap();
+        let old_id = conn.last_insert_rowid();
+        let now = av_db::repo::now_iso();
+        for n in 0..205 {
+            conn.execute(
+                "INSERT INTO undo_operations(kind, label, created_at, status, payload_json, applied_by) \
+                 VALUES ('test_bulk', ?1, ?2, 'available', '{\"version\":1,\"changes\":[]}', 'user')",
+                rusqlite::params![format!("bulk-{n}"), &now],
+            ).unwrap();
+        }
+        let chunked_changes: Vec<Value> = (0..210)
+            .map(|_| json!({ "table": "items", "key": { "id": item1 }, "before": { "is_universal": 1 }, "after": { "is_universal": 1 }, "columns": ["is_universal"] }))
+            .collect();
+        let chunk_op_id = av_server::routes::domain_a::common::record_undo(
+            &conn,
+            "test_chunked",
+            "trigger chunk + prune via record_undo",
+            &chunked_changes,
+        )
+        .expect("chunked record_undo must return id");
+        let chunk_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM undo_operation_chunks WHERE operation_id = ?1", [chunk_op_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(chunk_cnt, 1, "210 changes must spill 10 changes into 1 chunk row");
+        let total: i64 = conn.query_row("SELECT COUNT(*) FROM undo_operations", [], |r| r.get(0)).unwrap();
+        assert!(total <= 200, "retention pruning must cap undo_operations at 200 rows, got {total}");
+        let old_exists: i64 = conn.query_row("SELECT COUNT(*) FROM undo_operations WHERE id=?1", [old_id], |r| r.get(0)).unwrap();
+        assert_eq!(old_exists, 0, "expired row older than 30 days must be pruned");
+    }
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_undo_hardening_category_status_parent_fk_and_empty_cols() {
+    let tmp = TempDir::new().unwrap();
+    let handle = boot_test_server(tmp.path()).await;
+    let c = client();
+    let base = handle.url.clone();
+
+    let (inbox_item, tag_item1, tag_item2, tag_id) = {
+        let conn = handle.state.db.conn().unwrap();
+        let now = av_db::repo::now_iso();
+        let root_dir = tmp.path().join("undo-harden-root");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        conn.execute(
+            "INSERT INTO library_roots(path, path_norm, mode, enabled, created_at) VALUES (?1, ?2, 'index_in_place', 1, ?3)",
+            rusqlite::params![
+                root_dir.to_string_lossy().to_string(),
+                av_core::pathnorm::normalize_path(&root_dir.to_string_lossy()),
+                now
+            ],
+        ).unwrap();
+        let root_id = conn.last_insert_rowid();
+        // Inbox item that already has source_url, cover, present asset & universal flag so setting category auto-promotes it to 'active'
+        conn.execute(
+            "INSERT INTO items(uid, source_site, source_item_id, source_url, title, status, is_universal, created_at, updated_at) \
+             VALUES ('cat-inbox-1', 'booth', '123456', 'https://booth.pm/ja/items/123456', 'Auto Promote Item', 'inbox', 1, ?1, ?1)",
+            [&now],
+        ).unwrap();
+        let inbox_item = conn.last_insert_rowid();
+        let p_a = root_dir.join("a.zip").to_string_lossy().to_string();
+        conn.execute(
+            "INSERT INTO assets(item_id, kind, container, path, path_norm, root_id, size, status, discovered_by, first_seen, index_state) \
+             VALUES (?1, 'archive', 'zip', ?2, ?3, ?4, 10, 'present', 'manual', ?5, 'done')",
+            rusqlite::params![inbox_item, p_a, av_core::pathnorm::normalize_path(&p_a), root_id, now],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO item_images(item_id, role, origin, file_path, thumb_path, position, created_at) \
+             VALUES (?1, 'cover', 'local', 'c.png', 't.png', 0, ?2)",
+            rusqlite::params![inbox_item, now],
+        ).unwrap();
+        let cov = conn.last_insert_rowid();
+        conn.execute("UPDATE items SET cover_image_id = ?1 WHERE id = ?2", rusqlite::params![cov, inbox_item]).unwrap();
+
+        conn.execute(
+            "INSERT INTO items(uid, source_site, title, status, created_at, updated_at) \
+             VALUES ('fk-tag-1', 'local', 'FK Tag Item 1', 'active', ?1, ?1)",
+            [&now],
+        ).unwrap();
+        let t1 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO items(uid, source_site, title, status, created_at, updated_at) \
+             VALUES ('fk-tag-2', 'local', 'FK Tag Item 2', 'active', ?1, ?1)",
+            [&now],
+        ).unwrap();
+        let t2 = conn.last_insert_rowid();
+        conn.execute("INSERT INTO tags(name) VALUES ('temp-tag')", []).unwrap();
+        let tag_id = conn.last_insert_rowid();
+        conn.execute("INSERT INTO item_tags(item_id, tag_id, source) VALUES (?1, ?2, 'auto')", rusqlite::params![t1, tag_id]).unwrap();
+        conn.execute("INSERT INTO item_tags(item_id, tag_id, source) VALUES (?1, ?2, 'auto')", rusqlite::params![t2, tag_id]).unwrap();
+        (inbox_item, t1, t2, tag_id)
+    };
+
+    // 1. batch_item_category auto-promotes inbox -> active; undo must restore BOTH cat_id=NULL AND status='inbox'
+    let cat_res: Value = c
+        .post(format!("{base}/api/items/category/batch"))
+        .json(&json!({ "itemIds": [inbox_item], "mode": "set", "categoryId": "clothing" }))
+        .send().await.unwrap().json().await.unwrap();
+    let cat_undo_id = cat_res["undoId"].as_i64().expect("batch_item_category must return undoId");
+    {
+        let conn = handle.state.db.conn().unwrap();
+        let st: String = conn.query_row("SELECT status FROM items WHERE id = ?1", [inbox_item], |r| r.get(0)).unwrap();
+        assert_eq!(st, "active", "setting category on ready inbox item must auto-promote");
+    }
+    let undo_cat = c
+        .post(format!("{base}/api/undo/{cat_undo_id}"))
+        .json(&json!({ "confirm": true }))
+        .send().await.unwrap();
+    assert!(undo_cat.status().is_success());
+    {
+        let conn = handle.state.db.conn().unwrap();
+        let (st, cid): (String, Option<String>) = conn
+            .query_row("SELECT status, cat_id FROM items WHERE id = ?1", [inbox_item], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(st, "inbox", "undoing batch_item_category must revert auto-promoted status back to inbox");
+        assert_eq!(cid, None);
+    }
+
+    // 2. Removing tags and then deleting one parent item must yield 409 parent_missing (NOT 500) and allow skip_conflicts
+    let rem_res: Value = c
+        .post(format!("{base}/api/items/tags/batch"))
+        .json(&json!({ "itemIds": [tag_item1, tag_item2], "tagId": tag_id, "mode": "remove" }))
+        .send().await.unwrap().json().await.unwrap();
+    let tag_undo_id = rem_res["undoId"].as_i64().expect("tag remove undoId");
+    {
+        let conn = handle.state.db.conn().unwrap();
+        conn.execute("DELETE FROM items WHERE id = ?1", [tag_item1]).unwrap();
+    }
+    let strict_fk = c
+        .post(format!("{base}/api/undo/{tag_undo_id}"))
+        .json(&json!({ "confirm": true, "mode": "strict" }))
+        .send().await.unwrap();
+    assert_eq!(strict_fk.status(), reqwest::StatusCode::CONFLICT, "missing parent must be 409, not 500");
+    let strict_fk_body: Value = strict_fk.json().await.unwrap();
+    assert_eq!(strict_fk_body["error"]["details"]["applicable"].as_u64(), Some(1));
+
+    let skip_fk: Value = c
+        .post(format!("{base}/api/undo/{tag_undo_id}"))
+        .json(&json!({ "confirm": true, "mode": "skip_conflicts" }))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(skip_fk["undone"].as_bool(), Some(true));
+    assert_eq!(skip_fk["restored"].as_u64(), Some(1));
+    assert_eq!(skip_fk["skipped"].as_u64(), Some(1));
+
+    // 3. Corrupt empty columns on non-relation table must return 409 (never 500 invalid SQL)
+    let bad_op_id = {
+        let conn = handle.state.db.conn().unwrap();
+        let payload = json!({
+            "version": 1,
+            "changes": [{
+                "table": "items",
+                "key": { "id": tag_item2 },
+                "columns": [],
+                "before": { "status": "active" },
+                "after": { "status": "active" }
+            }]
+        });
+        conn.execute(
+            "INSERT INTO undo_operations(kind, label, created_at, status, payload_json, applied_by) \
+             VALUES ('corrupt_empty_cols', 'corrupt', ?1, 'available', ?2, 'user')",
+            rusqlite::params![av_db::repo::now_iso(), payload.to_string()],
+        ).unwrap();
+        conn.last_insert_rowid()
+    };
+    let bad_resp = c
+        .post(format!("{base}/api/undo/{bad_op_id}"))
+        .json(&json!({ "confirm": true }))
+        .send().await.unwrap();
+    assert_eq!(bad_resp.status(), reqwest::StatusCode::CONFLICT, "empty columns on non-relation must return 409, not 500");
+
+    handle.shutdown().await;
+}

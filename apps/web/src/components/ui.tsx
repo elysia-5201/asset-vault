@@ -108,14 +108,21 @@ export function EvidenceLine(props: { name: string; source?: string | null; evid
 }
 
 export interface ToastAction { label: string; onClick: () => void | Promise<void> }
-export interface Toast { id: number; kind: "ok" | "bad" | "info"; text: string; action?: ToastAction }
+export interface Toast { id: number; kind: "ok" | "bad" | "info"; text: string; action?: ToastAction; countdownMs?: number }
 
 export function ToastHost(props: { toasts: Toast[]; onClose: (id: number) => void }) {
   const tc2 = useCoreT();
   return (
     <div className="toast-wrap">
       {props.toasts.map((t) => (
-        <div key={t.id} className={"toast " + (t.kind === "info" ? "" : t.kind)} onClick={() => props.onClose(t.id)} title={tc2("ui.clickToClose")}>
+        <div
+          key={t.id}
+          role={t.kind === "bad" ? "alert" : "status"}
+          aria-live={t.kind === "bad" ? "assertive" : "polite"}
+          className={"toast " + (t.kind === "info" ? "" : t.kind) + (t.countdownMs ? " toast-has-countdown" : "")}
+          onClick={() => props.onClose(t.id)}
+          title={tc2("ui.clickToClose")}
+        >
           <span className="toast-text">{t.text}</span>
           {t.action && (
             <button
@@ -128,6 +135,13 @@ export function ToastHost(props: { toasts: Toast[]; onClose: (id: number) => voi
               }}
             >{t.action.label}</button>
           )}
+          {t.countdownMs ? (
+            <span
+              className="toast-progress"
+              style={{ animationDuration: `${t.countdownMs}ms` }}
+              aria-hidden="true"
+            />
+          ) : null}
         </div>
       ))}
     </div>

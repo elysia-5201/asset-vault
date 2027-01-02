@@ -21,7 +21,7 @@ import { RegisterAvatarSection } from "./RegisterAvatarSection";
 import { BoothCorrectionSection } from "./BoothCorrectionSection";
 import { CategoryEditor } from "./CategoryEditor";
 import { UnityDependencyPanel } from "./UnityDependencyPanel";
-import { Badge, Collapsible, EvidenceLine, MATCH_LABEL, Section, SITE_LABEL, STATUS_LABEL, Spinner } from "./ui";
+import { Badge, Collapsible, EvidenceLine, MATCH_LABEL, Section, SITE_LABEL, STATUS_LABEL, Spinner, type ToastAction } from "./ui";
 import { ImageLightbox, type LightboxSlide } from "./ImageLightbox";
 import { dropEscLayer, isTopEscLayer, pushEscLayer } from "../ui-state";
 import {
@@ -52,7 +52,7 @@ export function ItemDetail(props: {
   projects: ProjectLite[];
   onClose: () => void;
   onChanged: () => void;
-  onToast: (kind: "ok" | "bad" | "info", text: string) => void;
+  onToast: (kind: "ok" | "bad" | "info", text: string, action?: ToastAction) => void;
   importedIds: number[];
   onMarkImported: (itemId: number, projectId: number) => void;
   /** 打开另一个条目的详情（「疑似重复」里点「打开 #id」用）。 */
@@ -218,16 +218,17 @@ export function ItemDetail(props: {
   };
 
   const load = useCallback(() => {
+    if (!mountedRef.current) return;
     const request = ++detailRequest.current;
     setErr("");
     getItem(itemId)
       .then((result) => {
-        if (detailRequest.current !== request) return;
+        if (!mountedRef.current || detailRequest.current !== request) return;
         setDetail(result);
         setLocalTags(null);
       })
-      .catch((error) => { if (detailRequest.current === request) setErr(describeError(error)); })
-      .finally(() => { if (detailRequest.current === request) setLoading(false); });
+      .catch((error) => { if (mountedRef.current && detailRequest.current === request) setErr(describeError(error)); })
+      .finally(() => { if (mountedRef.current && detailRequest.current === request) setLoading(false); });
   }, [itemId]);
 
   useEffect(() => {

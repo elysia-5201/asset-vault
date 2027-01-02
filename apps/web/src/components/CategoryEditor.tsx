@@ -7,9 +7,10 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { CategoryEvidenceHit, CategoryNode, CategoryRefSource } from "@core/contracts";
 import {
-  acceptCategorySuggestion, categoryApiMessage, dismissCategorySuggestion, getCategories,
-  isCategoryApiMissing, reclassifyCategories, setItemCategory,
+  acceptCategorySuggestion, categoryApiMessage, describeError, dismissCategorySuggestion, getCategories,
+  isCategoryApiMissing, reclassifyCategories, setItemCategory, undoOperation,
 } from "../api";
+import type { ToastAction } from "./ui";
 import type { CategoryConfig, ItemDetailWeb } from "../types";
 import { useI18n } from "../i18n";
 import { tCore, useCoreT } from "../i18n/modules/categories_core";
@@ -101,7 +102,7 @@ function formatLocalizedReason(
 
 export function CategoryEditor(props: {
   detail: ItemDetailWeb;
-  onToast: (kind: "ok" | "bad" | "info", text: string) => void;
+  onToast: (kind: "ok" | "bad" | "info", text: string, action?: ToastAction) => void;
   /** 保存 / 采纳 / 忽略 / 重新推断成功：重拉详情 + 通知列表刷新 */
   onSaved: () => void;
   onBusy?: (b: boolean) => void;
@@ -186,11 +187,30 @@ export function CategoryEditor(props: {
   );
   const accept = () => run(acceptCategorySuggestion(itemId), tc2("catEdit.accepted"), tc2("catEdit.acceptAction"));
   const dismiss = () => run(dismissCategorySuggestion(itemId), tc2("catEdit.dismissed"), tc2("catEdit.dismissAction"));
-  const resuggest = () => run(
-    reclassifyCategories({ itemIds: [itemId], apply: true }),
-    tc2("catEdit.resuggested"),
-    tc2("catEdit.resuggestAction"),
-  );
+  const resuggest = () => {
+    setBusy(true); props.onBusy?.(true);
+    reclassifyCategories({ itemIds: [itemId], apply: true })
+      .then((res) => {
+        const undoAction: ToastAction | undefined = res.undoId
+          ? {
+              label: tc2("batch.undo"),
+              onClick: async () => {
+                try {
+                  await undoOperation(res.undoId!);
+                  props.onSaved();
+                  props.onToast("ok", tc2("app.undone", { label: tc2("catEdit.resuggestAction") }));
+                } catch (e) {
+                  props.onToast("bad", describeError(e));
+                }
+              },
+            }
+          : undefined;
+        props.onToast("ok", tc2("catEdit.resuggested"), undoAction);
+        props.onSaved();
+      })
+      .catch((e) => props.onToast("bad", categoryApiMessage(e, tc2("catEdit.resuggestAction"))))
+      .finally(() => { setBusy(false); props.onBusy?.(false); });
+  };
 
   const src = cat?.source ?? null;
   const evRows = evidenceRows(cat?.evidence ?? null, tc);

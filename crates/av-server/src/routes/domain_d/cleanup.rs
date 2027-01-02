@@ -1327,24 +1327,52 @@ async fn post_safe_cleanup_execute(
                 continue;
             }
         }
-        let mut conn = state.db.conn()?;
-        let tx = conn.transaction()?;
-        let keeper_path: Option<String> = tx
-            .query_row(
+        let keeper_path: Option<String> = {
+            let conn = state.db.conn()?;
+            conn.query_row(
                 "SELECT a.path FROM assets a JOIN items i ON i.id = a.item_id \
                  WHERE a.id = ?1 AND a.status = 'present' AND i.status <> 'trashed' \
                    AND a.size = ?2 AND LOWER(a.sha256) = ?3",
                 params![snap.keeper_id, snap.size, snap.sha256],
                 |r| r.get(0),
             )
-            .optional()?;
-        let keeper_verified = keeper_path.as_deref().is_some_and(|kp| {
-            matches!(
-                sha256_file(std::path::Path::new(kp)),
-                Ok((k_sha, k_bytes)) if k_bytes as i64 == snap.size && k_sha == snap.sha256
-            )
-        });
+            .optional()?
+        };
+        let keeper_verified = match keeper_path.clone() {
+            Some(kp) => {
+                let exp_size = snap.size;
+                let exp_sha = snap.sha256.clone();
+                tokio::task::spawn_blocking(move || {
+                    matches!(
+                        sha256_file(std::path::Path::new(&kp)),
+                        Ok((k_sha, k_bytes)) if k_bytes as i64 == exp_size && k_sha == exp_sha
+                    )
+                })
+                .await
+                .unwrap_or(false)
+            }
+            None => false,
+        };
         if !keeper_verified {
+            results.push(json!({
+                "assetId": id, "ok": false, "reasonCode": "duplicate_evidence_changed",
+                "reason": "要保留的副本在磁盘上不存在、已变更或内容不符，已中止清理以防丢失唯一副本"
+            }));
+            continue;
+        }
+        let mut conn = state.db.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let keeper_still_valid: bool = tx
+            .query_row(
+                "SELECT 1 FROM assets a JOIN items i ON i.id = a.item_id \
+                 WHERE a.id = ?1 AND a.status = 'present' AND i.status <> 'trashed' \
+                   AND a.size = ?2 AND LOWER(a.sha256) = ?3 AND a.path = ?4",
+                params![snap.keeper_id, snap.size, snap.sha256, keeper_path.as_deref().unwrap_or("")],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !keeper_still_valid {
             results.push(json!({
                 "assetId": id, "ok": false, "reasonCode": "duplicate_evidence_changed",
                 "reason": "要保留的副本在磁盘上不存在、已变更或内容不符，已中止清理以防丢失唯一副本"
@@ -1387,6 +1415,7 @@ async fn post_safe_cleanup_execute(
             params![now_iso(), payload.to_string()],
         )?;
         let undo_id = tx.last_insert_rowid();
+        crate::routes::domain_a::common::prune_undo_operations(&tx);
         write_audit_log(
             &tx,
             "user",
