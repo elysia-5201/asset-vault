@@ -604,27 +604,38 @@ pub(super) async fn record_rollback_note(
     if action != "rollback" && action != "redo" {
         return Err(ApiError(AppError::invalid("action 必须是 rollback 或 redo")));
     }
-    let snapshot_id = body
+    let sanitize_meta = |raw: &str, max_chars: usize| -> String {
+        raw.chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect::<String>()
+            .trim()
+            .chars()
+            .take(max_chars)
+            .collect()
+    };
+    let snapshot_id_owned = body
         .get("snapshotId")
         .and_then(|v| v.as_str())
-        .map(str::trim)
+        .map(|s| sanitize_meta(s, 128))
         .filter(|s| !s.is_empty())
         .ok_or_else(|| AppError::invalid("缺少 snapshotId"))?;
-    let snapshot_name = body
+    let snapshot_id = snapshot_id_owned.as_str();
+    let snapshot_name_owned = body
         .get("snapshotName")
         .and_then(|v| v.as_str())
-        .map(str::trim)
+        .map(|s| sanitize_meta(s, 200))
         .filter(|s| !s.is_empty())
-        .unwrap_or(snapshot_id);
+        .unwrap_or_else(|| snapshot_id_owned.clone());
+    let snapshot_name = snapshot_name_owned.as_str();
     let backup_snapshot_id = body
         .get("backupSnapshotId")
         .and_then(|v| v.as_str())
-        .map(str::trim)
+        .map(|s| sanitize_meta(s, 128))
         .filter(|s| !s.is_empty());
     let backup_snapshot_name = body
         .get("backupSnapshotName")
         .and_then(|v| v.as_str())
-        .map(str::trim)
+        .map(|s| sanitize_meta(s, 200))
         .filter(|s| !s.is_empty());
     let locale = body
         .get("locale")

@@ -481,6 +481,30 @@ async fn post_ownership_split(
         })
         .collect();
 
+    // 0. Guard same-item invariant on asset_version_links: reject splitting only one endpoint of a version link
+    {
+        let mut qv = id_vals.clone();
+        qv.extend(id_vals.iter().cloned());
+        qv.extend(id_vals.iter().cloned());
+        qv.extend(id_vals.iter().cloned());
+        let has_partial_link: bool = tx
+            .query_row(
+                &format!(
+                    "SELECT 1 FROM asset_version_links                      WHERE (asset_a_id IN ({ph}) AND asset_b_id NOT IN ({ph}))                         OR (asset_b_id IN ({ph}) AND asset_a_id NOT IN ({ph}))                      LIMIT 1"
+                ),
+                rusqlite::params_from_iter(qv.iter()),
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if has_partial_link {
+            return Err(ApiError(
+                AppError::conflict("选中的文件与未选中文件存在版本关联，请将同一组版本文件一起拆分或先解除版本关联")
+                    .with_details(json!({ "code": "PARTIAL_VERSION_LINK_SPLIT" })),
+            ));
+        }
+    }
+
     // 1. Move assets first (must precede asset_version_links in both forward and undo order)
     tx.execute(
         &format!("UPDATE assets SET item_id=? WHERE id IN ({ph})"),

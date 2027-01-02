@@ -751,9 +751,9 @@ pub async fn post_category_review(
                         "before": Value::Null,
                         "after": { "source": src },
                     }));
+                    changed = true;
                 }
             }
-            changed = true;
         }
         if changed {
             updated += 1;
@@ -1057,7 +1057,7 @@ pub async fn batch_item_tags(
     if tag_exists.is_none() {
         return Err(ApiError(AppError::not_found("标签不存在")));
     }
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let mut updated = 0usize;
     let mut failed = Vec::new();
     let mut undo_changes = Vec::new();
