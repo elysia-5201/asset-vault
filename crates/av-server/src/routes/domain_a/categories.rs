@@ -916,6 +916,10 @@ pub async fn reclassify_categories(
                 let after_snap = snapshot_item_reclassify(&tx, *item_id);
                 if let (Some(b), Some(a)) = (before_snap, after_snap) {
                     if b != a {
+                        if !out.applied {
+                            sync_items_fts(&tx, *item_id);
+                        }
+                        crate::routes::domain_a::common::mark_search_dirty(&tx, *item_id);
                         undo_changes.push(json!({
                             "table": "items",
                             "key": { "id": item_id },

@@ -251,6 +251,10 @@ pub async fn batch_set_universal(
             let after = snap_item(&tx, *id);
             if let (Some(b), Some(a)) = (before, after) {
                 if b != a {
+                    if b.get("status") != a.get("status") {
+                        sync_items_fts(&tx, *id);
+                    }
+                    crate::routes::domain_a::common::mark_search_dirty(&tx, *id);
                     undo_changes.push(json!({
                         "table": "items",
                         "key": { "id": id },

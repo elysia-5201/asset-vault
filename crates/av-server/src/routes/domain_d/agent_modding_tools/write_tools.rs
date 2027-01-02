@@ -154,9 +154,8 @@ foreach (var line in pairsRaw.Split('\n')) {{
 }}
 if (validChanges.Count == 0) return "ERR:NO_MATCHING_BLENDSHAPES:" + string.Join(", ", missingNames);
 
-Undo.IncrementCurrentGroup();
-Undo.SetCurrentGroupName("AssetVault: Modify BlendShapes");
-var undoGroup = Undo.GetCurrentGroup();
+var undoGroupBefore = Undo.GetCurrentGroup();
+int undoGroup = undoGroupBefore;
 if (modeStr == "ma_shape_changer") {{
     System.Type scType = null;
     foreach (var asm in System.AppDomain.CurrentDomain.GetAssemblies()) {{
@@ -176,11 +175,14 @@ if (modeStr == "ma_shape_changer") {{
         }}
         if (hTr != null) holder = hTr.gameObject;
     }}
+    Undo.IncrementCurrentGroup();
+    Undo.SetCurrentGroupName("AssetVault: Modify BlendShapes");
+    undoGroup = Undo.GetCurrentGroup();
     var comp = holder.GetComponent(scType);
     if (comp == null) comp = Undo.AddComponent(holder, scType);
     var so = new SerializedObject(comp);
     var shapesProp = so.FindProperty("m_shapes") ?? so.FindProperty("Shapes");
-    if (shapesProp == null) return "ERR:MA_SHAPES_PROP_NOT_FOUND";
+    if (shapesProp == null) {{ Undo.RevertAllDownToGroup(undoGroupBefore); return "ERR:MA_SHAPES_PROP_NOT_FOUND"; }}
     var smrRelPath = AnimationUtility.CalculateTransformPath(targetSmr.transform, targetGo.transform);
     foreach (var kv in validChanges) {{
         int existingIdx = -1;
@@ -215,6 +217,9 @@ if (modeStr == "ma_shape_changer") {{
     so.ApplyModifiedProperties();
     EditorUtility.SetDirty(comp);
 }} else {{
+    Undo.IncrementCurrentGroup();
+    Undo.SetCurrentGroupName("AssetVault: Modify BlendShapes");
+    undoGroup = Undo.GetCurrentGroup();
     Undo.RecordObject(targetSmr, "AssetVault Modify BlendShapes");
     foreach (var kv in validChanges) {{
         int idx = targetSmr.sharedMesh.GetBlendShapeIndex(kv.Key);
@@ -227,7 +232,7 @@ if (modeStr == "ma_shape_changer") {{
 Undo.CollapseUndoOperations(undoGroup);
 UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(UnityEngine.SceneManagement.SceneManager.GetActiveScene());
 if (missingNames.Count > 0) sb.AppendLine("SKIPPED_NOT_FOUND:" + string.Join(", ", missingNames));
-sb.Append("\n__AV_UNDO_GROUP__:" + undoGroup + "|AssetVault: Modify BlendShapes");
+sb.Append("\n__AV_UNDO_GROUP__:" + undoGroupBefore + "|AssetVault: Modify BlendShapes");
 return sb.ToString();
 "#
             );
@@ -341,9 +346,8 @@ float floatVal = {float_val:.4}f;
 
 var sb = new System.Text.StringBuilder();
 var dirtyMats = new System.Collections.Generic.HashSet<Material>();
-Undo.IncrementCurrentGroup();
-Undo.SetCurrentGroupName("AssetVault: Fix Materials");
-var undoGroup = Undo.GetCurrentGroup();
+var undoGroupBefore = Undo.GetCurrentGroup();
+int undoGroup = undoGroupBefore;
 if (act == "unify_anchor_override") {{
     Transform anchorTr = null;
     var anim = targetGo.GetComponent<Animator>();
@@ -359,6 +363,9 @@ if (act == "unify_anchor_override") {{
         }}
     }}
     if (anchorTr == null) return "ERR:ANCHOR_BONE_NOT_FOUND:" + boneNeedle;
+    Undo.IncrementCurrentGroup();
+    Undo.SetCurrentGroupName("AssetVault: Fix Materials");
+    undoGroup = Undo.GetCurrentGroup();
     int updated = 0;
     foreach (var rend in targetGo.GetComponentsInChildren<Renderer>(true)) {{
         if (rend.probeAnchor == anchorTr) continue;
@@ -371,6 +378,9 @@ if (act == "unify_anchor_override") {{
 }} else if (act == "fix_pink_liltoon") {{
     var lil = Shader.Find("lilToon");
     if (lil == null) return "ERR:LILTOON_SHADER_NOT_FOUND (请先通过 VCC 安装 lilToon)";
+    Undo.IncrementCurrentGroup();
+    Undo.SetCurrentGroupName("AssetVault: Fix Materials");
+    undoGroup = Undo.GetCurrentGroup();
     int fixedCount = 0;
     var seen = new System.Collections.Generic.HashSet<int>();
     foreach (var rend in targetGo.GetComponentsInChildren<Renderer>(true)) {{
@@ -389,6 +399,9 @@ if (act == "unify_anchor_override") {{
     sb.AppendLine("TOTAL_FIXED:" + fixedCount);
 }} else if (act == "set_material_property") {{
     if (string.IsNullOrEmpty(propName)) return "ERR:PROPERTY_NAME_REQUIRED";
+    Undo.IncrementCurrentGroup();
+    Undo.SetCurrentGroupName("AssetVault: Fix Materials");
+    undoGroup = Undo.GetCurrentGroup();
     int updated = 0;
     var seen = new System.Collections.Generic.HashSet<int>();
     foreach (var rend in targetGo.GetComponentsInChildren<Renderer>(true)) {{
@@ -419,7 +432,7 @@ if (act == "unify_anchor_override") {{
 foreach (var m in dirtyMats) AssetDatabase.SaveAssetIfDirty(m);
 Undo.CollapseUndoOperations(undoGroup);
 UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(UnityEngine.SceneManagement.SceneManager.GetActiveScene());
-sb.Append("\n__AV_UNDO_GROUP__:" + undoGroup + "|AssetVault: Fix Materials");
+sb.Append("\n__AV_UNDO_GROUP__:" + undoGroupBefore + "|AssetVault: Fix Materials");
 return sb.ToString();
 "#
             );
@@ -542,9 +555,8 @@ if (!string.IsNullOrEmpty(targetNeedle)) {{
     subject = tr.gameObject;
 }}
 
-Undo.IncrementCurrentGroup();
-Undo.SetCurrentGroupName("AssetVault: Setup Modular Avatar");
-var undoGroup = Undo.GetCurrentGroup();
+var undoGroupBefore = Undo.GetCurrentGroup();
+int undoGroup = undoGroupBefore;
 string resultMsg = null;
 if (act == "merge_armature") {{
     var maType = findType("nadena.dev.modular_avatar.core.ModularAvatarMergeArmature");
@@ -559,6 +571,9 @@ if (act == "merge_armature") {{
     }}
     if (avatarArmature == null) return "ERR:AVATAR_ARMATURE_NOT_FOUND";
     var outfitArm = subject.transform.Find("Armature");
+    Undo.IncrementCurrentGroup();
+    Undo.SetCurrentGroupName("AssetVault: Setup Modular Avatar");
+    undoGroup = Undo.GetCurrentGroup();
     var attachGo = outfitArm != null ? outfitArm.gameObject : subject;
     var comp = attachGo.GetComponent(maType);
     if (comp == null) comp = Undo.AddComponent(attachGo, maType);
@@ -577,6 +592,9 @@ if (act == "merge_armature") {{
     var instType = findType("nadena.dev.modular_avatar.core.ModularAvatarMenuInstaller");
     if (miType == null || otType == null) return "ERR:MODULAR_AVATAR_NOT_INSTALLED";
 
+    Undo.IncrementCurrentGroup();
+    Undo.SetCurrentGroupName("AssetVault: Setup Modular Avatar");
+    undoGroup = Undo.GetCurrentGroup();
     var toggleName = string.IsNullOrEmpty(menuLabel) ? subject.name : menuLabel;
     var holderGo = new GameObject(toggleName);
     Undo.RegisterCreatedObjectUndo(holderGo, "AssetVault Create MA Object Toggle");
@@ -603,7 +621,7 @@ if (act == "merge_armature") {{
     var ot = Undo.AddComponent(holderGo, otType);
     var otSo = new SerializedObject(ot);
     var objs = otSo.FindProperty("m_objects") ?? otSo.FindProperty("Objects");
-    if (objs == null || !objs.isArray) return "ERR:MA_OBJECT_TOGGLE_PROP_NOT_FOUND";
+    if (objs == null || !objs.isArray) {{ Undo.RevertAllDownToGroup(undoGroupBefore); return "ERR:MA_OBJECT_TOGGLE_PROP_NOT_FOUND"; }}
     objs.InsertArrayElementAtIndex(0);
     var el = objs.GetArrayElementAtIndex(0);
     var objRef = el.FindPropertyRelative("Object");
@@ -629,6 +647,9 @@ if (act == "merge_armature") {{
         boneTr = anim.GetBoneTransform(hb);
     }}
     if (boneTr == null) return "ERR:HUMANOID_BONE_NOT_FOUND:" + boneNeedle;
+    Undo.IncrementCurrentGroup();
+    Undo.SetCurrentGroupName("AssetVault: Setup Modular Avatar");
+    undoGroup = Undo.GetCurrentGroup();
     var comp = subject.GetComponent(bpType);
     if (comp == null) comp = Undo.AddComponent(subject, bpType);
     Undo.RecordObject(comp, "AssetVault Configure MA Bone Proxy");
@@ -657,11 +678,14 @@ if (act == "merge_armature") {{
         }}
     }}
     if (anchorTr == null) return "ERR:ANCHOR_BONE_NOT_FOUND:" + boneNeedle;
+    Undo.IncrementCurrentGroup();
+    Undo.SetCurrentGroupName("AssetVault: Setup Modular Avatar");
+    undoGroup = Undo.GetCurrentGroup();
     var comp = subject.GetComponent(msType);
     if (comp == null) comp = Undo.AddComponent(subject, msType);
     var so = new SerializedObject(comp);
     var pa = so.FindProperty("ProbeAnchor") ?? so.FindProperty("probeAnchor");
-    if (pa == null) return "ERR:MA_PROBE_ANCHOR_PROP_NOT_FOUND";
+    if (pa == null) {{ Undo.RevertAllDownToGroup(undoGroupBefore); return "ERR:MA_PROBE_ANCHOR_PROP_NOT_FOUND"; }}
     var rp = pa.FindPropertyRelative("referencePath");
     if (rp != null) rp.stringValue = AnimationUtility.CalculateTransformPath(anchorTr, targetGo.transform);
     var inheritPA = so.FindProperty("InheritProbeAnchor") ?? so.FindProperty("inheritProbeAnchor");
@@ -674,7 +698,7 @@ if (act == "merge_armature") {{
 }}
 Undo.CollapseUndoOperations(undoGroup);
 UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(UnityEngine.SceneManagement.SceneManager.GetActiveScene());
-return resultMsg + "\n__AV_UNDO_GROUP__:" + undoGroup + "|AssetVault: Setup Modular Avatar";
+return resultMsg + "\n__AV_UNDO_GROUP__:" + undoGroupBefore + "|AssetVault: Setup Modular Avatar";
 "#,
                 def_on = if default_on { "true" } else { "false" }
             );

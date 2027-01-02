@@ -609,7 +609,7 @@ export const {
   "ag.changelogTmRedoOk": { "zh-CN": "已撤销回滚，工程恢复至「{name}」", "en-US": "Rollback undone; project restored to \"{name}\"", "ja-JP": "復元を取り消し、「{name}」へ戻しました" },
   "ag.changelogSceneDirtyWarn": { "zh-CN": "拍摄快照时 Unity 场景有未保存改动（快照仅含已落盘文件）", "en-US": "Active Unity scene had unsaved changes when snapshot was taken (disk files only)", "ja-JP": "スナップショット作成時に Unity シーンに未保存の変更がありました（ディスク上のファイルのみ保存）" },
   "ag.changelogUndoGroupBtn": { "zh-CN": "轻量撤销 (Unity Ctrl+Z)", "en-US": "Quick Undo (Unity Ctrl+Z)", "ja-JP": "軽量元に戻す (Unity Ctrl+Z)" },
-  "ag.changelogUndoGroupTip": { "zh-CN": "通过 Unity 撤销栈回退本轮场景/组件改动（不重导工程）", "en-US": "Revert this turn's scene/component edits via Unity Undo stack (instant)", "ja-JP": "Unity の Undo スタックでこのターンの変更を即座に元に戻します" },
+  "ag.changelogUndoGroupTip": { "zh-CN": "通过 Unity 撤销栈回退本轮场景/组件内存改动（已落盘的 .mat 材质文件请用时间机器回滚）", "en-US": "Revert this turn's in-memory scene/component edits via Unity Undo stack (use Time Machine for saved .mat disk files)", "ja-JP": "Unity の Undo スタックでシーン/コンポーネントの変更を戻します（保存済み .mat ファイルはタイムマシンで復元してください）" },
   "ag.changelogUndoGroupConfirm": { "zh-CN": "确认回退 Unity 撤销栈至本轮修改前（Group #{group}）？这会撤销该组及之后的所有未保存编辑器操作。", "en-US": "Revert Unity Undo stack to before this turn (Group #{group})? This undoes that group and any subsequent editor actions.", "ja-JP": "Unity の Undo スタックをこの変更前（Group #{group}）まで戻しますか？以降の操作も取り消されます。" },
   "ag.changelogUndoGroupOk": { "zh-CN": "已通过 Unity 撤销栈回退至 Group #{group}", "en-US": "Reverted Unity Undo stack to Group #{group}", "ja-JP": "Unity の Undo スタックを Group #{group} まで戻しました" },
   "ag.changelogUndoGroupErr": { "zh-CN": "Unity 轻量撤销失败：{err}", "en-US": "Unity quick undo failed: {err}", "ja-JP": "Unity 軽量元に戻すに失敗: {err}" },

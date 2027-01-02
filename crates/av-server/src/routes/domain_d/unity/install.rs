@@ -2177,9 +2177,10 @@ pub async fn post_unity_undo_group(
     let proj_guard = build_project_path_guard_csharp(&proj_b64);
     let code = format!(
         r#"{proj_guard}
+if (UnityEditor.EditorApplication.isCompiling || UnityEditor.EditorApplication.isUpdating || UnityEditor.EditorApplication.isPlayingOrWillChangePlaymode) return "UNITY_BUSY";
 var prevGroup = UnityEditor.Undo.GetCurrentGroup();
 var targetGroup = {target_group};
-if (prevGroup < targetGroup) return "UNDO_GROUP_STALE|" + prevGroup;
+if (prevGroup <= targetGroup) return "UNDO_GROUP_STALE|" + prevGroup;
 UnityEditor.Undo.RevertAllDownToGroup(targetGroup);
 var scene = UnityEngine.SceneManagement.SceneManager.GetActiveScene();
 if (scene.IsValid()) UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(scene);
@@ -2199,6 +2200,13 @@ return "OK|" + prevGroup + "|" + UnityEditor.Undo.GetCurrentGroup();
         return Err(ApiError(AppError::new(
             "PROJECT_MISMATCH",
             "当前打开的 Unity 工程与对话绑定的工程不一致，已拦截撤销操作。",
+            409,
+        )));
+    }
+    if trimmed == "UNITY_BUSY" {
+        return Err(ApiError(AppError::new(
+            "UNITY_BUSY",
+            "Unity 正在编译、刷新或处于 Play Mode，请等待完成后再撤销。",
             409,
         )));
     }

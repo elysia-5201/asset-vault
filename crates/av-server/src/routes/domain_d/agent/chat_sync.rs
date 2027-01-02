@@ -327,7 +327,7 @@ pub(super) async fn chat_in_thread(
                     let snap_name = auto_snapshot_default_name(locale);
                     let snap_note = format!("Auto snapshot before AI tool `{fn_name}`");
                     let t_snap = Instant::now();
-                    let scene_dirty = probe_unity_scene_dirty(&state).await;
+                    let scene_dirty = probe_unity_scene_dirty(&state, spp).await;
                     match crate::routes::domain_b::timeline::create_ai_prewrite_snapshot(
                         &state,
                         spp,
@@ -619,15 +619,16 @@ pub(super) fn auto_snapshot_blocked_summary(locale: &str, err_msg: &str) -> Stri
     }
 }
 
-pub(super) async fn probe_unity_scene_dirty(state: &AppState) -> bool {
+pub(super) async fn probe_unity_scene_dirty(state: &AppState, project_path: &str) -> bool {
     let plan = crate::routes::domain_d::common::unity_endpoint_plan(&state.db);
     let mut client = crate::routes::domain_d::common::UnityMcpClient::new(plan.urls, 3_000);
+    let guard = crate::routes::domain_d::common::unity_project_guard(project_path);
+    let code = format!(
+        "{guard}\nvar sc = UnityEngine.SceneManagement.SceneManager.GetActiveScene(); return (sc.IsValid() && sc.isDirty) ? \"DIRTY\" : \"CLEAN\";"
+    );
     let fut = async {
         client.connect().await.ok()?;
-        client
-            .csharp(r#"var sc = UnityEngine.SceneManagement.SceneManager.GetActiveScene(); return (sc.IsValid() && sc.isDirty) ? "DIRTY" : "CLEAN";"#)
-            .await
-            .ok()
+        client.csharp(&code).await.ok()
     };
     match tokio::time::timeout(std::time::Duration::from_secs(3), fut).await {
         Ok(Some(out)) => out.trim() == "DIRTY",

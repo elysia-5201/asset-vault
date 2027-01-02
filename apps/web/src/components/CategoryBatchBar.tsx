@@ -302,8 +302,9 @@ export function CategoryBatchBar(props: {
       const r = await batchSetItemUniversal({ itemIds: ids, isUniversal });
       setHistoryVersion((v) => v + 1);
       setFailed(r.failed);
+      const universalLabel = tc2(isUniversal ? "batch.universalToastOn" : "batch.universalToastOff", { ok: r.updated, req: r.requested });
       const undoAction: ToastAction | undefined = r.updated > 0 && r.undoId && props.onUndoById
-        ? { label: tc2("batch.undo"), onClick: () => props.onUndoById!(r.undoId!) }
+        ? { label: tc2("batch.undo"), onClick: () => props.onUndoById!(r.undoId!, universalLabel) }
         : undefined;
       props.onToast(
         r.failed.length ? "bad" : "ok",

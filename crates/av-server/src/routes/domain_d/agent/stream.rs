@@ -1437,7 +1437,7 @@ pub(super) async fn chat_in_thread_stream(
                                 let snap_name = super::chat_sync::auto_snapshot_default_name(locale);
                                 let snap_note = format!("Auto snapshot before AI tool `{fn_name}`");
                                 let t_snap = Instant::now();
-                                let scene_dirty = super::chat_sync::probe_unity_scene_dirty(&state).await;
+                                let scene_dirty = super::chat_sync::probe_unity_scene_dirty(&state, spp).await;
                                 let snap_res =
                                     crate::routes::domain_b::timeline::create_ai_prewrite_snapshot(
                                         &state,

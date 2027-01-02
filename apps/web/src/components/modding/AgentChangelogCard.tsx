@@ -120,6 +120,7 @@ export function AgentChangelogCard(props: AgentChangelogCardProps) {
   const [rollingBack, setRollingBack] = useState(false);
   const [confirmUndoGroup, setConfirmUndoGroup] = useState(false);
   const [undoingGroup, setUndoingGroup] = useState(false);
+  const undoGroupBusyRef = useRef(false);
 
   const [tmPhase, setTmPhase] = useState<TmRollbackPhase>("idle");
   const [tmMode, setTmMode] = useState<TmActionMode>("rollback");
@@ -156,14 +157,20 @@ export function AgentChangelogCard(props: AgentChangelogCardProps) {
     setTmStatusText("");
   }, [tmProjectId, tmSnapshotId]);
 
+  useEffect(() => {
+    setConfirmUndoGroup(false);
+  }, [changelog.firstUndoGroup]);
+
   const handleUndoUnityGroup = async () => {
-    if (changelog.firstUndoGroup === null || undoingGroup || !unityConnected || !projectPath.trim()) return;
+    if (changelog.firstUndoGroup === null || undoGroupBusyRef.current || undoingGroup || !unityConnected || !projectPath.trim()) return;
+    undoGroupBusyRef.current = true;
     setUndoingGroup(true);
     try {
       const res = await undoUnityGroup({
         group: changelog.firstUndoGroup,
         projectPath: projectPath.trim(),
       });
+      if (!mountedRef.current) return;
       setConfirmUndoGroup(false);
       onToast("ok", tw("ag.changelogUndoGroupOk", { group: res.revertedToGroup }));
       if (activeThreadId) {
@@ -181,8 +188,11 @@ export function AgentChangelogCard(props: AgentChangelogCardProps) {
           .catch(() => { /* best-effort */ });
       }
     } catch (e) {
-      onToast("bad", tw("ag.changelogUndoGroupErr", { err: describeError(e) }));
+      if (mountedRef.current) {
+        onToast("bad", tw("ag.changelogUndoGroupErr", { err: describeError(e) }));
+      }
     } finally {
+      undoGroupBusyRef.current = false;
       if (mountedRef.current) setUndoingGroup(false);
     }
   };

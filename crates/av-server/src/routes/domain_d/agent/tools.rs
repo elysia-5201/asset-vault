@@ -1194,6 +1194,7 @@ while (existingNames.Contains(backupName)) {{
     backupName = baseBackupName + "_" + suffix;
     suffix++;
 }}
+var undoGroupBefore = Undo.GetCurrentGroup();
 Undo.IncrementCurrentGroup();
 Undo.SetCurrentGroupName("AssetVault: Backup Avatar");
 var undoGroup = Undo.GetCurrentGroup();
@@ -1209,7 +1210,7 @@ return "OK|"
     + System.Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(origName)) + "|"
     + System.Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(backupName)) + "|"
     + System.Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(scenePath)) + "|"
-    + undoGroup + "|"
+    + undoGroupBefore + "|"
     + System.Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes("AssetVault: Backup Avatar"));
 "#
             );
