@@ -591,6 +591,118 @@ pub(super) async fn list_messages(
     })))
 }
 
+pub(super) async fn record_rollback_note(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let action = body
+        .get("action")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("rollback");
+    if action != "rollback" && action != "redo" {
+        return Err(ApiError(AppError::invalid("action 必须是 rollback 或 redo")));
+    }
+    let snapshot_id = body
+        .get("snapshotId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::invalid("缺少 snapshotId"))?;
+    let snapshot_name = body
+        .get("snapshotName")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(snapshot_id);
+    let backup_snapshot_id = body
+        .get("backupSnapshotId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let backup_snapshot_name = body
+        .get("backupSnapshotName")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let locale = body
+        .get("locale")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("zh-CN");
+
+    let content = match (action, locale) {
+        ("redo", l) if l.starts_with("en") => format!(
+            "[Time Machine Redo] The user undid the previous rollback and restored the project to pre-restore backup \"{snapshot_name}\" (snapshotId: {snapshot_id}). Project files on disk now match that state."
+        ),
+        ("redo", l) if l.starts_with("ja") => format!(
+            "[Time Machine Redo] ユーザーは直前のロールバックを取り消し、復元前バックアップ「{snapshot_name}」（snapshotId: {snapshot_id}）へ戻しました。ディスク上のプロジェクトファイルはこの状態になっています。"
+        ),
+        ("redo", _) => format!(
+            "[Time Machine Redo] 用户撤销了刚才的回滚，已将工程恢复至恢复前备份「{snapshot_name}」（snapshotId: {snapshot_id}）。当前磁盘上的工程文件已回到该状态。"
+        ),
+        (_, l) if l.starts_with("en") => format!(
+            "[Time Machine Rollback] The user rolled back the Unity project on disk to snapshot \"{snapshot_name}\" (snapshotId: {snapshot_id}). Any prior file edits after this snapshot have been reverted; re-read affected files before making further changes."
+        ),
+        (_, l) if l.starts_with("ja") => format!(
+            "[Time Machine Rollback] ユーザーはディスク上の Unity プロジェクトをスナップショット「{snapshot_name}」（snapshotId: {snapshot_id}）へロールバックしました。このスナップショット以降の変更は巻き戻されているため、次の操作前に対象ファイルを再確認してください。"
+        ),
+        _ => format!(
+            "[Time Machine Rollback] 用户已通过时间机器将磁盘上的 Unity 工程回滚至快照「{snapshot_name}」（snapshotId: {snapshot_id}）。该快照之后的文件写入均已撤销，后续操作前请先重新读取受影响的文件状态。"
+        ),
+    };
+
+    let meta = json!([{
+        "kind": "rollback_note",
+        "action": action,
+        "snapshotId": snapshot_id,
+        "snapshotName": snapshot_name,
+        "backupSnapshotId": backup_snapshot_id,
+        "backupSnapshotName": backup_snapshot_name,
+    }]);
+    let meta_str = meta.to_string();
+    let now = now_iso();
+
+    let mut conn = state.db.conn()?;
+    let tx = conn.transaction()?;
+    let exists: Option<i64> = tx
+        .query_row("SELECT id FROM agent_threads WHERE id = ?1", [id], |r| r.get(0))
+        .optional()?;
+    if exists.is_none() {
+        return Err(ApiError(AppError::not_found("对话不存在")));
+    }
+    tx.execute(
+        "INSERT INTO agent_messages(thread_id, role, content, tool_calls_json, created_at)          VALUES (?1, 'user', ?2, ?3, ?4)",
+        params![id, content, meta_str, now],
+    )?;
+    let msg_id = tx.last_insert_rowid();
+    tx.execute(
+        "UPDATE agent_threads SET updated_at = ?1 WHERE id = ?2",
+        params![now, id],
+    )?;
+    tx.commit()?;
+
+    let thread = thread_json(&conn, id)?;
+    Ok(Json(json!({
+        "ok": true,
+        "message": {
+            "id": msg_id,
+            "threadId": id,
+            "role": "user",
+            "content": content,
+            "thinking": Value::Null,
+            "toolCalls": meta,
+            "createdAt": now,
+            "attachments": [],
+            "promptTokens": 0,
+            "completionTokens": 0,
+            "reasoningTokens": 0,
+        },
+        "thread": thread,
+    })))
+}
+
 pub(super) async fn list_skills_handler(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let skills = agent_skills::list_skills(&state.data_dir);
     Ok(Json(json!({ "skills": skills })))

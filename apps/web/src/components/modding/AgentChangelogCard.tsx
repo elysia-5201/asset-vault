@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { ApiError, describeError, pingUnityAsset, restoreUnitySceneBackup } from "../../api";
+import { ApiError, describeError, pingUnityAsset, recordAgentRollbackNote, restoreUnitySceneBackup } from "../../api";
+import type { AgentMessage, AgentThread } from "../../types";
 import { useI18n } from "../../i18n";
 import { useWorkbenchT } from "../../i18n/modules/workbench";
 import {
@@ -8,17 +9,20 @@ import {
   type ProjectTimelineDiff,
   type ProjectTimelineJob,
 } from "../../project-timeline-api";
-import type { AgentChangelogSummary } from "./agentChangelog";
+import type { AgentChangelogSummary, TimeMachineSnapshotRef } from "./agentChangelog";
 
 export type AgentChangelogCardProps = {
   changelog: AgentChangelogSummary;
   defaultOpen: boolean;
   unityConnected: boolean;
   projectPath: string;
+  activeThreadId?: number | null;
+  onRollbackNoteRecorded?: (msg: AgentMessage, thread?: AgentThread) => void;
   onToast: (kind: "ok" | "bad" | "info", text: string) => void;
 };
 
 type TmRollbackPhase = "idle" | "comparing" | "confirming" | "restoring";
+type TmActionMode = "rollback" | "redo";
 
 const MAX_TIMELINE_POLL_MS = 5 * 60 * 1000;
 const MAX_TRANSIENT_POLL_ERRORS = 3;
@@ -106,8 +110,8 @@ function timelinePhaseLabel(
 }
 
 export function AgentChangelogCard(props: AgentChangelogCardProps) {
-  const { changelog, defaultOpen, unityConnected, projectPath, onToast } = props;
-  const { t } = useI18n();
+  const { changelog, defaultOpen, unityConnected, projectPath, activeThreadId, onRollbackNoteRecorded, onToast } = props;
+  const { t, locale } = useI18n();
   const tw = useWorkbenchT();
 
   const [open, setOpen] = useState(defaultOpen);
@@ -116,6 +120,9 @@ export function AgentChangelogCard(props: AgentChangelogCardProps) {
   const [rollingBack, setRollingBack] = useState(false);
 
   const [tmPhase, setTmPhase] = useState<TmRollbackPhase>("idle");
+  const [tmMode, setTmMode] = useState<TmActionMode>("rollback");
+  const [tmTargetSnap, setTmTargetSnap] = useState<TimeMachineSnapshotRef | null>(null);
+  const [redoSnap, setRedoSnap] = useState<TimeMachineSnapshotRef | null>(null);
   const [tmDiff, setTmDiff] = useState<ProjectTimelineDiff | null>(null);
   const [tmStatusText, setTmStatusText] = useState("");
   const tmAbortRef = useRef<AbortController | null>(null);
@@ -140,6 +147,9 @@ export function AgentChangelogCard(props: AgentChangelogCardProps) {
     tmAbortRef.current = null;
     tmBusyRef.current = false;
     setTmPhase("idle");
+    setTmMode("rollback");
+    setTmTargetSnap(null);
+    setRedoSnap(null);
     setTmDiff(null);
     setTmStatusText("");
   }, [tmProjectId, tmSnapshotId]);
@@ -216,17 +226,19 @@ export function AgentChangelogCard(props: AgentChangelogCardProps) {
     tmAbortRef.current = null;
     tmBusyRef.current = false;
     setTmPhase("idle");
+    setTmTargetSnap(null);
     setTmDiff(null);
     setTmStatusText("");
   };
 
-  const handlePreviewTmRollback = async () => {
-    const snap = changelog.timeMachineSnapshot;
+  const handlePreviewTmAction = async (mode: TmActionMode, snap: TimeMachineSnapshotRef | null) => {
     if (!snap || tmPhase !== "idle" || tmBusyRef.current || rollingBack) return;
     tmBusyRef.current = true;
     tmAbortRef.current?.abort();
     const controller = new AbortController();
     tmAbortRef.current = controller;
+    setTmMode(mode);
+    setTmTargetSnap(snap);
     setTmPhase("comparing");
     setTmDiff(null);
     setTmStatusText(tw("ag.changelogTmComparing"));
@@ -258,6 +270,7 @@ export function AgentChangelogCard(props: AgentChangelogCardProps) {
       if (!mountedRef.current || controller.signal.aborted) return;
       if (finalJob.state === "failed") {
         setTmPhase("idle");
+        setTmTargetSnap(null);
         setTmStatusText("");
         onToast(
           "bad",
@@ -270,6 +283,7 @@ export function AgentChangelogCard(props: AgentChangelogCardProps) {
       const diff = finalJob.result?.diff ?? null;
       if (!diff) {
         setTmPhase("idle");
+        setTmTargetSnap(null);
         setTmStatusText("");
         onToast(
           "bad",
@@ -279,6 +293,7 @@ export function AgentChangelogCard(props: AgentChangelogCardProps) {
       }
       if (diff.total === 0) {
         setTmPhase("idle");
+        setTmTargetSnap(null);
         setTmDiff(null);
         setTmStatusText("");
         onToast("info", tw("ag.changelogTmNoDiff", { name: snap.name }));
@@ -286,6 +301,7 @@ export function AgentChangelogCard(props: AgentChangelogCardProps) {
       }
       if (!diff.token) {
         setTmPhase("idle");
+        setTmTargetSnap(null);
         setTmStatusText("");
         onToast(
           "bad",
@@ -299,6 +315,7 @@ export function AgentChangelogCard(props: AgentChangelogCardProps) {
     } catch (e) {
       if (!mountedRef.current || controller.signal.aborted) return;
       setTmPhase("idle");
+      setTmTargetSnap(null);
       setTmDiff(null);
       setTmStatusText("");
       onToast("bad", tw("ag.changelogTmRollbackErr", { err: describeError(e) }));
@@ -310,9 +327,10 @@ export function AgentChangelogCard(props: AgentChangelogCardProps) {
     }
   };
 
-  const handleConfirmTmRollback = async () => {
-    const snap = changelog.timeMachineSnapshot;
+  const handleConfirmTmAction = async () => {
+    const snap = tmTargetSnap ?? changelog.timeMachineSnapshot;
     if (!snap || tmPhase !== "confirming" || !tmDiff?.token || tmBusyRef.current || rollingBack) return;
+    const actionMode = tmMode;
     tmBusyRef.current = true;
     tmAbortRef.current?.abort();
     const controller = new AbortController();
@@ -347,6 +365,7 @@ export function AgentChangelogCard(props: AgentChangelogCardProps) {
       if (!mountedRef.current || controller.signal.aborted) return;
       if (finalJob.state === "failed") {
         setTmPhase("idle");
+        setTmTargetSnap(null);
         setTmDiff(null);
         setTmStatusText("");
         onToast(
@@ -357,18 +376,48 @@ export function AgentChangelogCard(props: AgentChangelogCardProps) {
         );
         return;
       }
+      const restoredName = finalJob.result?.snapshot?.name || snap.name;
+      const backup = finalJob.result?.backup;
       setTmPhase("idle");
+      setTmTargetSnap(null);
       setTmDiff(null);
       setTmStatusText("");
-      onToast(
-        "ok",
-        tw("ag.changelogTmRollbackDone", {
-          name: finalJob.result?.snapshot?.name || snap.name,
-        }),
-      );
+      if (actionMode === "rollback") {
+        if (backup?.id) {
+          setRedoSnap({
+            projectId: snap.projectId,
+            snapshotId: backup.id,
+            name: backup.name,
+            files: backup.files,
+          });
+        }
+        onToast("ok", tw("ag.changelogTmRollbackDone", { name: restoredName }));
+      } else {
+        setRedoSnap(null);
+        onToast("ok", tw("ag.changelogTmRedoOk", { name: restoredName }));
+      }
+      if (activeThreadId && activeThreadId > 0) {
+        void recordAgentRollbackNote(activeThreadId, {
+          action: actionMode,
+          snapshotId: snap.snapshotId,
+          snapshotName: restoredName,
+          backupSnapshotId: backup?.id,
+          backupSnapshotName: backup?.name,
+          locale,
+        })
+          .then((res) => {
+            if (mountedRef.current && res.message) {
+              onRollbackNoteRecorded?.(res.message, res.thread);
+            }
+          })
+          .catch(() => {
+            // Non-blocking: rollback already succeeded on disk
+          });
+      }
     } catch (e) {
       if (!mountedRef.current || controller.signal.aborted) return;
       setTmPhase("idle");
+      setTmTargetSnap(null);
       setTmDiff(null);
       setTmStatusText("");
       onToast("bad", tw("ag.changelogTmRollbackErr", { err: describeError(e) }));
@@ -470,15 +519,28 @@ export function AgentChangelogCard(props: AgentChangelogCardProps) {
                   : tw("ag.changelogTmSnapLabelNoFiles", { name: tmSnap.name })}
               </span>
               {tmPhase === "idle" && (
-                <button
-                  type="button"
-                  className="btn tiny"
-                  disabled={rollingBack}
-                  title={tw("ag.changelogTmRollbackTip", { name: tmSnap.name })}
-                  onClick={() => void handlePreviewTmRollback()}
-                >
-                  ⏪ {tw("ag.changelogTmRollbackBtn")}
-                </button>
+                <div className="row wrap" style={{ gap: "6px" }}>
+                  <button
+                    type="button"
+                    className="btn tiny"
+                    disabled={rollingBack}
+                    title={tw("ag.changelogTmRollbackTip", { name: tmSnap.name })}
+                    onClick={() => void handlePreviewTmAction("rollback", tmSnap)}
+                  >
+                    ⏪ {tw("ag.changelogTmRollbackBtn")}
+                  </button>
+                  {redoSnap && (
+                    <button
+                      type="button"
+                      className="btn tiny ghost"
+                      disabled={rollingBack}
+                      title={tw("ag.changelogTmRedoTip", { name: redoSnap.name })}
+                      onClick={() => void handlePreviewTmAction("redo", redoSnap)}
+                    >
+                      ⏩ {tw("ag.changelogTmRedoBtn")}
+                    </button>
+                  )}
+                </div>
               )}
               <span
                 role="status"
@@ -518,8 +580,8 @@ export function AgentChangelogCard(props: AgentChangelogCardProps) {
               {tmPhase === "confirming" && tmDiff && (
                 <div className="agent-changelog-confirm">
                   <span className="agent-changelog-confirm-hint">
-                    {tw("ag.changelogTmConfirm", {
-                      name: tmSnap.name,
+                    {tw(tmMode === "redo" ? "ag.changelogTmRedoConfirm" : "ag.changelogTmConfirm", {
+                      name: (tmTargetSnap ?? tmSnap).name,
                       added: tmDiff.added,
                       modified: tmDiff.modified,
                       removed: tmDiff.removed,
@@ -529,7 +591,7 @@ export function AgentChangelogCard(props: AgentChangelogCardProps) {
                     type="button"
                     className="btn tiny danger"
                     disabled={rollingBack}
-                    onClick={() => void handleConfirmTmRollback()}
+                    onClick={() => void handleConfirmTmAction()}
                   >
                     {t("common.confirm")}
                   </button>

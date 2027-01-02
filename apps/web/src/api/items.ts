@@ -276,7 +276,7 @@ export function listUndoOperations(): Promise<{ operations: UndoOperation[] }> {
 export function undoOperation(id: number): Promise<{ undone: true; id: number; restored: number }> {
   return request("POST", "/undo/" + id, { confirm: true });
 }
-export function batchSetItemTags(body: { itemIds: number[]; tagId: number; mode: "add" | "remove" }): Promise<{ updated: number; requested: number; failed: { itemId: number; reason: string }[] }> {
+export function batchSetItemTags(body: { itemIds: number[]; tagId: number; mode: "add" | "remove" }): Promise<{ updated: number; requested: number; failed: { itemId: number; reason: string }[]; undoId?: number | null }> {
   return request("POST", "/items/tags/batch", body);
 }
 export function getCategoryReview(offset: number, signal?: AbortSignal): Promise<{

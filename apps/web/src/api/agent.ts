@@ -163,6 +163,20 @@ export function removeAgentQueuedFollowup(
   return request("DELETE", `/agent/threads/${threadId}/queue/${encodeURIComponent(qid)}`);
 }
 
+export function recordAgentRollbackNote(
+  threadId: number,
+  body: {
+    action: "rollback" | "redo";
+    snapshotId: string;
+    snapshotName?: string;
+    backupSnapshotId?: string;
+    backupSnapshotName?: string;
+    locale?: string;
+  },
+): Promise<{ ok: boolean; message: AgentMessage; thread?: AgentThread }> {
+  return request("POST", `/agent/threads/${threadId}/rollback-note`, body);
+}
+
 export function optimizeAgentPrompt(
   body: {
     draft: string;

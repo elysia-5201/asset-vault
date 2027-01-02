@@ -603,6 +603,10 @@ export const {
   "ag.changelogTmConfirm": { "zh-CN": "确认回滚至「{name}」？将恢复 +{added} / ~{modified} / -{removed} 处文件变动（自动留存恢复前备份，建议先关闭 Unity）", "en-US": "Restore to \"{name}\"? Reverts +{added} / ~{modified} / -{removed} file changes (auto-saves a pre-restore backup; close Unity first)", "ja-JP": "「{name}」へ復元しますか？+{added} / ~{modified} / -{removed} 件のファイル変更を戻します（復元前バックアップを自動作成、Unity を閉じてから実行推奨）" },
   "ag.changelogTmRollbackDone": { "zh-CN": "已通过时间机器回滚至「{name}」（已自动保存恢复前备份）", "en-US": "Rolled back project to \"{name}\" via Time Machine (pre-restore backup saved)", "ja-JP": "タイムマシンで「{name}」へ復元しました（復元前バックアップ保存済み）" },
   "ag.changelogTmRollbackErr": { "zh-CN": "时间机器回滚失败：{err}", "en-US": "Time Machine rollback failed: {err}", "ja-JP": "タイムマシン復元に失敗: {err}" },
+  "ag.changelogTmRedoBtn": { "zh-CN": "撤销此次回滚（重做）", "en-US": "Undo Rollback (Redo)", "ja-JP": "復元を取り消す（やり直し）" },
+  "ag.changelogTmRedoTip": { "zh-CN": "恢复至刚才回滚前自动保存的备份「{name}」", "en-US": "Restore the automatic pre-restore backup \"{name}\"", "ja-JP": "復元前に自動保存されたバックアップ「{name}」へ戻します" },
+  "ag.changelogTmRedoConfirm": { "zh-CN": "确认撤销刚才的回滚？将恢复至「{name}」（+{added} / ~{modified} / -{removed} 处文件变动）", "en-US": "Undo the previous rollback and restore \"{name}\"? (+{added} / ~{modified} / -{removed} file changes)", "ja-JP": "直前の復元を取り消して「{name}」へ戻しますか？（+{added} / ~{modified} / -{removed} 件のファイル変更）" },
+  "ag.changelogTmRedoOk": { "zh-CN": "已撤销回滚，工程恢复至「{name}」", "en-US": "Rollback undone; project restored to \"{name}\"", "ja-JP": "復元を取り消し、「{name}」へ戻しました" },
   "ag.sop.maOutfit.label": { "zh-CN": "MA 换装对齐", "en-US": "MA Outfit Align", "ja-JP": "MA 衣装フィット" },
   "ag.sop.maOutfit.desc": { "zh-CN": "检查素体与衣服骨骼缩放、配置 MergeArmature / ShapeChanger / MeshCutter 防穿模并统一 Anchor Override", "en-US": "Verify avatar/outfit armature scale, set up MergeArmature, ShapeChanger/MeshCutter anti-clipping, and unify Anchor Override", "ja-JP": "素体・衣装のボーン倍率確認、MergeArmature・ShapeChanger/MeshCutter 貫通対策、Anchor Override 統一を実行" },
   "ag.sop.maOutfit.prompt": {

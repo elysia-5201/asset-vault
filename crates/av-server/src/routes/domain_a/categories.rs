@@ -731,7 +731,28 @@ pub async fn post_category_review(
             }
         }
         if !tags.is_empty() {
+            let existing_tag_ids: std::collections::HashSet<i64> = {
+                let mut stmt = tx.prepare("SELECT tag_id FROM item_tags WHERE item_id = ?1")?;
+                let rows = stmt.query_map([item_id], |r| r.get::<_, i64>(0))?;
+                rows.filter_map(|r| r.ok()).collect()
+            };
             attach_tags(&tx, item_id, &tags, "manual")?;
+            let after_tag_ids: Vec<(i64, String)> = {
+                let mut stmt = tx.prepare("SELECT tag_id, source FROM item_tags WHERE item_id = ?1")?;
+                let rows = stmt.query_map([item_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+                rows.filter_map(|r| r.ok()).collect()
+            };
+            for (tid, src) in after_tag_ids {
+                if !existing_tag_ids.contains(&tid) {
+                    undo_changes.push(json!({
+                        "table": "item_tags",
+                        "key": { "item_id": item_id, "tag_id": tid },
+                        "columns": ["source"],
+                        "before": Value::Null,
+                        "after": { "source": src },
+                    }));
+                }
+            }
             changed = true;
         }
         if changed {
@@ -1064,6 +1085,7 @@ pub async fn batch_item_tags(
             undo_changes.push(json!({
                 "table": "item_tags",
                 "key": { "item_id": item_id, "tag_id": tag_id },
+                "columns": ["source"],
                 "before": Value::Null,
                 "after": { "source": "manual" },
             }));
@@ -1078,6 +1100,7 @@ pub async fn batch_item_tags(
                 undo_changes.push(json!({
                     "table": "item_tags",
                     "key": { "item_id": item_id, "tag_id": tag_id },
+                    "columns": ["source"],
                     "before": { "source": old_src },
                     "after": Value::Null,
                 }));
@@ -1085,17 +1108,22 @@ pub async fn batch_item_tags(
             }
         }
     }
-    let _ = record_undo(
-        &tx,
-        "tag_batch",
-        &format!("批量{}标签（{updated} 项）", if mode == "add" { "添加" } else { "移除" }),
-        &undo_changes,
-    );
+    let undo_id = if !undo_changes.is_empty() {
+        record_undo(
+            &tx,
+            "tag_batch",
+            &format!("批量{}标签（{updated} 项）", if mode == "add" { "添加" } else { "移除" }),
+            &undo_changes,
+        )
+    } else {
+        None
+    };
     tx.commit()?;
     Ok(Json(json!({
         "updated": updated,
         "failed": failed,
         "requested": ids.len(),
+        "undoId": undo_id,
     })))
 }
 

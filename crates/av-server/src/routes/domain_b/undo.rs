@@ -19,6 +19,7 @@ pub fn router() -> Router<AppState> {
 fn allowed_cols(table: &str) -> Option<&'static [&'static str]> {
     match table {
         "assets" => Some(&["item_id", "status", "size", "mtime", "path", "path_norm", "root_id", "discovered_by", "sha256"]),
+        "asset_units" => Some(&["item_id"]),
         "items" => Some(&[
             "cat_id", "cat_sub_id", "cat_source", "cat_confidence", "cat_reason", "cat_evidence", "cat_assigned_at",
             "cat_suggest_id", "cat_suggest_sub_id", "cat_suggest_confidence", "cat_suggest_reason",
@@ -289,7 +290,7 @@ async fn apply_undo(
                 .unwrap_or(false);
             let active_plan: bool = tx
                 .query_row(
-                    "SELECT 1 FROM import_plans WHERE asset_id = ?1 AND status IN ('planned','ready','needs_confirmation','executing') LIMIT 1",
+                    "SELECT 1 FROM import_plan_items ipi JOIN import_plans ip ON ip.id = ipi.plan_id WHERE ipi.asset_id = ?1 AND ip.status IN ('planned','ready','needs_confirmation','executing') LIMIT 1",
                     params![aid],
                     |_| Ok(true),
                 )
@@ -323,6 +324,8 @@ async fn apply_undo(
 
     let mut retagged: HashSet<i64> = HashSet::new();
     let mut moved_assets: Vec<i64> = Vec::new();
+    let mut has_explicit_asset_units = false;
+    let mut search_dirty_items: HashSet<i64> = HashSet::new();
     for c in &changes {
         let table = c.get("table").and_then(|v| v.as_str()).unwrap_or("");
         let cols: Vec<&str> = c
@@ -347,9 +350,20 @@ async fn apply_undo(
                 retagged.insert(iid);
             }
         }
-        if table == "assets" && cols.contains(&"item_id") && kind == "ownership_split" {
-            if let Some(aid) = key_obj.get("id").and_then(|v| v.as_i64()) {
-                moved_assets.push(aid);
+        if table == "asset_units" {
+            has_explicit_asset_units = true;
+        }
+        if table == "assets" && cols.contains(&"item_id") {
+            if let Some(iid) = before.get("item_id").and_then(|v| v.as_i64()) {
+                search_dirty_items.insert(iid);
+            }
+            if let Some(iid) = after.get("item_id").and_then(|v| v.as_i64()) {
+                search_dirty_items.insert(iid);
+            }
+            if kind == "ownership_split" {
+                if let Some(aid) = key_obj.get("id").and_then(|v| v.as_i64()) {
+                    moved_assets.push(aid);
+                }
             }
         }
         if table == "item_images" {
@@ -412,14 +426,20 @@ async fn apply_undo(
         }
     }
 
-    for aid in moved_assets {
-        let _ = tx.execute(
-            "UPDATE asset_units SET item_id = (SELECT a.item_id FROM assets a WHERE a.id = asset_units.asset_id) WHERE asset_id = ?1",
-            params![aid],
-        );
+    if !has_explicit_asset_units {
+        for aid in moved_assets {
+            let _ = tx.execute(
+                "UPDATE asset_units SET item_id = (SELECT a.item_id FROM assets a WHERE a.id = asset_units.asset_id) WHERE asset_id = ?1",
+                params![aid],
+            );
+        }
     }
     for iid in retagged {
         sync_fts_item(&tx, iid);
+        crate::routes::domain_a::common::mark_search_dirty(&tx, iid);
+    }
+    for iid in search_dirty_items {
+        crate::routes::domain_a::common::mark_search_dirty(&tx, iid);
     }
     let updated = tx.execute(
         "UPDATE undo_operations SET status = 'undone', undone_at = ?1 WHERE id = ?2 AND status = 'available'",

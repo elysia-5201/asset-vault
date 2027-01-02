@@ -64,6 +64,7 @@ export type AgentMessageListProps = {
   onPreviewImage: (url: string) => void;
   onSubmitApproval: (decision: "approve_once" | "approve_session" | "reject", reason?: string) => void;
   onSubmitAskUser: (selectedIds: string[], customText?: string) => void;
+  onRollbackNoteRecorded?: (msg: AgentMessage, thread?: AgentThread) => void;
   onToast: (kind: "ok" | "bad" | "info", text: string) => void;
 };
 
@@ -109,6 +110,7 @@ export function AgentMessageList(props: AgentMessageListProps) {
     onPreviewImage,
     onSubmitApproval,
     onSubmitAskUser,
+    onRollbackNoteRecorded,
     onToast,
   } = props;
 
@@ -194,6 +196,8 @@ export function AgentMessageList(props: AgentMessageListProps) {
             defaultOpen={m.id === lastAssistantMsgId}
             unityConnected={unityConnected}
             projectPath={projectPath}
+            activeThreadId={activeThreadId}
+            onRollbackNoteRecorded={onRollbackNoteRecorded}
             onToast={onToast}
           />
         );

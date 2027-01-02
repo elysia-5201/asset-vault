@@ -1005,6 +1005,12 @@ export function ModdingAgentPanel(props: ModdingAgentPanelProps) {
         onPreviewImage={(url) => setLightboxUrl(url)}
         onSubmitApproval={(decision, reason) => void submitApproval(decision, reason)}
         onSubmitAskUser={(selectedIds, customText) => void submitAskUser(selectedIds, customText)}
+        onRollbackNoteRecorded={(msg, thread) => {
+          setMessages((prev) => (prev.some((x) => x.id === msg.id) ? prev : [...prev, msg]));
+          if (thread) {
+            setThreads((prev) => prev.map((th) => (th.id === thread.id ? thread : th)));
+          }
+        }}
         onToast={onToast}
       />
 
