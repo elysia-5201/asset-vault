@@ -432,7 +432,7 @@ pub fn is_allowed_api_endpoint(parsed: &url::Url) -> bool {
                     std::net::IpAddr::V4(v4) => {
                         let oct = v4.octets();
                         let is_cgnat = oct[0] == 100 && (64..=127).contains(&oct[1]);
-                        v4.is_loopback() || v4.is_private() || v4.is_link_local() || is_cgnat
+                        v4.is_loopback() || v4.is_private() || is_cgnat
                     }
                     std::net::IpAddr::V6(v6) => {
                         let seg0 = v6.segments()[0];
@@ -642,6 +642,7 @@ mod tests {
         assert!(ok("http://ollama.local:11434/v1/chat/completions"));
         assert!(!ok("http://api.openai.com/v1/chat/completions"));
         assert!(!ok("http://8.8.8.8:8080/v1/chat/completions"));
+        assert!(!ok("http://169.254.169.254/latest/meta-data/"));
         assert!(!ok("file:///C:/Windows/System32/drivers/etc/hosts"));
     }
 }

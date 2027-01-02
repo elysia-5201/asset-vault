@@ -2111,8 +2111,12 @@ async fn e2e_ai_classify_single_and_batch_with_mock_llm() {
         let av_cnt: i64 = conn
             .query_row("SELECT COUNT(*) FROM item_avatars WHERE item_id = ?1", [item_open], |r| r.get(0))
             .unwrap();
+        let cand_cnt_after: i64 = conn
+            .query_row("SELECT COUNT(*) FROM item_avatar_candidates WHERE item_id = ?1", [item_open], |r| r.get(0))
+            .unwrap();
         assert_eq!(suggest_id, None, "undo must clear cat_suggest_id");
         assert_eq!(av_cnt, 0, "undo must remove AI-linked item_avatars row");
+        assert_eq!(cand_cnt_after, 0, "undo must remove AI-inserted item_avatar_candidates row");
     }
 
     // 3. Manual-locked item protection even with apply=true

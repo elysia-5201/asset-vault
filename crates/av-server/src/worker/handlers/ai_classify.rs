@@ -43,7 +43,7 @@ pub(crate) async fn handle_ai_classify_job(
             return Err("AI 模型接口未配置".to_string());
         }
         if !explicit_ids.is_empty() {
-            explicit_ids
+            explicit_ids.clone()
         } else {
             let sql = if only_uncat {
                 "SELECT id FROM items WHERE status <> 'trashed' \
@@ -72,9 +72,23 @@ pub(crate) async fn handle_ai_classify_job(
     let mut consecutive_errors = 0usize;
     let mut last_error = String::new();
 
+    let saved_explicit_ids = if explicit_ids.is_empty() {
+        None
+    } else {
+        Some(target_ids.clone())
+    };
+
     for iid in target_ids {
         if *shutdown_rx.borrow() {
-            break;
+            return Err("服务正在关闭，任务已暂停".to_string());
+        }
+        if let Ok(conn) = state.db.conn() {
+            let cur_state: Option<String> = conn
+                .query_row("SELECT state FROM jobs WHERE id = ?1", params![job.id], |r| r.get(0))
+                .ok();
+            if matches!(cur_state.as_deref(), Some("cancelled") | Some("paused") | Some("failed")) {
+                return Err(format!("任务已被中止（当前状态: {}）", cur_state.unwrap_or_default()));
+            }
         }
         match ai_classify_single_item(state, iid, apply).await {
             Ok(res) => {
@@ -95,7 +109,7 @@ pub(crate) async fn handle_ai_classify_job(
         }
         done += 1;
         if let Ok(conn) = state.db.conn() {
-            let progress = json!({
+            let mut progress = json!({
                 "onlyUncategorized": only_uncat,
                 "apply": apply,
                 "limit": limit,
@@ -106,6 +120,9 @@ pub(crate) async fn handle_ai_classify_job(
                 "skipped": skipped,
                 "failed": failed,
             });
+            if let Some(ref ids) = saved_explicit_ids {
+                progress["itemIds"] = json!(ids);
+            }
             let _ = conn.execute(
                 "UPDATE jobs SET heartbeat_at = ?1, payload = ?2 WHERE id = ?3",
                 params![now_iso(), progress.to_string(), job.id],

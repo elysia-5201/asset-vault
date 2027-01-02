@@ -936,7 +936,7 @@ export interface AiClassifyResult {
 }
 
 export const aiClassifyItem = (id: number, body: { apply?: boolean } = {}) =>
-  request<AiClassifyResult>("POST", `/items/${id}/ai-classify`, body, { timeoutMs: 65000 });
+  request<AiClassifyResult>("POST", `/items/${id}/ai-classify`, body, { timeoutMs: 75000 });
 
 export const startAiClassifyBatch = (body: { itemIds?: number[]; onlyUncategorized?: boolean; apply?: boolean; limit?: number } = {}) =>
   request<{ ok: boolean; jobId: number | null; pendingCount?: number; reused?: boolean }>("POST", "/items/ai-classify/batch", body);

@@ -96,6 +96,11 @@ pub fn load_ai_enrich_config(conn: &Connection) -> AiLlmConfig {
         if model.is_empty() {
             model = load("translate_model");
         }
+    } else if api_key.is_empty() {
+        let tr_base = load("translate_api_base");
+        if !tr_base.is_empty() && tr_base == api_base {
+            api_key = load("translate_api_key");
+        }
     }
 
     if model.is_empty() {
@@ -157,12 +162,16 @@ pub async fn call_ai_json_completion(
         ));
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .connect_timeout(Duration::from_secs(12))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| AppError::internal(format!("build ai http client: {e}")))?;
+    static AI_HTTP_CLIENT: std::sync::LazyLock<reqwest::Client> =
+        std::sync::LazyLock::new(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(60))
+                .connect_timeout(Duration::from_secs(12))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        });
+    let client = &*AI_HTTP_CLIENT;
 
     let body = json!({
         "model": cfg.model,
@@ -191,8 +200,27 @@ pub async fn call_ai_json_completion(
             429,
         ));
     }
+    const MAX_AI_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+    if resp.content_length().unwrap_or(0) > MAX_AI_RESPONSE_BYTES as u64 {
+        return Err(AppError::upstream("AI 响应体积超出 2 MiB 安全上限"));
+    }
+    let mut body_bytes = Vec::new();
+    let mut resp = resp;
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| AppError::upstream(format!("读取 AI 响应失败: {e}")))?
+    {
+        if body_bytes.len() + chunk.len() > MAX_AI_RESPONSE_BYTES {
+            return Err(AppError::upstream("AI 响应体积超出 2 MiB 安全上限"));
+        }
+        body_bytes.extend_from_slice(&chunk);
+    }
     if !status.is_success() {
-        let err_text = resp.text().await.unwrap_or_default();
+        let mut err_text = String::from_utf8_lossy(&body_bytes).to_string();
+        if !cfg.api_key.is_empty() {
+            err_text = err_text.replace(&cfg.api_key, "[REDACTED]");
+        }
         let preview: String = err_text.chars().take(240).collect();
         return Err(AppError::upstream(format!(
             "AI 接口返回错误 HTTP {}: {}",
@@ -200,9 +228,7 @@ pub async fn call_ai_json_completion(
             preview
         )));
     }
-    let val: Value = resp
-        .json()
-        .await
+    let val: Value = serde_json::from_slice(&body_bytes)
         .map_err(|e| AppError::upstream(format!("解析 AI 响应 JSON 失败: {e}")))?;
     let content = val
         .pointer("/choices/0/message/content")
@@ -459,7 +485,7 @@ pub struct AiClassifyOutput {
 pub fn parse_ai_classify_value(val: &Value) -> AppResult<AiClassifyOutput> {
     let mut parsed: AiClassifyOutput = serde_json::from_value(val.clone())
         .map_err(|e| AppError::upstream(format!("AI 分类结果字段格式不符: {e}")))?;
-    parsed.cat_confidence = parsed.cat_confidence.clamp(0.0, 1.0);
+    parsed.cat_confidence = if parsed.cat_confidence.is_finite() { parsed.cat_confidence.clamp(0.0, 1.0) } else { 0.0 };
     parsed.cat_id = parsed
         .cat_id
         .map(|s| s.trim().to_string())
@@ -471,7 +497,7 @@ pub fn parse_ai_classify_value(val: &Value) -> AppResult<AiClassifyOutput> {
     parsed.reason = parsed.reason.trim().chars().take(240).collect();
     for av in &mut parsed.avatars {
         av.name = av.name.trim().to_string();
-        av.confidence = av.confidence.clamp(0.0, 1.0);
+        av.confidence = if av.confidence.is_finite() { av.confidence.clamp(0.0, 1.0) } else { 0.0 };
         av.evidence = av.evidence.trim().chars().take(160).collect();
     }
     parsed.avatars.retain(|a| !a.name.is_empty());
@@ -655,7 +681,7 @@ pub fn apply_ai_classify_result(
     }
 
     if let Some(univ) = parsed.is_universal {
-        if allow_auto_apply && cur_univ_source.as_deref() != Some("manual") {
+        if allow_auto_apply && parsed.cat_confidence >= auto_threshold && cur_univ_source.as_deref() != Some("manual") {
             let flag = if univ { 1 } else { 0 };
             let src: Option<&str> = if univ { Some("auto") } else { None };
             tx.execute(
@@ -777,19 +803,61 @@ pub fn apply_ai_classify_result(
             }])
             .to_string();
             let conf = (av.confidence * 1000.0).round() / 1000.0;
-            let changed = tx.execute(
-                "INSERT INTO item_avatar_candidates(item_id, avatar_id, canonical_key, display_name, booth_item_id, confidence, source, evidence_json, state, created_at, updated_at) \
-                 VALUES (?1, NULL, ?2, ?3, ?4, ?5, 'ai_classify', ?6, 'pending', ?7, ?7) \
-                 ON CONFLICT(item_id, IFNULL(canonical_key, LOWER(display_name))) DO UPDATE SET \
-                   confidence = MAX(item_avatar_candidates.confidence, excluded.confidence), \
-                   booth_item_id = COALESCE(item_avatar_candidates.booth_item_id, excluded.booth_item_id), \
-                   evidence_json = excluded.evidence_json, \
-                   updated_at = excluded.updated_at \
-                 WHERE item_avatar_candidates.state = 'pending'",
-                params![item_id, canonical_key, display_name, booth_id, conf, ev_json, now],
-            ).map_err(db_err)?;
-            if changed > 0 {
+            let before_cand: Option<(i64, Option<String>, f64, String, String, String)> = tx
+                .query_row(
+                    "SELECT id, booth_item_id, confidence, evidence_json, state, updated_at                      FROM item_avatar_candidates                      WHERE item_id = ?1 AND IFNULL(canonical_key, LOWER(display_name)) = IFNULL(?2, LOWER(?3))",
+                    params![item_id, canonical_key, display_name],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                )
+                .optional()
+                .map_err(db_err)?;
+            if let Some((cid, old_bid, old_conf, old_ev, old_state, old_upd)) = before_cand {
+                if old_state == "pending" {
+                    let new_conf = old_conf.max(conf);
+                    let new_bid = old_bid.clone().or_else(|| booth_id.clone());
+                    tx.execute(
+                        "UPDATE item_avatar_candidates SET confidence=?1, booth_item_id=?2, evidence_json=?3, updated_at=?4 WHERE id=?5",
+                        params![new_conf, new_bid, ev_json, now, cid],
+                    ).map_err(db_err)?;
+                    candidates_added += 1;
+                    undo_changes.push(json!({
+                        "table": "item_avatar_candidates",
+                        "key": { "id": cid },
+                        "columns": ["booth_item_id", "confidence", "evidence_json", "updated_at"],
+                        "before": { "booth_item_id": old_bid, "confidence": old_conf, "evidence_json": old_ev, "updated_at": old_upd },
+                        "after": { "booth_item_id": new_bid, "confidence": new_conf, "evidence_json": ev_json, "updated_at": now },
+                    }));
+                }
+            } else {
+                tx.execute(
+                    "INSERT INTO item_avatar_candidates(item_id, avatar_id, canonical_key, display_name, booth_item_id, confidence, source, evidence_json, state, created_at, updated_at)                      VALUES (?1, NULL, ?2, ?3, ?4, ?5, 'ai_classify', ?6, 'pending', ?7, ?7)",
+                    params![item_id, canonical_key, display_name, booth_id, conf, ev_json, now],
+                ).map_err(db_err)?;
+                let cid = tx.last_insert_rowid();
                 candidates_added += 1;
+                undo_changes.push(json!({
+                    "table": "item_avatar_candidates",
+                    "key": { "id": cid },
+                    "columns": [
+                        "item_id", "avatar_id", "canonical_key", "display_name",
+                        "booth_item_id", "confidence", "source", "evidence_json",
+                        "state", "created_at", "updated_at"
+                    ],
+                    "before": Value::Null,
+                    "after": {
+                        "item_id": item_id,
+                        "avatar_id": Value::Null,
+                        "canonical_key": canonical_key,
+                        "display_name": display_name,
+                        "booth_item_id": booth_id,
+                        "confidence": conf,
+                        "source": "ai_classify",
+                        "evidence_json": ev_json,
+                        "state": "pending",
+                        "created_at": now,
+                        "updated_at": now,
+                    },
+                }));
             }
         }
     }
@@ -811,6 +879,7 @@ pub fn apply_ai_classify_result(
     }
 
     let undo_id = if !undo_changes.is_empty() {
+        let _ = tx.execute("UPDATE items SET updated_at = ?1 WHERE id = ?2", params![now, item_id]);
         sync_items_fts(&tx, item_id);
         mark_search_dirty(&tx, item_id);
         record_undo(&tx, "ai_classify", "AI 分类与适用模型建议", &undo_changes)
@@ -925,12 +994,14 @@ pub async fn post_ai_classify_batch(
         .and_then(|v| v.as_i64())
         .unwrap_or(100)
         .clamp(1, 500);
-    let explicit_ids: Vec<i64> = obj
+    let mut seen_req = HashSet::new();
+    let raw_explicit_ids: Vec<i64> = obj
         .and_then(|m| m.get("itemIds"))
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
                 .filter_map(|x| x.as_i64().filter(|n| *n > 0))
+                .filter(|n| seen_req.insert(*n))
                 .take(500)
                 .collect()
         })
@@ -944,6 +1015,26 @@ pub async fn post_ai_classify_batch(
         )
         .into());
     }
+
+    let explicit_ids: Vec<i64> = if raw_explicit_ids.is_empty() {
+        Vec::new()
+    } else {
+        let mut valid = Vec::with_capacity(raw_explicit_ids.len());
+        for iid in raw_explicit_ids {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT 1 FROM items WHERE id = ?1 AND status <> 'trashed'",
+                    params![iid],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            if exists {
+                valid.push(iid);
+            }
+        }
+        valid
+    };
 
     // Deduplicate active ai_classify job unless explicit itemIds are provided
     if explicit_ids.is_empty() {
