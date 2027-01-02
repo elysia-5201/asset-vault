@@ -270,12 +270,35 @@ export async function batchSetItemCategory(body: {
   };
 }
 
-export interface UndoOperation { id: number; kind: string; label: string; created_at: string; status: string }
-export function listUndoOperations(): Promise<{ operations: UndoOperation[] }> {
-  return request("GET", "/undo");
+export interface UndoConflict {
+  table: string;
+  key: Record<string, unknown>;
+  reason: string;
+  columns?: string[];
 }
-export function undoOperation(id: number): Promise<{ undone: true; id: number; restored: number }> {
-  return request("POST", "/undo/" + id, { confirm: true });
+export interface UndoOperation {
+  id: number;
+  kind: string;
+  label: string;
+  created_at: string;
+  status: string;
+  undone_at?: string | null;
+}
+export function listUndoOperations(opts?: { includeUndone?: boolean }): Promise<{ operations: UndoOperation[] }> {
+  const qs = opts?.includeUndone ? "?includeUndone=1" : "";
+  return request("GET", "/undo" + qs);
+}
+export function undoOperation(
+  id: number,
+  mode: "strict" | "skip_conflicts" = "strict",
+): Promise<{ undone: true; id: number; restored: number; skipped?: number; conflicts?: UndoConflict[] }> {
+  return request("POST", "/undo/" + id, { confirm: true, mode });
+}
+export function redoOperation(
+  id: number,
+  mode: "strict" | "skip_conflicts" = "strict",
+): Promise<{ redone: true; id: number; restored: number; skipped?: number; conflicts?: UndoConflict[] }> {
+  return request("POST", "/undo/" + id + "/redo", { confirm: true, mode });
 }
 export function batchSetItemTags(body: { itemIds: number[]; tagId: number; mode: "add" | "remove" }): Promise<{ updated: number; requested: number; failed: { itemId: number; reason: string }[]; undoId?: number | null }> {
   return request("POST", "/items/tags/batch", body);

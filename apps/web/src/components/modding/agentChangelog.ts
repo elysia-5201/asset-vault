@@ -286,3 +286,53 @@ export function extractAgentChangelog(message: AgentMessage): AgentChangelogSumm
     scenePaths: Array.from(scenePaths),
   };
 }
+
+
+export interface TimelineDriftEntry {
+  path: string;
+  kind: "added" | "modified" | "removed";
+  beforeBytes?: number;
+  afterBytes?: number;
+}
+
+export interface PartitionedTimelineDrift {
+  aiTouched: TimelineDriftEntry[];
+  otherChanges: TimelineDriftEntry[];
+}
+
+function normalizeProjectRelPath(p: string): string {
+  return p.trim().replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
+}
+
+export function partitionTimelineDriftEntries(
+  entries: readonly TimelineDriftEntry[],
+  assetPaths: readonly string[],
+  scenePaths: readonly string[],
+): PartitionedTimelineDrift {
+  const exactSet = new Set<string>();
+  for (const ap of assetPaths) {
+    const norm = normalizeProjectRelPath(ap);
+    if (!norm) continue;
+    exactSet.add(norm);
+    exactSet.add(norm + ".meta");
+  }
+  for (const sp of scenePaths) {
+    const norm = normalizeProjectRelPath(sp);
+    if (!norm) continue;
+    if (norm.startsWith("assets/") || norm.endsWith(".unity")) {
+      exactSet.add(norm);
+      exactSet.add(norm + ".meta");
+    }
+  }
+  const aiTouched: TimelineDriftEntry[] = [];
+  const otherChanges: TimelineDriftEntry[] = [];
+  for (const entry of entries) {
+    const norm = normalizeProjectRelPath(entry.path);
+    if (exactSet.has(norm)) {
+      aiTouched.push(entry);
+    } else {
+      otherChanges.push(entry);
+    }
+  }
+  return { aiTouched, otherChanges };
+}

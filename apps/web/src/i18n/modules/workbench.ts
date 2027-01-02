@@ -613,6 +613,12 @@ export const {
   "ag.changelogUndoGroupConfirm": { "zh-CN": "确认回退 Unity 撤销栈至本轮修改前（Group #{group}）？这会撤销该组及之后的所有未保存编辑器操作。", "en-US": "Revert Unity Undo stack to before this turn (Group #{group})? This undoes that group and any subsequent editor actions.", "ja-JP": "Unity の Undo スタックをこの変更前（Group #{group}）まで戻しますか？以降の操作も取り消されます。" },
   "ag.changelogUndoGroupOk": { "zh-CN": "已通过 Unity 撤销栈回退至 Group #{group}", "en-US": "Reverted Unity Undo stack to Group #{group}", "ja-JP": "Unity の Undo スタックを Group #{group} まで戻しました" },
   "ag.changelogUndoGroupErr": { "zh-CN": "Unity 轻量撤销失败：{err}", "en-US": "Unity quick undo failed: {err}", "ja-JP": "Unity 軽量元に戻すに失敗: {err}" },
+  "ag.changelogDriftShow": { "zh-CN": "查看变更文件明细（AI 涉及 {ai} / 其他 {other}）", "en-US": "Inspect changed files ({ai} AI-touched / {other} other)", "ja-JP": "変更ファイル明細を見る（AI 関連 {ai} / その他 {other}）" },
+  "ag.changelogDriftHide": { "zh-CN": "收起变更文件明细", "en-US": "Hide changed files", "ja-JP": "変更ファイル明細を閉じる" },
+  "ag.changelogDriftAiGroup": { "zh-CN": "本轮 AI 涉及的文件（{count}）", "en-US": "AI-touched files ({count})", "ja-JP": "このターンで AI が変更したファイル（{count}）" },
+  "ag.changelogDriftOtherGroup": { "zh-CN": "快照之后的其他工程变动（{count}）", "en-US": "Other project changes since snapshot ({count})", "ja-JP": "スナップショット以降のその他変更（{count}）" },
+  "ag.changelogDriftMore": { "zh-CN": "另有 {count} 个文件未展开", "en-US": "+ {count} more files not shown", "ja-JP": "他 {count} 件のファイル" },
+  "ag.changelogDriftTruncated": { "zh-CN": "共 {total} 处变动，仅展示前 {shown} 条", "en-US": "Showing first {shown} of {total} total changes", "ja-JP": "全 {total} 件中、先頭 {shown} 件のみ表示" },
   "ag.sop.maOutfit.label": { "zh-CN": "MA 换装对齐", "en-US": "MA Outfit Align", "ja-JP": "MA 衣装フィット" },
   "ag.sop.maOutfit.desc": { "zh-CN": "检查素体与衣服骨骼缩放、配置 MergeArmature / ShapeChanger / MeshCutter 防穿模并统一 Anchor Override", "en-US": "Verify avatar/outfit armature scale, set up MergeArmature, ShapeChanger/MeshCutter anti-clipping, and unify Anchor Override", "ja-JP": "素体・衣装のボーン倍率確認、MergeArmature・ShapeChanger/MeshCutter 貫通対策、Anchor Override 統一を実行" },
   "ag.sop.maOutfit.prompt": {

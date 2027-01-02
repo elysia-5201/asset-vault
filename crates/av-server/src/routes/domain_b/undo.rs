@@ -3,34 +3,72 @@ use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use av_core::error::AppError;
 use av_db::repo::now_iso;
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use rusqlite::{params, types::Value as SqlVal, OptionalExtension};
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/undo", get(list_undo))
         .route("/api/undo/{id}", post(apply_undo))
+        .route("/api/undo/{id}/redo", post(apply_redo))
 }
 
 fn allowed_cols(table: &str) -> Option<&'static [&'static str]> {
     match table {
-        "assets" => Some(&["item_id", "status", "size", "mtime", "path", "path_norm", "root_id", "discovered_by", "sha256"]),
+        "assets" => Some(&[
+            "item_id",
+            "status",
+            "size",
+            "mtime",
+            "path",
+            "path_norm",
+            "root_id",
+            "discovered_by",
+            "sha256",
+        ]),
         "asset_units" => Some(&["item_id"]),
         "items" => Some(&[
-            "cat_id", "cat_sub_id", "cat_source", "cat_confidence", "cat_reason", "cat_evidence", "cat_assigned_at",
-            "cat_suggest_id", "cat_suggest_sub_id", "cat_suggest_confidence", "cat_suggest_reason",
-            "cat_suggest_evidence", "cat_suggest_at", "compat_declared_count", "status",
-            "is_universal", "universal_source",
-            "source_site", "source_item_id", "source_url", "canonical_url", "updated_at",
+            "cat_id",
+            "cat_sub_id",
+            "cat_source",
+            "cat_confidence",
+            "cat_reason",
+            "cat_evidence",
+            "cat_assigned_at",
+            "cat_suggest_id",
+            "cat_suggest_sub_id",
+            "cat_suggest_confidence",
+            "cat_suggest_reason",
+            "cat_suggest_evidence",
+            "cat_suggest_at",
+            "compat_declared_count",
+            "status",
+            "is_universal",
+            "universal_source",
+            "source_site",
+            "source_item_id",
+            "source_url",
+            "canonical_url",
+            "updated_at",
         ]),
         "item_tags" => Some(&["source"]),
         "item_images" => Some(&[
-            "item_id", "role", "origin", "source_url", "file_path", "thumb_path",
-            "width", "height", "bytes", "sha256", "position", "created_at",
+            "item_id",
+            "role",
+            "origin",
+            "source_url",
+            "file_path",
+            "thumb_path",
+            "width",
+            "height",
+            "bytes",
+            "sha256",
+            "position",
+            "created_at",
         ]),
         "item_avatars" => Some(&["match", "confidence", "evidence", "source"]),
         "asset_version_links" => Some(&["item_id"]),
@@ -73,7 +111,9 @@ fn json_eq(a: &Value, b: &Value) -> bool {
 
 fn scan_is_settled(conn: &rusqlite::Connection, applied_by: Option<&str>) -> bool {
     let Some(s) = applied_by else { return false };
-    let Ok(job_id) = s.trim().parse::<i64>() else { return false };
+    let Ok(job_id) = s.trim().parse::<i64>() else {
+        return false;
+    };
     if job_id <= 0 {
         return false;
     }
@@ -99,28 +139,41 @@ fn scan_is_settled(conn: &rusqlite::Connection, applied_by: Option<&str>) -> boo
 fn sync_fts_item(conn: &rusqlite::Connection, item_id: i64) {
     let _ = conn.execute("DELETE FROM items_fts WHERE rowid = ?1", params![item_id]);
     let _ = conn.execute(
-        "INSERT INTO items_fts(rowid, title, shop_name, author, description, notes, tags_text) \
-         SELECT i.id, COALESCE(i.title, ''), COALESCE(i.shop_name, ''), COALESCE(i.author, ''), \
-                COALESCE(i.description, ''), COALESCE(i.notes, ''), \
+        "INSERT INTO items_fts(rowid, title, shop, author, notes, tags) \
+         SELECT i.id, COALESCE(i.title,''), COALESCE(i.shop,''), COALESCE(i.author,''), COALESCE(i.notes,''), \
                 COALESCE((SELECT GROUP_CONCAT(t.name, ' ') FROM item_tags it JOIN tags t ON t.id = it.tag_id WHERE it.item_id = i.id), '') \
          FROM items i WHERE i.id = ?1",
         params![item_id],
     );
 }
 
-async fn list_undo(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+async fn list_undo(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult<Json<Value>> {
     let conn = state.db.conn()?;
-    let ops = query_all_json(
-        &conn,
+    let include_undone = q
+        .get("includeUndone")
+        .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let sql = if include_undone {
+        "SELECT u.id, u.kind, u.label, u.created_at, u.status, u.undone_at \
+         FROM undo_operations u \
+         WHERE u.status IN ('available', 'undone') AND (u.kind <> 'scan' OR ( \
+           u.applied_by IS NOT NULL \
+           AND EXISTS(SELECT 1 FROM jobs j WHERE j.id = CAST(u.applied_by AS INTEGER) AND j.state IN ('done','failed','cancelled','abandoned')) \
+           AND NOT EXISTS(SELECT 1 FROM index_tasks t WHERE t.job_id = CAST(u.applied_by AS INTEGER) AND t.state IN ('queued','running','waiting_retry')) \
+         )) ORDER BY u.id DESC LIMIT 40"
+    } else {
         "SELECT u.id, u.kind, u.label, u.created_at, u.status, u.undone_at \
          FROM undo_operations u \
          WHERE u.status = 'available' AND (u.kind <> 'scan' OR ( \
            u.applied_by IS NOT NULL \
            AND EXISTS(SELECT 1 FROM jobs j WHERE j.id = CAST(u.applied_by AS INTEGER) AND j.state IN ('done','failed','cancelled','abandoned')) \
            AND NOT EXISTS(SELECT 1 FROM index_tasks t WHERE t.job_id = CAST(u.applied_by AS INTEGER) AND t.state IN ('queued','running','waiting_retry')) \
-         )) ORDER BY u.id DESC LIMIT 20",
-        &[],
-    )?;
+         )) ORDER BY u.id DESC LIMIT 20"
+    };
+    let ops = query_all_json(&conn, sql, &[])?;
     Ok(Json(json!({ "operations": ops })))
 }
 
@@ -129,22 +182,52 @@ async fn apply_undo(
     AxumPath(id_raw): AxumPath<String>,
     body: Option<Json<Value>>,
 ) -> ApiResult<Json<Value>> {
+    execute_undo_or_redo(state, id_raw, body, false).await
+}
+
+async fn apply_redo(
+    State(state): State<AppState>,
+    AxumPath(id_raw): AxumPath<String>,
+    body: Option<Json<Value>>,
+) -> ApiResult<Json<Value>> {
+    execute_undo_or_redo(state, id_raw, body, true).await
+}
+
+async fn execute_undo_or_redo(
+    state: AppState,
+    id_raw: String,
+    body: Option<Json<Value>>,
+    is_redo: bool,
+) -> ApiResult<Json<Value>> {
     let confirmed = body
         .as_ref()
         .and_then(|Json(v)| v.get("confirm"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     if !confirmed {
-        return Err(ApiError(AppError::invalid("请确认撤销（confirm: true）")));
+        let msg = if is_redo {
+            "请确认重做（confirm: true）"
+        } else {
+            "请确认撤销（confirm: true）"
+        };
+        return Err(ApiError(AppError::invalid(msg)));
+    }
+    let mode = body
+        .as_ref()
+        .and_then(|Json(v)| v.get("mode"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("strict");
+    if !matches!(mode, "strict" | "skip_conflicts") {
+        return Err(ApiError(AppError::invalid("mode 必须是 strict 或 skip_conflicts")));
     }
     if id_raw.is_empty() || !id_raw.chars().all(|c| c.is_ascii_digit()) {
-        return Err(ApiError(AppError::invalid("撤銷記錄編號無效")));
+        return Err(ApiError(AppError::invalid("撤销记录编号无效")));
     }
     let id = id_raw
         .parse::<i64>()
         .ok()
         .filter(|n| *n >= 1)
-        .ok_or_else(|| AppError::invalid("撤銷記錄編號無效"))?;
+        .ok_or_else(|| AppError::invalid("撤销记录编号无效"))?;
 
     let mut conn = state.db.conn()?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -158,14 +241,26 @@ async fn apply_undo(
     let Some((status, payload_json, kind, applied_by)) = row else {
         return Err(ApiError(AppError::not_found("撤销记录不存在")));
     };
-    if status != "available" {
+    let expected_status = if is_redo { "undone" } else { "available" };
+    if status != expected_status {
+        let (code, msg) = if is_redo {
+            ("REDO_NOT_AVAILABLE", "这条记录当前不可重做")
+        } else {
+            ("UNDO_NOT_AVAILABLE", "这条撤销记录已不可用")
+        };
         return Err(ApiError(
-            AppError::conflict("这条撤销记录已不可用").with_details(json!({ "code": "UNDO_NOT_AVAILABLE" })),
+            AppError::conflict(msg).with_details(json!({ "code": code })),
+        ));
+    }
+    if mode == "skip_conflicts" && kind == "ownership_split" {
+        return Err(ApiError(
+            AppError::conflict("拆分归属撤销必须整体执行，不支持跳过冲突")
+                .with_details(json!({ "code": "UNDO_ATOMIC_ONLY" })),
         ));
     }
     if kind == "scan" && !scan_is_settled(&tx, applied_by.as_deref()) {
         return Err(ApiError(
-            AppError::conflict("扫描任务或索引任务仍在运行，请稍后再撤销")
+            AppError::conflict("扫描任务或索引任务仍在运行，请稍后再操作")
                 .with_details(json!({ "code": "UNDO_SCAN_ACTIVE" })),
         ));
     }
@@ -182,7 +277,9 @@ async fn apply_undo(
         .ok_or_else(|| AppError::conflict("撤销记录版本不受支持"))?;
 
     {
-        let mut stmt = tx.prepare("SELECT payload_json FROM undo_operation_chunks WHERE operation_id = ?1 ORDER BY id")?;
+        let mut stmt = tx.prepare(
+            "SELECT payload_json FROM undo_operation_chunks WHERE operation_id = ?1 ORDER BY id",
+        )?;
         let chunk_rows = stmt.query_map(params![id], |r| r.get::<_, String>(0))?;
         for ch in chunk_rows {
             let parsed: Value = serde_json::from_str(&ch?)
@@ -198,6 +295,16 @@ async fn apply_undo(
         }
     }
 
+    let stale_code = if is_redo { "REDO_STALE" } else { "UNDO_STALE" };
+    let stale_msg = if is_redo {
+        "记录已有更新，未执行重做"
+    } else {
+        "记录已有更新，未执行撤销"
+    };
+
+    // Pass 1: validate schema & partition changes into applicable vs conflicts
+    let mut applicable: Vec<&Value> = Vec::with_capacity(changes.len());
+    let mut conflicts: Vec<Value> = Vec::new();
     for c in &changes {
         let table = c.get("table").and_then(|v| v.as_str()).unwrap_or("");
         let allowed = allowed_cols(table)
@@ -215,7 +322,9 @@ async fn apply_undo(
             .and_then(|v| v.as_object())
             .ok_or_else(|| AppError::conflict("撤销记录标识无效"))?;
         let expected_keys = relation_keys(table).unwrap_or(&["id"]);
-        if key_obj.len() != expected_keys.len() || expected_keys.iter().any(|k| !key_obj.contains_key(*k)) {
+        if key_obj.len() != expected_keys.len()
+            || expected_keys.iter().any(|k| !key_obj.contains_key(*k))
+        {
             return Err(ApiError(AppError::conflict("撤销记录标识无效")));
         }
         let where_clause = expected_keys
@@ -227,7 +336,11 @@ async fn apply_undo(
             .iter()
             .map(|k| json_to_sql(&key_obj[*k]))
             .collect();
-        let select_sql = format!("SELECT {} FROM {table} WHERE {where_clause}", cols.join(", "));
+        let select_sql = if cols.is_empty() {
+            format!("SELECT 1 FROM {table} WHERE {where_clause}")
+        } else {
+            format!("SELECT {} FROM {table} WHERE {where_clause}", cols.join(", "))
+        };
         let current: Option<Map<String, Value>> = tx
             .query_row(&select_sql, rusqlite::params_from_iter(key_vals), |r| {
                 let mut m = Map::new();
@@ -237,40 +350,77 @@ async fn apply_undo(
                 Ok(m)
             })
             .optional()?;
-        let after = c.get("after").unwrap_or(&Value::Null);
-        let expected_missing = after.is_null();
+
+        let expected_state = if is_redo {
+            c.get("before").unwrap_or(&Value::Null)
+        } else {
+            c.get("after").unwrap_or(&Value::Null)
+        };
+        let expected_missing = expected_state.is_null();
         if expected_missing && current.is_some() {
-            return Err(ApiError(
-                AppError::conflict("记录已有更新，未执行撤销")
-                    .with_details(json!({ "code": "UNDO_STALE", "table": table, "key": key_obj })),
-            ));
+            conflicts.push(json!({
+                "table": table,
+                "key": key_obj,
+                "reason": "unexpected_exists",
+            }));
+            continue;
         }
         if !expected_missing {
             let Some(cur_map) = current else {
-                return Err(ApiError(
-                    AppError::conflict("记录已有更新，未执行撤销")
-                        .with_details(json!({ "code": "UNDO_STALE", "table": table, "key": key_obj })),
-                ));
+                conflicts.push(json!({
+                    "table": table,
+                    "key": key_obj,
+                    "reason": "missing",
+                }));
+                continue;
             };
-            let after_obj = after.as_object();
+            let exp_obj = expected_state.as_object();
+            let mut changed_cols = Vec::new();
             for col in &cols {
-                let expected = after_obj.and_then(|o| o.get(*col)).unwrap_or(&Value::Null);
+                let expected = exp_obj.and_then(|o| o.get(*col)).unwrap_or(&Value::Null);
                 let actual = cur_map.get(*col).unwrap_or(&Value::Null);
                 if !json_eq(actual, expected) {
-                    return Err(ApiError(
-                        AppError::conflict("记录已有更新，未执行撤销")
-                            .with_details(json!({ "code": "UNDO_STALE", "table": table, "key": key_obj })),
-                    ));
+                    changed_cols.push(*col);
                 }
             }
+            if !changed_cols.is_empty() {
+                conflicts.push(json!({
+                    "table": table,
+                    "key": key_obj,
+                    "reason": "value_changed",
+                    "columns": changed_cols,
+                }));
+                continue;
+            }
         }
+        applicable.push(c);
     }
 
-    // Safety guard for ownership_split undo: block if moved assets have active tasks/plans or structure jobs.
+    if (mode == "strict" && !conflicts.is_empty()) || applicable.is_empty() {
+        let first_table = conflicts
+            .first()
+            .and_then(|v| v.get("table"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let first_key = conflicts
+            .first()
+            .and_then(|v| v.get("key"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        return Err(ApiError(AppError::conflict(stale_msg).with_details(json!({
+            "code": stale_code,
+            "table": first_table,
+            "key": first_key,
+            "skipped": conflicts.len(),
+            "conflicts": conflicts,
+        }))));
+    }
+
+    // Safety guard for ownership_split: block if moved assets have active tasks/plans or structure jobs.
     if kind == "ownership_split" {
         let mut split_asset_ids: Vec<i64> = Vec::new();
         let mut dest_item_id: Option<i64> = None;
-        for c in &changes {
+        for c in &applicable {
             if c.get("table").and_then(|v| v.as_str()) == Some("assets") {
                 if let Some(aid) = c.pointer("/key/id").and_then(|v| v.as_i64()) {
                     split_asset_ids.push(aid);
@@ -299,8 +449,8 @@ async fn apply_undo(
                 .unwrap_or(false);
             if active_idx || active_plan {
                 return Err(ApiError(
-                    AppError::conflict("关联资产存在进行中的索引或导入计划，无法撤销拆分")
-                        .with_details(json!({ "code": "UNDO_STALE", "assetId": aid })),
+                    AppError::conflict("关联资产存在进行中的索引或导入计划，无法操作拆分记录")
+                        .with_details(json!({ "code": stale_code, "assetId": aid })),
                 ));
             }
         }
@@ -316,18 +466,20 @@ async fn apply_undo(
                 .unwrap_or(false);
             if active_struct {
                 return Err(ApiError(
-                    AppError::conflict("目标条目正在进行结构扫描，请稍后再撤销")
-                        .with_details(json!({ "code": "UNDO_STALE", "itemId": dest_id })),
+                    AppError::conflict("目标条目正在进行结构扫描，请稍后再操作")
+                        .with_details(json!({ "code": stale_code, "itemId": dest_id })),
                 ));
             }
         }
     }
 
+    // Pass 2: apply applicable changes
     let mut retagged: HashSet<i64> = HashSet::new();
     let mut moved_assets: Vec<i64> = Vec::new();
     let mut has_explicit_asset_units = false;
     let mut search_dirty_items: HashSet<i64> = HashSet::new();
-    for c in &changes {
+
+    for c in &applicable {
         let table = c.get("table").and_then(|v| v.as_str()).unwrap_or("");
         let cols: Vec<&str> = c
             .get("columns")
@@ -342,9 +494,14 @@ async fn apply_undo(
             .iter()
             .map(|k| json_to_sql(key_obj.get(*k).unwrap_or(&Value::Null)))
             .collect();
-        let predicate = expected_keys.iter().map(|k| format!("{k} = ?")).collect::<Vec<_>>().join(" AND ");
+        let predicate = expected_keys
+            .iter()
+            .map(|k| format!("{k} = ?"))
+            .collect::<Vec<_>>()
+            .join(" AND ");
         let before = c.get("before").unwrap_or(&Value::Null);
         let after = c.get("after").unwrap_or(&Value::Null);
+        let target_state = if is_redo { after } else { before };
 
         if table == "item_tags" {
             if let Some(iid) = key_obj.get("item_id").and_then(|v| v.as_i64()) {
@@ -373,26 +530,47 @@ async fn apply_undo(
             }
         }
         if table == "item_images" {
-            let cover_used: Option<i64> = tx
-                .query_row(
-                    "SELECT 1 FROM items WHERE cover_image_id = ?1 LIMIT 1",
-                    params![key_obj.get("id").and_then(|v| v.as_i64()).unwrap_or(0)],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if kind != "ownership_split" || !before.is_null() || after.is_null() || cover_used.is_some() {
-                return Err(ApiError(
-                    AppError::conflict("此图集已有新的使用或封面设置，请先核对")
-                        .with_details(json!({ "code": "UNDO_STALE" })),
-                ));
+            if !is_redo {
+                let cover_used: Option<i64> = tx
+                    .query_row(
+                        "SELECT 1 FROM items WHERE cover_image_id = ?1 LIMIT 1",
+                        params![key_obj.get("id").and_then(|v| v.as_i64()).unwrap_or(0)],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if kind != "ownership_split" || !before.is_null() || after.is_null() || cover_used.is_some() {
+                    return Err(ApiError(
+                        AppError::conflict("此图集已有新的使用或封面设置，请先核对")
+                            .with_details(json!({ "code": stale_code })),
+                    ));
+                }
+                let img_id = key_obj.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                let item_id = after.get("item_id").and_then(|v| v.as_i64()).unwrap_or(0);
+                tx.execute(
+                    "DELETE FROM item_images WHERE id = ?1 AND item_id = ?2",
+                    params![img_id, item_id],
+                )?;
+            } else {
+                if kind != "ownership_split" || !before.is_null() || after.is_null() {
+                    return Err(ApiError(
+                        AppError::conflict("不支持重做该图集记录")
+                            .with_details(json!({ "code": stale_code })),
+                    ));
+                }
+                let mut ins_cols: Vec<&str> = expected_keys.to_vec();
+                ins_cols.extend(cols.iter().copied());
+                let marks = vec!["?"; ins_cols.len()].join(", ");
+                let mut ins_vals = key_vals;
+                for col in &cols {
+                    ins_vals.push(json_to_sql(after.get(*col).unwrap_or(&Value::Null)));
+                }
+                let sql = format!("INSERT INTO item_images({}) VALUES ({marks})", ins_cols.join(", "));
+                tx.execute(&sql, rusqlite::params_from_iter(ins_vals))?;
             }
-            let img_id = key_obj.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-            let item_id = after.get("item_id").and_then(|v| v.as_i64()).unwrap_or(0);
-            tx.execute("DELETE FROM item_images WHERE id = ?1 AND item_id = ?2", params![img_id, item_id])?;
             continue;
         }
         if relation_keys(table).is_some() && (before.is_null() || after.is_null()) {
-            if before.is_null() {
+            if target_state.is_null() {
                 let sql = format!("DELETE FROM {table} WHERE {predicate}");
                 tx.execute(&sql, rusqlite::params_from_iter(key_vals))?;
             } else {
@@ -401,27 +579,31 @@ async fn apply_undo(
                 let marks = vec!["?"; ins_cols.len()].join(", ");
                 let mut ins_vals = key_vals;
                 for col in &cols {
-                    ins_vals.push(json_to_sql(before.get(*col).unwrap_or(&Value::Null)));
+                    ins_vals.push(json_to_sql(target_state.get(*col).unwrap_or(&Value::Null)));
                 }
                 let sql = format!("INSERT INTO {table}({}) VALUES ({marks})", ins_cols.join(", "));
                 tx.execute(&sql, rusqlite::params_from_iter(ins_vals))?;
             }
             continue;
         }
-        let set_clause = cols.iter().map(|col| format!("{col} = ?")).collect::<Vec<_>>().join(", ");
+        let set_clause = cols
+            .iter()
+            .map(|col| format!("{col} = ?"))
+            .collect::<Vec<_>>()
+            .join(", ");
         let mut upd_vals: Vec<SqlVal> = cols
             .iter()
-            .map(|col| json_to_sql(before.get(*col).unwrap_or(&Value::Null)))
+            .map(|col| json_to_sql(target_state.get(*col).unwrap_or(&Value::Null)))
             .collect();
         upd_vals.extend(key_vals);
         let sql = format!("UPDATE {table} SET {set_clause} WHERE {predicate}");
         tx.execute(&sql, rusqlite::params_from_iter(upd_vals))?;
 
         if table == "assets" {
-            let status_was_trashed = before.get("status").and_then(|v| v.as_str()) == Some("trashed");
+            let status_is_trashed = target_state.get("status").and_then(|v| v.as_str()) == Some("trashed");
             let size_changed = before.get("size") != after.get("size");
             let mtime_changed = before.get("mtime") != after.get("mtime");
-            if status_was_trashed || size_changed || mtime_changed {
+            if status_is_trashed || size_changed || mtime_changed {
                 let aid = key_obj.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
                 tx.execute(
                     "UPDATE assets SET sha256 = NULL, sha256_state = 'pending', index_state = 'pending', \
@@ -447,13 +629,38 @@ async fn apply_undo(
     for iid in search_dirty_items {
         crate::routes::domain_a::common::mark_search_dirty(&tx, iid);
     }
-    let updated = tx.execute(
-        "UPDATE undo_operations SET status = 'undone', undone_at = ?1 WHERE id = ?2 AND status = 'available'",
-        params![now_iso(), id],
-    )?;
+
+    let updated = if is_redo {
+        tx.execute(
+            "UPDATE undo_operations SET status = 'available', undone_at = NULL WHERE id = ?1 AND status = 'undone'",
+            params![id],
+        )?
+    } else {
+        tx.execute(
+            "UPDATE undo_operations SET status = 'undone', undone_at = ?1 WHERE id = ?2 AND status = 'available'",
+            params![now_iso(), id],
+        )?
+    };
     if updated != 1 {
         return Err(ApiError(AppError::conflict("撤销记录已被其他操作更新")));
     }
     tx.commit()?;
-    Ok(Json(json!({ "undone": true, "id": id, "restored": changes.len() })))
+
+    if is_redo {
+        Ok(Json(json!({
+            "redone": true,
+            "id": id,
+            "restored": applicable.len(),
+            "skipped": conflicts.len(),
+            "conflicts": conflicts,
+        })))
+    } else {
+        Ok(Json(json!({
+            "undone": true,
+            "id": id,
+            "restored": applicable.len(),
+            "skipped": conflicts.len(),
+            "conflicts": conflicts,
+        })))
+    }
 }

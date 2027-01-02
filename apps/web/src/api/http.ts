@@ -15,7 +15,7 @@ import type { HealthResponse, JobIdResponse, ViewMode } from "../types";
 export const API_BASE = "/api";
 
 export class ApiError extends Error {
-  constructor(public code: AppErrorCode, message: string, public status: number, public details?: { code?: string }) {
+  constructor(public code: AppErrorCode, message: string, public status: number, public details?: { code?: string; skipped?: number; conflicts?: unknown[] }) {
     super(message);
     this.name = "ApiError";
   }

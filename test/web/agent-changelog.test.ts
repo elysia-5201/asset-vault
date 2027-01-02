@@ -3,6 +3,7 @@ import { describe, test } from "node:test";
 import {
   deriveOriginalNameFromBackup,
   extractAgentChangelog,
+  partitionTimelineDriftEntries,
   parseSceneBackupFromSummary,
   parseTimeMachineSnapshotFromToolCall,
 } from "../../apps/web/src/components/modding/agentChangelog";
@@ -302,4 +303,21 @@ test("extractAgentChangelog parses earliest undoGroup (with preview fallback) an
   assert.equal(cl.firstUndoGroupName, "AssetVault: Modify BlendShapes");
   assert.equal(cl.writes[0]?.undoGroup, 48);
   assert.equal(cl.writes[1]?.undoGroup, 42);
+});
+
+
+test("partitionTimelineDriftEntries separates AI-touched assets and .meta sidecars from other project changes", () => {
+  const res = partitionTimelineDriftEntries(
+    [
+      { path: "Assets/Manuka/Materials/Hair.mat", kind: "modified" },
+      { path: "Assets/Manuka/Materials/Hair.mat.meta", kind: "modified" },
+      { path: "Assets/Scenes/Main.unity", kind: "modified" },
+      { path: "Assets/Unrelated/UserScript.cs", kind: "added" },
+    ],
+    ["Assets/Manuka/Materials/Hair.mat"],
+    ["Manuka/Body", "Assets/Scenes/Main.unity"],
+  );
+  assert.equal(res.aiTouched.length, 3);
+  assert.equal(res.otherChanges.length, 1);
+  assert.equal(res.otherChanges[0]?.path, "Assets/Unrelated/UserScript.cs");
 });

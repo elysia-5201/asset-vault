@@ -1570,3 +1570,114 @@ async fn e2e_unity_undo_group_validation() {
         .unwrap();
     assert_eq!(r2.status(), reqwest::StatusCode::BAD_REQUEST);
 }
+
+
+#[tokio::test]
+async fn e2e_partial_undo_redo_and_retention_pruning() {
+    let tmp = TempDir::new().unwrap();
+    let handle = boot_test_server(tmp.path()).await;
+    let c = client();
+    let base = handle.url.clone();
+
+    let (item1, item2, item3) = {
+        let conn = handle.state.db.conn().unwrap();
+        let now = av_db::repo::now_iso();
+        conn.execute(
+            "INSERT INTO items(uid, title, status, is_universal, created_at, updated_at) VALUES ('p3-1', 'A', 'active', 0, ?1, ?1)",
+            [&now],
+        ).unwrap();
+        let i1 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO items(uid, title, status, is_universal, created_at, updated_at) VALUES ('p3-2', 'B', 'active', 0, ?1, ?1)",
+            [&now],
+        ).unwrap();
+        let i2 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO items(uid, title, status, is_universal, created_at, updated_at) VALUES ('p3-3', 'C', 'active', 0, ?1, ?1)",
+            [&now],
+        ).unwrap();
+        let i3 = conn.last_insert_rowid();
+        (i1, i2, i3)
+    };
+
+    // Batch set universal on all 3 items
+    let batch: Value = c
+        .post(format!("{base}/api/items/batch-universal"))
+        .json(&json!({ "itemIds": [item1, item2, item3], "isUniversal": true }))
+        .send().await.unwrap().json().await.unwrap();
+    let undo_id = batch["undoId"].as_i64().expect("undoId");
+
+    // Mutate item2 externally so it conflicts on undo
+    {
+        let conn = handle.state.db.conn().unwrap();
+        conn.execute("UPDATE items SET is_universal = 0, universal_source = 'auto' WHERE id = ?1", [item2]).unwrap();
+    }
+
+    // Strict undo must fail 409 UNDO_STALE with conflicts array
+    let strict_resp = c
+        .post(format!("{base}/api/undo/{undo_id}"))
+        .json(&json!({ "confirm": true, "mode": "strict" }))
+        .send().await.unwrap();
+    assert_eq!(strict_resp.status(), reqwest::StatusCode::CONFLICT);
+    let strict_body: Value = strict_resp.json().await.unwrap();
+    assert_eq!(strict_body["error"]["details"]["code"].as_str(), Some("UNDO_STALE"));
+    assert_eq!(strict_body["error"]["details"]["skipped"].as_u64(), Some(1));
+
+    // Partial undo (skip_conflicts) must restore item1 & item3, skip item2
+    let partial_resp: Value = c
+        .post(format!("{base}/api/undo/{undo_id}"))
+        .json(&json!({ "confirm": true, "mode": "skip_conflicts" }))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(partial_resp["undone"].as_bool(), Some(true));
+    assert_eq!(partial_resp["restored"].as_u64(), Some(2));
+    assert_eq!(partial_resp["skipped"].as_u64(), Some(1));
+
+    // GET /api/undo?includeUndone=1 must include the undone operation
+    let hist: Value = c
+        .get(format!("{base}/api/undo?includeUndone=1"))
+        .send().await.unwrap().json().await.unwrap();
+    assert!(hist["operations"].as_array().unwrap().iter().any(|op| op["id"].as_i64() == Some(undo_id) && op["status"].as_str() == Some("undone")));
+
+    // Redo with skip_conflicts re-applies item1 & item3 (item2 has universal_source='auto' so it skips)
+    let redo_resp: Value = c
+        .post(format!("{base}/api/undo/{undo_id}/redo"))
+        .json(&json!({ "confirm": true, "mode": "skip_conflicts" }))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(redo_resp["redone"].as_bool(), Some(true));
+    assert_eq!(redo_resp["restored"].as_u64(), Some(2));
+    assert_eq!(redo_resp["skipped"].as_u64(), Some(1));
+
+    // Verify item1 & item3 are back to is_universal = 1, item2 untouched
+    {
+        let conn = handle.state.db.conn().unwrap();
+        let u1: i64 = conn.query_row("SELECT is_universal FROM items WHERE id=?1", [item1], |r| r.get(0)).unwrap();
+        let u2: i64 = conn.query_row("SELECT is_universal FROM items WHERE id=?1", [item2], |r| r.get(0)).unwrap();
+        let u3: i64 = conn.query_row("SELECT is_universal FROM items WHERE id=?1", [item3], |r| r.get(0)).unwrap();
+        assert_eq!((u1, u2, u3), (1, 0, 1));
+    }
+
+    // Retention pruning: insert an expired row (> 30 days) and > 200 rows, then trigger record_undo
+    {
+        let conn = handle.state.db.conn().unwrap();
+        let old_ts = "2020-01-01T00:00:00.000Z";
+        conn.execute(
+            "INSERT INTO undo_operations(kind, label, created_at, status, payload_json, applied_by) \
+             VALUES ('test_old', 'expired', ?1, 'available', '{\"version\":1,\"changes\":[]}', 'user')",
+            [old_ts],
+        ).unwrap();
+        let old_id = conn.last_insert_rowid();
+        let now = av_db::repo::now_iso();
+        for n in 0..205 {
+            conn.execute(
+                "INSERT INTO undo_operations(kind, label, created_at, status, payload_json, applied_by) \
+                 VALUES ('test_bulk', ?1, ?2, 'available', '{\"version\":1,\"changes\":[]}', 'user')",
+                rusqlite::params![format!("bulk-{n}"), &now],
+            ).unwrap();
+        }
+        av_server::routes::domain_a::common::prune_undo_operations(&conn);
+        let total: i64 = conn.query_row("SELECT COUNT(*) FROM undo_operations", [], |r| r.get(0)).unwrap();
+        assert!(total <= 200, "retention pruning must cap undo_operations at 200 rows, got {total}");
+        let old_exists: i64 = conn.query_row("SELECT COUNT(*) FROM undo_operations WHERE id=?1", [old_id], |r| r.get(0)).unwrap();
+        assert_eq!(old_exists, 0, "expired row older than 30 days must be pruned");
+    }
+}

@@ -9,7 +9,7 @@ import {
   type ProjectTimelineDiff,
   type ProjectTimelineJob,
 } from "../../project-timeline-api";
-import type { AgentChangelogSummary, TimeMachineSnapshotRef } from "./agentChangelog";
+import { partitionTimelineDriftEntries, type AgentChangelogSummary, type TimeMachineSnapshotRef } from "./agentChangelog";
 
 export type AgentChangelogCardProps = {
   changelog: AgentChangelogSummary;
@@ -128,6 +128,7 @@ export function AgentChangelogCard(props: AgentChangelogCardProps) {
   const [redoSnap, setRedoSnap] = useState<TimeMachineSnapshotRef | null>(null);
   const [tmDiff, setTmDiff] = useState<ProjectTimelineDiff | null>(null);
   const [tmStatusText, setTmStatusText] = useState("");
+  const [driftOpen, setDriftOpen] = useState(false);
   const tmAbortRef = useRef<AbortController | null>(null);
   const tmBusyRef = useRef(false);
   const mountedRef = useRef(true);
@@ -155,6 +156,7 @@ export function AgentChangelogCard(props: AgentChangelogCardProps) {
     setRedoSnap(null);
     setTmDiff(null);
     setTmStatusText("");
+    setDriftOpen(false);
   }, [tmProjectId, tmSnapshotId]);
 
   useEffect(() => {
@@ -667,33 +669,93 @@ export function AgentChangelogCard(props: AgentChangelogCardProps) {
                   </button>
                 </div>
               )}
-              {tmPhase === "confirming" && tmDiff && (
-                <div className="agent-changelog-confirm">
-                  <span className="agent-changelog-confirm-hint">
-                    {tw(tmMode === "redo" ? "ag.changelogTmRedoConfirm" : "ag.changelogTmConfirm", {
-                      name: (tmTargetSnap ?? tmSnap).name,
-                      added: tmDiff.added,
-                      modified: tmDiff.modified,
-                      removed: tmDiff.removed,
-                    })}
-                  </span>
-                  <button
-                    type="button"
-                    className="btn tiny danger"
-                    disabled={rollingBack}
-                    onClick={() => void handleConfirmTmAction()}
-                  >
-                    {t("common.confirm")}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn tiny ghost"
-                    onClick={handleCancelTmRollback}
-                  >
-                    {t("common.cancel")}
-                  </button>
-                </div>
-              )}
+              {tmPhase === "confirming" && tmDiff && (() => {
+                const drift = partitionTimelineDriftEntries(
+                  tmDiff.entries ?? [],
+                  changelog.assetPaths,
+                  changelog.scenePaths,
+                );
+                const hasEntries = drift.aiTouched.length > 0 || drift.otherChanges.length > 0;
+                const badgeOf = (k: "added" | "modified" | "removed") => (k === "added" ? "+" : k === "removed" ? "-" : "~");
+                return (
+                  <div className="agent-changelog-confirm" style={{ flexDirection: "column", alignItems: "stretch", gap: "6px" }}>
+                    <div className="row wrap" style={{ gap: "6px", alignItems: "center" }}>
+                      <span className="agent-changelog-confirm-hint">
+                        {tw(tmMode === "redo" ? "ag.changelogTmRedoConfirm" : "ag.changelogTmConfirm", {
+                          name: (tmTargetSnap ?? tmSnap).name,
+                          added: tmDiff.added,
+                          modified: tmDiff.modified,
+                          removed: tmDiff.removed,
+                        })}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn tiny danger"
+                        disabled={rollingBack}
+                        onClick={() => { setDriftOpen(false); void handleConfirmTmAction(); }}
+                      >
+                        {t("common.confirm")}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn tiny ghost"
+                        onClick={() => { setDriftOpen(false); handleCancelTmRollback(); }}
+                      >
+                        {t("common.cancel")}
+                      </button>
+                    </div>
+                    {hasEntries && (
+                      <div>
+                        <button
+                          type="button"
+                          className="btn tiny ghost"
+                          aria-expanded={driftOpen}
+                          onClick={() => setDriftOpen((v) => !v)}
+                        >
+                          {driftOpen
+                            ? tw("ag.changelogDriftHide")
+                            : tw("ag.changelogDriftShow", { ai: drift.aiTouched.length, other: drift.otherChanges.length })}
+                        </button>
+                        {driftOpen && (
+                          <div className="pre" style={{ marginTop: "6px", maxHeight: "180px", overflowY: "auto", fontSize: "11px" }}>
+                            {drift.aiTouched.length > 0 && (
+                              <div style={{ marginBottom: drift.otherChanges.length > 0 ? "6px" : 0 }}>
+                                <div style={{ fontWeight: 600, marginBottom: "2px" }}>
+                                  {tw("ag.changelogDriftAiGroup", { count: drift.aiTouched.length })}
+                                </div>
+                                {drift.aiTouched.slice(0, 25).map((e) => (
+                                  <div key={`ai:${e.kind}:${e.path}`}>{badgeOf(e.kind)} {e.path}</div>
+                                ))}
+                                {drift.aiTouched.length > 25 && (
+                                  <div className="hint">{tw("ag.changelogDriftMore", { count: drift.aiTouched.length - 25 })}</div>
+                                )}
+                              </div>
+                            )}
+                            {drift.otherChanges.length > 0 && (
+                              <div>
+                                <div style={{ fontWeight: 600, marginBottom: "2px" }}>
+                                  {tw("ag.changelogDriftOtherGroup", { count: drift.otherChanges.length })}
+                                </div>
+                                {drift.otherChanges.slice(0, 25).map((e) => (
+                                  <div key={`other:${e.kind}:${e.path}`}>{badgeOf(e.kind)} {e.path}</div>
+                                ))}
+                                {drift.otherChanges.length > 25 && (
+                                  <div className="hint">{tw("ag.changelogDriftMore", { count: drift.otherChanges.length - 25 })}</div>
+                                )}
+                              </div>
+                            )}
+                            {tmDiff.truncated && (
+                              <div className="hint" style={{ marginTop: "4px" }}>
+                                {tw("ag.changelogDriftTruncated", { shown: tmDiff.entries.length, total: tmDiff.total })}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
               {tmPhase === "restoring" && (
                 <span className="agent-changelog-confirm-hint">
                   ⏳ {tmStatusText || tw("tl.phase.default")}
