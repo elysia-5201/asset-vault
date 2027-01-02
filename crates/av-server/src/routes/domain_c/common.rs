@@ -449,6 +449,7 @@ pub fn upsert_asset(
              WHERE id=?10",
             params![item_id, kind, container, path, root_id, size, mtime, t, same, id],
         )?;
+        crate::routes::domain_a::common::auto_promote_ready_inbox_items(conn, Some(item_id));
         Ok((id, false))
     } else {
         conn.execute(
@@ -456,7 +457,9 @@ pub fn upsert_asset(
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'present', ?9, ?10, ?10, 'pending')",
             params![item_id, kind, container, path, path_norm, root_id, size, mtime, discovered_by, t],
         )?;
-        Ok((conn.last_insert_rowid(), true))
+        let aid = conn.last_insert_rowid();
+        crate::routes::domain_a::common::auto_promote_ready_inbox_items(conn, Some(item_id));
+        Ok((aid, true))
     }
 }
 

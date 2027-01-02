@@ -1020,5 +1020,58 @@ async fn e2e_inbox_auto_promote_on_complete_metadata_and_universal_synergy() {
         "adding cover image to otherwise-complete inbox item must auto-promote it to active"
     );
 
+    // Item 3: complete except for one missing asset -> removing the missing record auto-promotes inbox -> active
+    let missing_path = files_dir.join("vanished.zip").to_string_lossy().to_string();
+    let (item_with_missing, missing_aid) = {
+        let conn = handle.state.db.conn().unwrap();
+        let now = av_db::repo::now_iso();
+        let root_id: i64 = conn
+            .query_row("SELECT id FROM library_roots LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        conn.execute(
+            "INSERT INTO items(uid, source_site, source_url, title, status, cat_id, is_universal, created_at, updated_at) \
+             VALUES ('inbox-3', 'booth', 'https://booth.pm/en/items/900003', 'Hair Pack', 'inbox', 'hair', 1, ?1, ?1)",
+            [&now],
+        )
+        .unwrap();
+        let item3 = conn.last_insert_rowid();
+        let present_p = files_dir.join("hair_ok.zip");
+        write_minimal_zip(&present_p, "hair.txt", b"hair");
+        let p_str = present_p.to_string_lossy().to_string();
+        conn.execute(
+            "INSERT INTO assets(item_id, kind, container, path, path_norm, root_id, size, status, discovered_by, first_seen, index_state) \
+             VALUES (?1, 'archive', 'zip', ?2, ?3, ?4, 64, 'present', 'manual', ?5, 'done')",
+            rusqlite::params![item3, p_str, av_core::pathnorm::normalize_path(&p_str), root_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO assets(item_id, kind, container, path, path_norm, root_id, size, status, discovered_by, first_seen, index_state) \
+             VALUES (?1, 'archive', 'zip', ?2, ?3, ?4, 64, 'missing', 'manual', ?5, 'done')",
+            rusqlite::params![item3, missing_path, av_core::pathnorm::normalize_path(&missing_path), root_id, now],
+        )
+        .unwrap();
+        let missing_aid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO item_images(item_id, role, origin, file_path, bytes, position, created_at) \
+             VALUES (?1, 'cover', 'booth', 'dummy/hair.png', 100, 0, ?2)",
+            rusqlite::params![item3, now],
+        )
+        .unwrap();
+        (item3, missing_aid)
+    };
+    let rm_res = c
+        .post(format!("{base}/api/assets/{missing_aid}/remove-missing"))
+        .json(&json!({ "expectedPath": missing_path, "expectedItemId": item_with_missing }))
+        .send()
+        .await
+        .unwrap();
+    assert!(rm_res.status().is_success());
+    let d3_after: Value = c.get(format!("{base}/api/items/{item_with_missing}")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(
+        d3_after["item"]["status"].as_str(),
+        Some("active"),
+        "removing last missing asset from otherwise-complete inbox item must auto-promote it to active"
+    );
+
     handle.shutdown().await;
 }

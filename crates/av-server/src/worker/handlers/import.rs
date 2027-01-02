@@ -232,6 +232,7 @@ pub(in crate::worker) async fn handle_import_url_job(
                 );
                 crate::routes::domain_a::common::sync_items_fts(&conn, item_id);
             }
+            crate::routes::domain_a::common::auto_promote_ready_inbox_items(&conn, Some(item_id));
             mark_search_dirty(&conn, item_id);
         }
     })
@@ -642,6 +643,7 @@ pub(in crate::worker) async fn handle_import_file_job(state: &AppState, job: &Cl
         let indexed_entries = index_asset_contents(&conn, asset_id, &effective_path, container);
         let _ = crate::routes::domain_a::classify::match_item_avatars_db(&conn, item_id);
         let _ = crate::routes::domain_a::classify::apply_category_evidence(&conn, item_id, true);
+        crate::routes::domain_a::common::auto_promote_ready_inbox_items(&conn, Some(item_id));
         mark_search_dirty(&conn, item_id);
 
         // If user pasted a BOOTH link during local file import, automatically enqueue
@@ -913,6 +915,7 @@ pub(in crate::worker) async fn handle_check_update_job(state: &AppState, job: &C
                     "UPDATE items SET source_gone = 1, last_checked_at = ?1 WHERE id = ?2",
                     params![t, item_id],
                 );
+                crate::routes::domain_a::common::auto_promote_ready_inbox_items(&conn, Some(item_id));
                 let detail = json!({ "boothId": booth_id, "status": 404 });
                 let _ = conn.execute(
                     "INSERT INTO updates(item_id, detected_at, kind, detail_json, applied) \

@@ -1444,6 +1444,7 @@ async fn post_remove_missing_asset(
         params![format!("assetvault:removed:{asset_id}"), asset_id],
     )?;
     tx.execute("UPDATE items SET updated_at=?1 WHERE id=?2", params![at, row.0])?;
+    crate::routes::domain_a::common::auto_promote_ready_inbox_items(&tx, Some(row.0));
     write_audit_log(
         &tx,
         "user",
@@ -1513,5 +1514,6 @@ async fn post_relocate_asset(
             false,
         )?;
     }
+    crate::routes::domain_a::common::auto_promote_ready_inbox_items(&conn, Some(expected_item_id));
     Ok(Json(json!({ "ok": true })))
 }

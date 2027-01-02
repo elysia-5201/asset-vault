@@ -528,6 +528,7 @@ pub(in crate::worker) async fn handle_scan_job(state: &AppState, job: &ClaimedJo
                                 "UPDATE assets SET size = ?1, mtime = ?2, status = 'present', last_verified_at = ?3 WHERE id = ?4",
                                 params![size, mtime, now_iso(), aid],
                             );
+                            crate::routes::domain_a::common::auto_promote_ready_inbox_items(&conn, Some(iid));
                             Ok((aid, iid))
                         } else {
                             let root_id = root_id_hint.or_else(|| {
@@ -823,6 +824,7 @@ pub(in crate::worker) async fn handle_scan_job(state: &AppState, job: &ClaimedJo
                     "UPDATE assets SET size = ?1, mtime = ?2, status = 'present', last_verified_at = ?3 WHERE id = ?4",
                     params![*size as i64, mtime, now_iso(), aid],
                 );
+                crate::routes::domain_a::common::auto_promote_ready_inbox_items(&conn, Some(iid));
                 mark_search_dirty(&conn, iid);
                 updated += 1;
             } else {
