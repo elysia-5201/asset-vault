@@ -1212,8 +1212,10 @@ async fn e2e_ownership_split_undo_restores_all_five_tables() {
         .send()
         .await
         .unwrap();
-    assert!(split_res.status().is_success(), "split failed: {}", split_res.status());
-    let split_body: Value = split_res.json().await.unwrap();
+    let split_status = split_res.status();
+    let split_text = split_res.text().await.unwrap();
+    assert!(split_status.is_success(), "split failed: {split_status} body={split_text}");
+    let split_body: Value = serde_json::from_str(&split_text).unwrap();
     let undo_id = split_body["undoId"].as_i64().expect("undoId");
 
     // Verify all 5 tables moved to dst_item
@@ -1638,22 +1640,35 @@ async fn e2e_partial_undo_redo_and_retention_pruning() {
         .send().await.unwrap().json().await.unwrap();
     assert!(hist["operations"].as_array().unwrap().iter().any(|op| op["id"].as_i64() == Some(undo_id) && op["status"].as_str() == Some("undone")));
 
-    // Redo with skip_conflicts re-applies item1 & item3 (item2 has universal_source='auto' so it skips)
+    // Verify items_fts still indexes item1 after undo (regression check for sync_items_fts)
+    {
+        let conn = handle.state.db.conn().unwrap();
+        let fts_hits: i64 = conn
+            .query_row("SELECT COUNT(*) FROM items_fts WHERE rowid = ?1", [item1], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fts_hits, 1, "item1 must remain in items_fts after undo");
+    }
+
+    // Strict redo succeeds cleanly on the subset of rows that were actually undone (item1 & item3)
     let redo_resp: Value = c
         .post(format!("{base}/api/undo/{undo_id}/redo"))
-        .json(&json!({ "confirm": true, "mode": "skip_conflicts" }))
+        .json(&json!({ "confirm": true, "mode": "strict" }))
         .send().await.unwrap().json().await.unwrap();
     assert_eq!(redo_resp["redone"].as_bool(), Some(true));
     assert_eq!(redo_resp["restored"].as_u64(), Some(2));
-    assert_eq!(redo_resp["skipped"].as_u64(), Some(1));
+    assert_eq!(redo_resp["skipped"].as_u64(), Some(0));
 
-    // Verify item1 & item3 are back to is_universal = 1, item2 untouched
+    // Verify item1 & item3 are back to is_universal = 1, item2 untouched, and items_fts intact
     {
         let conn = handle.state.db.conn().unwrap();
         let u1: i64 = conn.query_row("SELECT is_universal FROM items WHERE id=?1", [item1], |r| r.get(0)).unwrap();
         let u2: i64 = conn.query_row("SELECT is_universal FROM items WHERE id=?1", [item2], |r| r.get(0)).unwrap();
         let u3: i64 = conn.query_row("SELECT is_universal FROM items WHERE id=?1", [item3], |r| r.get(0)).unwrap();
         assert_eq!((u1, u2, u3), (1, 0, 1));
+        let fts_hits: i64 = conn
+            .query_row("SELECT COUNT(*) FROM items_fts WHERE rowid = ?1", [item1], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fts_hits, 1, "item1 must remain in items_fts after redo");
     }
 
     // Retention pruning: insert an expired row (> 30 days) and > 200 rows, then trigger record_undo
@@ -1674,7 +1689,12 @@ async fn e2e_partial_undo_redo_and_retention_pruning() {
                 rusqlite::params![format!("bulk-{n}"), &now],
             ).unwrap();
         }
-        av_server::routes::domain_a::common::prune_undo_operations(&conn);
+        let _ = av_server::routes::domain_a::common::record_undo(
+            &conn,
+            "test_trigger",
+            "trigger prune via record_undo",
+            &[json!({ "table": "items", "key": { "id": item1 }, "before": { "is_universal": 1 }, "after": { "is_universal": 1 }, "columns": ["is_universal"] })],
+        );
         let total: i64 = conn.query_row("SELECT COUNT(*) FROM undo_operations", [], |r| r.get(0)).unwrap();
         assert!(total <= 200, "retention pruning must cap undo_operations at 200 rows, got {total}");
         let old_exists: i64 = conn.query_row("SELECT COUNT(*) FROM undo_operations WHERE id=?1", [old_id], |r| r.get(0)).unwrap();

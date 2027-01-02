@@ -399,7 +399,7 @@ async fn post_ownership_split(
     )?;
 
     let mut conn = state.db.conn()?;
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let src: Option<(i64, String, String, Option<String>)> = tx
         .query_row(
             "SELECT id, uid, title, source_item_id FROM items WHERE id=?1 AND status<>'trashed'",
@@ -666,6 +666,7 @@ async fn post_ownership_split(
         ],
     )?;
     let undo_id = tx.last_insert_rowid();
+    crate::routes::domain_a::common::prune_undo_operations(&tx);
     write_audit_log(
         &tx,
         "user",

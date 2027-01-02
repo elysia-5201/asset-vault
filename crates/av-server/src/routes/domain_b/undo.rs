@@ -136,17 +136,6 @@ fn scan_is_settled(conn: &rusqlite::Connection, applied_by: Option<&str>) -> boo
     active.is_none()
 }
 
-fn sync_fts_item(conn: &rusqlite::Connection, item_id: i64) {
-    let _ = conn.execute("DELETE FROM items_fts WHERE rowid = ?1", params![item_id]);
-    let _ = conn.execute(
-        "INSERT INTO items_fts(rowid, title, shop, author, notes, tags) \
-         SELECT i.id, COALESCE(i.title,''), COALESCE(i.shop,''), COALESCE(i.author,''), COALESCE(i.notes,''), \
-                COALESCE((SELECT GROUP_CONCAT(t.name, ' ') FROM item_tags it JOIN tags t ON t.id = it.tag_id WHERE it.item_id = i.id), '') \
-         FROM items i WHERE i.id = ?1",
-        params![item_id],
-    );
-}
-
 async fn list_undo(
     State(state): State<AppState>,
     Query(q): Query<HashMap<String, String>>,
@@ -265,11 +254,19 @@ async fn execute_undo_or_redo(
         ));
     }
 
-    let payload: Value = serde_json::from_str(&payload_json)
+    let mut payload: Value = serde_json::from_str(&payload_json)
         .map_err(|_| AppError::conflict("撤销记录格式无效"))?;
     if payload.get("version").and_then(|v| v.as_i64()) != Some(1) {
         return Err(ApiError(AppError::conflict("撤销记录版本不受支持")));
     }
+    let prev_applied_indices: Option<HashSet<usize>> = if is_redo {
+        payload
+            .get("applied_indices")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|x| x.as_u64().map(|n| n as usize)).collect())
+    } else {
+        None
+    };
     let mut changes: Vec<Value> = payload
         .get("changes")
         .and_then(|v| v.as_array())
@@ -304,8 +301,14 @@ async fn execute_undo_or_redo(
 
     // Pass 1: validate schema & partition changes into applicable vs conflicts
     let mut applicable: Vec<&Value> = Vec::with_capacity(changes.len());
+    let mut applicable_indices: Vec<usize> = Vec::with_capacity(changes.len());
     let mut conflicts: Vec<Value> = Vec::new();
-    for c in &changes {
+    for (idx, c) in changes.iter().enumerate() {
+        if let Some(ref set) = prev_applied_indices {
+            if !set.contains(&idx) {
+                continue;
+            }
+        }
         let table = c.get("table").and_then(|v| v.as_str()).unwrap_or("");
         let allowed = allowed_cols(table)
             .ok_or_else(|| AppError::conflict("撤销记录包含不支持的字段"))?;
@@ -394,6 +397,7 @@ async fn execute_undo_or_redo(
             }
         }
         applicable.push(c);
+        applicable_indices.push(idx);
     }
 
     if (mode == "strict" && !conflicts.is_empty()) || applicable.is_empty() {
@@ -419,14 +423,17 @@ async fn execute_undo_or_redo(
     // Safety guard for ownership_split: block if moved assets have active tasks/plans or structure jobs.
     if kind == "ownership_split" {
         let mut split_asset_ids: Vec<i64> = Vec::new();
-        let mut dest_item_id: Option<i64> = None;
+        let mut split_item_ids: HashSet<i64> = HashSet::new();
         for c in &applicable {
             if c.get("table").and_then(|v| v.as_str()) == Some("assets") {
                 if let Some(aid) = c.pointer("/key/id").and_then(|v| v.as_i64()) {
                     split_asset_ids.push(aid);
                 }
-                if dest_item_id.is_none() {
-                    dest_item_id = c.pointer("/after/item_id").and_then(|v| v.as_i64());
+                if let Some(bid) = c.pointer("/before/item_id").and_then(|v| v.as_i64()) {
+                    split_item_ids.insert(bid);
+                }
+                if let Some(aid_item) = c.pointer("/after/item_id").and_then(|v| v.as_i64()) {
+                    split_item_ids.insert(aid_item);
                 }
             }
         }
@@ -454,20 +461,20 @@ async fn execute_undo_or_redo(
                 ));
             }
         }
-        if let Some(dest_id) = dest_item_id {
+        for sid in &split_item_ids {
             let active_struct: bool = tx
                 .query_row(
                     "SELECT 1 FROM jobs WHERE kind = 'structure' AND state NOT IN ('done','failed','cancelled','abandoned') \
                      AND (item_id IS NULL OR item_id = ?1) LIMIT 1",
-                    params![dest_id],
+                    params![sid],
                     |_| Ok(true),
                 )
                 .optional()?
                 .unwrap_or(false);
             if active_struct {
                 return Err(ApiError(
-                    AppError::conflict("目标条目正在进行结构扫描，请稍后再操作")
-                        .with_details(json!({ "code": stale_code, "itemId": dest_id })),
+                    AppError::conflict("关联条目正在进行结构扫描，请稍后再操作")
+                        .with_details(json!({ "code": stale_code, "itemId": sid })),
                 ));
             }
         }
@@ -600,10 +607,12 @@ async fn execute_undo_or_redo(
         tx.execute(&sql, rusqlite::params_from_iter(upd_vals))?;
 
         if table == "assets" {
-            let status_is_trashed = target_state.get("status").and_then(|v| v.as_str()) == Some("trashed");
+            let prev_state = if is_redo { before } else { after };
+            let restored_from_trashed = prev_state.get("status").and_then(|v| v.as_str()) == Some("trashed")
+                && target_state.get("status").and_then(|v| v.as_str()) != Some("trashed");
             let size_changed = before.get("size") != after.get("size");
             let mtime_changed = before.get("mtime") != after.get("mtime");
-            if status_is_trashed || size_changed || mtime_changed {
+            if restored_from_trashed || size_changed || mtime_changed {
                 let aid = key_obj.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
                 tx.execute(
                     "UPDATE assets SET sha256 = NULL, sha256_state = 'pending', index_state = 'pending', \
@@ -623,22 +632,31 @@ async fn execute_undo_or_redo(
         }
     }
     for iid in retagged {
-        sync_fts_item(&tx, iid);
+        crate::routes::domain_a::common::sync_items_fts(&tx, iid);
         crate::routes::domain_a::common::mark_search_dirty(&tx, iid);
     }
     for iid in search_dirty_items {
         crate::routes::domain_a::common::mark_search_dirty(&tx, iid);
     }
 
+    if let Some(obj) = payload.as_object_mut() {
+        if !is_redo && !conflicts.is_empty() {
+            obj.insert("applied_indices".into(), json!(applicable_indices));
+        } else {
+            obj.remove("applied_indices");
+        }
+    }
+    let updated_payload = payload.to_string();
+
     let updated = if is_redo {
         tx.execute(
-            "UPDATE undo_operations SET status = 'available', undone_at = NULL WHERE id = ?1 AND status = 'undone'",
-            params![id],
+            "UPDATE undo_operations SET status = 'available', undone_at = NULL, payload_json = ?1 WHERE id = ?2 AND status = 'undone'",
+            params![updated_payload, id],
         )?
     } else {
         tx.execute(
-            "UPDATE undo_operations SET status = 'undone', undone_at = ?1 WHERE id = ?2 AND status = 'available'",
-            params![now_iso(), id],
+            "UPDATE undo_operations SET status = 'undone', undone_at = ?1, payload_json = ?2 WHERE id = ?3 AND status = 'available'",
+            params![now_iso(), updated_payload, id],
         )?
     };
     if updated != 1 {

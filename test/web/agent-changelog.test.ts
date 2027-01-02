@@ -309,8 +309,8 @@ test("extractAgentChangelog parses earliest undoGroup (with preview fallback) an
 test("partitionTimelineDriftEntries separates AI-touched assets and .meta sidecars from other project changes", () => {
   const res = partitionTimelineDriftEntries(
     [
-      { path: "Assets/Manuka/Materials/Hair.mat", kind: "modified" },
-      { path: "Assets/Manuka/Materials/Hair.mat.meta", kind: "modified" },
+      { path: "./Assets\\Manuka//Materials/hair.mat", kind: "modified" },
+      { path: "/Assets/Manuka/Materials/Hair.mat.meta", kind: "modified" },
       { path: "Assets/Scenes/Main.unity", kind: "modified" },
       { path: "Assets/Unrelated/UserScript.cs", kind: "added" },
     ],
@@ -320,4 +320,8 @@ test("partitionTimelineDriftEntries separates AI-touched assets and .meta sideca
   assert.equal(res.aiTouched.length, 3);
   assert.equal(res.otherChanges.length, 1);
   assert.equal(res.otherChanges[0]?.path, "Assets/Unrelated/UserScript.cs");
+
+  const empty = partitionTimelineDriftEntries([], ["Assets/Manuka/Materials/Hair.mat"], []);
+  assert.equal(empty.aiTouched.length, 0);
+  assert.equal(empty.otherChanges.length, 0);
 });

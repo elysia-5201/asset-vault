@@ -133,13 +133,13 @@ function fromMock<T>(method: string, path: string, body?: unknown): T {
 }
 
 export async function readHttpError(res: Response, message: string, code: AppErrorCode = "INVALID_INPUT"): Promise<ApiError> {
-  let details: { code?: string } | undefined;
+  let details: ApiError["details"];
   try {
     const body = rec(await res.json());
     const error = rec(body.error);
     if (typeof error.code === "string") code = error.code as AppErrorCode;
     if (typeof error.message === "string") message = error.message;
-    if (error.details && typeof error.details === "object") details = error.details as { code?: string };
+    if (error.details && typeof error.details === "object") details = error.details as ApiError["details"];
   } catch { /* 非 JSON 错误体，保留默认文案 */ }
   return new ApiError(code, message, res.status, details);
 }

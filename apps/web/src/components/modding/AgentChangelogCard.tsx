@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, describeError, pingUnityAsset, recordAgentRollbackNote, restoreUnitySceneBackup, undoUnityGroup } from "../../api";
 import type { AgentMessage, AgentThread } from "../../types";
 import { useI18n } from "../../i18n";
@@ -129,6 +129,17 @@ export function AgentChangelogCard(props: AgentChangelogCardProps) {
   const [tmDiff, setTmDiff] = useState<ProjectTimelineDiff | null>(null);
   const [tmStatusText, setTmStatusText] = useState("");
   const [driftOpen, setDriftOpen] = useState(false);
+  const drift = useMemo(
+    () =>
+      tmDiff
+        ? partitionTimelineDriftEntries(
+            tmDiff.entries ?? [],
+            changelog.assetPaths,
+            changelog.scenePaths,
+          )
+        : null,
+    [tmDiff, changelog.assetPaths, changelog.scenePaths],
+  );
   const tmAbortRef = useRef<AbortController | null>(null);
   const tmBusyRef = useRef(false);
   const mountedRef = useRef(true);
@@ -669,12 +680,7 @@ export function AgentChangelogCard(props: AgentChangelogCardProps) {
                   </button>
                 </div>
               )}
-              {tmPhase === "confirming" && tmDiff && (() => {
-                const drift = partitionTimelineDriftEntries(
-                  tmDiff.entries ?? [],
-                  changelog.assetPaths,
-                  changelog.scenePaths,
-                );
+              {tmPhase === "confirming" && tmDiff && drift && (() => {
                 const hasEntries = drift.aiTouched.length > 0 || drift.otherChanges.length > 0;
                 const badgeOf = (k: "added" | "modified" | "removed") => (k === "added" ? "+" : k === "removed" ? "-" : "~");
                 return (

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ApiError,
   describeError,
@@ -26,16 +26,32 @@ export function UndoBar(props: {
   const [error, setError] = useState("");
 
   const includeUndone = Boolean(props.showEmpty);
-  const reload = useCallback(
-    () =>
-      listUndoOperations({ includeUndone })
-        .then((r) => {
-          setRows(r.operations);
-          setError("");
-        })
-        .catch((e) => setError(describeError(e))),
-    [includeUndone],
-  );
+  const mountedRef = useRef(true);
+  const reqIdRef = useRef(0);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const reload = useCallback(() => {
+    const reqId = ++reqIdRef.current;
+    return listUndoOperations({ includeUndone })
+      .then((r) => {
+        if (!mountedRef.current || reqId !== reqIdRef.current) return;
+        setRows(r.operations);
+        setError("");
+        const matchesPending = (id: number, action: "undo" | "redo") =>
+          r.operations.some((op) => op.id === id && (action === "redo" ? op.status === "undone" : op.status === "available"));
+        setConfirm((prev) => (prev && matchesPending(prev.id, prev.action) ? prev : null));
+        setStaleOffer((prev) => (prev && matchesPending(prev.id, prev.action) ? prev : null));
+      })
+      .catch((e) => {
+        if (!mountedRef.current || reqId !== reqIdRef.current) return;
+        setError(describeError(e));
+      });
+  }, [includeUndone]);
   useEffect(() => {
     void reload();
   }, [reload, props.refreshKey]);
@@ -90,7 +106,9 @@ export function UndoBar(props: {
           : typeof e.details?.skipped === "number"
             ? e.details.skipped
             : 1;
-        setStaleOffer({ id: row.id, action, label: row.label, conflictCount });
+        if (mountedRef.current) {
+          setStaleOffer({ id: row.id, action, label: row.label, conflictCount });
+        }
       } else {
         props.onToast?.(
           "bad",
@@ -98,7 +116,7 @@ export function UndoBar(props: {
         );
       }
     } finally {
-      setBusy(0);
+      if (mountedRef.current) setBusy(0);
     }
   };
 
@@ -200,7 +218,10 @@ export function UndoBar(props: {
       {!rows.length && !error && <span className="hint">{tt("undo.emptyShort")}</span>}
       {rows.slice(0, 3).map((r) =>
         staleOffer?.id === r.id ? (
-          <span className="row" style={{ gap: 4 }} key={r.id}>
+          <span className="row wrap" style={{ gap: 4, alignItems: "center" }} key={r.id}>
+            <span className="hint" style={{ color: "var(--warn)" }}>
+              {r.label} · {tt("undo.staleHint", { count: staleOffer.conflictCount })}
+            </span>
             <button
               className="btn tiny danger"
               type="button"

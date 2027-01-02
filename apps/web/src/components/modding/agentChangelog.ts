@@ -301,7 +301,12 @@ export interface PartitionedTimelineDrift {
 }
 
 function normalizeProjectRelPath(p: string): string {
-  return p.trim().replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
+  return p
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/\/{2,}/g, "/")
+    .replace(/^(?:\.\/|\/)+/, "")
+    .toLowerCase();
 }
 
 export function partitionTimelineDriftEntries(
