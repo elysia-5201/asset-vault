@@ -1960,3 +1960,507 @@ async fn e2e_step_undo_redo_everyday_single_item_and_trash_stack() {
 
     handle.shutdown().await;
 }
+
+/// 11. Phase 1 AI classification + compatible avatar suggestion E2E (mock OpenAI server):
+///     - Single-item suggest writes cat_suggest_id, links registered avatar, adds unregistered candidate, and supports Undo.
+///     - Manual-locked item (cat_source='manual', universal_source='manual') is protected even with apply=true.
+///     - Batch endpoint enqueues `ai_classify` job and worker executes it with progress updates.
+#[tokio::test]
+async fn e2e_ai_classify_single_and_batch_with_mock_llm() {
+    use axum::{routing::post as axum_post, Json as AxumJson, Router as AxumRouter};
+
+    // Start local mock OpenAI chat completions server
+    let mock_app = AxumRouter::new().route(
+        "/v1/chat/completions",
+        axum_post(|| async {
+            AxumJson(json!({
+                "id": "chatcmpl-mock-1",
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": "{\"cat_id\":\"clothing\",\"cat_sub_id\":null,\"cat_confidence\":0.92,\"is_universal\":false,\"avatars\":[{\"name\":\"Shinano\",\"confidence\":0.95,\"evidence\":\"Title mentions Shinano\"},{\"name\":\"Mamehinata\",\"confidence\":0.88,\"evidence\":\"Compatible with Mamehinata\"}],\"reason\":\"Summer dress outfit for Shinano\"}"
+                    }
+                }]
+            }))
+        }),
+    );
+    let mock_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_task = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_app).await;
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let handle = boot_test_server(tmp.path()).await;
+    let c = client();
+    let base = handle.url.clone();
+
+    // Pause background worker so we can drive batch job deterministically
+    let _ = c.post(format!("{base}/api/pipeline/pause")).send().await.unwrap();
+
+    // Configure AI settings pointing to our local mock server
+    {
+        let conn = handle.state.db.conn().unwrap();
+        for (k, v) in [
+            ("agent_api_base", format!("http://{mock_addr}/v1")),
+            ("agent_api_key", "sk-test-mock".to_string()),
+            ("agent_model", "mock-model".to_string()),
+        ] {
+            conn.execute(
+                "INSERT INTO settings(key, value) VALUES (?1, ?2) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![k, v],
+            )
+            .unwrap();
+        }
+    }
+
+    // Register Shinano in avatars table (Mamehinata remains unregistered -> goes to candidates)
+    let av: Value = c
+        .post(format!("{base}/api/avatars"))
+        .json(&json!({ "name": "Shinano" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let shinano_id = av["id"].as_i64().expect("shinano avatar id");
+
+    // Seed 2 items: item_open (unclassified) and item_manual (manually locked)
+    let (item_open, item_manual) = {
+        let conn = handle.state.db.conn().unwrap();
+        let now = av_db::repo::now_iso();
+        conn.execute(
+            "INSERT INTO items(uid, source_site, title, status, created_at, updated_at) \
+             VALUES ('ai-cls-1', 'local', 'Summer Dress for Shinano', 'active', ?1, ?1)",
+            [&now],
+        )
+        .unwrap();
+        let id1 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO items(uid, source_site, title, status, cat_id, cat_source, is_universal, universal_source, created_at, updated_at) \
+             VALUES ('ai-cls-2', 'local', 'Locked Hair Asset', 'active', 'hair', 'manual', 1, 'manual', ?1, ?1)",
+            [&now],
+        )
+        .unwrap();
+        let id2 = conn.last_insert_rowid();
+        (id1, id2)
+    };
+
+    // 1. Single-item suggest mode (apply=false)
+    let resp1: Value = c
+        .post(format!("{base}/api/items/{item_open}/ai-classify"))
+        .json(&json!({ "apply": false }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resp1["categoryId"].as_str(), Some("clothing"), "resp1={resp1}");
+    assert_eq!(resp1["suggested"].as_bool(), Some(true));
+    assert_eq!(resp1["applied"].as_bool(), Some(false));
+    assert_eq!(resp1["avatarsLinked"].as_u64(), Some(1));
+    assert_eq!(resp1["candidatesAdded"].as_u64(), Some(1));
+    let undo_id = resp1["undoId"].as_i64().expect("undoId must be returned");
+
+    {
+        let conn = handle.state.db.conn().unwrap();
+        let (cat_id, suggest_id): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT cat_id, cat_suggest_id FROM items WHERE id = ?1",
+                [item_open],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(cat_id, None, "suggest mode must not overwrite cat_id");
+        assert_eq!(suggest_id.as_deref(), Some("clothing"));
+        let av_src: String = conn
+            .query_row(
+                "SELECT source FROM item_avatars WHERE item_id = ?1 AND avatar_id = ?2",
+                rusqlite::params![item_open, shinano_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(av_src, "auto");
+        let cand_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM item_avatar_candidates WHERE item_id = ?1 AND state = 'pending'",
+                [item_open],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cand_cnt, 1, "unregistered avatar must be added as pending candidate");
+    }
+
+    // 2. Undo single-item AI classification -> restores cat_suggest_id=NULL & removes AI avatar link
+    let undo_res = c
+        .post(format!("{base}/api/undo/{undo_id}"))
+        .json(&json!({ "confirm": true, "mode": "strict" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(undo_res.status().is_success(), "undo failed: {:?}", undo_res.text().await);
+    {
+        let conn = handle.state.db.conn().unwrap();
+        let suggest_id: Option<String> = conn
+            .query_row("SELECT cat_suggest_id FROM items WHERE id = ?1", [item_open], |r| r.get(0))
+            .unwrap();
+        let av_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM item_avatars WHERE item_id = ?1", [item_open], |r| r.get(0))
+            .unwrap();
+        let cand_cnt_after: i64 = conn
+            .query_row("SELECT COUNT(*) FROM item_avatar_candidates WHERE item_id = ?1", [item_open], |r| r.get(0))
+            .unwrap();
+        assert_eq!(suggest_id, None, "undo must clear cat_suggest_id");
+        assert_eq!(av_cnt, 0, "undo must remove AI-linked item_avatars row");
+        assert_eq!(cand_cnt_after, 0, "undo must remove AI-inserted item_avatar_candidates row");
+    }
+
+    // 3. Manual-locked item protection even with apply=true
+    let resp2: Value = c
+        .post(format!("{base}/api/items/{item_manual}/ai-classify"))
+        .json(&json!({ "apply": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resp2["protected"].as_bool(), Some(true), "manual item must be protected: {resp2}");
+    assert_eq!(resp2["applied"].as_bool(), Some(false));
+    {
+        let conn = handle.state.db.conn().unwrap();
+        let (cat_id, cat_source, is_univ): (Option<String>, Option<String>, i64) = conn
+            .query_row(
+                "SELECT cat_id, cat_source, is_universal FROM items WHERE id = ?1",
+                [item_manual],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(cat_id.as_deref(), Some("hair"));
+        assert_eq!(cat_source.as_deref(), Some("manual"));
+        assert_eq!(is_univ, 1);
+    }
+
+    // 4. Batch enqueue + deterministic worker run with apply=true
+    let batch_resp: Value = c
+        .post(format!("{base}/api/items/ai-classify/batch"))
+        .json(&json!({ "itemIds": [item_open], "apply": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let job_id = batch_resp["jobId"].as_i64().expect("batch jobId");
+    let run_res = c
+        .post(format!("{base}/api/jobs/{job_id}/run"))
+        .send()
+        .await
+        .unwrap();
+    assert!(run_res.status().is_success(), "batch job run failed: {:?}", run_res.text().await);
+
+    {
+        let conn = handle.state.db.conn().unwrap();
+        let (cat_id, cat_source): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT cat_id, cat_source FROM items WHERE id = ?1",
+                [item_open],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(cat_id.as_deref(), Some("clothing"));
+        assert_eq!(cat_source.as_deref(), Some("auto"));
+    }
+
+    mock_task.abort();
+    handle.shutdown().await;
+}
+
+/// 12. Phase 2 AI BOOTH Link Search & Verification E2E (mock LLM + mock BOOTH server):
+///     - L1 extracts BOOTH ID from README.txt inside a local zip archive.
+///     - L2 distills query via LLM, recalls second candidate from mock BOOTH search HTML, fetches JSON meta.
+///     - L3 scores and ranks candidates via LLM and returns Top-3 sorted by score desc.
+#[tokio::test]
+async fn e2e_ai_find_booth_local_signal_and_search_with_mocks() {
+    use axum::{
+        extract::Path as AxumPath,
+        http::header,
+        response::{Html, IntoResponse},
+        routing::{get as axum_get, post as axum_post},
+        Json as AxumJson, Router as AxumRouter,
+    };
+
+    // Mock OpenAI server: returns query distillation for query prompt, rankings for verification prompt
+    let mock_llm = AxumRouter::new().route(
+        "/v1/chat/completions",
+        axum_post(|AxumJson(req): AxumJson<Value>| async move {
+            let sys = req
+                .pointer("/messages/0/content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let content = if sys.contains("search queries") {
+                r#"{"queries":["Starlight Dress"]}"#
+            } else {
+                r#"{"rankings":[{"booth_item_id":"6747912","score":0.96,"reason":"压缩包 README 含精确商品链接且标题一致"},{"booth_item_id":"7111222","score":0.42,"reason":"仅关键词部分相似"}]}"#
+            };
+            AxumJson(json!({
+                "id": "chatcmpl-booth-mock",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": content }
+                }]
+            }))
+        }),
+    );
+    let llm_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let llm_addr = llm_listener.local_addr().unwrap();
+    let llm_task = tokio::spawn(async move {
+        let _ = axum::serve(llm_listener, mock_llm).await;
+    });
+
+    // Mock BOOTH server: search HTML + item JSON endpoints
+    let mock_booth = AxumRouter::new()
+        .route(
+            "/ja/search/{query}",
+            axum_get(|| async {
+                Html(
+                    r#"<html><body>
+                        <a href="https://booth.pm/ja/items/7111222">Other Dress</a>
+                        <a href="/ja/items/6747912">Starlight Dress</a>
+                    </body></html>"#,
+                )
+            }),
+        )
+        .route(
+            "/ja/items/{id_json}",
+            axum_get(|AxumPath(id_json): AxumPath<String>| async move {
+                let id = id_json.trim_end_matches(".json");
+                let payload = if id == "6747912" {
+                    json!({
+                        "name": "Starlight Dress for Shinano",
+                        "description": "Cute dress",
+                        "price": "¥ 1,500",
+                        "shop": { "name": "MoonAtelier" },
+                        "category": { "name": "3D Clothing" },
+                        "tags": [{ "name": "Shinano" }, { "name": "VRChat" }],
+                        "images": [{ "original": "https://booth.pximg.net/test-starlight.png" }],
+                        "variations": []
+                    })
+                } else {
+                    json!({
+                        "name": "Unrelated Accessory",
+                        "description": "Something else",
+                        "price": "¥ 500",
+                        "shop": { "name": "OtherShop" },
+                        "category": { "name": "3D Props" },
+                        "tags": [{ "name": "VRChat" }],
+                        "images": [],
+                        "variations": []
+                    })
+                };
+                ([(header::CONTENT_TYPE, "application/json")], payload.to_string()).into_response()
+            }),
+        );
+    let booth_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let booth_addr = booth_listener.local_addr().unwrap();
+    let booth_task = tokio::spawn(async move {
+        let _ = axum::serve(booth_listener, mock_booth).await;
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let handle = boot_test_server(tmp.path()).await;
+
+    // Prepare local zip with README containing a BOOTH URL
+    let lib_dir = tmp.path().join("booth-lib");
+    std::fs::create_dir_all(&lib_dir).unwrap();
+    let zip_path = lib_dir.join("Starlight_Dress_v1.zip");
+    write_minimal_zip(
+        &zip_path,
+        "Starlight/README.txt",
+        b"Official page: https://booth.pm/ja/items/6747912\nThanks for purchasing!",
+    );
+
+    let item_id = {
+        let conn = handle.state.db.conn().unwrap();
+        let now = av_db::repo::now_iso();
+        for (k, v) in [
+            ("agent_api_base", format!("http://{llm_addr}/v1")),
+            ("agent_api_key", "sk-test-booth".to_string()),
+            ("agent_model", "mock-model".to_string()),
+        ] {
+            conn.execute(
+                "INSERT INTO settings(key, value) VALUES (?1, ?2) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![k, v],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO library_roots(path, path_norm, mode, enabled, created_at) VALUES (?1, ?2, 'index_in_place', 1, ?3)",
+            rusqlite::params![
+                lib_dir.to_string_lossy().to_string(),
+                av_core::pathnorm::normalize_path(&lib_dir.to_string_lossy()),
+                now
+            ],
+        )
+        .unwrap();
+        let root_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO items(uid, source_site, title, status, created_at, updated_at) \
+             VALUES ('booth-find-1', 'local', 'Starlight Dress', 'active', ?1, ?1)",
+            [&now],
+        )
+        .unwrap();
+        let item_id = conn.last_insert_rowid();
+        let zstr = zip_path.to_string_lossy().to_string();
+        conn.execute(
+            "INSERT INTO assets(item_id, kind, container, path, path_norm, root_id, size, status, discovered_by, first_seen, index_state) \
+             VALUES (?1, 'archive', 'zip', ?2, ?3, ?4, 256, 'present', 'manual', ?5, 'done')",
+            rusqlite::params![item_id, zstr, av_core::pathnorm::normalize_path(&zstr), root_id, now],
+        )
+        .unwrap();
+        let asset_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO archive_entries(asset_id, entry_path, is_dir) VALUES (?1, 'Starlight/README.txt', 0)",
+            [asset_id],
+        )
+        .unwrap();
+        item_id
+    };
+
+    let res = av_server::routes::domain_a::ai_enrich::ai_find_booth_for_item_at(
+        &handle.state,
+        item_id,
+        &format!("http://{booth_addr}"),
+    )
+    .await
+    .expect("ai_find_booth_for_item_at must succeed");
+
+    assert_eq!(res.local_signal_ids, vec!["6747912"]);
+    assert_eq!(res.queries, vec!["Starlight Dress"]);
+    assert_eq!(res.candidates.len(), 2);
+    assert_eq!(res.candidates[0].booth_item_id, "6747912");
+    assert_eq!(res.candidates[0].source, "local_signal");
+    assert!(res.candidates[0].score > 0.9);
+    assert_eq!(res.candidates[0].url, "https://booth.pm/ja/items/6747912");
+    assert_eq!(res.candidates[1].booth_item_id, "7111222");
+    assert_eq!(res.candidates[1].source, "booth_search");
+
+    llm_task.abort();
+    booth_task.abort();
+    handle.shutdown().await;
+}
+
+/// 13. Phase 3 Automated Low-Noise Pipeline E2E:
+///     - Settings default to false; PATCH persists true.
+///     - `maybe_enqueue_auto_ai_jobs` enqueues deduplicated suggest-only `ai_classify` and `ai_find_booth` jobs
+///       only for unclassified / missing-BOOTH items when AI is configured.
+#[tokio::test]
+async fn e2e_phase3_auto_ai_pipeline_settings_and_dedup() {
+    let tmp = TempDir::new().unwrap();
+    let handle = boot_test_server(tmp.path()).await;
+    let c = client();
+    let base = handle.url.clone();
+
+    // 1. Verify opt-in defaults are false
+    let s0: Value = c.get(format!("{base}/api/settings")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(s0["aiAutoClassifyOnImport"].as_bool(), Some(false));
+    assert_eq!(s0["aiAutoFindBoothOnImport"].as_bool(), Some(false));
+
+    // 2. Enable both toggles + configure AI endpoint via settings
+    let p_res = c
+        .put(format!("{base}/api/settings"))
+        .json(&json!({
+            "aiAutoClassifyOnImport": true,
+            "aiAutoFindBoothOnImport": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(p_res.status().is_success());
+
+    let s1: Value = c.get(format!("{base}/api/settings")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(s1["aiAutoClassifyOnImport"].as_bool(), Some(true));
+    assert_eq!(s1["aiAutoFindBoothOnImport"].as_bool(), Some(true));
+
+    // 3. Seed AI config + 2 items (1 eligible, 1 manual-locked + already bound)
+    let (item_open, item_locked) = {
+        let conn = handle.state.db.conn().unwrap();
+        let now = av_db::repo::now_iso();
+        for (k, v) in [
+            ("agent_api_base", "http://127.0.0.1:11434/v1"),
+            ("agent_model", "mock-model"),
+        ] {
+            conn.execute(
+                "INSERT INTO settings(key, value) VALUES (?1, ?2) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![k, v],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO items(uid, source_site, title, status, created_at, updated_at) \
+             VALUES ('p3-open', 'local', 'Mystery Dress', 'active', ?1, ?1)",
+            [&now],
+        )
+        .unwrap();
+        let id1 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO items(uid, source_site, source_url, title, status, cat_id, cat_source, created_at, updated_at) \
+             VALUES ('p3-locked', 'booth', 'https://booth.pm/ja/items/123456', 'Bound Outfit', 'active', 'clothing', 'manual', ?1, ?1)",
+            [&now],
+        )
+        .unwrap();
+        let id2 = conn.last_insert_rowid();
+
+        // Call twice to verify deduplication
+        av_server::routes::domain_a::ai_enrich::maybe_enqueue_auto_ai_jobs(&conn, id1);
+        av_server::routes::domain_a::ai_enrich::maybe_enqueue_auto_ai_jobs(&conn, id1);
+        av_server::routes::domain_a::ai_enrich::maybe_enqueue_auto_ai_jobs(&conn, id2);
+        (id1, id2)
+    };
+
+    {
+        let conn = handle.state.db.conn().unwrap();
+        let cls_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM jobs WHERE kind = 'ai_classify' AND payload LIKE ?1",
+                [format!("%[{item_open}]%")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let booth_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM jobs WHERE kind = 'ai_find_booth' AND payload LIKE ?1",
+                [format!("%\"itemId\":{item_open}%")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let locked_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM jobs WHERE (kind = 'ai_classify' OR kind = 'ai_find_booth') AND payload LIKE ?1",
+                [format!("%{item_locked}%")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cls_cnt, 1, "must enqueue exactly 1 deduplicated ai_classify job");
+        assert_eq!(booth_cnt, 1, "must enqueue exactly 1 deduplicated ai_find_booth job");
+        assert_eq!(locked_cnt, 0, "must skip manual-locked and already-bound items");
+
+        let cls_payload: String = conn
+            .query_row(
+                "SELECT payload FROM jobs WHERE kind = 'ai_classify' AND payload LIKE ?1",
+                [format!("%[{item_open}]%")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let parsed: Value = serde_json::from_str(&cls_payload).unwrap();
+        assert_eq!(parsed["apply"].as_bool(), Some(false), "auto-enqueued classify must be suggest-only");
+    }
+
+    handle.shutdown().await;
+}

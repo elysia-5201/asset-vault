@@ -138,6 +138,8 @@ export function SettingsPanel(props: {
   const [aiDrafts, setAiDrafts] = useState<Record<string, { apiBase: string; model: string; apiKey: string }>>({});
   const [aiWritePolicy, setAiWritePolicy] = useState<UnityWritePolicy>("readonly");
   const [aiAutoSnapshot, setAiAutoSnapshot] = useState(true);
+  const [aiAutoClassifyOnImport, setAiAutoClassifyOnImport] = useState(false);
+  const [aiAutoFindBoothOnImport, setAiAutoFindBoothOnImport] = useState(false);
   const [aiCustomInstructions, setAiCustomInstructions] = useState("");
   const [aiTesting, setAiTesting] = useState(false);
   const [aiTestResult, setAiTestResult] = useState<{ ok: boolean; text: string } | null>(null);
@@ -208,6 +210,8 @@ export function SettingsPanel(props: {
       setSelectedVendor(s.agentProvider?.trim() || "deepseek");
       setAiWritePolicy(s.agentUnityWritePolicy ?? (s.agentAllowUnityWrite === true ? "approve" : "readonly"));
       setAiAutoSnapshot(s.agentAutoSnapshot !== false);
+      setAiAutoClassifyOnImport(Boolean(s.aiAutoClassifyOnImport));
+      setAiAutoFindBoothOnImport(Boolean(s.aiAutoFindBoothOnImport));
       setAiCustomInstructions(s.agentCustomInstructions ?? "");
     })
     .catch((e) => setErr(describeError(e)));
@@ -303,6 +307,18 @@ export function SettingsPanel(props: {
     mergeServerSettings({ agentUnityWritePolicy: next, agentAllowUnityWrite: allow });
     props.onToast("ok", t("agent.prefsSaved"));
     props.onChanged();
+  });
+
+  const doToggleAiAutoClassifyOnImport = (next: boolean) => run(t("settings.aiAutoClassifyOnImport"), async () => {
+    await updateSettings({ aiAutoClassifyOnImport: next });
+    setAiAutoClassifyOnImport(next);
+    mergeServerSettings({ aiAutoClassifyOnImport: next });
+  });
+
+  const doToggleAiAutoFindBoothOnImport = (next: boolean) => run(t("settings.aiAutoFindBoothOnImport"), async () => {
+    await updateSettings({ aiAutoFindBoothOnImport: next });
+    setAiAutoFindBoothOnImport(next);
+    mergeServerSettings({ aiAutoFindBoothOnImport: next });
   });
 
   const doToggleAiAutoSnapshot = (next: boolean) => run(t("settings.aiAutoSnapshot"), async () => {
@@ -909,6 +925,10 @@ export function SettingsPanel(props: {
               onChangeAiWritePolicy={doChangeAiWritePolicy}
               aiAutoSnapshot={aiAutoSnapshot}
               onToggleAiAutoSnapshot={doToggleAiAutoSnapshot}
+              aiAutoClassifyOnImport={aiAutoClassifyOnImport}
+              onToggleAiAutoClassifyOnImport={doToggleAiAutoClassifyOnImport}
+              aiAutoFindBoothOnImport={aiAutoFindBoothOnImport}
+              onToggleAiAutoFindBoothOnImport={doToggleAiAutoFindBoothOnImport}
               aiCustomInstructions={aiCustomInstructions}
               onChangeAiCustomInstructions={setAiCustomInstructions}
               onSaveAiCustomInstructions={doSaveAiCustomInstructions}

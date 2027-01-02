@@ -4,7 +4,7 @@
  */
 import { useEffect, useMemo, useState } from "react";
 import type { CategoryNode } from "@core/contracts";
-import { addLoadoutItems, batchDeleteItems, batchRestoreItems, batchSetItemCategory, batchSetItemTags, batchSetItemUniversal, categoryApiMessage, createLoadout, describeError, listAvatarLoadouts, listTags } from "../api";
+import { addLoadoutItems, batchDeleteItems, batchRestoreItems, batchSetItemCategory, batchSetItemTags, batchSetItemUniversal, categoryApiMessage, createLoadout, describeError, listAvatarLoadouts, listTags, startAiClassifyBatch } from "../api";
 import type { AvatarCard, Loadout, TagListRow } from "../types";
 import type { ToastAction } from "./ui";
 import { UndoBar } from "./UndoBar";
@@ -473,6 +473,20 @@ export function CategoryBatchBar(props: {
               <summary>{tc2("batch.otherCatActions")}</summary>
               <div className="row wrap">
                 <button type="button" className="btn tiny" disabled={anyBusy || !targets.length} onClick={() => run("resuggest")}>{tc2("batch.resuggest")}</button>
+                <button type="button" className="btn tiny" disabled={anyBusy || !targets.length} onClick={() => {
+                  if (anyBusy || !targets.length) return;
+                  setBusy(true);
+                  startAiClassifyBatch({ itemIds: targets, onlyUncategorized: onlyUncat, apply: false })
+                    .then((res) => {
+                      if (!res.jobId) {
+                        props.onToast("info", tc2("batch.aiClassifyNone"));
+                      } else {
+                        props.onToast("ok", tc2("batch.aiClassifyQueued", { count: res.pendingCount ?? targets.length }));
+                      }
+                    })
+                    .catch((e) => props.onToast("bad", describeError(e)))
+                    .finally(() => setBusy(false));
+                }}>{tc2("batch.aiClassifyBtn")}</button>
                 <button type="button" className="btn tiny" disabled={anyBusy || !targets.length} onClick={() => run("clear_sub")}>{tc2("batch.clearSub")}</button>
                 <button type="button" className="btn tiny danger" disabled={anyBusy || !targets.length} onClick={() => run("clear_category")}>{tc2("batch.clearCat")}</button>
               </div>

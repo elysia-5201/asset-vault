@@ -525,6 +525,10 @@ fn settings_payload(state: &AppState) -> ApiResult<Value> {
     let agent_allow_unity_write = agent_write_policy.allows_write();
     let agent_auto_snapshot =
         get_setting_val(&state.db, "agent_auto_snapshot")?.unwrap_or_default() != "0";
+    let ai_auto_classify_on_import =
+        get_setting_val(&state.db, "ai_auto_classify_on_import")?.as_deref() == Some("1");
+    let ai_auto_find_booth_on_import =
+        get_setting_val(&state.db, "ai_auto_find_booth_on_import")?.as_deref() == Some("1");
     let agent_custom_instructions =
         get_setting_val(&state.db, "agent_custom_instructions")?.unwrap_or_default();
 
@@ -606,6 +610,8 @@ fn settings_payload(state: &AppState) -> ApiResult<Value> {
         );
         m.insert("agentAllowUnityWrite".into(), json!(agent_allow_unity_write));
         m.insert("agentAutoSnapshot".into(), json!(agent_auto_snapshot));
+        m.insert("aiAutoClassifyOnImport".into(), json!(ai_auto_classify_on_import));
+        m.insert("aiAutoFindBoothOnImport".into(), json!(ai_auto_find_booth_on_import));
         m.insert("agentCustomInstructions".into(), json!(agent_custom_instructions));
         m.insert("mcpEndpointUrl".into(), json!(format!("{}/api/mcp", state.url.trim_end_matches('/'))));
         m.insert("serverUrl".into(), json!(state.url));
@@ -830,6 +836,8 @@ async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>) ->
     };
     let next_agent_allow_unity_write = body.get("agentAllowUnityWrite").and_then(|v| v.as_bool());
     let next_agent_auto_snapshot = body.get("agentAutoSnapshot").and_then(|v| v.as_bool());
+    let next_ai_auto_classify = body.get("aiAutoClassifyOnImport").and_then(|v| v.as_bool());
+    let next_ai_auto_find_booth = body.get("aiAutoFindBoothOnImport").and_then(|v| v.as_bool());
     let next_agent_custom_instructions: Option<String> = match body.get("agentCustomInstructions") {
         Some(Value::Null) => Some(String::new()),
         Some(Value::String(s)) => {
@@ -1096,6 +1104,12 @@ async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>) ->
     }
     if let Some(v) = next_agent_auto_snapshot {
         set_setting_val(&state.db, "agent_auto_snapshot", Some(if v { "1" } else { "0" }))?;
+    }
+    if let Some(v) = next_ai_auto_classify {
+        set_setting_val(&state.db, "ai_auto_classify_on_import", Some(if v { "1" } else { "0" }))?;
+    }
+    if let Some(v) = next_ai_auto_find_booth {
+        set_setting_val(&state.db, "ai_auto_find_booth_on_import", Some(if v { "1" } else { "0" }))?;
     }
     if let Some(ref ci) = next_agent_custom_instructions {
         set_setting_val(&state.db, "agent_custom_instructions", Some(ci))?;

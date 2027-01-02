@@ -234,6 +234,7 @@ pub(in crate::worker) async fn handle_import_url_job(
             }
             crate::routes::domain_a::common::auto_promote_ready_inbox_items(&conn, Some(item_id));
             mark_search_dirty(&conn, item_id);
+            crate::routes::domain_a::ai_enrich::maybe_enqueue_auto_ai_jobs(&conn, item_id);
         }
     })
     .await
@@ -645,6 +646,7 @@ pub(in crate::worker) async fn handle_import_file_job(state: &AppState, job: &Cl
         let _ = crate::routes::domain_a::classify::apply_category_evidence(&conn, item_id, true);
         crate::routes::domain_a::common::auto_promote_ready_inbox_items(&conn, Some(item_id));
         mark_search_dirty(&conn, item_id);
+        crate::routes::domain_a::ai_enrich::maybe_enqueue_auto_ai_jobs(&conn, item_id);
 
         // If user pasted a BOOTH link during local file import, automatically enqueue
         // an import_url job to fetch full BOOTH metadata, description, tags, and images.

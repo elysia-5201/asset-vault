@@ -919,3 +919,46 @@ export function boothCorrectionPreview(itemId: number, url: string): Promise<Boo
 export function boothCorrectionConfirm(itemId: number, body: BoothCorrectionConfirmBody): Promise<BoothCorrectionConfirmResult> {
   return request("POST", "/items/" + itemId + "/booth-correction/confirm", body, { timeoutMs: 30000 });
 }
+
+export interface AiClassifyResult {
+  itemId: number;
+  categoryId: string | null;
+  subCategoryId: string | null;
+  confidence: number;
+  reason: string;
+  applied: boolean;
+  suggested: boolean;
+  protected: boolean;
+  isUniversal: boolean | null;
+  avatarsLinked: number;
+  candidatesAdded: number;
+  undoId?: number | null;
+}
+
+export const aiClassifyItem = (id: number, body: { apply?: boolean } = {}) =>
+  request<AiClassifyResult>("POST", `/items/${id}/ai-classify`, body, { timeoutMs: 75000 });
+
+export const startAiClassifyBatch = (body: { itemIds?: number[]; onlyUncategorized?: boolean; apply?: boolean; limit?: number } = {}) =>
+  request<{ ok: boolean; jobId: number | null; pendingCount?: number; reused?: boolean }>("POST", "/items/ai-classify/batch", body);
+
+export interface AiBoothCandidate {
+  boothItemId: string;
+  url: string;
+  title: string;
+  shopName: string | null;
+  price: string | null;
+  thumbnailUrl: string | null;
+  score: number;
+  source: string;
+  reason: string;
+}
+
+export interface AiFindBoothResult {
+  itemId: number;
+  queries: string[];
+  localSignalIds: string[];
+  candidates: AiBoothCandidate[];
+}
+
+export const aiFindBoothItem = (id: number) =>
+  request<AiFindBoothResult>("POST", `/items/${id}/ai-find-booth`, {}, { timeoutMs: 75000 });

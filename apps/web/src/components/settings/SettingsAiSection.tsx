@@ -34,6 +34,10 @@ export interface SettingsAiSectionProps {
   onChangeAiWritePolicy: (next: UnityWritePolicy) => void;
   aiAutoSnapshot: boolean;
   onToggleAiAutoSnapshot: (next: boolean) => void;
+  aiAutoClassifyOnImport: boolean;
+  onToggleAiAutoClassifyOnImport: (next: boolean) => void;
+  aiAutoFindBoothOnImport: boolean;
+  onToggleAiAutoFindBoothOnImport: (next: boolean) => void;
   aiCustomInstructions: string;
   onChangeAiCustomInstructions: (v: string) => void;
   onSaveAiCustomInstructions: () => void;
@@ -62,6 +66,10 @@ export function SettingsAiSection(props: SettingsAiSectionProps) {
     onChangeAiWritePolicy,
     aiAutoSnapshot,
     onToggleAiAutoSnapshot,
+    aiAutoClassifyOnImport,
+    onToggleAiAutoClassifyOnImport,
+    aiAutoFindBoothOnImport,
+    onToggleAiAutoFindBoothOnImport,
     aiCustomInstructions,
     onChangeAiCustomInstructions,
     onSaveAiCustomInstructions,
@@ -220,6 +228,24 @@ export function SettingsAiSection(props: SettingsAiSectionProps) {
             onChange={(e) => onToggleAiAutoSnapshot(e.target.checked)}
           />
           {t("settings.aiAutoSnapshot")}
+        </label>
+        <label className="chk" style={{ marginTop: "6px" }}>
+          <input
+            type="checkbox"
+            checked={aiAutoClassifyOnImport}
+            disabled={busy}
+            onChange={(e) => onToggleAiAutoClassifyOnImport(e.target.checked)}
+          />
+          {t("settings.aiAutoClassifyOnImport")}
+        </label>
+        <label className="chk" style={{ marginTop: "6px" }}>
+          <input
+            type="checkbox"
+            checked={aiAutoFindBoothOnImport}
+            disabled={busy}
+            onChange={(e) => onToggleAiAutoFindBoothOnImport(e.target.checked)}
+          />
+          {t("settings.aiAutoFindBoothOnImport")}
         </label>
         <div style={{ marginTop: "8px" }}>
           <label className="hint" htmlFor="settings-ai-custom-instructions">

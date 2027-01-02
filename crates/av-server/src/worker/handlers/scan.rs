@@ -566,6 +566,7 @@ pub(in crate::worker) async fn handle_scan_job(state: &AppState, job: &ClaimedJo
                                 let _ = crate::routes::domain_a::classify::match_item_avatars_db(&conn, iid);
                                 let _ = crate::routes::domain_a::classify::apply_category_evidence(&conn, iid, true);
                                 mark_search_dirty(&conn, iid);
+                                crate::routes::domain_a::ai_enrich::maybe_enqueue_auto_ai_jobs(&conn, iid);
                                 let _ = conn.execute(
                                     "UPDATE scan_preview_items SET applied = 1, error = NULL, asset_id = ?1, item_id = ?2 \
                                      WHERE preview_id = ?3 AND path_norm = ?4",
@@ -826,6 +827,7 @@ pub(in crate::worker) async fn handle_scan_job(state: &AppState, job: &ClaimedJo
                 );
                 crate::routes::domain_a::common::auto_promote_ready_inbox_items(&conn, Some(iid));
                 mark_search_dirty(&conn, iid);
+                crate::routes::domain_a::ai_enrich::maybe_enqueue_auto_ai_jobs(&conn, iid);
                 updated += 1;
             } else {
                 let rid = match root_id_opt {

@@ -89,6 +89,19 @@ fn allowed_cols(table: &str) -> Option<&'static [&'static str]> {
             "created_at",
         ]),
         "item_avatars" => Some(&["match", "confidence", "evidence", "source"]),
+        "item_avatar_candidates" => Some(&[
+            "item_id",
+            "avatar_id",
+            "canonical_key",
+            "display_name",
+            "booth_item_id",
+            "confidence",
+            "source",
+            "evidence_json",
+            "state",
+            "created_at",
+            "updated_at",
+        ]),
         "asset_version_links" => Some(&["item_id"]),
         "asset_version_link_history" => Some(&["item_id"]),
         "project_imports" => Some(&["item_id"]),
@@ -102,6 +115,7 @@ fn relation_keys(table: &str) -> Option<&'static [&'static str]> {
     match table {
         "item_tags" => Some(&["item_id", "tag_id"]),
         "item_avatars" => Some(&["item_id", "avatar_id"]),
+        "item_avatar_candidates" => Some(&["id"]),
         "project_refs" => Some(&["project_id", "item_id", "guid"]),
         _ => None,
     }

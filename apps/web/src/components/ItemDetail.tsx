@@ -4,7 +4,8 @@ import { createPortal } from "react-dom";
 import type { AvatarMatch, ItemAssetScanResult, UnitySelectionSource } from "@core/contracts";
 import { COMPONENTS, COMPOSITION, COMPOSITIONS, CONTENTS, FEATURE } from "@core/categories/facets";
 import {
-  acceptAvatarCandidate, addItemAvatars, addItemTags, addToCollection, apiMode, boothPeek, checkUpdate, createCollection, deleteItem, describeError, dismissAvatarCandidate,
+  acceptAvatarCandidate, addItemAvatars, addItemTags, addToCollection, aiFindBoothItem, apiMode, boothPeek, checkUpdate, createCollection, deleteItem, describeError, dismissAvatarCandidate,
+  type AiBoothCandidate,
   getCollection, getItem, getItemDuplicates, getRelatedItems, linkBooth, matchAvatars, mediaUrl, mergeItems, patchItem, pruneItemAvatars, refreshItemImages, removeItemAvatar, reorderImages, restoreItem, translateItem,
   type CollectionMember,
   itemUsage, scanItemFiles, scanProjectUsage,
@@ -98,6 +99,8 @@ export function ItemDetail(props: {
   const [refreshingImages, setRefreshingImages] = useState(false);
   const [imageRevision, setImageRevision] = useState(0);
   const [boothHint, setBoothHint] = useState("");
+  const [aiBoothBusy, setAiBoothBusy] = useState(false);
+  const [aiBoothCandidates, setAiBoothCandidates] = useState<AiBoothCandidate[] | null>(null);
   const [mergePreview, setMergePreview] = useState<{ sourceId: number; targetId: number } | null>(null);
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const [localTags, setLocalTags] = useState<string[] | null>(null);
@@ -114,12 +117,14 @@ export function ItemDetail(props: {
   const dupSeq = useRef(0);
   const usageSeq = useRef(0);
   const translateSeq = useRef(0);
+  const aiBoothSeq = useRef(0);
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       relatedSeq.current++;
       dupSeq.current++;
+      aiBoothSeq.current++;
       usageSeq.current++;
       translateSeq.current++;
     };
@@ -169,6 +174,7 @@ export function ItemDetail(props: {
     relatedSeq.current++;
     usageSeq.current++;
     translateSeq.current++;
+    aiBoothSeq.current++;
     setRelated(null);
     setRelatedBusy(false);
     setUsage(null);
@@ -177,6 +183,9 @@ export function ItemDetail(props: {
     setDescByLang({});
     setShowDescZh(false);
     setTranslating(false);
+    setAiBoothCandidates(null);
+    setAiBoothBusy(false);
+    setBoothHint("");
   }, [itemId]);
 
   const findRelated = useCallback((loose: boolean) => {
@@ -1362,7 +1371,88 @@ export function ItemDetail(props: {
                         >{td("detail.boothFetchBtn")}</button>
                         {boothBusy && <Spinner />}
                       </div>
+                      <div className="row wrap" style={{ marginTop: "6px", gap: "6px" }}>
+                        <button
+                          className="btn tiny"
+                          disabled={boothBusy || aiBoothBusy}
+                          onClick={async () => {
+                            if (boothBusy || aiBoothBusy) return;
+                            const seq = ++aiBoothSeq.current;
+                            setAiBoothBusy(true);
+                            setBoothHint("");
+                            try {
+                              const res = await aiFindBoothItem(itemId);
+                              if (!mountedRef.current || aiBoothSeq.current !== seq) return;
+                              setAiBoothCandidates(res.candidates);
+                              if (res.candidates.length === 0) {
+                                setBoothHint(t("detail.aiFindBoothEmpty"));
+                              } else {
+                                setBoothHint(t("detail.aiFindBoothFound", { count: res.candidates.length }));
+                              }
+                            } catch (e) {
+                              if (!mountedRef.current || aiBoothSeq.current !== seq) return;
+                              setBoothHint(t("detail.aiFindBoothFailed", { err: describeError(e) }));
+                            } finally {
+                              if (mountedRef.current && aiBoothSeq.current === seq) setAiBoothBusy(false);
+                            }
+                          }}
+                        >{aiBoothBusy ? t("detail.aiFindBoothSearching") : t("detail.aiFindBoothBtn")}</button>
+                        {aiBoothBusy && <Spinner />}
+                      </div>
                       {boothHint && <div className="notice" style={{ marginTop: "6px" }}>{boothHint}</div>}
+                      {aiBoothCandidates && aiBoothCandidates.length > 0 && (
+                        <div style={{ marginTop: "8px", display: "flex", flexDirection: "column", gap: "6px" }}>
+                          {aiBoothCandidates.map((cand) => {
+                            const safeUrl = safeExternalUrl(cand.url);
+                            const safeThumb = safeExternalUrl(cand.thumbnailUrl);
+                            const pct = Math.round(Math.max(0, Math.min(1, Number.isFinite(cand.score) ? cand.score : 0)) * 100);
+                            return (
+                              <div
+                                key={cand.boothItemId}
+                                className="card"
+                                style={{ padding: "8px", display: "flex", gap: "10px", alignItems: "center" }}
+                              >
+                                {safeThumb && (
+                                  <img
+                                    src={safeThumb}
+                                    alt={cand.title}
+                                    style={{ width: "48px", height: "48px", objectFit: "cover", borderRadius: "6px", flexShrink: 0 }}
+                                  />
+                                )}
+                                <div style={{ flex: 1, minWidth: 0 }}>
+                                  <div className="row wrap" style={{ gap: "6px", alignItems: "center" }}>
+                                    {safeUrl ? (
+                                      <a href={safeUrl} target="_blank" rel="noreferrer" style={{ fontWeight: 600 }}>
+                                        {cand.title}
+                                      </a>
+                                    ) : (
+                                      <strong>{cand.title}</strong>
+                                    )}
+                                    <span className="pill tiny">{pct}%</span>
+                                    <span className="pill tiny">
+                                      {cand.source === "local_signal"
+                                        ? t("detail.aiFindBoothLocalSignal")
+                                        : t("detail.aiFindBoothSearchSignal")}
+                                    </span>
+                                  </div>
+                                  <div className="hint" style={{ marginTop: "2px" }}>
+                                    {cand.shopName ? `${cand.shopName} · ` : ""}{cand.price ? `${cand.price} · ` : ""}#{cand.boothItemId}
+                                  </div>
+                                  {cand.reason && <div className="hint" style={{ marginTop: "2px" }}>{cand.reason}</div>}
+                                </div>
+                                <button
+                                  className="btn tiny"
+                                  disabled={boothBusy || aiBoothBusy}
+                                  onClick={() => runBoothLink(cand.url, (r) => {
+                                    setAiBoothCandidates(null);
+                                    return td("detail.boothLinkedSimple", { id: r?.meta?.itemId ?? cand.boothItemId, count: r?.images ?? 0 });
+                                  })}
+                                >{t("detail.aiFindBoothBind")}</button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
                     </Section>
                   )}
                   {detail.updates && detail.updates.length > 0 && (
