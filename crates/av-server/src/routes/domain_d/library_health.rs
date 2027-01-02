@@ -399,7 +399,7 @@ async fn post_ownership_split(
     )?;
 
     let mut conn = state.db.conn()?;
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let src: Option<(i64, String, String, Option<String>)> = tx
         .query_row(
             "SELECT id, uid, title, source_item_id FROM items WHERE id=?1 AND status<>'trashed'",
@@ -461,39 +461,201 @@ async fn post_ownership_split(
     }
 
     let ph = selected_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let id_vals: Vec<rusqlite::types::Value> = selected_ids
+        .iter()
+        .map(|&id| rusqlite::types::Value::Integer(id))
+        .collect();
     let mut pv: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Integer(target_id)];
-    for &id in &selected_ids {
-        pv.push(rusqlite::types::Value::Integer(id));
+    pv.extend(id_vals.iter().cloned());
+
+    let mut undo_changes: Vec<Value> = selected_ids
+        .iter()
+        .map(|id| {
+            json!({
+                "table": "assets",
+                "key": { "id": id },
+                "columns": ["item_id"],
+                "before": { "item_id": item_id },
+                "after": { "item_id": target_id },
+            })
+        })
+        .collect();
+
+    // 0. Guard same-item invariant on asset_version_links: reject splitting only one endpoint of a version link
+    {
+        let mut qv = id_vals.clone();
+        qv.extend(id_vals.iter().cloned());
+        qv.extend(id_vals.iter().cloned());
+        qv.extend(id_vals.iter().cloned());
+        let has_partial_link: bool = tx
+            .query_row(
+                &format!(
+                    "SELECT 1 FROM asset_version_links                      WHERE (asset_a_id IN ({ph}) AND asset_b_id NOT IN ({ph}))                         OR (asset_b_id IN ({ph}) AND asset_a_id NOT IN ({ph}))                      LIMIT 1"
+                ),
+                rusqlite::params_from_iter(qv.iter()),
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if has_partial_link {
+            return Err(ApiError(
+                AppError::conflict("选中的文件与未选中文件存在版本关联，请将同一组版本文件一起拆分或先解除版本关联")
+                    .with_details(json!({ "code": "PARTIAL_VERSION_LINK_SPLIT" })),
+            ));
+        }
     }
+
+    // 1. Move assets first (must precede asset_version_links in both forward and undo order)
     tx.execute(
         &format!("UPDATE assets SET item_id=? WHERE id IN ({ph})"),
         rusqlite::params_from_iter(pv.iter()),
     )?;
-    tx.execute(
-        &format!("UPDATE asset_units SET item_id=? WHERE asset_id IN ({ph})"),
-        rusqlite::params_from_iter(pv.iter()),
-    )?;
-    let _ = tx.execute(
-        &format!("UPDATE project_imports SET item_id=? WHERE asset_id IN ({ph})"),
-        rusqlite::params_from_iter(pv.iter()),
-    );
-    let _ = tx.execute(
-        &format!("UPDATE project_refs SET item_id=? WHERE asset_id IN ({ph})"),
-        rusqlite::params_from_iter(pv.iter()),
-    );
-    let _ = tx.execute(
-        &format!("UPDATE asset_version_links SET item_id=? WHERE from_asset_id IN ({ph}) AND to_asset_id IN ({ph})"),
-        rusqlite::params_from_iter(pv.iter().chain(pv.iter().skip(1))),
-    );
+
+    // 2. Snapshot and move asset_units
+    let unit_rows: Vec<(i64, Option<i64>)> = {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT id, item_id FROM asset_units WHERE asset_id IN ({ph}) AND COALESCE(item_id, -1) <> ?"
+        ))?;
+        let mut qv = id_vals.clone();
+        qv.push(rusqlite::types::Value::Integer(target_id));
+        let rows = stmt.query_map(rusqlite::params_from_iter(qv.iter()), |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    if !unit_rows.is_empty() {
+        tx.execute(
+            &format!("UPDATE asset_units SET item_id=? WHERE asset_id IN ({ph})"),
+            rusqlite::params_from_iter(pv.iter()),
+        )?;
+        for (uid, old_item_id) in unit_rows {
+            undo_changes.push(json!({
+                "table": "asset_units",
+                "key": { "id": uid },
+                "columns": ["item_id"],
+                "before": { "item_id": old_item_id },
+                "after": { "item_id": target_id },
+            }));
+        }
+    }
+
+    // 3. Snapshot and move non-conflicting project_imports
+    let pi_rows: Vec<(i64, i64, i64, Option<i64>)> = {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT id, project_id, item_id, asset_id FROM project_imports WHERE asset_id IN ({ph}) AND item_id <> ?"
+        ))?;
+        let mut qv = id_vals.clone();
+        qv.push(rusqlite::types::Value::Integer(target_id));
+        let rows = stmt.query_map(rusqlite::params_from_iter(qv.iter()), |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    for (pi_id, project_id, old_item_id, asset_id) in pi_rows {
+        let conflict: bool = tx
+            .query_row(
+                "SELECT 1 FROM project_imports WHERE project_id = ?1 AND item_id = ?2 AND IFNULL(asset_id, 0) = IFNULL(?3, 0) LIMIT 1",
+                params![project_id, target_id, asset_id],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !conflict {
+            tx.execute(
+                "UPDATE project_imports SET item_id = ?1 WHERE id = ?2",
+                params![target_id, pi_id],
+            )?;
+            undo_changes.push(json!({
+                "table": "project_imports",
+                "key": { "id": pi_id },
+                "columns": ["item_id"],
+                "before": { "item_id": old_item_id },
+                "after": { "item_id": target_id },
+            }));
+        }
+    }
+
+    // 4. Snapshot and move non-conflicting project_refs (composite PK: project_id, item_id, guid)
+    let pref_rows: Vec<(i64, i64, String, Option<i64>, Option<String>, String)> = {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT project_id, item_id, guid, asset_id, file_path, scanned_at FROM project_refs WHERE asset_id IN ({ph}) AND item_id <> ?"
+        ))?;
+        let mut qv = id_vals.clone();
+        qv.push(rusqlite::types::Value::Integer(target_id));
+        let rows = stmt.query_map(rusqlite::params_from_iter(qv.iter()), |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    for (project_id, old_item_id, guid, asset_id, file_path, scanned_at) in pref_rows {
+        let conflict: bool = tx
+            .query_row(
+                "SELECT 1 FROM project_refs WHERE project_id = ?1 AND item_id = ?2 AND guid = ?3 LIMIT 1",
+                params![project_id, target_id, guid],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !conflict {
+            tx.execute(
+                "UPDATE project_refs SET item_id = ?1 WHERE project_id = ?2 AND item_id = ?3 AND guid = ?4",
+                params![target_id, project_id, old_item_id, guid],
+            )?;
+            let row_vals = json!({
+                "asset_id": asset_id,
+                "file_path": file_path,
+                "scanned_at": scanned_at,
+            });
+            // On undo: delete moved row at target_id, then re-insert original row at old_item_id
+            undo_changes.push(json!({
+                "table": "project_refs",
+                "key": { "project_id": project_id, "item_id": target_id, "guid": guid },
+                "columns": ["asset_id", "file_path", "scanned_at"],
+                "before": Value::Null,
+                "after": row_vals,
+            }));
+            undo_changes.push(json!({
+                "table": "project_refs",
+                "key": { "project_id": project_id, "item_id": old_item_id, "guid": guid },
+                "columns": ["asset_id", "file_path", "scanned_at"],
+                "before": row_vals,
+                "after": Value::Null,
+            }));
+        }
+    }
+
+    // 5. Snapshot and move asset_version_links where both endpoints moved (fixed column names: asset_a_id / asset_b_id)
+    let link_rows: Vec<(i64, i64)> = {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT id, item_id FROM asset_version_links WHERE asset_a_id IN ({ph}) AND asset_b_id IN ({ph}) AND item_id <> ?"
+        ))?;
+        let mut qv = id_vals.clone();
+        qv.extend(id_vals.iter().cloned());
+        qv.push(rusqlite::types::Value::Integer(target_id));
+        let rows = stmt.query_map(rusqlite::params_from_iter(qv.iter()), |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    for (link_id, old_item_id) in link_rows {
+        tx.execute(
+            "UPDATE asset_version_links SET item_id = ?1 WHERE id = ?2",
+            params![target_id, link_id],
+        )?;
+        undo_changes.push(json!({
+            "table": "asset_version_links",
+            "key": { "id": link_id },
+            "columns": ["item_id"],
+            "before": { "item_id": old_item_id },
+            "after": { "item_id": target_id },
+        }));
+    }
 
     let undo_payload = json!({
         "version": 1,
         "kind": "ownership_split",
         "label": format!("拆分素材归属（{} 个文件）", selected_ids.len()),
-        "changes": selected_ids.iter().map(|id| json!({
-            "table": "assets", "key": { "id": id }, "columns": ["item_id"],
-            "before": { "item_id": item_id }, "after": { "item_id": target_id }
-        })).collect::<Vec<_>>(),
+        "changes": undo_changes,
     });
     tx.execute(
         "INSERT INTO undo_operations(kind, label, created_at, status, payload_json) VALUES ('ownership_split', ?1, ?2, 'available', ?3)",
@@ -504,6 +666,7 @@ async fn post_ownership_split(
         ],
     )?;
     let undo_id = tx.last_insert_rowid();
+    crate::routes::domain_a::common::prune_undo_operations(&tx);
     write_audit_log(
         &tx,
         "user",

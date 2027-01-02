@@ -21,18 +21,23 @@ export interface TimeMachineSnapshotRef {
   name: string;
   files?: number;
   createdAt?: string;
+  sceneDirty?: boolean;
 }
 
 export interface AgentChangelogWriteItem {
   name: string;
   label: string;
   summary: string;
+  undoGroup?: number;
+  undoGroupName?: string;
 }
 
 export interface AgentChangelogSummary {
   writes: AgentChangelogWriteItem[];
   sceneBackup: SceneBackupRef | null;
   timeMachineSnapshot: TimeMachineSnapshotRef | null;
+  firstUndoGroup: number | null;
+  firstUndoGroupName: string | null;
   assetPaths: string[];
   scenePaths: string[];
 }
@@ -96,12 +101,14 @@ function parseTimeMachineSnapshotObj(obj: unknown): TimeMachineSnapshotRef | nul
   const createdAt = typeof rec.createdAt === "string" && rec.createdAt.trim()
     ? rec.createdAt.trim()
     : undefined;
+  const sceneDirty = rec.sceneDirty === true ? true : undefined;
   return {
     snapshotId,
     projectId,
     name,
     ...(files !== undefined ? { files } : {}),
     ...(createdAt !== undefined ? { createdAt } : {}),
+    ...(sceneDirty ? { sceneDirty: true } : {}),
   };
 }
 
@@ -202,15 +209,47 @@ export function extractAgentChangelog(message: AgentMessage): AgentChangelogSumm
     }
   }
 
+  const parseUndoGroup = (tc: AgentToolCallRecord): { group?: number; name?: string } => {
+    if (typeof tc.undoGroup === "number" && Number.isInteger(tc.undoGroup) && tc.undoGroup >= 0) {
+      return {
+        group: tc.undoGroup,
+        name: typeof tc.undoGroupName === "string" && tc.undoGroupName.trim() ? tc.undoGroupName.trim() : undefined,
+      };
+    }
+    if (typeof tc.preview === "string" && tc.preview.trim().startsWith("{")) {
+      try {
+        const obj = JSON.parse(tc.preview) as Record<string, unknown>;
+        if (typeof obj.undoGroup === "number" && Number.isInteger(obj.undoGroup) && obj.undoGroup >= 0) {
+          return {
+            group: obj.undoGroup,
+            name: typeof obj.undoGroupName === "string" && obj.undoGroupName.trim() ? obj.undoGroupName.trim() : undefined,
+          };
+        }
+      } catch {
+        // Ignore truncated JSON preview.
+      }
+    }
+    return {};
+  };
+
   const assetPaths = new Set<string>();
   const scenePaths = new Set<string>();
   const writes: AgentChangelogWriteItem[] = [];
+  let firstUndoGroup: number | null = null;
+  let firstUndoGroupName: string | null = null;
 
   for (const tc of writeCalls) {
+    const ug = parseUndoGroup(tc);
+    if (ug.group !== undefined && (firstUndoGroup === null || ug.group < firstUndoGroup)) {
+      firstUndoGroup = ug.group;
+      firstUndoGroupName = ug.name ?? null;
+    }
     writes.push({
       name: tc.name,
       label: tc.label || tc.name,
       summary: tc.summary,
+      ...(ug.group !== undefined ? { undoGroup: ug.group } : {}),
+      ...(ug.name ? { undoGroupName: ug.name } : {}),
     });
     if (tc.name === "unity_backup_avatar_in_scene") {
       const parsed = parseSceneBackupFromSummary(tc.summary);
@@ -241,7 +280,64 @@ export function extractAgentChangelog(message: AgentMessage): AgentChangelogSumm
     writes,
     sceneBackup,
     timeMachineSnapshot,
+    firstUndoGroup,
+    firstUndoGroupName,
     assetPaths: Array.from(assetPaths),
     scenePaths: Array.from(scenePaths),
   };
+}
+
+
+export interface TimelineDriftEntry {
+  path: string;
+  kind: "added" | "modified" | "removed";
+  beforeBytes?: number;
+  afterBytes?: number;
+}
+
+export interface PartitionedTimelineDrift {
+  aiTouched: TimelineDriftEntry[];
+  otherChanges: TimelineDriftEntry[];
+}
+
+function normalizeProjectRelPath(p: string): string {
+  return p
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/\/{2,}/g, "/")
+    .replace(/^(?:\.\/|\/)+/, "")
+    .toLowerCase();
+}
+
+export function partitionTimelineDriftEntries(
+  entries: readonly TimelineDriftEntry[],
+  assetPaths: readonly string[],
+  scenePaths: readonly string[],
+): PartitionedTimelineDrift {
+  const exactSet = new Set<string>();
+  for (const ap of assetPaths) {
+    const norm = normalizeProjectRelPath(ap);
+    if (!norm) continue;
+    exactSet.add(norm);
+    exactSet.add(norm + ".meta");
+  }
+  for (const sp of scenePaths) {
+    const norm = normalizeProjectRelPath(sp);
+    if (!norm) continue;
+    if (norm.startsWith("assets/") || norm.endsWith(".unity")) {
+      exactSet.add(norm);
+      exactSet.add(norm + ".meta");
+    }
+  }
+  const aiTouched: TimelineDriftEntry[] = [];
+  const otherChanges: TimelineDriftEntry[] = [];
+  for (const entry of entries) {
+    const norm = normalizeProjectRelPath(entry.path);
+    if (exactSet.has(norm)) {
+      aiTouched.push(entry);
+    } else {
+      otherChanges.push(entry);
+    }
+  }
+  return { aiTouched, otherChanges };
 }

@@ -327,6 +327,7 @@ pub(super) async fn chat_in_thread(
                     let snap_name = auto_snapshot_default_name(locale);
                     let snap_note = format!("Auto snapshot before AI tool `{fn_name}`");
                     let t_snap = Instant::now();
+                    let scene_dirty = probe_unity_scene_dirty(&state, spp).await;
                     match crate::routes::domain_b::timeline::create_ai_prewrite_snapshot(
                         &state,
                         spp,
@@ -338,7 +339,7 @@ pub(super) async fn chat_in_thread(
                         Ok(val) => {
                             snapshot_taken_this_turn = true;
                             let (snap_summary, meta) =
-                                build_auto_snapshot_success_fields(locale, &val, &snap_name);
+                                build_auto_snapshot_success_fields(locale, &val, &snap_name, scene_dirty);
                             tool_log.push(json!({
                                 "kind": "tool",
                                 "name": "auto_time_machine_snapshot",
@@ -413,6 +414,12 @@ pub(super) async fn chat_in_thread(
                 });
                 if let Some(ref surl) = outcome.screenshot_url {
                     step_entry["screenshotUrl"] = json!(surl);
+                }
+                if let Some(ug) = outcome.result_json.get("undoGroup").and_then(|v| v.as_i64()) {
+                    step_entry["undoGroup"] = json!(ug);
+                }
+                if let Some(ugn) = outcome.result_json.get("undoGroupName").and_then(|v| v.as_str()) {
+                    step_entry["undoGroupName"] = json!(ugn);
                 }
                 tool_log.push(step_entry);
 
@@ -612,10 +619,28 @@ pub(super) fn auto_snapshot_blocked_summary(locale: &str, err_msg: &str) -> Stri
     }
 }
 
+pub(super) async fn probe_unity_scene_dirty(state: &AppState, project_path: &str) -> bool {
+    let plan = crate::routes::domain_d::common::unity_endpoint_plan(&state.db);
+    let mut client = crate::routes::domain_d::common::UnityMcpClient::new(plan.urls, 3_000);
+    let guard = crate::routes::domain_d::common::unity_project_guard(project_path);
+    let code = format!(
+        "{guard}\nvar sc = UnityEngine.SceneManagement.SceneManager.GetActiveScene(); return (sc.IsValid() && sc.isDirty) ? \"DIRTY\" : \"CLEAN\";"
+    );
+    let fut = async {
+        client.connect().await.ok()?;
+        client.csharp(&code).await.ok()
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(3), fut).await {
+        Ok(Some(out)) => out.trim() == "DIRTY",
+        _ => false,
+    }
+}
+
 pub(super) fn build_auto_snapshot_success_fields(
     locale: &str,
     val: &Value,
     fallback_name: &str,
+    scene_dirty: bool,
 ) -> (String, serde_json::Map<String, Value>) {
     let files = val.get("files").and_then(|v| v.as_u64());
     let actual_name = val
@@ -624,7 +649,7 @@ pub(super) fn build_auto_snapshot_success_fields(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(fallback_name);
-    let summary = match (locale, files) {
+    let mut summary = match (locale, files) {
         ("en-US", Some(n)) => format!("Saved snapshot \"{actual_name}\" ({n} files)"),
         ("en-US", None) => format!("Saved snapshot \"{actual_name}\""),
         ("ja-JP", Some(n)) => format!("スナップショット「{actual_name}」を保存（{n} ファイル）"),
@@ -632,6 +657,14 @@ pub(super) fn build_auto_snapshot_success_fields(
         (_, Some(n)) => format!("已拍时间机器快照「{actual_name}」（{n} 个文件）"),
         (_, None) => format!("已拍时间机器快照「{actual_name}」"),
     };
+    if scene_dirty {
+        let warn = match locale {
+            "en-US" => " — Warning: active Unity scene has unsaved changes not captured on disk",
+            "ja-JP" => " — 注意：現在の Unity シーンに未保存の変更があります",
+            _ => "（提示：Unity 当前场景有未保存改动，快照仅包含已落盘文件）",
+        };
+        summary.push_str(warn);
+    }
     let mut meta = serde_json::Map::new();
     if let Some(id) = val.get("id").filter(|v| !v.is_null()) {
         meta.insert("snapshotId".to_string(), id.clone());
@@ -648,6 +681,9 @@ pub(super) fn build_auto_snapshot_success_fields(
     }
     if let Some(ca) = val.get("createdAt").filter(|v| !v.is_null()) {
         meta.insert("createdAt".to_string(), ca.clone());
+    }
+    if scene_dirty {
+        meta.insert("sceneDirty".to_string(), json!(true));
     }
     (summary, meta)
 }

@@ -266,17 +266,41 @@ export async function batchSetItemCategory(body: {
     updated: numOr(raw.updated, 0),
     failed: arr<{ itemId: number; reason: string }>(raw.failed),
     requested: numOr(raw.requested, body.itemIds.length),
+    undoId: typeof raw.undoId === "number" ? raw.undoId : null,
   };
 }
 
-export interface UndoOperation { id: number; kind: string; label: string; created_at: string; status: string }
-export function listUndoOperations(): Promise<{ operations: UndoOperation[] }> {
-  return request("GET", "/undo");
+export interface UndoConflict {
+  table: string;
+  key: Record<string, unknown>;
+  reason: string;
+  columns?: string[];
 }
-export function undoOperation(id: number): Promise<{ undone: true; id: number; restored: number }> {
-  return request("POST", "/undo/" + id, { confirm: true });
+export interface UndoOperation {
+  id: number;
+  kind: string;
+  label: string;
+  created_at: string;
+  status: string;
+  undone_at?: string | null;
 }
-export function batchSetItemTags(body: { itemIds: number[]; tagId: number; mode: "add" | "remove" }): Promise<{ updated: number; requested: number; failed: { itemId: number; reason: string }[] }> {
+export function listUndoOperations(opts?: { includeUndone?: boolean }): Promise<{ operations: UndoOperation[] }> {
+  const qs = opts?.includeUndone ? "?includeUndone=1" : "";
+  return request("GET", "/undo" + qs);
+}
+export function undoOperation(
+  id: number,
+  mode: "strict" | "skip_conflicts" = "strict",
+): Promise<{ undone: true; id: number; restored: number; skipped?: number; conflicts?: UndoConflict[] }> {
+  return request("POST", "/undo/" + id, { confirm: true, mode });
+}
+export function redoOperation(
+  id: number,
+  mode: "strict" | "skip_conflicts" = "strict",
+): Promise<{ redone: true; id: number; restored: number; skipped?: number; conflicts?: UndoConflict[] }> {
+  return request("POST", "/undo/" + id + "/redo", { confirm: true, mode });
+}
+export function batchSetItemTags(body: { itemIds: number[]; tagId: number; mode: "add" | "remove" }): Promise<{ updated: number; requested: number; failed: { itemId: number; reason: string }[]; undoId?: number | null }> {
   return request("POST", "/items/tags/batch", body);
 }
 export function getCategoryReview(offset: number, signal?: AbortSignal): Promise<{
@@ -306,6 +330,7 @@ export async function reclassifyCategories(body: {
     skipped: numOr(raw.skipped, 0),
     protected: numOr(raw.protected, 0),
     results: arr<ReclassifyResponse["results"][number]>(raw.results),
+    undoId: typeof raw.undoId === "number" ? raw.undoId : null,
   };
 }
 /** PUT /api/categories/config —— 自动/建议阈值（0..1，suggest 不得高于 auto）。 */
@@ -360,6 +385,7 @@ export function batchSetItemUniversal(body: { itemIds: number[]; isUniversal: bo
   updated: number;
   isUniversal: boolean;
   failed: { itemId: number; reason: string }[];
+  undoId?: number | null;
 }> {
   return request("POST", "/items/batch-universal", body);
 }

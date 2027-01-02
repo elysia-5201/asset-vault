@@ -1194,16 +1194,24 @@ while (existingNames.Contains(backupName)) {{
     backupName = baseBackupName + "_" + suffix;
     suffix++;
 }}
+var undoGroupBefore = Undo.GetCurrentGroup();
+Undo.IncrementCurrentGroup();
+Undo.SetCurrentGroupName("AssetVault: Backup Avatar");
+var undoGroup = Undo.GetCurrentGroup();
 var backupGo = UnityEngine.Object.Instantiate(targetGo);
 backupGo.name = backupName;
+backupGo.tag = "EditorOnly";
 Undo.RegisterCreatedObjectUndo(backupGo, "AssetVault Backup Avatar In Scene");
 backupGo.SetActive(false);
+Undo.CollapseUndoOperations(undoGroup);
 UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(scene);
 
 return "OK|"
     + System.Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(origName)) + "|"
     + System.Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(backupName)) + "|"
-    + System.Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(scenePath));
+    + System.Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(scenePath)) + "|"
+    + undoGroupBefore + "|"
+    + System.Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes("AssetVault: Backup Avatar"));
 "#
             );
 
@@ -1360,12 +1368,24 @@ return "OK|"
                         "ja-JP" => format!("「{original_name}」の非表示バックアップ「{backup_name}」をシーン内に作成しました"),
                         _ => format!("已在场景内创建隐藏备份「{backup_name}」（原对象：{original_name}，支持 Ctrl+Z 撤销）"),
                     };
+                    let undo_group = parts.get(4).and_then(|s| s.trim().parse::<i64>().ok());
+                    let undo_group_name = parts
+                        .get(5)
+                        .copied()
+                        .map(decode_b64)
+                        .filter(|s| !s.is_empty());
                     let mut payload = json!({
                         "ok": true,
                         "originalName": original_name,
                         "backupName": backup_name,
                         "scenePath": scene_path,
                     });
+                    if let Some(g) = undo_group {
+                        payload["undoGroup"] = json!(g);
+                    }
+                    if let Some(ref n) = undo_group_name {
+                        payload["undoGroupName"] = json!(n);
+                    }
                     if !reason.is_empty() {
                         payload["reason"] = json!(reason);
                     }

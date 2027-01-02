@@ -874,6 +874,20 @@ export function restoreUnitySceneBackup(body: {
   return request("POST", "/unity/restore-scene-backup", body, { timeoutMs: 32000 });
 }
 
+export interface UnityUndoGroupResult {
+  ok: boolean;
+  revertedToGroup: number;
+  targetGroup: number;
+  previousGroup: number;
+}
+
+export function undoUnityGroup(body: {
+  group: number;
+  projectPath: string;
+}): Promise<UnityUndoGroupResult> {
+  return request("POST", "/unity/undo-group", body, { timeoutMs: 32000 });
+}
+
 export interface UnitySceneBackupItem {
   backupName: string;
   originalName: string;

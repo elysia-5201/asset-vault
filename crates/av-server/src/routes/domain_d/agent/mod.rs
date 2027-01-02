@@ -25,7 +25,7 @@ use self::stream::chat_in_thread_stream;
 use self::threads::{
     create_thread, delete_skill_handler, delete_thread, delete_thread_goal,
     get_attachment_handler, list_messages, list_skills_handler, list_threads, put_thread_goal,
-    rename_thread, save_skill_handler,
+    record_rollback_note, rename_thread, save_skill_handler,
 };
 use crate::state::AppState;
 use axum::routing::{delete, get, patch, post, put};
@@ -51,6 +51,10 @@ pub fn router() -> Router<AppState> {
             patch(rename_thread).delete(delete_thread),
         )
         .route("/api/agent/threads/{id}/messages", get(list_messages))
+        .route(
+            "/api/agent/threads/{id}/rollback-note",
+            post(record_rollback_note),
+        )
         .route(
             "/api/agent/threads/{id}/compact",
             post(compact_thread_handler),

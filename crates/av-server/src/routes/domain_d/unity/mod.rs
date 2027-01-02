@@ -60,6 +60,10 @@ pub fn router() -> Router<AppState> {
             post(install::post_unity_restore_scene_backup),
         )
         .route(
+            "/api/unity/undo-group",
+            post(install::post_unity_undo_group),
+        )
+        .route(
             "/api/unity/delete-scene-backups",
             post(install::post_unity_delete_scene_backups),
         )

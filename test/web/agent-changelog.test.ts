@@ -3,6 +3,7 @@ import { describe, test } from "node:test";
 import {
   deriveOriginalNameFromBackup,
   extractAgentChangelog,
+  partitionTimelineDriftEntries,
   parseSceneBackupFromSummary,
   parseTimeMachineSnapshotFromToolCall,
 } from "../../apps/web/src/components/modding/agentChangelog";
@@ -267,4 +268,60 @@ test("extractAgentChangelog ignores snapshots captured after the first write", (
   const summary = extractAgentChangelog(msg);
   assert.ok(summary);
   assert.equal(summary.timeMachineSnapshot, null);
+});
+
+
+test("extractAgentChangelog parses earliest undoGroup (with preview fallback) and sceneDirty flag", () => {
+  const msg = makeAssistantMsg({
+    toolCalls: [
+      {
+        name: "auto_time_machine_snapshot",
+        ok: true,
+        summary: "Saved snapshot with dirty warning",
+        args: { snapshotId: "snap-dirty", projectId: 7, name: "Pre-write", files: 20, sceneDirty: true },
+      },
+      {
+        name: "unity_fix_materials",
+        ok: true,
+        summary: "Fixed mats",
+        undoGroup: 48,
+        undoGroupName: "AssetVault: Fix Materials",
+      },
+      {
+        name: "unity_modify_blendshapes",
+        ok: true,
+        summary: "Modified blendshapes",
+        preview: JSON.stringify({ ok: true, undoGroup: 42, undoGroupName: "AssetVault: Modify BlendShapes" }),
+      },
+    ],
+  });
+
+  const cl = extractAgentChangelog(msg);
+  assert.ok(cl);
+  assert.equal(cl.timeMachineSnapshot?.sceneDirty, true);
+  assert.equal(cl.firstUndoGroup, 42);
+  assert.equal(cl.firstUndoGroupName, "AssetVault: Modify BlendShapes");
+  assert.equal(cl.writes[0]?.undoGroup, 48);
+  assert.equal(cl.writes[1]?.undoGroup, 42);
+});
+
+
+test("partitionTimelineDriftEntries separates AI-touched assets and .meta sidecars from other project changes", () => {
+  const res = partitionTimelineDriftEntries(
+    [
+      { path: "./Assets\\Manuka//Materials/hair.mat", kind: "modified" },
+      { path: "/Assets/Manuka/Materials/Hair.mat.meta", kind: "modified" },
+      { path: "Assets/Scenes/Main.unity", kind: "modified" },
+      { path: "Assets/Unrelated/UserScript.cs", kind: "added" },
+    ],
+    ["Assets/Manuka/Materials/Hair.mat"],
+    ["Manuka/Body", "Assets/Scenes/Main.unity"],
+  );
+  assert.equal(res.aiTouched.length, 3);
+  assert.equal(res.otherChanges.length, 1);
+  assert.equal(res.otherChanges[0]?.path, "Assets/Unrelated/UserScript.cs");
+
+  const empty = partitionTimelineDriftEntries([], ["Assets/Manuka/Materials/Hair.mat"], []);
+  assert.equal(empty.aiTouched.length, 0);
+  assert.equal(empty.otherChanges.length, 0);
 });

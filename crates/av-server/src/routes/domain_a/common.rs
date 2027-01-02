@@ -88,17 +88,40 @@ pub fn log_audit(
 }
 
 /// Record an undo operation matching `apps/server/src/services/undo.ts`.
+pub const UNDO_RETENTION_MAX_ROWS: i64 = 200;
+pub const UNDO_RETENTION_MAX_DAYS: i64 = 30;
+
+/// Prune old undo_operations beyond the 200-row / 30-day retention budget (best-effort).
+pub fn prune_undo_operations(conn: &Connection) {
+    let cutoff = (chrono::Utc::now() - chrono::Duration::days(UNDO_RETENTION_MAX_DAYS))
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
+    let _ = conn.execute(
+        "DELETE FROM undo_operation_chunks          WHERE operation_id IN (            SELECT id FROM undo_operations            WHERE created_at < ?1               OR id NOT IN (SELECT id FROM undo_operations ORDER BY id DESC LIMIT ?2)          )",
+        params![&cutoff, UNDO_RETENTION_MAX_ROWS],
+    );
+    let _ = conn.execute(
+        "DELETE FROM undo_operations          WHERE created_at < ?1             OR id NOT IN (SELECT id FROM undo_operations ORDER BY id DESC LIMIT ?2)",
+        params![&cutoff, UNDO_RETENTION_MAX_ROWS],
+    );
+}
+
 pub fn record_undo(conn: &Connection, kind: &str, label: &str, changes: &[Value]) -> Option<i64> {
     if changes.is_empty() {
         return None;
     }
     let payload = json!({ "version": 1, "changes": changes }).to_string();
-    conn.execute(
-        "INSERT INTO undo_operations(kind, label, created_at, status, payload_json, applied_by) VALUES (?1, ?2, ?3, 'available', ?4, 'user')",
-        params![kind, label, now_iso(), payload],
-    )
-    .ok()
-    .map(|_| conn.last_insert_rowid())
+    let id = conn
+        .execute(
+            "INSERT INTO undo_operations(kind, label, created_at, status, payload_json, applied_by) VALUES (?1, ?2, ?3, 'available', ?4, 'user')",
+            params![kind, label, now_iso(), payload],
+        )
+        .ok()
+        .map(|_| conn.last_insert_rowid());
+    if id.is_some() {
+        prune_undo_operations(conn);
+    }
+    id
 }
 
 pub fn row_to_json(row: &Row<'_>, col_names: &[String]) -> rusqlite::Result<Value> {

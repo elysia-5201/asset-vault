@@ -465,7 +465,19 @@ export const { messages: toolsMessages, tm: tTools, useModuleT: useToolsT } = cr
 
   // UndoBar & UndoHistoryPanel
   "undo.done": { "zh-CN": "已撤销“{label}”，恢复 {count} 条记录。", "en-US": "Undid \"{label}\", restored {count} records.", "ja-JP": "「{label}」を取り消し、{count} 件復元しました。" },
+  "undo.donePartial": { "zh-CN": "已部分撤销“{label}”：恢复 {count} 条，跳过 {skipped} 条冲突记录。", "en-US": "Partially undid \"{label}\": restored {count}, skipped {skipped} conflicting.", "ja-JP": "「{label}」を部分的に取り消しました：{count} 件復元、{skipped} 件スキップ。" },
   "undo.failed": { "zh-CN": "撤销失败：{err}", "en-US": "Undo failed: {err}", "ja-JP": "取り消しに失敗しました：{err}" },
+  "undo.redo": { "zh-CN": "重做", "en-US": "Redo", "ja-JP": "やり直す" },
+  "undo.redoing": { "zh-CN": "正在重做…", "en-US": "Redoing…", "ja-JP": "やり直し中…" },
+  "undo.redoDone": { "zh-CN": "已重做“{label}”，恢复 {count} 条记录。", "en-US": "Redid \"{label}\", applied {count} records.", "ja-JP": "「{label}」をやり直し、{count} 件適用しました。" },
+  "undo.redoDonePartial": { "zh-CN": "已部分重做“{label}”：恢复 {count} 条，跳过 {skipped} 条冲突记录。", "en-US": "Partially redid \"{label}\": applied {count}, skipped {skipped} conflicting.", "ja-JP": "「{label}」を部分的にやり直しました：{count} 件適用、{skipped} 件スキップ。" },
+  "undo.redoFailed": { "zh-CN": "重做失败：{err}", "en-US": "Redo failed: {err}", "ja-JP": "やり直しに失敗しました：{err}" },
+  "undo.redoConfirmPrompt": { "zh-CN": "确认重做？", "en-US": "Confirm redo?", "ja-JP": "やり直しますか？" },
+  "undo.redoAria": { "zh-CN": "重做 {label}", "en-US": "Redo {label}", "ja-JP": "「{label}」をやり直す" },
+  "undo.undoneBadge": { "zh-CN": "已撤销", "en-US": "Undone", "ja-JP": "取り消し済み" },
+  "undo.staleHint": { "zh-CN": "有 {count} 条记录在之后被修改", "en-US": "{count} record(s) changed since then", "ja-JP": "{count} 件の記録がその後に変更されています" },
+  "undo.skipConflictsBtn": { "zh-CN": "跳过冲突并撤销其余", "en-US": "Skip conflicts & undo rest", "ja-JP": "競合をスキップして残りを戻す" },
+  "undo.skipConflictsRedoBtn": { "zh-CN": "跳过冲突并重做其余", "en-US": "Skip conflicts & redo rest", "ja-JP": "競合をスキップして残りをやり直す" },
   "undo.hint": {
     "zh-CN": "仅回退库内记录。扫描应用中新建的卡片保留，发生内容变化的文件会标记为待解析。",
     "en-US": "Only reverts library records. Cards created by scan apply are kept; changed files are marked for re-indexing.",

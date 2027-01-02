@@ -1387,6 +1387,7 @@ async fn post_safe_cleanup_execute(
             params![now_iso(), payload.to_string()],
         )?;
         let undo_id = tx.last_insert_rowid();
+        crate::routes::domain_a::common::prune_undo_operations(&tx);
         write_audit_log(
             &tx,
             "user",
