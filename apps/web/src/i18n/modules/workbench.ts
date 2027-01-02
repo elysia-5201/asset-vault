@@ -607,6 +607,12 @@ export const {
   "ag.changelogTmRedoTip": { "zh-CN": "恢复至刚才回滚前自动保存的备份「{name}」", "en-US": "Restore the automatic pre-restore backup \"{name}\"", "ja-JP": "復元前に自動保存されたバックアップ「{name}」へ戻します" },
   "ag.changelogTmRedoConfirm": { "zh-CN": "确认撤销刚才的回滚？将恢复至「{name}」（+{added} / ~{modified} / -{removed} 处文件变动）", "en-US": "Undo the previous rollback and restore \"{name}\"? (+{added} / ~{modified} / -{removed} file changes)", "ja-JP": "直前の復元を取り消して「{name}」へ戻しますか？（+{added} / ~{modified} / -{removed} 件のファイル変更）" },
   "ag.changelogTmRedoOk": { "zh-CN": "已撤销回滚，工程恢复至「{name}」", "en-US": "Rollback undone; project restored to \"{name}\"", "ja-JP": "復元を取り消し、「{name}」へ戻しました" },
+  "ag.changelogSceneDirtyWarn": { "zh-CN": "拍摄快照时 Unity 场景有未保存改动（快照仅含已落盘文件）", "en-US": "Active Unity scene had unsaved changes when snapshot was taken (disk files only)", "ja-JP": "スナップショット作成時に Unity シーンに未保存の変更がありました（ディスク上のファイルのみ保存）" },
+  "ag.changelogUndoGroupBtn": { "zh-CN": "轻量撤销 (Unity Ctrl+Z)", "en-US": "Quick Undo (Unity Ctrl+Z)", "ja-JP": "軽量元に戻す (Unity Ctrl+Z)" },
+  "ag.changelogUndoGroupTip": { "zh-CN": "通过 Unity 撤销栈回退本轮场景/组件改动（不重导工程）", "en-US": "Revert this turn's scene/component edits via Unity Undo stack (instant)", "ja-JP": "Unity の Undo スタックでこのターンの変更を即座に元に戻します" },
+  "ag.changelogUndoGroupConfirm": { "zh-CN": "确认回退 Unity 撤销栈至本轮修改前（Group #{group}）？这会撤销该组及之后的所有未保存编辑器操作。", "en-US": "Revert Unity Undo stack to before this turn (Group #{group})? This undoes that group and any subsequent editor actions.", "ja-JP": "Unity の Undo スタックをこの変更前（Group #{group}）まで戻しますか？以降の操作も取り消されます。" },
+  "ag.changelogUndoGroupOk": { "zh-CN": "已通过 Unity 撤销栈回退至 Group #{group}", "en-US": "Reverted Unity Undo stack to Group #{group}", "ja-JP": "Unity の Undo スタックを Group #{group} まで戻しました" },
+  "ag.changelogUndoGroupErr": { "zh-CN": "Unity 轻量撤销失败：{err}", "en-US": "Unity quick undo failed: {err}", "ja-JP": "Unity 軽量元に戻すに失敗: {err}" },
   "ag.sop.maOutfit.label": { "zh-CN": "MA 换装对齐", "en-US": "MA Outfit Align", "ja-JP": "MA 衣装フィット" },
   "ag.sop.maOutfit.desc": { "zh-CN": "检查素体与衣服骨骼缩放、配置 MergeArmature / ShapeChanger / MeshCutter 防穿模并统一 Anchor Override", "en-US": "Verify avatar/outfit armature scale, set up MergeArmature, ShapeChanger/MeshCutter anti-clipping, and unify Anchor Override", "ja-JP": "素体・衣装のボーン倍率確認、MergeArmature・ShapeChanger/MeshCutter 貫通対策、Anchor Override 統一を実行" },
   "ag.sop.maOutfit.prompt": {

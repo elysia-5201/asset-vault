@@ -1430,3 +1430,143 @@ async fn e2e_agent_rollback_note_recorded_in_thread() {
 
     handle.shutdown().await;
 }
+
+
+#[tokio::test]
+async fn e2e_batch_universal_and_undo() {
+    let tmp = TempDir::new().unwrap();
+    let handle = boot_test_server(tmp.path()).await;
+    let c = client();
+    let base = handle.url.clone();
+
+    let item_id = {
+        let conn = handle.state.db.conn().unwrap();
+        let now = av_db::repo::now_iso();
+        conn.execute(
+            "INSERT INTO items(uid, title, status, is_universal, universal_source, created_at, updated_at) \
+             VALUES ('univ-undo-1', 'Universal Test Asset', 'active', 0, NULL, ?1, ?1)",
+            [&now],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    };
+
+    let res: Value = c
+        .post(format!("{base}/api/items/batch-universal"))
+        .json(&json!({ "itemIds": [item_id], "isUniversal": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(res["updated"].as_u64(), Some(1));
+    let undo_id = res["undoId"].as_i64().expect("batch-universal must return undoId");
+
+    {
+        let conn = handle.state.db.conn().unwrap();
+        let (univ, src): (i64, Option<String>) = conn
+            .query_row(
+                "SELECT is_universal, universal_source FROM items WHERE id = ?1",
+                [item_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(univ, 1);
+        assert_eq!(src.as_deref(), Some("manual"));
+    }
+
+    let undo_resp = c
+        .post(format!("{base}/api/undo/{undo_id}"))
+        .json(&json!({ "confirm": true }))
+        .send()
+        .await
+        .unwrap();
+    assert!(undo_resp.status().is_success(), "undo of batch-universal must succeed");
+
+    {
+        let conn = handle.state.db.conn().unwrap();
+        let (univ, src): (i64, Option<String>) = conn
+            .query_row(
+                "SELECT is_universal, universal_source FROM items WHERE id = ?1",
+                [item_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(univ, 0, "is_universal must be restored to 0");
+        assert_eq!(src, None, "universal_source must be restored to NULL");
+    }
+}
+
+#[tokio::test]
+async fn e2e_reclassify_categories_and_undo() {
+    let tmp = TempDir::new().unwrap();
+    let handle = boot_test_server(tmp.path()).await;
+    let c = client();
+    let base = handle.url.clone();
+
+    let item_id = {
+        let conn = handle.state.db.conn().unwrap();
+        let now = av_db::repo::now_iso();
+        conn.execute(
+            "INSERT INTO items(uid, title, status, cat_id, created_at, updated_at) \
+             VALUES ('reclass-undo-1', 'Cute Hair Style VRChat Avatar Hair', 'active', NULL, ?1, ?1)",
+            [&now],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    };
+
+    let res: Value = c
+        .post(format!("{base}/api/categories/reclassify"))
+        .json(&json!({ "itemIds": [item_id], "apply": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(res["scanned"].as_u64(), Some(1));
+
+    if let Some(undo_id) = res["undoId"].as_i64() {
+        let undo_resp = c
+            .post(format!("{base}/api/undo/{undo_id}"))
+            .json(&json!({ "confirm": true }))
+            .send()
+            .await
+            .unwrap();
+        assert!(undo_resp.status().is_success(), "undo of category reclassify must succeed");
+
+        let conn = handle.state.db.conn().unwrap();
+        let cat_id: Option<String> = conn
+            .query_row("SELECT cat_id FROM items WHERE id = ?1", [item_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cat_id, None, "cat_id must be restored to NULL after undo");
+    }
+}
+
+#[tokio::test]
+async fn e2e_unity_undo_group_validation() {
+    let tmp = TempDir::new().unwrap();
+    let handle = boot_test_server(tmp.path()).await;
+    let c = client();
+    let base = handle.url.clone();
+
+    // Negative group must be rejected with 400
+    let r1 = c
+        .post(format!("{base}/api/unity/undo-group"))
+        .json(&json!({ "group": -1, "projectPath": "/tmp/proj" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Control characters in projectPath must be rejected with 400
+    let r2 = c
+        .post(format!("{base}/api/unity/undo-group"))
+        .json(&json!({ "group": 5, "projectPath": "/tmp/proj\nbad" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), reqwest::StatusCode::BAD_REQUEST);
+}

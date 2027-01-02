@@ -1437,6 +1437,7 @@ pub(super) async fn chat_in_thread_stream(
                                 let snap_name = super::chat_sync::auto_snapshot_default_name(locale);
                                 let snap_note = format!("Auto snapshot before AI tool `{fn_name}`");
                                 let t_snap = Instant::now();
+                                let scene_dirty = super::chat_sync::probe_unity_scene_dirty(&state).await;
                                 let snap_res =
                                     crate::routes::domain_b::timeline::create_ai_prewrite_snapshot(
                                         &state,
@@ -1454,6 +1455,7 @@ pub(super) async fn chat_in_thread_stream(
                                                 locale,
                                                 &val,
                                                 &snap_name,
+                                                scene_dirty,
                                             );
                                         (true, sum, val.to_string(), Some(Value::Object(meta)))
                                     }
@@ -1594,6 +1596,12 @@ pub(super) async fn chat_in_thread_stream(
                         });
                         if let Some(ref surl) = outcome_screenshot_url {
                             step_record["screenshotUrl"] = json!(surl);
+                        }
+                        if let Some(ug) = outcome_result_json.get("undoGroup").and_then(|v| v.as_i64()) {
+                            step_record["undoGroup"] = json!(ug);
+                        }
+                        if let Some(ugn) = outcome_result_json.get("undoGroupName").and_then(|v| v.as_str()) {
+                            step_record["undoGroupName"] = json!(ugn);
                         }
                         for vimg in outcome_vision_images {
                             pending_vision_shots.push((fn_name.clone(), vimg.label, vimg.data_url));

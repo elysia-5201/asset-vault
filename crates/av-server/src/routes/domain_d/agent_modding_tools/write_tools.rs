@@ -6,6 +6,24 @@ use super::{
 use av_core::error::AppError;
 use serde_json::{json, Value};
 
+fn parse_undo_group_trailer(raw: &str) -> (String, Option<i64>, Option<String>) {
+    const MARKER: &str = "\n__AV_UNDO_GROUP__:";
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    let Some(idx) = trimmed.rfind(MARKER) else {
+        return (raw.to_string(), None, None);
+    };
+    let detail = trimmed[..idx].to_string();
+    let tail = &trimmed[idx + MARKER.len()..];
+    let mut parts = tail.splitn(2, '|');
+    let group = parts.next().and_then(|s| s.trim().parse::<i64>().ok());
+    let name = parts
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    (detail, group, name)
+}
+
 pub(super) async fn execute_write_tool(
     allow_unity_write: bool,
     tool_name: &str,
@@ -136,6 +154,9 @@ foreach (var line in pairsRaw.Split('\n')) {{
 }}
 if (validChanges.Count == 0) return "ERR:NO_MATCHING_BLENDSHAPES:" + string.Join(", ", missingNames);
 
+Undo.IncrementCurrentGroup();
+Undo.SetCurrentGroupName("AssetVault: Modify BlendShapes");
+var undoGroup = Undo.GetCurrentGroup();
 if (modeStr == "ma_shape_changer") {{
     System.Type scType = null;
     foreach (var asm in System.AppDomain.CurrentDomain.GetAssemblies()) {{
@@ -203,7 +224,10 @@ if (modeStr == "ma_shape_changer") {{
     }}
     EditorUtility.SetDirty(targetSmr);
 }}
+Undo.CollapseUndoOperations(undoGroup);
+UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(UnityEngine.SceneManagement.SceneManager.GetActiveScene());
 if (missingNames.Count > 0) sb.AppendLine("SKIPPED_NOT_FOUND:" + string.Join(", ", missingNames));
+sb.Append("\n__AV_UNDO_GROUP__:" + undoGroup + "|AssetVault: Modify BlendShapes");
 return sb.ToString();
 "#
             );
@@ -223,13 +247,23 @@ return sb.ToString();
                     screenshot_url: None,
                     vision_images: Vec::new(),
                 }),
-                Ok(out) => Some(ExtraToolOutcome {
-                    ok: true,
-                    summary: format!("已完成 BlendShape 修改（{mode}，支持 Ctrl+Z 撤销）"),
-                    result_json: json!({ "ok": true, "detail": truncate_str(&out, 3000) }),
-                    screenshot_url: None,
-                    vision_images: Vec::new(),
-                }),
+                Ok(out) => {
+                    let (detail, undo_group, undo_group_name) = parse_undo_group_trailer(&out);
+                    let mut res = json!({ "ok": true, "detail": truncate_str(&detail, 3000) });
+                    if let Some(g) = undo_group {
+                        res["undoGroup"] = json!(g);
+                    }
+                    if let Some(ref n) = undo_group_name {
+                        res["undoGroupName"] = json!(n);
+                    }
+                    Some(ExtraToolOutcome {
+                        ok: true,
+                        summary: format!("已完成 BlendShape 修改（{mode}，支持 Ctrl+Z 撤销）"),
+                        result_json: res,
+                        screenshot_url: None,
+                        vision_images: Vec::new(),
+                    })
+                }
                 Err(e) => Some(ExtraToolOutcome {
                     ok: false,
                     summary: format!("BlendShape 修改失败：{}", e.message),
@@ -306,6 +340,10 @@ var propName = System.Text.Encoding.UTF8.GetString(System.Convert.FromBase64Stri
 float floatVal = {float_val:.4}f;
 
 var sb = new System.Text.StringBuilder();
+var dirtyMats = new System.Collections.Generic.HashSet<Material>();
+Undo.IncrementCurrentGroup();
+Undo.SetCurrentGroupName("AssetVault: Fix Materials");
+var undoGroup = Undo.GetCurrentGroup();
 if (act == "unify_anchor_override") {{
     Transform anchorTr = null;
     var anim = targetGo.GetComponent<Animator>();
@@ -343,6 +381,7 @@ if (act == "unify_anchor_override") {{
             Undo.RecordObject(mat, "AssetVault Fix Pink Material to lilToon");
             mat.shader = lil;
             EditorUtility.SetDirty(mat);
+            dirtyMats.Add(mat);
             fixedCount++;
             sb.AppendLine("FIXED_TO_LILTOON:" + mat.name);
         }}
@@ -360,12 +399,14 @@ if (act == "unify_anchor_override") {{
                 Undo.RecordObject(mat, "AssetVault Set RenderQueue");
                 mat.renderQueue = Mathf.RoundToInt(floatVal);
                 EditorUtility.SetDirty(mat);
+                dirtyMats.Add(mat);
                 updated++;
                 sb.AppendLine("SET_QUEUE:" + mat.name + " -> " + mat.renderQueue);
             }} else if (mat.HasProperty(propName)) {{
                 Undo.RecordObject(mat, "AssetVault Set Material Property");
                 mat.SetFloat(propName, floatVal);
                 EditorUtility.SetDirty(mat);
+                dirtyMats.Add(mat);
                 updated++;
                 sb.AppendLine("SET_PROP:" + mat.name + "." + propName + " = " + floatVal.ToString("0.###"));
             }}
@@ -375,7 +416,10 @@ if (act == "unify_anchor_override") {{
 }} else {{
     return "ERR:UNKNOWN_ACTION:" + act;
 }}
-if (act != "unify_anchor_override") AssetDatabase.SaveAssets();
+foreach (var m in dirtyMats) AssetDatabase.SaveAssetIfDirty(m);
+Undo.CollapseUndoOperations(undoGroup);
+UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(UnityEngine.SceneManagement.SceneManager.GetActiveScene());
+sb.Append("\n__AV_UNDO_GROUP__:" + undoGroup + "|AssetVault: Fix Materials");
 return sb.ToString();
 "#
             );
@@ -395,13 +439,23 @@ return sb.ToString();
                     screenshot_url: None,
                     vision_images: Vec::new(),
                 }),
-                Ok(out) => Some(ExtraToolOutcome {
-                    ok: true,
-                    summary: format!("已完成安全材质修复（{action}，支持 Ctrl+Z 撤销）"),
-                    result_json: json!({ "ok": true, "detail": truncate_str(&out, 3000) }),
-                    screenshot_url: None,
-                    vision_images: Vec::new(),
-                }),
+                Ok(out) => {
+                    let (detail, undo_group, undo_group_name) = parse_undo_group_trailer(&out);
+                    let mut res = json!({ "ok": true, "detail": truncate_str(&detail, 3000) });
+                    if let Some(g) = undo_group {
+                        res["undoGroup"] = json!(g);
+                    }
+                    if let Some(ref n) = undo_group_name {
+                        res["undoGroupName"] = json!(n);
+                    }
+                    Some(ExtraToolOutcome {
+                        ok: true,
+                        summary: format!("已完成安全材质修复（{action}，支持 Ctrl+Z 撤销）"),
+                        result_json: res,
+                        screenshot_url: None,
+                        vision_images: Vec::new(),
+                    })
+                }
                 Err(e) => Some(ExtraToolOutcome {
                     ok: false,
                     summary: format!("材质修复失败：{}", e.message),
@@ -488,6 +542,10 @@ if (!string.IsNullOrEmpty(targetNeedle)) {{
     subject = tr.gameObject;
 }}
 
+Undo.IncrementCurrentGroup();
+Undo.SetCurrentGroupName("AssetVault: Setup Modular Avatar");
+var undoGroup = Undo.GetCurrentGroup();
+string resultMsg = null;
 if (act == "merge_armature") {{
     var maType = findType("nadena.dev.modular_avatar.core.ModularAvatarMergeArmature");
     if (maType == null) return "ERR:MODULAR_AVATAR_NOT_INSTALLED";
@@ -512,7 +570,7 @@ if (act == "merge_armature") {{
     }}
     so.ApplyModifiedProperties();
     EditorUtility.SetDirty(comp);
-    return "OK:MERGE_ARMATURE on " + attachGo.name + " -> " + avatarArmature.name;
+    resultMsg = "OK:MERGE_ARMATURE on " + attachGo.name + " -> " + avatarArmature.name;
 }} else if (act == "object_toggle") {{
     var miType = findType("nadena.dev.modular_avatar.core.ModularAvatarMenuItem");
     var otType = findType("nadena.dev.modular_avatar.core.ModularAvatarObjectToggle");
@@ -557,7 +615,7 @@ if (act == "merge_armature") {{
     if (activeP != null) activeP.boolValue = true;
     otSo.ApplyModifiedProperties();
     EditorUtility.SetDirty(ot);
-    return "OK:OBJECT_TOGGLE created " + holderGo.name + " controlling " + subject.name + " (defaultOn=" + defaultOn + ")";
+    resultMsg = "OK:OBJECT_TOGGLE created " + holderGo.name + " controlling " + subject.name + " (defaultOn=" + defaultOn + ")";
 }} else if (act == "bone_proxy") {{
     var bpType = findType("nadena.dev.modular_avatar.core.ModularAvatarBoneProxy");
     if (bpType == null) return "ERR:MODULAR_AVATAR_NOT_INSTALLED";
@@ -586,7 +644,7 @@ if (act == "merge_armature") {{
         so.ApplyModifiedProperties();
     }}
     EditorUtility.SetDirty(comp);
-    return "OK:BONE_PROXY on " + subject.name + " -> " + boneTr.name + " (" + hb + ")";
+    resultMsg = "OK:BONE_PROXY on " + subject.name + " -> " + boneTr.name + " (" + hb + ")";
 }} else if (act == "mesh_settings") {{
     var msType = findType("nadena.dev.modular_avatar.core.ModularAvatarMeshSettings");
     if (msType == null) return "ERR:MODULAR_AVATAR_NOT_INSTALLED";
@@ -610,9 +668,13 @@ if (act == "merge_armature") {{
     if (inheritPA != null) inheritPA.enumValueIndex = 1; // Set
     so.ApplyModifiedProperties();
     EditorUtility.SetDirty(comp);
-    return "OK:MESH_SETTINGS on " + subject.name + " | ProbeAnchor=" + anchorTr.name;
+    resultMsg = "OK:MESH_SETTINGS on " + subject.name + " | ProbeAnchor=" + anchorTr.name;
+}} else {{
+    return "ERR:UNKNOWN_MA_ACTION:" + act;
 }}
-return "ERR:UNKNOWN_MA_ACTION:" + act;
+Undo.CollapseUndoOperations(undoGroup);
+UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(UnityEngine.SceneManagement.SceneManager.GetActiveScene());
+return resultMsg + "\n__AV_UNDO_GROUP__:" + undoGroup + "|AssetVault: Setup Modular Avatar";
 "#,
                 def_on = if default_on { "true" } else { "false" }
             );
@@ -632,13 +694,23 @@ return "ERR:UNKNOWN_MA_ACTION:" + act;
                     screenshot_url: None,
                     vision_images: Vec::new(),
                 }),
-                Ok(out) => Some(ExtraToolOutcome {
-                    ok: true,
-                    summary: format!("已配置 Modular Avatar（{action}，支持 Ctrl+Z 撤销）"),
-                    result_json: json!({ "ok": true, "detail": truncate_str(&out, 2000) }),
-                    screenshot_url: None,
-                    vision_images: Vec::new(),
-                }),
+                Ok(out) => {
+                    let (detail, undo_group, undo_group_name) = parse_undo_group_trailer(&out);
+                    let mut res = json!({ "ok": true, "detail": truncate_str(&detail, 2000) });
+                    if let Some(g) = undo_group {
+                        res["undoGroup"] = json!(g);
+                    }
+                    if let Some(ref n) = undo_group_name {
+                        res["undoGroupName"] = json!(n);
+                    }
+                    Some(ExtraToolOutcome {
+                        ok: true,
+                        summary: format!("已配置 Modular Avatar（{action}，支持 Ctrl+Z 撤销）"),
+                        result_json: res,
+                        screenshot_url: None,
+                        vision_images: Vec::new(),
+                    })
+                }
                 Err(e) => Some(ExtraToolOutcome {
                     ok: false,
                     summary: format!("Modular Avatar 配置失败：{}", e.message),

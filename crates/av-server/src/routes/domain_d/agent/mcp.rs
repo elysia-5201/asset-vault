@@ -294,7 +294,12 @@ async fn mcp_rpc_dispatch(state: &AppState, req: Value) -> Option<Value> {
                     }
                     let ts_short = chrono::Local::now().format("%m-%d %H:%M").to_string();
                     let snap_name = format!("AI(MCP) 修改前 · {ts_short}");
-                    let snap_note = format!("Auto snapshot before external MCP tool `{name}`");
+                    let scene_dirty = super::chat_sync::probe_unity_scene_dirty(state).await;
+                    let snap_note = if scene_dirty {
+                        format!("Auto snapshot before external MCP tool `{name}` (active Unity scene had unsaved changes)")
+                    } else {
+                        format!("Auto snapshot before external MCP tool `{name}`")
+                    };
                     if let Err(e) = crate::routes::domain_b::timeline::create_ai_prewrite_snapshot(
                         state,
                         &info.project_path,

@@ -509,6 +509,7 @@ export interface BatchCategoryResponse {
   updated: number;
   failed: { itemId: number; reason: string }[];
   requested: number;
+  undoId?: number | null;
 }
 /** POST /api/categories/reclassify 的一条结果 */
 export interface ReclassifyRow {
@@ -529,6 +530,7 @@ export interface ReclassifyResponse {
   skipped: number;
   protected: number;
   results: ReclassifyRow[];
+  undoId?: number | null;
 }
 export interface LibraryMaintenanceResult {
   scope: "all" | "uncategorized"; scanned: number; matched: number; avatarLinksAdded: number;
@@ -1413,6 +1415,8 @@ export interface AgentToolCallRecord {
   summary: string;
   durationMs?: number;
   preview?: string;
+  undoGroup?: number;
+  undoGroupName?: string;
   screenshotUrl?: string;
 }
 export type AgentGoalPhase = "active" | "paused" | "blocked" | "complete";

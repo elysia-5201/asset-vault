@@ -266,6 +266,7 @@ export async function batchSetItemCategory(body: {
     updated: numOr(raw.updated, 0),
     failed: arr<{ itemId: number; reason: string }>(raw.failed),
     requested: numOr(raw.requested, body.itemIds.length),
+    undoId: typeof raw.undoId === "number" ? raw.undoId : null,
   };
 }
 
@@ -306,6 +307,7 @@ export async function reclassifyCategories(body: {
     skipped: numOr(raw.skipped, 0),
     protected: numOr(raw.protected, 0),
     results: arr<ReclassifyResponse["results"][number]>(raw.results),
+    undoId: typeof raw.undoId === "number" ? raw.undoId : null,
   };
 }
 /** PUT /api/categories/config —— 自动/建议阈值（0..1，suggest 不得高于 auto）。 */
@@ -360,6 +362,7 @@ export function batchSetItemUniversal(body: { itemIds: number[]; isUniversal: bo
   updated: number;
   isUniversal: boolean;
   failed: { itemId: number; reason: string }[];
+  undoId?: number | null;
 }> {
   return request("POST", "/items/batch-universal", body);
 }

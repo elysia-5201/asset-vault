@@ -2082,6 +2082,7 @@ foreach (var root in scene.GetRootGameObjects()) {{
   if (prevActive == null && root.activeSelf && string.Equals(root.name, origName, System.StringComparison.Ordinal)) prevActive = root;
 }}
 if (backupGo == null) return "BACKUP_NOT_FOUND";
+UnityEditor.Undo.IncrementCurrentGroup();
 var undoGroup = UnityEditor.Undo.GetCurrentGroup();
 UnityEditor.Undo.SetCurrentGroupName("AssetVault Restore Scene Backup");
 var deactivated = false;
@@ -2092,6 +2093,7 @@ if (prevActive != null && prevActive != backupGo) {{
 }}
 var restored = UnityEngine.Object.Instantiate(backupGo);
 restored.name = origName;
+if (restored.CompareTag("EditorOnly")) restored.tag = "Untagged";
 restored.SetActive(true);
 UnityEditor.Undo.RegisterCreatedObjectUndo(restored, "AssetVault Restore Scene Backup");
 UnityEditor.Undo.CollapseUndoOperations(undoGroup);
@@ -2141,6 +2143,84 @@ return "OK|" + (deactivated ? "1" : "0") + "|" + System.Convert.ToBase64String(S
     Err(ApiError(AppError::new(
         "UPSTREAM_ERROR",
         format!("恢复场景备份返回异常结果：{trimmed}"),
+        502,
+    )))
+}
+
+pub async fn post_unity_undo_group(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let target_group = body
+        .get("group")
+        .and_then(|v| v.as_i64())
+        .filter(|g| *g >= 0)
+        .ok_or_else(|| AppError::invalid("缺少有效的撤销组编号（group >= 0）"))?;
+    let project_path = body
+        .get("projectPath")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_control()))
+        .ok_or_else(|| AppError::invalid("缺少有效的目标 Unity 工程路径（projectPath）"))?;
+
+    let plan = unity_endpoint_plan(&state.db);
+    let mut client = UnityMcpClient::new(plan.urls, 30_000);
+    if client.connect().await.is_err() {
+        return Err(ApiError(AppError::new(
+            "UPSTREAM_ERROR",
+            "连不上 Unity。请打开编辑器并确认 Unity MCP 已连接。",
+            503,
+        )));
+    }
+
+    let proj_b64 = base64_encode(project_path.as_bytes());
+    let proj_guard = build_project_path_guard_csharp(&proj_b64);
+    let code = format!(
+        r#"{proj_guard}
+var prevGroup = UnityEditor.Undo.GetCurrentGroup();
+var targetGroup = {target_group};
+if (prevGroup < targetGroup) return "UNDO_GROUP_STALE|" + prevGroup;
+UnityEditor.Undo.RevertAllDownToGroup(targetGroup);
+var scene = UnityEngine.SceneManagement.SceneManager.GetActiveScene();
+if (scene.IsValid()) UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(scene);
+return "OK|" + prevGroup + "|" + UnityEditor.Undo.GetCurrentGroup();
+"#
+    );
+
+    let raw = client
+        .csharp(&code)
+        .await
+        .map_err(|_| AppError::new("UPSTREAM_ERROR", "执行 Unity 撤销组回退失败。", 502))?;
+    let trimmed = raw.trim();
+    if trimmed == "INVALID_PROJECT_PATH" {
+        return Err(ApiError(AppError::invalid("目标 Unity 工程路径格式无效。")));
+    }
+    if trimmed == "PROJECT_MISMATCH" {
+        return Err(ApiError(AppError::new(
+            "PROJECT_MISMATCH",
+            "当前打开的 Unity 工程与对话绑定的工程不一致，已拦截撤销操作。",
+            409,
+        )));
+    }
+    if trimmed.starts_with("UNDO_GROUP_STALE|") {
+        return Err(ApiError(AppError::conflict(
+            "Unity 当前撤销栈已回退或重建，该撤销组已失效（可改用场景备份或时间机器恢复）。",
+        )));
+    }
+    if let Some(rest) = trimmed.strip_prefix("OK|") {
+        let mut parts = rest.splitn(2, '|');
+        let previous_group = parts.next().and_then(|s| s.parse::<i64>().ok()).unwrap_or(target_group);
+        let current_group = parts.next().and_then(|s| s.parse::<i64>().ok()).unwrap_or(target_group);
+        return Ok(Json(json!({
+            "ok": true,
+            "revertedToGroup": current_group,
+            "targetGroup": target_group,
+            "previousGroup": previous_group,
+        })));
+    }
+    Err(ApiError(AppError::new(
+        "UPSTREAM_ERROR",
+        format!("Unity 撤销组回退返回异常结果：{trimmed}"),
         502,
     )))
 }

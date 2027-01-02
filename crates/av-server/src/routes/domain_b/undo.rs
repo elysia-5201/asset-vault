@@ -24,6 +24,7 @@ fn allowed_cols(table: &str) -> Option<&'static [&'static str]> {
             "cat_id", "cat_sub_id", "cat_source", "cat_confidence", "cat_reason", "cat_evidence", "cat_assigned_at",
             "cat_suggest_id", "cat_suggest_sub_id", "cat_suggest_confidence", "cat_suggest_reason",
             "cat_suggest_evidence", "cat_suggest_at", "compat_declared_count", "status",
+            "is_universal", "universal_source",
             "source_site", "source_item_id", "source_url", "canonical_url", "updated_at",
         ]),
         "item_tags" => Some(&["source"]),
@@ -347,6 +348,11 @@ async fn apply_undo(
 
         if table == "item_tags" {
             if let Some(iid) = key_obj.get("item_id").and_then(|v| v.as_i64()) {
+                retagged.insert(iid);
+            }
+        }
+        if table == "items" {
+            if let Some(iid) = key_obj.get("id").and_then(|v| v.as_i64()) {
                 retagged.insert(iid);
             }
         }

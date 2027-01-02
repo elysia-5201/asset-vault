@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ApiError, describeError, pingUnityAsset, recordAgentRollbackNote, restoreUnitySceneBackup } from "../../api";
+import { ApiError, describeError, pingUnityAsset, recordAgentRollbackNote, restoreUnitySceneBackup, undoUnityGroup } from "../../api";
 import type { AgentMessage, AgentThread } from "../../types";
 import { useI18n } from "../../i18n";
 import { useWorkbenchT } from "../../i18n/modules/workbench";
@@ -118,6 +118,8 @@ export function AgentChangelogCard(props: AgentChangelogCardProps) {
   const [pingingKey, setPingingKey] = useState<string | null>(null);
   const [confirmRollback, setConfirmRollback] = useState(false);
   const [rollingBack, setRollingBack] = useState(false);
+  const [confirmUndoGroup, setConfirmUndoGroup] = useState(false);
+  const [undoingGroup, setUndoingGroup] = useState(false);
 
   const [tmPhase, setTmPhase] = useState<TmRollbackPhase>("idle");
   const [tmMode, setTmMode] = useState<TmActionMode>("rollback");
@@ -153,6 +155,37 @@ export function AgentChangelogCard(props: AgentChangelogCardProps) {
     setTmDiff(null);
     setTmStatusText("");
   }, [tmProjectId, tmSnapshotId]);
+
+  const handleUndoUnityGroup = async () => {
+    if (changelog.firstUndoGroup === null || undoingGroup || !unityConnected || !projectPath.trim()) return;
+    setUndoingGroup(true);
+    try {
+      const res = await undoUnityGroup({
+        group: changelog.firstUndoGroup,
+        projectPath: projectPath.trim(),
+      });
+      setConfirmUndoGroup(false);
+      onToast("ok", tw("ag.changelogUndoGroupOk", { group: res.revertedToGroup }));
+      if (activeThreadId) {
+        recordAgentRollbackNote(activeThreadId, {
+          action: "rollback",
+          snapshotId: `unity-undo-group:${changelog.firstUndoGroup}`,
+          snapshotName: changelog.firstUndoGroupName || `Unity Undo Group #${changelog.firstUndoGroup}`,
+          locale,
+        })
+          .then((noteRes) => {
+            if (mountedRef.current && noteRes.message) {
+              onRollbackNoteRecorded?.(noteRes.message, noteRes.thread);
+            }
+          })
+          .catch(() => { /* best-effort */ });
+      }
+    } catch (e) {
+      onToast("bad", tw("ag.changelogUndoGroupErr", { err: describeError(e) }));
+    } finally {
+      if (mountedRef.current) setUndoingGroup(false);
+    }
+  };
 
   const handlePingAsset = async (assetPath: string) => {
     if (!unityConnected) {
@@ -508,6 +541,48 @@ export function AgentChangelogCard(props: AgentChangelogCardProps) {
             </div>
           )}
 
+          {changelog.firstUndoGroup !== null && (
+            <div className="agent-changelog-rollback">
+              {confirmUndoGroup ? (
+                <div className="agent-changelog-confirm">
+                  <span className="agent-changelog-confirm-hint">
+                    {tw("ag.changelogUndoGroupConfirm", { group: changelog.firstUndoGroup })}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn tiny danger"
+                    disabled={undoingGroup || rollingBack || tmPhase !== "idle"}
+                    onClick={() => void handleUndoUnityGroup()}
+                  >
+                    {undoingGroup ? t("common.loading") : t("common.confirm")}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn tiny ghost"
+                    disabled={undoingGroup}
+                    onClick={() => setConfirmUndoGroup(false)}
+                  >
+                    {t("common.cancel")}
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  className="btn tiny"
+                  disabled={!unityConnected || !projectPath.trim() || undoingGroup || rollingBack || tmPhase !== "idle"}
+                  title={
+                    unityConnected && projectPath.trim()
+                      ? tw("ag.changelogUndoGroupTip")
+                      : tw("mw.needUnityMcp")
+                  }
+                  onClick={() => setConfirmUndoGroup(true)}
+                >
+                  ↩️ {tw("ag.changelogUndoGroupBtn")}
+                </button>
+              )}
+            </div>
+          )}
+
           {tmSnap && (
             <div className="agent-changelog-rollback">
               <span className="agent-changelog-sublabel">
@@ -518,6 +593,11 @@ export function AgentChangelogCard(props: AgentChangelogCardProps) {
                     })
                   : tw("ag.changelogTmSnapLabelNoFiles", { name: tmSnap.name })}
               </span>
+              {tmSnap.sceneDirty && (
+                <span className="agent-changelog-confirm-hint" style={{ color: "var(--warn)" }}>
+                  ⚠️ {tw("ag.changelogSceneDirtyWarn")}
+                </span>
+              )}
               {tmPhase === "idle" && (
                 <div className="row wrap" style={{ gap: "6px" }}>
                   <button

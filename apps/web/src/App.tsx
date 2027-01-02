@@ -143,8 +143,9 @@ export default function App() {
   }, []);
   const toast = useCallback((kind: "ok" | "bad" | "info", text: string, action?: ToastAction) => {
     const id = toastSeq.current++;
-    setToasts((t) => [...t.slice(-4), { id, kind, text, action }]);
-    const ttl = kind === "bad" ? 9000 : action ? 7500 : 4500;
+    const ttl = kind === "bad" ? 9000 : action ? 8000 : 4500;
+    const countdownMs = action ? ttl : undefined;
+    setToasts((t) => [...t.slice(-4), { id, kind, text, action, countdownMs }]);
     const timer = setTimeout(() => {
       toastTimers.current.delete(timer);
       setToasts((t) => t.filter((x) => x.id !== id));
@@ -779,19 +780,25 @@ export default function App() {
       .catch((e) => toast("bad", describeError(e)));
   }, [loadItems, toast]);
 
+  const runUndoById = useCallback(async (undoId: number, fallbackLabel?: string) => {
+    try {
+      await undoOperation(undoId);
+      refreshCategoryResults.current.loadItems();
+      refreshCategoryResults.current.loadCounts();
+      loadCategories();
+      loadMeta();
+      toast("ok", tCore("app.undone", { label: fallbackLabel || `#${undoId}` }));
+    } catch (e) { toast("bad", describeError(e)); }
+  }, [loadCategories, loadMeta, toast]);
+
   const undoLatest = useCallback(async () => {
     try {
       const { operations } = await listUndoOperations();
       const latest = operations.find((op) => op.status === "available");
       if (!latest) { toast("info", tCore("app.noUndo")); return; }
-      await undoOperation(latest.id);
-      refreshCategoryResults.current.loadItems();
-      refreshCategoryResults.current.loadCounts();
-      loadCategories();
-      loadMeta();
-      toast("ok", tCore("app.undone", { label: latest.label }));
+      await runUndoById(latest.id, latest.label);
     } catch (e) { toast("bad", describeError(e)); }
-  }, [loadCategories, loadMeta, toast]);
+  }, [runUndoById, toast]);
 
   const openCardWorkbench = useCallback((item: ItemCardWeb) => {
     setWorkbenchLoadout(null);
@@ -1258,6 +1265,7 @@ export default function App() {
             onClearSelection={clearBatchSelection}
             onExitSelectMode={() => { setSelectMode(false); clearBatchSelection(); }}
             onToast={toast}
+            onUndoById={runUndoById}
             onUndoLatest={undoLatest}
             onUndone={() => {
               refreshCategoryResults.current.loadItems();

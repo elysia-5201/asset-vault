@@ -205,19 +205,40 @@ pub async fn batch_set_universal(
     let Some(is_universal) = body.get("isUniversal").and_then(|v| v.as_bool()) else {
         return Err(ApiError(AppError::invalid("isUniversal (boolean) is required")));
     };
-    let conn = state.db.conn()?;
+    let mut conn = state.db.conn()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let now = now_iso();
     let flag: i64 = if is_universal { 1 } else { 0 };
     let mut updated = 0usize;
     let mut failed = Vec::new();
+    let mut undo_changes = Vec::new();
+    let cols = ["is_universal", "universal_source", "status", "updated_at"];
+    let snap_item = |c: &rusqlite::Connection, id: i64| -> Option<Value> {
+        c.query_row(
+            "SELECT is_universal, universal_source, status, updated_at FROM items WHERE id=?1",
+            [id],
+            |r| {
+                Ok(json!({
+                    "is_universal": r.get::<_, i64>(0)?,
+                    "universal_source": r.get::<_, Option<String>>(1)?,
+                    "status": r.get::<_, String>(2)?,
+                    "updated_at": r.get::<_, Option<String>>(3)?,
+                }))
+            },
+        )
+        .optional()
+        .ok()
+        .flatten()
+    };
     for id in &ids {
-        let changed = conn.execute(
+        let before = snap_item(&tx, *id);
+        let changed = tx.execute(
             "UPDATE items SET is_universal=?1, universal_source='manual', updated_at=?2 WHERE id=?3",
             params![flag, now, id],
         )?;
         if changed > 0 {
             log_audit(
-                &conn,
+                &tx,
                 "item.universal",
                 "item",
                 Some(&id.to_string()),
@@ -225,19 +246,43 @@ pub async fn batch_set_universal(
                 Some(json!({ "isUniversal": is_universal, "source": "manual" })),
             );
             if is_universal {
-                auto_promote_ready_inbox_items(&conn, Some(*id));
+                auto_promote_ready_inbox_items(&tx, Some(*id));
+            }
+            let after = snap_item(&tx, *id);
+            if let (Some(b), Some(a)) = (before, after) {
+                if b != a {
+                    undo_changes.push(json!({
+                        "table": "items",
+                        "key": { "id": id },
+                        "columns": cols,
+                        "before": b,
+                        "after": a,
+                    }));
+                }
             }
             updated += 1;
         } else {
             failed.push(json!({ "itemId": id, "reason": "条目不存在" }));
         }
     }
+    let undo_id = if !undo_changes.is_empty() {
+        let label = if is_universal {
+            format!("批量设为通用素材（{} 条）", undo_changes.len())
+        } else {
+            format!("批量取消通用素材（{} 条）", undo_changes.len())
+        };
+        crate::routes::domain_a::common::record_undo(&tx, "item_universal_batch", &label, &undo_changes)
+    } else {
+        None
+    };
+    tx.commit()?;
     Ok(Json(json!({
         "ok": true,
         "requested": ids.len(),
         "updated": updated,
         "isUniversal": is_universal,
-        "failed": failed
+        "failed": failed,
+        "undoId": undo_id,
     })))
 }
 

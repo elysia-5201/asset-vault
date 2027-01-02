@@ -268,3 +268,38 @@ test("extractAgentChangelog ignores snapshots captured after the first write", (
   assert.ok(summary);
   assert.equal(summary.timeMachineSnapshot, null);
 });
+
+
+test("extractAgentChangelog parses earliest undoGroup (with preview fallback) and sceneDirty flag", () => {
+  const msg = makeAssistantMsg({
+    toolCalls: [
+      {
+        name: "auto_time_machine_snapshot",
+        ok: true,
+        summary: "Saved snapshot with dirty warning",
+        args: { snapshotId: "snap-dirty", projectId: 7, name: "Pre-write", files: 20, sceneDirty: true },
+      },
+      {
+        name: "unity_fix_materials",
+        ok: true,
+        summary: "Fixed mats",
+        undoGroup: 48,
+        undoGroupName: "AssetVault: Fix Materials",
+      },
+      {
+        name: "unity_modify_blendshapes",
+        ok: true,
+        summary: "Modified blendshapes",
+        preview: JSON.stringify({ ok: true, undoGroup: 42, undoGroupName: "AssetVault: Modify BlendShapes" }),
+      },
+    ],
+  });
+
+  const cl = extractAgentChangelog(msg);
+  assert.ok(cl);
+  assert.equal(cl.timeMachineSnapshot?.sceneDirty, true);
+  assert.equal(cl.firstUndoGroup, 42);
+  assert.equal(cl.firstUndoGroupName, "AssetVault: Modify BlendShapes");
+  assert.equal(cl.writes[0]?.undoGroup, 48);
+  assert.equal(cl.writes[1]?.undoGroup, 42);
+});

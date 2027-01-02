@@ -665,7 +665,7 @@ pub async fn post_category_review(
         .filter(|a| !a.is_empty() && a.len() <= 50)
         .ok_or_else(|| AppError::invalid("请选择本页要应用的分类或标签"))?;
     let mut conn = state.db.conn()?;
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let mut updated = 0usize;
     let mut undo_changes = Vec::new();
     for ch in choices {
@@ -793,11 +793,52 @@ pub async fn put_category_config(
     Ok(Json(get_category_config(&conn)))
 }
 
+const RECLASSIFY_UNDO_COLS: &[&str] = &[
+    "cat_id", "cat_sub_id", "cat_source", "cat_confidence", "cat_reason", "cat_evidence", "cat_assigned_at",
+    "cat_suggest_id", "cat_suggest_sub_id", "cat_suggest_confidence", "cat_suggest_reason",
+    "cat_suggest_evidence", "cat_suggest_at", "is_universal", "universal_source", "status", "updated_at",
+];
+
+fn snapshot_item_reclassify(conn: &rusqlite::Connection, item_id: i64) -> Option<Value> {
+    conn.query_row(
+        "SELECT cat_id, cat_sub_id, cat_source, cat_confidence, cat_reason, cat_evidence, cat_assigned_at, \
+         cat_suggest_id, cat_suggest_sub_id, cat_suggest_confidence, cat_suggest_reason, \
+         cat_suggest_evidence, cat_suggest_at, is_universal, universal_source, status, updated_at \
+         FROM items WHERE id=?1",
+        [item_id],
+        |r| {
+            Ok(json!({
+                "cat_id": r.get::<_, Option<String>>(0)?,
+                "cat_sub_id": r.get::<_, Option<String>>(1)?,
+                "cat_source": r.get::<_, Option<String>>(2)?,
+                "cat_confidence": r.get::<_, Option<f64>>(3)?,
+                "cat_reason": r.get::<_, Option<String>>(4)?,
+                "cat_evidence": r.get::<_, Option<String>>(5)?,
+                "cat_assigned_at": r.get::<_, Option<String>>(6)?,
+                "cat_suggest_id": r.get::<_, Option<String>>(7)?,
+                "cat_suggest_sub_id": r.get::<_, Option<String>>(8)?,
+                "cat_suggest_confidence": r.get::<_, Option<f64>>(9)?,
+                "cat_suggest_reason": r.get::<_, Option<String>>(10)?,
+                "cat_suggest_evidence": r.get::<_, Option<String>>(11)?,
+                "cat_suggest_at": r.get::<_, Option<String>>(12)?,
+                "is_universal": r.get::<_, i64>(13)?,
+                "universal_source": r.get::<_, Option<String>>(14)?,
+                "status": r.get::<_, String>(15)?,
+                "updated_at": r.get::<_, Option<String>>(16)?,
+            }))
+        },
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
 pub async fn reclassify_categories(
     State(state): State<AppState>,
     body: Option<Json<Value>>,
 ) -> ApiResult<Json<Value>> {
-    let conn = state.db.conn()?;
+    let mut conn = state.db.conn()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let b = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
     let only_uncat = is_true_val(b.get("onlyUncategorized"));
     let all_flag = is_true_val(b.get("all"));
@@ -829,7 +870,7 @@ pub async fn reclassify_categories(
             sql.push_str(" AND (cat_id IS NULL OR cat_id='uncategorized')");
         }
         sql.push_str(&format!(" ORDER BY id DESC LIMIT {limit}"));
-        let mut stmt = conn.prepare(&sql)?;
+        let mut stmt = tx.prepare(&sql)?;
         let rows: Vec<i64> = stmt
             .query_map([], |r| r.get::<_, i64>(0))?
             .filter_map(|r| r.ok())
@@ -837,7 +878,7 @@ pub async fn reclassify_categories(
         rows
     } else {
         // Backward-safe default if caller sends empty body: scan uncategorized
-        let mut stmt = conn.prepare(&format!(
+        let mut stmt = tx.prepare(&format!(
             "SELECT id FROM items WHERE status<>'trashed' AND (cat_id IS NULL OR cat_id='uncategorized') ORDER BY id DESC LIMIT {limit}"
         ))?;
         let rows: Vec<i64> = stmt
@@ -853,13 +894,15 @@ pub async fn reclassify_categories(
     let mut skipped = 0usize;
     let mut protected = 0usize;
     let mut results = Vec::with_capacity(ids.len());
+    let mut undo_changes = Vec::new();
 
     for item_id in &ids {
-        match super::classify::apply_category_evidence(&conn, *item_id, apply) {
+        let before_snap = snapshot_item_reclassify(&tx, *item_id);
+        match super::classify::apply_category_evidence(&tx, *item_id, apply) {
             Ok(out) => {
                 if out.applied {
                     applied += 1;
-                    sync_items_fts(&conn, *item_id);
+                    sync_items_fts(&tx, *item_id);
                 } else if out.suggested {
                     suggested += 1;
                 } else if out.cleared {
@@ -869,6 +912,18 @@ pub async fn reclassify_categories(
                 }
                 if out.protected {
                     protected += 1;
+                }
+                let after_snap = snapshot_item_reclassify(&tx, *item_id);
+                if let (Some(b), Some(a)) = (before_snap, after_snap) {
+                    if b != a {
+                        undo_changes.push(json!({
+                            "table": "items",
+                            "key": { "id": item_id },
+                            "columns": RECLASSIFY_UNDO_COLS,
+                            "before": b,
+                            "after": a,
+                        }));
+                    }
                 }
                 results.push(json!({
                     "itemId": out.item_id,
@@ -897,6 +952,18 @@ pub async fn reclassify_categories(
         }
     }
 
+    let undo_id = if !undo_changes.is_empty() {
+        let label = if apply {
+            format!("自动重分类并应用（{} 条）", undo_changes.len())
+        } else {
+            format!("自动重分类建议（{} 条）", undo_changes.len())
+        };
+        record_undo(&tx, "category_reclassify", &label, &undo_changes)
+    } else {
+        None
+    };
+    tx.commit()?;
+
     Ok(Json(json!({
         "scanned": ids.len(),
         "applied": applied,
@@ -905,6 +972,7 @@ pub async fn reclassify_categories(
         "skipped": skipped,
         "protected": protected,
         "results": results,
+        "undoId": undo_id,
     })))
 }
 
@@ -939,7 +1007,7 @@ pub async fn batch_item_category(
     let sub_category_id = body.get("subCategoryId").and_then(|v| v.as_str());
 
     let mut conn = state.db.conn()?;
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let mut updated = 0usize;
     let mut failed = Vec::new();
     let mut undo_changes = Vec::new();

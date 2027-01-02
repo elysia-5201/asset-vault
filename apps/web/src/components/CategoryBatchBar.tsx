@@ -28,6 +28,7 @@ export function CategoryBatchBar(props: {
   onClearSelection: () => void;
   onExitSelectMode: () => void;
   onToast: (kind: "ok" | "bad" | "info", text: string, action?: ToastAction) => void;
+  onUndoById?: (undoId: number, label?: string) => void | Promise<void>;
   onUndoLatest?: () => void;
   onUndone?: () => void;
   onOpenLoadout?: (avatarId: number) => void;
@@ -131,10 +132,17 @@ export function CategoryBatchBar(props: {
         setHistoryVersion((v) => v + 1);
         setFailed(r.failed);
         setNote(tc2("batch.resultNote", { req: r.requested, ok: r.updated, fail: r.failed.length }));
+        const undoAction: ToastAction | undefined = r.updated > 0
+          ? (r.undoId && props.onUndoById
+            ? { label: tc2("batch.undo"), onClick: () => props.onUndoById!(r.undoId!, name) }
+            : props.onUndoLatest
+              ? { label: tc2("batch.undo"), onClick: props.onUndoLatest }
+              : undefined)
+          : undefined;
         props.onToast(
           r.failed.length ? "bad" : "ok",
           tc2("batch.toastResult", { name, ok: r.updated, req: r.requested, fail: r.failed.length ? tc2("batch.toastFailSuffix", { fail: r.failed.length }) : "" }),
-          r.updated > 0 && props.onUndoLatest ? { label: tc2("batch.undo"), onClick: props.onUndoLatest } : undefined,
+          undoAction,
         );
         props.onDone(r.failed.map((f) => f.itemId));
       })
@@ -151,12 +159,19 @@ export function CategoryBatchBar(props: {
     try {
       const r = await batchSetItemTags({ itemIds: targets, tagId: tag.id, mode });
       setHistoryVersion((v) => v + 1);
+      const undoAction: ToastAction | undefined = r.updated > 0
+        ? (r.undoId && props.onUndoById
+          ? { label: tc2("batch.undo"), onClick: () => props.onUndoById!(r.undoId!, tagDisplay) }
+          : props.onUndoLatest
+            ? { label: tc2("batch.undo"), onClick: props.onUndoLatest }
+            : undefined)
+        : undefined;
       props.onToast(
         r.failed.length ? "bad" : "ok",
         tc2(mode === "add" ? "batch.toastAddTag" : "batch.toastRemoveTag", {
           ok: r.updated, req: r.requested, fail: r.failed.length ? tc2("batch.toastTagFailSuffix", { fail: r.failed.length }) : "",
         }),
-        r.updated > 0 && props.onUndoLatest ? { label: tc2("batch.undo"), onClick: props.onUndoLatest } : undefined,
+        undoAction,
       );
       props.onDone(r.failed.map((f) => f.itemId));
     } catch (e) { props.onToast("bad", categoryApiMessage(e, tc2("batch.tagFailAction"))); }
@@ -285,10 +300,15 @@ export function CategoryBatchBar(props: {
     setNote("");
     try {
       const r = await batchSetItemUniversal({ itemIds: ids, isUniversal });
+      setHistoryVersion((v) => v + 1);
       setFailed(r.failed);
+      const undoAction: ToastAction | undefined = r.updated > 0 && r.undoId && props.onUndoById
+        ? { label: tc2("batch.undo"), onClick: () => props.onUndoById!(r.undoId!) }
+        : undefined;
       props.onToast(
         r.failed.length ? "bad" : "ok",
         tc2(isUniversal ? "batch.universalToastOn" : "batch.universalToastOff", { ok: r.updated, req: r.requested }),
+        undoAction,
       );
       props.onDone(r.failed.map((f) => f.itemId));
     } catch (e) {

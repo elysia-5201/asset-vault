@@ -857,6 +857,17 @@ button.tag-chip.on { color: var(--accent); background: var(--accent-soft); borde
 .toast-action:hover { background: var(--accent); border-color: var(--accent); color: #fff; }
 .toast.bad { border-color: rgba(240, 106, 92, 0.55); box-shadow: inset 3px 0 0 var(--bad), var(--shadow-pop); }
 .toast.ok { border-color: rgba(60, 208, 128, 0.48); box-shadow: inset 3px 0 0 var(--ok), var(--shadow-pop); }
+.toast-has-countdown { position: relative; overflow: hidden; padding-bottom: 13px; }
+.toast-progress {
+  position: absolute; left: 0; right: 0; bottom: 0; height: 2.5px;
+  background: var(--accent); opacity: 0.82; transform-origin: left center;
+  animation-name: av-toast-countdown; animation-timing-function: linear; animation-fill-mode: forwards;
+  pointer-events: none;
+}
+.toast.ok .toast-progress { background: var(--ok); }
+.toast.bad .toast-progress { background: var(--bad); }
+@keyframes av-toast-countdown { from { transform: scaleX(1); } to { transform: scaleX(0); } }
+@media (prefers-reduced-motion: reduce) { .toast-progress { animation: none; opacity: 0.35; } }
 
 .mode-pill { display: inline-flex; align-items: center; gap: 5px; font-size: 10.5px; font-weight: 600; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line); }
 .mode-pill.live { color: var(--ok); border-color: rgba(60, 208, 128, 0.45); background: rgba(60, 208, 128, 0.1); }
