@@ -917,10 +917,9 @@ pub fn extract_archive_to_dir(
     Ok((extracted, total_bytes))
 }
 
-/// Parse `.unitypackage` (gzipped tar) to extract `(guid, asset_path, bytes)` without buffering payloads.
-pub fn list_unitypackage_assets(path: &Path) -> AppResult<Vec<UnityPackageAssetInfo>> {
-    let file = File::open(path)?;
-    let gz = GzDecoder::new(file);
+/// Parse a `.unitypackage` (gzipped tar) stream from any `Read` source without buffering payloads.
+pub fn list_unitypackage_assets_from_reader<R: Read>(reader: R) -> AppResult<Vec<UnityPackageAssetInfo>> {
+    let gz = GzDecoder::new(reader);
     let mut archive = tar::Archive::new(gz);
     let mut pathnames: HashMap<String, String> = HashMap::new();
     let mut sizes: HashMap<String, u64> = HashMap::new();
@@ -967,6 +966,106 @@ pub fn list_unitypackage_assets(path: &Path) -> AppResult<Vec<UnityPackageAssetI
     Ok(out)
 }
 
+/// Parse `.unitypackage` (gzipped tar) to extract `(guid, asset_path, bytes)` without buffering payloads.
+pub fn list_unitypackage_assets(path: &Path) -> AppResult<Vec<UnityPackageAssetInfo>> {
+    let file = File::open(path)?;
+    list_unitypackage_assets_from_reader(file)
+}
+
+/// Stream and list `.unitypackage` entries nested inside a `.zip`, `.rar`, or `.7z` archive.
+/// For `.zip`, each nested `.unitypackage` is streamed directly in memory without temp files.
+/// Returns `(nested_entry_path, assets)` pairs capped by `max_packages` and `max_pkg_bytes`.
+pub fn list_nested_unitypackage_assets(
+    archive_path: &Path,
+    max_packages: usize,
+    max_pkg_bytes: u64,
+) -> Vec<(String, Vec<UnityPackageAssetInfo>)> {
+    let mut results = Vec::new();
+    if max_packages == 0 {
+        return results;
+    }
+
+    if is_zip_path(archive_path) {
+        let Ok(file) = File::open(archive_path) else {
+            return results;
+        };
+        let Ok(mut zip) = zip::ZipArchive::new(file) else {
+            return results;
+        };
+        let mut target_indices: Vec<(usize, String, u64)> = Vec::new();
+        for i in 0..zip.len() {
+            let Ok(e) = zip.by_index_raw(i) else { continue };
+            if is_zip_symlink(e.unix_mode()) {
+                continue;
+            }
+            let name = zip_entry_name(&e);
+            if !e.is_dir()
+                && !name.ends_with('/')
+                && name.to_ascii_lowercase().ends_with(".unitypackage")
+                && e.size() <= max_pkg_bytes
+            {
+                target_indices.push((i, name, e.size()));
+                if target_indices.len() >= max_packages {
+                    break;
+                }
+            }
+        }
+        for (idx, entry_name, _) in target_indices {
+            let Ok(entry) = zip.by_index(idx) else { continue };
+            let limited = entry.take(max_pkg_bytes);
+            if let Ok(assets) = list_unitypackage_assets_from_reader(limited) {
+                if !assets.is_empty() {
+                    results.push((entry_name, assets));
+                }
+            }
+        }
+        return results;
+    }
+
+    let Ok(entries) = list_archive_entries(archive_path) else {
+        return results;
+    };
+    let nested: Vec<ArchiveEntryInfo> = entries
+        .into_iter()
+        .filter(|e| {
+            !e.is_dir
+                && e.entry_path.to_ascii_lowercase().ends_with(".unitypackage")
+                && e.bytes <= max_pkg_bytes
+        })
+        .take(max_packages)
+        .collect();
+    if nested.is_empty() {
+        return results;
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "av_nested_upkg_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    if fs::create_dir_all(&tmp_dir).is_err() {
+        return results;
+    }
+    for (idx, e) in nested.into_iter().enumerate() {
+        let tmp_file = tmp_dir.join(format!("pkg_{idx}.unitypackage"));
+        if extract_archive_entry_to_file(archive_path, &e.entry_path, &tmp_file, max_pkg_bytes)
+            .is_ok()
+        {
+            if let Ok(assets) = list_unitypackage_assets(&tmp_file) {
+                if !assets.is_empty() {
+                    results.push((e.entry_path, assets));
+                }
+            }
+        }
+        let _ = fs::remove_file(&tmp_file);
+    }
+    let _ = fs::remove_dir_all(&tmp_dir);
+    results
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -981,6 +1080,51 @@ mod tests {
         assert_eq!(decoded, "説明書1.png");
         #[cfg(not(target_os = "windows"))]
         assert!(decoded.ends_with("1.png"));
+    }
+
+    #[test]
+    fn list_nested_unitypackage_assets_extracts_sister_body_prefabs_from_zip() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let mut tar_buf = Vec::new();
+        {
+            let gz = GzEncoder::new(&mut tar_buf, Compression::fast());
+            let mut tb = tar::Builder::new(gz);
+            for (guid, path) in [
+                ("11111111111111111111111111111111", "Assets/Cherry Rush/Cherry Rush - Chiffon.prefab"),
+                ("22222222222222222222222222222222", "Assets/Cherry Rush/Cherry Rush - Chocolat.prefab"),
+                ("33333333333333333333333333333333", "Assets/Cherry Rush/Cherry Rush - Plum.prefab"),
+                ("44444444444444444444444444444444", "Assets/Cherry Rush/Cherry Rush - Salt.prefab"),
+            ] {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(path.len() as u64);
+                hdr.set_cksum();
+                tb.append_data(&mut hdr, format!("{guid}/pathname"), path.as_bytes()).unwrap();
+            }
+            tb.into_inner().unwrap().finish().unwrap();
+        }
+
+        let tmp = std::env::temp_dir().join(format!("av_nested_upkg_ut_{}.zip", std::process::id()));
+        {
+            let f = File::create(&tmp).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("CherryRush_Chiffon.unitypackage", opts).unwrap();
+            zw.write_all(&tar_buf).unwrap();
+            zw.finish().unwrap();
+        }
+
+        let nested = list_nested_unitypackage_assets(&tmp, 10, 16 * 1024 * 1024);
+        let _ = fs::remove_file(&tmp);
+        assert_eq!(nested.len(), 1);
+        assert_eq!(nested[0].0, "CherryRush_Chiffon.unitypackage");
+        let paths: Vec<&str> = nested[0].1.iter().map(|a| a.asset_path.as_str()).collect();
+        assert!(paths.contains(&"Assets/Cherry Rush/Cherry Rush - Chocolat.prefab"));
+        assert!(paths.contains(&"Assets/Cherry Rush/Cherry Rush - Salt.prefab"));
+        assert!(paths.contains(&"Assets/Cherry Rush/Cherry Rush - Plum.prefab"));
     }
 
     #[test]

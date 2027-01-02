@@ -728,6 +728,79 @@ pub(in crate::worker) fn classify_file_ext(ext: &str) -> (&'static str, &'static
     }
 }
 
+/// Stream and persist `.unitypackage` assets nested inside an archive asset (`.zip`/`.rar`/`.7z`).
+/// Safe against duplicate GUIDs via `INSERT OR IGNORE`; caps at 40 nested packages (256 MiB each).
+pub(crate) fn index_nested_unitypackages_for_asset(
+    conn: &Connection,
+    asset_id: i64,
+    archive_path: &Path,
+) -> usize {
+    const MAX_NESTED_UPKG: usize = 40;
+    const MAX_NESTED_UPKG_BYTES: u64 = 256 * 1024 * 1024;
+    let nested = av_core::archive::list_nested_unitypackage_assets(
+        archive_path,
+        MAX_NESTED_UPKG,
+        MAX_NESTED_UPKG_BYTES,
+    );
+    if nested.is_empty() {
+        return 0;
+    }
+    let mut inserted = 0usize;
+    for (_pkg_entry, upkg_assets) in nested {
+        for a in upkg_assets {
+            let e_ext = {
+                let ex = ext_lowercase(&a.asset_path);
+                if ex.is_empty() { None } else { Some(ex) }
+            };
+            if let Ok(ch) = conn.execute(
+                "INSERT OR IGNORE INTO unitypackage_assets(asset_id, guid, asset_path, type, size, has_preview) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0)",
+                params![asset_id, a.guid, a.asset_path, e_ext, a.bytes as i64],
+            ) {
+                if ch > 0 {
+                    inserted += 1;
+                }
+            }
+        }
+    }
+    inserted
+}
+
+/// Backfill `unitypackage_assets` for any present archive asset of `item_id` that lists nested
+/// `.unitypackage` files in `archive_entries` but has zero rows in `unitypackage_assets`.
+pub(crate) fn ensure_nested_unitypackages_indexed_for_item(conn: &Connection, item_id: i64) -> usize {
+    let candidates: Vec<(i64, String)> = conn
+        .prepare(
+            "SELECT a.id, a.path FROM assets a \
+             WHERE a.item_id = ?1 \
+               AND a.status = 'present' \
+               AND a.container IN ('zip', 'rar', '7z') \
+               AND EXISTS ( \
+                 SELECT 1 FROM archive_entries ae \
+                 WHERE ae.asset_id = a.id AND LOWER(ae.entry_path) LIKE '%.unitypackage' \
+               ) \
+               AND NOT EXISTS ( \
+                 SELECT 1 FROM unitypackage_assets ua WHERE ua.asset_id = a.id \
+               )",
+        )
+        .ok()
+        .and_then(|mut s| {
+            s.query_map([item_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                .ok()
+                .map(|it| it.flatten().collect())
+        })
+        .unwrap_or_default();
+
+    let mut total = 0usize;
+    for (aid, path_str) in candidates {
+        let p = Path::new(&path_str);
+        if p.is_file() {
+            total += index_nested_unitypackages_for_asset(conn, aid, p);
+        }
+    }
+    total
+}
+
 pub(in crate::worker) fn index_asset_contents(conn: &Connection, asset_id: i64, path: &Path, container: &str) -> usize {
     let ext = ext_lowercase(&path.to_string_lossy());
     let now = now_iso();
@@ -735,6 +808,9 @@ pub(in crate::worker) fn index_asset_contents(conn: &Connection, asset_id: i64, 
         match list_archive_entries(path) {
             Ok(entries) => {
                 let count = entries.len();
+                let has_nested_upkg = entries
+                    .iter()
+                    .any(|e| !e.is_dir && e.entry_path.to_ascii_lowercase().ends_with(".unitypackage"));
                 let _ = conn.execute("DELETE FROM archive_entries WHERE asset_id = ?1", [asset_id]);
                 for e in &entries {
                     let e_ext = if e.is_dir {
@@ -748,6 +824,10 @@ pub(in crate::worker) fn index_asset_contents(conn: &Connection, asset_id: i64, 
                          VALUES (?1, ?2, ?3, ?4, ?5)",
                         params![asset_id, e.entry_path, e.bytes as i64, if e.is_dir { 1 } else { 0 }, e_ext],
                     );
+                }
+                if has_nested_upkg {
+                    let _ = conn.execute("DELETE FROM unitypackage_assets WHERE asset_id = ?1", [asset_id]);
+                    let _ = index_nested_unitypackages_for_asset(conn, asset_id, path);
                 }
                 let listing_json = serde_json::json!({
                     "mode": "metadata",

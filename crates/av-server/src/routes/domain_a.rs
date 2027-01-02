@@ -53,6 +53,14 @@ pub fn router() -> Router<AppState> {
             "/api/items/{id}/avatars/{avatarId}",
             delete(items::delete_item_avatar),
         )
+        .route(
+            "/api/items/{id}/avatar-candidates/{candId}/accept",
+            post(items::accept_avatar_candidate),
+        )
+        .route(
+            "/api/items/{id}/avatar-candidates/{candId}/dismiss",
+            post(items::dismiss_avatar_candidate),
+        )
         .route("/api/items/{id}/match-avatars", post(items::match_item_avatars))
         .route("/api/items/{id}/link-booth", post(items::link_booth))
         .route("/api/items/{id}/check-update", post(items::check_item_update))

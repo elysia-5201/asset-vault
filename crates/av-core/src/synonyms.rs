@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
+use crate::avatar_catalog::AVATAR_CATALOG;
 use crate::search_query::normalize_search;
 
 const MAX_EXPANDED_TERMS: usize = 16;
@@ -116,55 +117,45 @@ const BUILTIN_SYNONYM_GROUPS: &[&[&str]] = &[
     &["免费", "無料", "free"],
     &["通用", "汎用", "共通", "generic", "universal"],
     &["素体", "模型", "原模", "アバター", "オリジナル3dモデル", "avatar"],
-    // Popular VRChat avatars (CN <-> JP <-> EN)
-    &["索尔特", "盐", "ソルト", "salt"],
-    &["米尔菲", "ミルフィ", "milfy"],
-    &["玛奴卡", "马努卡", "マヌカ", "manuka"],
-    &["真冬", "まふゆ", "マフユ", "mafuyu"],
-    &["桔梗", "ききょう", "キキョウ", "kikyo"],
-    &["森罗", "しんら", "シンラ", "shinra"],
-    &["萌", "もえ", "モエ", "moe"],
-    &["舞夜", "まや", "マヤ", "maya"],
-    &["凛", "林檎", "りん", "リン", "rin", "ringo"],
-    &["希娜", "雏", "ひな", "ヒナ", "hina"],
-    &["塞莱斯蒂娅", "セレスティア", "selestia"],
-    &["希露菲", "シルフィー", "sylvie"],
-    &["莉姆", "丽姆", "リム", "rimu"],
-    &["爱丽丝", "爱莉丝", "アリス", "alice"],
-    &["莉莉丝", "リリス", "lilith"],
-    &["露娜", "ルナ", "luna"],
-    &["尤丽", "尤莉", "ユーリ", "yuri"],
-    &["希弗", "希芙", "シフォン", "chiffon"],
-    &["拉修莎", "拉普", "ラシューシャ", "lasyusha"],
-    &["莉可", "里科", "リコ", "riko"],
-    &["琥珀", "こはく", "コハク", "kohaku"],
-    &["樱", "小樱", "さくら", "サクラ", "sakura"],
-    &["柚子", "ゆず", "ユズ", "yuzu"],
-    &["葵", "あおい", "アオイ", "aoi"],
-    &["诺亚", "ノア", "noah"],
-    &["莱姆", "ライム", "lime"],
-    &["嘉琳", "卡琳", "カリン", "karin"],
-    &["鲁斯卡", "ルスカ", "rusk"],
-    &["梅尔", "美露", "メル", "meru"],
-    &["米露卡", "ミルカ", "miruka"],
-    &["奇普菲尔", "奇可", "キプフェル", "kipfel"],
-    &["尼可", "ニコ", "nico"],
-    &["娜娜", "奈奈", "ナナ", "nana"],
-    &["芙蕾雅", "フレイヤ", "freya"],
-    &["希尔", "シエル", "ciel"],
-    &["丽莎", "リサ", "lisa"],
-    &["可可", "ココ", "koko", "coco"],
-    &["爱理", "アイリ", "airi"],
-    &["千岁", "ちとせ", "チトセ", "chitose"],
-    &["小春", "こはる", "コハル", "koharu"],
 ];
+
+fn all_builtin_groups() -> &'static Vec<Vec<&'static str>> {
+    static GROUPS: OnceLock<Vec<Vec<&'static str>>> = OnceLock::new();
+    GROUPS.get_or_init(|| {
+        let mut groups: Vec<Vec<&'static str>> = BUILTIN_SYNONYM_GROUPS
+            .iter()
+            .map(|g| g.to_vec())
+            .collect();
+        for av in AVATAR_CATALOG {
+            let mut terms: Vec<&'static str> = Vec::with_capacity(av.aliases.len() + 3);
+            if !av.key.is_empty() && !av.key.contains('_') {
+                terms.push(av.key);
+            }
+            for (alias, _) in av.aliases {
+                if !terms.contains(alias) {
+                    terms.push(*alias);
+                }
+            }
+            if !av.canonical_name.is_empty() && !terms.contains(&av.canonical_name) {
+                terms.push(av.canonical_name);
+            }
+            if !av.jp_name.is_empty() && !terms.contains(&av.jp_name) {
+                terms.push(av.jp_name);
+            }
+            if terms.len() >= 2 {
+                groups.push(terms);
+            }
+        }
+        groups
+    })
+}
 
 fn builtin_index() -> &'static HashMap<String, Vec<usize>> {
     static INDEX: OnceLock<HashMap<String, Vec<usize>>> = OnceLock::new();
     INDEX.get_or_init(|| {
         let mut map: HashMap<String, Vec<usize>> = HashMap::new();
-        for (idx, group) in BUILTIN_SYNONYM_GROUPS.iter().enumerate() {
-            for &word in *group {
+        for (idx, group) in all_builtin_groups().iter().enumerate() {
+            for &word in group {
                 let norm = normalize_search(word);
                 if norm.is_empty() {
                     continue;
@@ -181,7 +172,7 @@ fn builtin_index() -> &'static HashMap<String, Vec<usize>> {
 
 /// Returns the number of built-in VRChat / BOOTH synonym groups.
 pub fn builtin_group_count() -> usize {
-    BUILTIN_SYNONYM_GROUPS.len()
+    all_builtin_groups().len()
 }
 
 /// Parse user-defined synonym lines into deduplicated groups with at least 2 terms.
@@ -234,8 +225,9 @@ pub fn expand_query_term(term: &str, custom_groups: &[Vec<String>]) -> Vec<Strin
     out.push(trimmed.to_string());
 
     if let Some(group_indices) = builtin_index().get(&norm_query) {
+        let groups = all_builtin_groups();
         'builtin: for &idx in group_indices {
-            for &word in BUILTIN_SYNONYM_GROUPS[idx] {
+            for &word in &groups[idx] {
                 if out.len() >= MAX_EXPANDED_TERMS {
                     break 'builtin;
                 }

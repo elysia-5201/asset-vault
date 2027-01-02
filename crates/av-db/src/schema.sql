@@ -179,6 +179,24 @@ CREATE TABLE IF NOT EXISTS item_avatars (
 );
 CREATE INDEX IF NOT EXISTS ix_item_avatars_avatar ON item_avatars(avatar_id);
 
+-- v17: 未登记素体发现与低置信度候选（不污染 item_avatars 既有不变量）
+CREATE TABLE IF NOT EXISTS item_avatar_candidates (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+  avatar_id INTEGER REFERENCES avatars(id) ON DELETE CASCADE,
+  canonical_key TEXT,
+  display_name TEXT NOT NULL,
+  booth_item_id TEXT,
+  confidence REAL NOT NULL DEFAULT 0,
+  source TEXT NOT NULL,
+  evidence_json TEXT,
+  state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','accepted','dismissed')),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_avatar_cand_item ON item_avatar_candidates(item_id, state);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_avatar_cand_item_key ON item_avatar_candidates(item_id, IFNULL(canonical_key, LOWER(display_name)));
+
 CREATE TABLE IF NOT EXISTS asset_avatars (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   asset_id INTEGER NOT NULL REFERENCES assets(id) ON DELETE CASCADE,

@@ -2,7 +2,7 @@ use av_core::error::{AppError, AppResult};
 use rusqlite::Connection;
 use std::collections::HashSet;
 
-pub const SCHEMA_VERSION: i64 = 16;
+pub const SCHEMA_VERSION: i64 = 17;
 pub const SCHEMA_SQL: &str = include_str!("schema.sql");
 
 fn table_columns(conn: &Connection, table: &str) -> AppResult<HashSet<String>> {

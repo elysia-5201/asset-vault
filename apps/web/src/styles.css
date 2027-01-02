@@ -2963,6 +2963,22 @@ body.mod-dragging-cursor, body.mod-dragging-cursor * { cursor: grabbing !importa
   border-color: rgba(104, 164, 255, 0.45);
   color: var(--accent);
 }
+.avatar-candidates-box {
+  margin: 4px 0 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px dashed var(--line);
+  background: rgba(128, 128, 128, 0.05);
+}
+.avatar-candidate-chip {
+  border-style: dashed;
+  opacity: 0.92;
+}
+.avatar-candidate-chip .cand-accept {
+  color: var(--ok, #22c55e);
+  font-weight: 700;
+  margin-left: 4px;
+}
 .agent-changelog-body {
   padding: 6px 10px 8px;
   border-top: 1px solid var(--line);

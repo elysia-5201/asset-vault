@@ -546,15 +546,46 @@ pub(super) fn load_item_assets_and_paths(
         }
     }
     if asset_ids.is_empty() {
-        return (file_names, Vec::new(), Vec::new());
+        // Still load BOOTH snapshot variation/file names when local files are absent.
+        let mut snap_files = Vec::new();
+        if let Ok(Some(files_json)) = conn
+            .query_row(
+                "SELECT files_json FROM source_snapshots WHERE item_id = ?1 AND files_json IS NOT NULL ORDER BY id DESC LIMIT 1",
+                [item_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map(|o| o.flatten())
+        {
+            if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&files_json) {
+                for v in arr {
+                    if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        snap_files.push(s.to_string());
+                    } else if let Some(s) = v.get("name").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                        snap_files.push(s.to_string());
+                    }
+                }
+            }
+        }
+        return (snap_files, Vec::new(), Vec::new());
     }
     let placeholders = (0..asset_ids.len())
         .map(|_| "?")
         .collect::<Vec<_>>()
         .join(",");
 
+    // Prioritize high-signal structural entries (.unitypackage/.prefab/.fbx/.blend/.vrm/dirs)
+    // before general files so large texture packs never truncate away avatar packages/prefabs.
     let archive_sql = format!(
-        "SELECT entry_path FROM archive_entries WHERE asset_id IN ({placeholders}) ORDER BY id LIMIT 400"
+        "SELECT entry_path FROM archive_entries \
+         WHERE asset_id IN ({placeholders}) \
+         ORDER BY CASE \
+           WHEN LOWER(COALESCE(ext, '')) IN ('unitypackage', 'prefab', 'fbx', 'blend', 'vrm') THEN 0 \
+           WHEN is_dir = 1 THEN 1 \
+           WHEN LOWER(COALESCE(ext, '')) IN ('anim', 'controller', 'asset') THEN 2 \
+           ELSE 3 \
+         END, id \
+         LIMIT 800"
     );
     let archive_paths: Vec<String> = conn
         .prepare(&archive_sql)
@@ -569,7 +600,15 @@ pub(super) fn load_item_assets_and_paths(
         .unwrap_or_default();
 
     let upkg_sql = format!(
-        "SELECT asset_path FROM unitypackage_assets WHERE asset_id IN ({placeholders}) ORDER BY id LIMIT 400"
+        "SELECT asset_path FROM unitypackage_assets \
+         WHERE asset_id IN ({placeholders}) \
+         ORDER BY CASE \
+           WHEN LOWER(asset_path) LIKE '%.prefab' THEN 0 \
+           WHEN LOWER(asset_path) LIKE '%.fbx' OR LOWER(asset_path) LIKE '%.vrm' OR LOWER(asset_path) LIKE '%.blend' THEN 1 \
+           WHEN LOWER(asset_path) LIKE '%.controller' OR LOWER(asset_path) LIKE '%.anim' OR LOWER(asset_path) LIKE '%.asset' THEN 2 \
+           ELSE 3 \
+         END, id \
+         LIMIT 800"
     );
     let upkg_paths: Vec<String> = conn
         .prepare(&upkg_sql)
@@ -582,6 +621,32 @@ pub(super) fn load_item_assets_and_paths(
             .map(|it| it.filter_map(|r| r.ok()).collect())
         })
         .unwrap_or_default();
+
+    // Also include BOOTH snapshot file/variation names if present (deduplicated).
+    if let Ok(Some(files_json)) = conn
+        .query_row(
+            "SELECT files_json FROM source_snapshots WHERE item_id = ?1 AND files_json IS NOT NULL ORDER BY id DESC LIMIT 1",
+            [item_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map(|o| o.flatten())
+    {
+        if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&files_json) {
+            for v in arr {
+                let candidate = v
+                    .as_str()
+                    .or_else(|| v.get("name").and_then(|x| x.as_str()))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(s) = candidate {
+                    if !file_names.iter().any(|existing| existing == s) {
+                        file_names.push(s.to_string());
+                    }
+                }
+            }
+        }
+    }
 
     (file_names, archive_paths, upkg_paths)
 }

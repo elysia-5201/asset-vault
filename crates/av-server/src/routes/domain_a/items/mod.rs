@@ -4,9 +4,9 @@ mod mutations;
 mod query;
 
 pub use actions::{
-    check_item_update, delete_item_avatar, link_booth, match_item_avatars, post_item_assets,
-    post_item_avatars, prune_item_avatars, scan_item_assets, start_translate_library,
-    translate_item_handler, translate_text_handler,
+    accept_avatar_candidate, check_item_update, delete_item_avatar, dismiss_avatar_candidate,
+    link_booth, match_item_avatars, post_item_assets, post_item_avatars, prune_item_avatars,
+    scan_item_assets, start_translate_library, translate_item_handler, translate_text_handler,
 };
 pub use media::{
     delete_item_image, download_booth_images_for_item, post_item_images, refresh_item_images,

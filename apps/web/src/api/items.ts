@@ -86,6 +86,7 @@ export async function getItem(id: number, signal?: AbortSignal): Promise<ItemDet
     assets: arr(raw?.assets),
     avatars: arr(raw?.avatars),
     tags: arr(raw?.tags),
+    avatarCandidates: arr(raw?.avatarCandidates),
   };
 }
 export function scanItemFiles(id: number): Promise<ItemAssetScanResult> {
@@ -441,6 +442,15 @@ export function addItemAvatars(id: number, avatarIds: number[], match: AvatarMat
   return request("POST", "/items/" + id + "/avatars", { avatarIds, match });
 }
 export function removeItemAvatar(id: number, avatarId: number): Promise<unknown> { return request("DELETE", "/items/" + id + "/avatars/" + avatarId); }
+export function acceptAvatarCandidate(
+  itemId: number,
+  candId: number,
+): Promise<{ ok: boolean; avatarId: number; created: boolean }> {
+  return request("POST", `/items/${itemId}/avatar-candidates/${candId}/accept`, {});
+}
+export function dismissAvatarCandidate(itemId: number, candId: number): Promise<{ ok: boolean }> {
+  return request("POST", `/items/${itemId}/avatar-candidates/${candId}/dismiss`, {});
+}
 /** 按素材内容校正：只保留有包内证据（archive_path/unitypackage_path/filename）的适配模型。 */
 export function pruneItemAvatars(id: number): Promise<{ ok: boolean; removed: { id: number; name: string; sources: string[] }[]; kept: string[]; note?: string }> {
   return request("POST", "/items/" + id + "/avatars/prune", {});

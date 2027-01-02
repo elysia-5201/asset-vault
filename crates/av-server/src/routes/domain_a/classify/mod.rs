@@ -44,6 +44,7 @@ mod tests {
               category_parent TEXT,
               description TEXT,
               notes TEXT,
+              source_item_id TEXT,
               compat_declared_count INTEGER,
               cat_id TEXT, cat_sub_id TEXT, cat_source TEXT, cat_confidence REAL,
               cat_reason TEXT, cat_evidence TEXT, cat_assigned_at TEXT,
@@ -54,17 +55,26 @@ mod tests {
             CREATE TABLE assets (
               id INTEGER PRIMARY KEY AUTOINCREMENT,
               item_id INTEGER NOT NULL,
+              container TEXT NOT NULL DEFAULT 'zip',
+              status TEXT NOT NULL DEFAULT 'present',
               path TEXT NOT NULL
             );
             CREATE TABLE archive_entries (
               id INTEGER PRIMARY KEY AUTOINCREMENT,
               asset_id INTEGER NOT NULL,
-              entry_path TEXT NOT NULL
+              entry_path TEXT NOT NULL,
+              is_dir INTEGER NOT NULL DEFAULT 0,
+              ext TEXT
             );
             CREATE TABLE unitypackage_assets (
               id INTEGER PRIMARY KEY AUTOINCREMENT,
               asset_id INTEGER NOT NULL,
               asset_path TEXT NOT NULL
+            );
+            CREATE TABLE source_snapshots (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              item_id INTEGER NOT NULL,
+              files_json TEXT
             );
             CREATE TABLE tags (
               id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -80,7 +90,8 @@ mod tests {
             CREATE TABLE avatars (
               id INTEGER PRIMARY KEY AUTOINCREMENT,
               name TEXT NOT NULL,
-              name_norm TEXT NOT NULL UNIQUE
+              name_norm TEXT NOT NULL UNIQUE,
+              booth_item_id TEXT
             );
             CREATE TABLE avatar_aliases (
               id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -97,6 +108,21 @@ mod tests {
               source TEXT NOT NULL DEFAULT 'auto',
               PRIMARY KEY (item_id, avatar_id)
             );
+            CREATE TABLE item_avatar_candidates (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              item_id INTEGER NOT NULL,
+              avatar_id INTEGER,
+              canonical_key TEXT,
+              display_name TEXT NOT NULL,
+              booth_item_id TEXT,
+              confidence REAL NOT NULL DEFAULT 0,
+              source TEXT NOT NULL,
+              evidence_json TEXT,
+              state TEXT NOT NULL DEFAULT 'pending',
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            );
+            CREATE UNIQUE INDEX ux_avatar_cand_item_key ON item_avatar_candidates(item_id, IFNULL(canonical_key, LOWER(display_name)));
 
             INSERT INTO categories(id, name, parent_id, sort, enabled, builtin) VALUES
               ('models', '模型', NULL, 1, 1, 1),
@@ -305,5 +331,100 @@ mod tests {
             &[],
             false,
         ));
+    }
+
+    #[test]
+    fn matches_sister_body_prefabs_discovers_unregistered_and_blocks_texture_noise() {
+        let conn = setup_db();
+        conn.execute(
+            "INSERT INTO items(title, description) VALUES (?1, ?2)",
+            [
+                "【無料配布】『Cherry Rush』【19アバター対応】",
+                "【着用モデル】\n・ライム\n【対応アバター】\n・ミルフィ\n※アバター本体は含まれません\n※しおは非対応です",
+            ],
+        )
+        .unwrap();
+        let item_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO assets(item_id, path) VALUES (?1, ?2)",
+            params![item_id, "F:/vrc/CherryRush_Full.zip"],
+        )
+        .unwrap();
+        let aid = conn.last_insert_rowid();
+        for p in [
+            "Assets/Cherry Rush/Cherry Rush - Chiffon.prefab",
+            "Assets/Cherry Rush/Cherry Rush - Chocolat.prefab",
+            "Assets/Cherry Rush/Cherry Rush - Salt.prefab",
+            "Assets/Cherry Rush/Cherry Rush - Plum.prefab",
+            "Assets/Cherry Rush/Cherry Rush - Kumaly.prefab",
+            "Assets/Cherry Rush/Textures/lime_green.png",
+            "Assets/Cherry Rush/Materials/sio_mat.mat",
+        ] {
+            conn.execute(
+                "INSERT INTO unitypackage_assets(asset_id, asset_path) VALUES (?1, ?2)",
+                params![aid, p],
+            )
+            .unwrap();
+        }
+
+        let av_res = match_item_avatars_db(&conn, item_id).unwrap();
+        let hit_names: HashSet<&str> = av_res["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["name"].as_str())
+            .collect();
+        assert!(hit_names.contains("Chiffon"));
+        assert!(hit_names.contains("Chocolat"));
+        assert!(hit_names.contains("salt"));
+        assert!(hit_names.contains("Milfy"), "desc_compat hit must not be dropped by file hits");
+        assert!(!hit_names.contains("Lime"), "showcase model + texture noise must not match Lime");
+        assert!(!hit_names.contains("Sio"), "negated line + material noise must not match Sio");
+
+        // Unregistered Plum & Kumaly must be discovered into item_avatar_candidates
+        let cand_names: Vec<String> = conn
+            .prepare("SELECT display_name FROM item_avatar_candidates WHERE item_id = ?1 AND state = 'pending'")
+            .unwrap()
+            .query_map([item_id], |r| r.get(0))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert!(cand_names.iter().any(|n| n == "Plum"), "expected Plum candidate, got {cand_names:?}");
+        assert!(cand_names.iter().any(|n| n == "Kumaly"), "expected Kumaly candidate, got {cand_names:?}");
+    }
+
+    #[test]
+    fn booth_url_cross_ref_matches_registered_and_discovers_unregistered_avatars() {
+        let conn = setup_db();
+        conn.execute(
+            "INSERT INTO items(title, description, source_item_id) VALUES (?1, ?2, '9999999')",
+            [
+                "Starry Halo",
+                "对应链接:\nhttps://komado.booth.pm/items/8962830\nhttps://booth.pm/ja/items/5670600\nhttps://booth.pm/ja/items/9999999",
+            ],
+        )
+        .unwrap();
+        let item_id = conn.last_insert_rowid();
+
+        let av_res = match_item_avatars_db(&conn, item_id).unwrap();
+        let hit_names: HashSet<&str> = av_res["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["name"].as_str())
+            .collect();
+        assert!(hit_names.contains("salt"), "BOOTH ID 8962830 must match registered salt via catalog");
+
+        let cands: Vec<(String, Option<String>)> = conn
+            .prepare("SELECT display_name, booth_item_id FROM item_avatar_candidates WHERE item_id = ?1 AND state = 'pending'")
+            .unwrap()
+            .query_map([item_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert!(
+            cands.iter().any(|(n, bid)| n == "Plum" && bid.as_deref() == Some("5670600")),
+            "BOOTH ID 5670600 must discover unregistered Plum candidate, got {cands:?}"
+        );
     }
 }

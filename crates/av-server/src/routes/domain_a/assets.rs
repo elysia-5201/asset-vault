@@ -603,8 +603,16 @@ pub async fn get_asset_unitypackage(
             let upkgs: Vec<_> = entries
                 .into_iter()
                 .filter(|e| !e.is_dir && e.entry_path.to_ascii_lowercase().ends_with(".unitypackage"))
-                .take(6)
+                .take(40)
                 .collect();
+            let mut db_had_rows: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM unitypackage_assets WHERE asset_id = ?1)",
+                    [id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map(|v| v != 0)
+                .unwrap_or(false);
             for e in upkgs {
                 let label = StdPath::new(&e.entry_path)
                     .file_name()
@@ -616,8 +624,15 @@ pub async fn get_asset_unitypackage(
                     if let Ok(listing) = list_unitypackage_assets(&dest) {
                         count = listing.len();
                         for u in listing {
+                            if !db_had_rows {
+                                let t = unity_asset_type(&u.asset_path);
+                                let _ = conn.execute(
+                                    "INSERT OR IGNORE INTO unitypackage_assets(asset_id, guid, asset_path, type, size, has_preview) VALUES (?1,?2,?3,?4,?5,0)",
+                                    params![id, u.guid, u.asset_path, t, u.bytes as i64],
+                                );
+                            }
                             if assets.len() >= 20_000 {
-                                break;
+                                continue;
                             }
                             assets.push(json!({
                                 "guid": u.guid,
@@ -637,6 +652,10 @@ pub async fn get_asset_unitypackage(
                     "size": e.bytes,
                     "assets": count,
                 }));
+            }
+            if !db_had_rows && !assets.is_empty() {
+                db_had_rows = true;
+                let _ = db_had_rows;
             }
         }
     }

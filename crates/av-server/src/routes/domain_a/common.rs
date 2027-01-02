@@ -1466,6 +1466,7 @@ pub fn get_item_detail(conn: &Connection, id: i64) -> Result<Option<Value>, AppE
     let defs = category_defs(conn);
     let mut card = to_card(&defs, &r, avatars, tags);
     let collections = collections_of_item(conn, id);
+    let avatar_candidates = list_item_avatar_candidates(conn, id);
     if let Value::Object(ref mut m) = card {
         m.insert("item".into(), r.clone());
         m.insert("images".into(), Value::Array(images));
@@ -1475,8 +1476,78 @@ pub fn get_item_detail(conn: &Connection, id: i64) -> Result<Option<Value>, AppE
         m.insert("titleZh".into(), r.get("title_zh").cloned().unwrap_or(Value::Null));
         m.insert("descriptionZh".into(), r.get("description_zh").cloned().unwrap_or(Value::Null));
         m.insert("collections".into(), Value::Array(collections));
+        m.insert("avatarCandidates".into(), Value::Array(avatar_candidates));
     }
     Ok(Some(card))
+}
+
+/// Auto-seed multilingual aliases (and backfill `booth_item_id` if absent) from `av_core::avatar_catalog`
+/// whenever an avatar is registered. Uses `INSERT OR IGNORE` so user aliases are never overwritten.
+pub fn seed_catalog_aliases_for_avatar(
+    conn: &Connection,
+    avatar_id: i64,
+    name: &str,
+    booth_item_id: Option<&str>,
+) {
+    let entry = booth_item_id
+        .and_then(av_core::avatar_catalog::lookup_by_booth_id)
+        .or_else(|| av_core::avatar_catalog::lookup_by_name_or_alias(name));
+    let Some(cat) = entry else {
+        return;
+    };
+    if booth_item_id.map(|s| s.trim().is_empty()).unwrap_or(true) {
+        if let Some(&bid) = cat.booth_item_ids.first() {
+            let _ = conn.execute(
+                "UPDATE avatars SET booth_item_id = ?1 WHERE id = ?2 AND (booth_item_id IS NULL OR TRIM(booth_item_id) = '')",
+                params![bid, avatar_id],
+            );
+        }
+    }
+    let name_norm = norm_key(name);
+    for (alias, lang) in cat.aliases {
+        let an = norm_key(alias);
+        if an.is_empty() || an == name_norm {
+            continue;
+        }
+        let _ = conn.execute(
+            "INSERT OR IGNORE INTO avatar_aliases(avatar_id, alias, alias_norm, lang, source) \
+             VALUES (?1, ?2, ?3, ?4, 'catalog')",
+            params![avatar_id, alias, an, lang],
+        );
+    }
+}
+
+pub fn list_item_avatar_candidates(conn: &Connection, item_id: i64) -> Vec<Value> {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT id, item_id, avatar_id, canonical_key, display_name, booth_item_id, confidence, source, evidence_json, state \
+         FROM item_avatar_candidates \
+         WHERE item_id = ?1 AND state = 'pending' \
+         ORDER BY confidence DESC, display_name ASC",
+    ) else {
+        return Vec::new();
+    };
+    stmt.query_map([item_id], |r| {
+        let ev_raw: Option<String> = r.get(8)?;
+        let evidence: Vec<String> = ev_raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+            .unwrap_or_default();
+        Ok(json!({
+            "id": r.get::<_, i64>(0)?,
+            "itemId": r.get::<_, i64>(1)?,
+            "avatarId": r.get::<_, Option<i64>>(2)?,
+            "canonicalKey": r.get::<_, Option<String>>(3)?,
+            "displayName": r.get::<_, String>(4)?,
+            "boothItemId": r.get::<_, Option<String>>(5)?,
+            "confidence": r.get::<_, f64>(6)?,
+            "source": r.get::<_, String>(7)?,
+            "evidence": evidence,
+            "state": r.get::<_, String>(9)?,
+        }))
+    })
+    .ok()
+    .map(|it| it.filter_map(|r| r.ok()).collect())
+    .unwrap_or_default()
 }
 
 pub fn item_has_dependencies(conn: &Connection, item_id: i64) -> bool {

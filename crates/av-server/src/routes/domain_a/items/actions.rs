@@ -483,8 +483,134 @@ pub async fn match_item_avatars(
     State(state): State<AppState>,
     Path(item_id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
-    let conn = state.db.conn()?;
-    Ok(Json(run_match_item(&conn, item_id)?))
+    let res = state
+        .db_blocking(move |conn| run_match_item(conn, item_id))
+        .await?;
+    Ok(Json(res))
+}
+
+pub async fn accept_avatar_candidate(
+    State(state): State<AppState>,
+    Path((item_id, cand_id)): Path<(i64, i64)>,
+) -> ApiResult<Json<Value>> {
+    let res = state
+        .db_blocking(move |conn| {
+            let row: Option<(Option<i64>, Option<String>, String, Option<String>)> = conn
+                .query_row(
+                    "SELECT avatar_id, canonical_key, display_name, booth_item_id \
+                     FROM item_avatar_candidates WHERE id = ?1 AND item_id = ?2",
+                    params![cand_id, item_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()
+                .map_err(|e| AppError::internal(e.to_string()))?;
+            let Some((existing_avatar_id, canonical_key, display_name, booth_item_id)) = row else {
+                return Err(AppError::not_found("候选适配模型不存在"));
+            };
+
+            let ts = now_iso();
+            let mut created = false;
+            let avatar_id = if let Some(aid) = existing_avatar_id {
+                aid
+            } else {
+                let nn = norm_key(&display_name);
+                if let Some(found) = find_avatar_by_alias(conn, &nn) {
+                    found.get("id").and_then(|v| v.as_i64()).unwrap_or(0)
+                } else {
+                    conn.execute(
+                        "INSERT INTO avatars(name, name_norm, kind, booth_item_id, owned, sort, created_at, updated_at) \
+                         VALUES (?1, ?2, 'avatar', ?3, 0, 0, ?4, ?4)",
+                        params![display_name, nn, booth_item_id, ts],
+                    )
+                    .map_err(|e| AppError::internal(e.to_string()))?;
+                    let aid = conn.last_insert_rowid();
+                    seed_catalog_aliases_for_avatar(
+                        conn,
+                        aid,
+                        &display_name,
+                        booth_item_id.as_deref(),
+                    );
+                    created = true;
+                    aid
+                }
+            };
+            if avatar_id <= 0 {
+                return Err(AppError::internal("无法解析或创建适配模型"));
+            }
+
+            conn.execute(
+                "INSERT INTO item_avatars(item_id, avatar_id, match, confidence, evidence, source) \
+                 VALUES (?1, ?2, 'any', 1.0, NULL, 'manual') \
+                 ON CONFLICT(item_id, avatar_id) DO UPDATE SET match='any', confidence=1.0, source='manual'",
+                params![item_id, avatar_id],
+            )
+            .map_err(|e| AppError::internal(e.to_string()))?;
+            conn.execute(
+                "UPDATE item_avatar_candidates SET state = 'accepted', avatar_id = ?1, updated_at = ?2 WHERE id = ?3",
+                params![avatar_id, ts, cand_id],
+            )
+            .map_err(|e| AppError::internal(e.to_string()))?;
+
+            // If we just registered a new avatar, automatically promote matching pending candidates
+            // on other items in the library too.
+            if created {
+                let match_key = canonical_key
+                    .clone()
+                    .unwrap_or_else(|| display_name.to_ascii_lowercase());
+                let other_items: Vec<i64> = conn
+                    .prepare(
+                        "SELECT DISTINCT item_id FROM item_avatar_candidates \
+                         WHERE item_id <> ?1 AND state = 'pending' \
+                           AND IFNULL(canonical_key, LOWER(display_name)) = ?2",
+                    )
+                    .ok()
+                    .and_then(|mut s| {
+                        s.query_map(params![item_id, match_key], |r| r.get::<_, i64>(0))
+                            .ok()
+                            .map(|it| it.flatten().collect())
+                    })
+                    .unwrap_or_default();
+                for other_id in other_items {
+                    let _ = super::super::classify::match_item_avatars_db(conn, other_id);
+                }
+            }
+
+            mark_search_dirty(conn, item_id);
+            auto_promote_ready_inbox_items(conn, Some(item_id));
+            Ok(json!({
+                "ok": true,
+                "avatarId": avatar_id,
+                "created": created,
+                "avatars": list_item_avatars(conn, item_id),
+                "avatarCandidates": list_item_avatar_candidates(conn, item_id),
+            }))
+        })
+        .await?;
+    Ok(Json(res))
+}
+
+pub async fn dismiss_avatar_candidate(
+    State(state): State<AppState>,
+    Path((item_id, cand_id)): Path<(i64, i64)>,
+) -> ApiResult<Json<Value>> {
+    let res = state
+        .db_blocking(move |conn| {
+            let changed = conn
+                .execute(
+                    "UPDATE item_avatar_candidates SET state = 'dismissed', updated_at = ?1 WHERE id = ?2 AND item_id = ?3",
+                    params![now_iso(), cand_id, item_id],
+                )
+                .map_err(|e| AppError::internal(e.to_string()))?;
+            if changed == 0 {
+                return Err(AppError::not_found("候选适配模型不存在"));
+            }
+            Ok(json!({
+                "ok": true,
+                "avatarCandidates": list_item_avatar_candidates(conn, item_id),
+            }))
+        })
+        .await?;
+    Ok(Json(res))
 }
 
 pub async fn link_booth(

@@ -259,6 +259,11 @@ export const {
     "ja-JP": "全アバター汎用を解除しました",
   },
   "detail.noCompatAvatars": { "zh-CN": "未标注适配模型", "en-US": "No compatible avatars tagged", "ja-JP": "対応アバター未登録" },
+  "detail.avatarCandidatesLabel": { "zh-CN": "发现未登记素体", "en-US": "Unregistered avatars detected", "ja-JP": "未登録アバター候補を検出" },
+  "detail.avatarCandidateRegisterBtn": { "zh-CN": "登记并关联", "en-US": "Register & link", "ja-JP": "登録して紐付け" },
+  "detail.avatarCandidateDismissTip": { "zh-CN": "忽略此候选（不再提示）", "en-US": "Dismiss candidate", "ja-JP": "この候補を非表示にする" },
+  "detail.avatarCandidateAcceptedToast": { "zh-CN": "已登记并关联素体 @{name}", "en-US": "Registered and linked @{name}", "ja-JP": "@{name} を登録して紐付けました" },
+  "detail.avatarCandidateDismissedToast": { "zh-CN": "已忽略候选 {name}", "en-US": "Dismissed candidate {name}", "ja-JP": "候補 {name} を非表示にしました" },
   "detail.compatEvidence": { "zh-CN": "适配证据", "en-US": "Compatibility evidence", "ja-JP": "対応根拠" },
   "detail.noEvidenceRows": { "zh-CN": "没有证据行（先跑「重跑头像匹配」）", "en-US": "No evidence rows (run avatar matching first)", "ja-JP": "根拠データがありません（先にアバター照合を実行してください）" },
   "detail.weakAvatarsNoticeLead": {

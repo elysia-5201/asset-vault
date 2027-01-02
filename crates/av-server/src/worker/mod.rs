@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-mod handlers;
+pub(crate) mod handlers;
 mod lease;
 mod search_indexer;
 

@@ -56,6 +56,19 @@ export interface UpdateRow {
   created_at: string;
 }
 
+export interface AvatarCandidateRow {
+  id: number;
+  itemId: number;
+  avatarId: number | null;
+  canonicalKey: string | null;
+  displayName: string;
+  boothItemId: string | null;
+  confidence: number;
+  source: string;
+  evidence: string[];
+  state: "pending" | "accepted" | "dismissed";
+}
+
 export interface ItemDetailWeb extends ItemCardWeb { collections?: { id: number; name: string }[];
   item: ItemRow & { title_zh?: string | null; description_zh?: string | null; is_universal?: number; universal_source?: string | null };
   titleZh?: string | null;
@@ -65,6 +78,7 @@ export interface ItemDetailWeb extends ItemCardWeb { collections?: { id: number;
   notes: string | null;
   description: string | null;
   updates?: UpdateRow[];
+  avatarCandidates?: AvatarCandidateRow[];
 }
 
 /** GET /avatars —— AvatarCard 含 itemCount / owned / aliases（api.md）。 */

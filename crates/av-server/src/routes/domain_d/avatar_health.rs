@@ -1089,11 +1089,17 @@ async fn post_register_avatar(
             continue;
         }
         tx.execute(
-            "INSERT INTO avatar_aliases(avatar_id, alias, alias_norm, lang, source) VALUES (?1, ?2, ?3, NULL, 'user')",
+            "INSERT OR IGNORE INTO avatar_aliases(avatar_id, alias, alias_norm, lang, source) VALUES (?1, ?2, ?3, NULL, 'user')",
             params![avatar_id, alias, anorm],
         )
         .map_err(|e| AppError::internal(e.to_string()))?;
     }
+    crate::routes::domain_a::common::seed_catalog_aliases_for_avatar(
+        &tx,
+        avatar_id,
+        &name,
+        booth_item_id.as_deref(),
+    );
 
     tx.execute(
         "INSERT INTO item_avatars(item_id, avatar_id, match, confidence, source) \

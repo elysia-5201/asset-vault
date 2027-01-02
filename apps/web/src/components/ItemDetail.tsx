@@ -4,7 +4,7 @@ import { createPortal } from "react-dom";
 import type { AvatarMatch, ItemAssetScanResult, UnitySelectionSource } from "@core/contracts";
 import { COMPONENTS, COMPOSITION, COMPOSITIONS, CONTENTS, FEATURE } from "@core/categories/facets";
 import {
-  addItemAvatars, addItemTags, addToCollection, apiMode, boothPeek, checkUpdate, createCollection, deleteItem, describeError,
+  acceptAvatarCandidate, addItemAvatars, addItemTags, addToCollection, apiMode, boothPeek, checkUpdate, createCollection, deleteItem, describeError, dismissAvatarCandidate,
   getCollection, getItem, getItemDuplicates, getRelatedItems, linkBooth, matchAvatars, mediaUrl, mergeItems, patchItem, pruneItemAvatars, refreshItemImages, removeItemAvatar, reorderImages, restoreItem, translateItem,
   type CollectionMember,
   itemUsage, scanItemFiles, scanProjectUsage,
@@ -1071,6 +1071,50 @@ export function ItemDetail(props: {
                       ))}
                       {!detail.avatars.length && <span className="hint">{td("detail.noCompatAvatars")}</span>}
                     </div>
+                    {detail.avatarCandidates && detail.avatarCandidates.length > 0 && (
+                      <div className="avatar-candidates-box">
+                        <span className="hint">{td("detail.avatarCandidatesLabel")} ({detail.avatarCandidates.length})</span>
+                        <div className="row wrap" style={{ gap: "6px", marginTop: "4px" }}>
+                          {detail.avatarCandidates.map((cand) => (
+                            <span
+                              className="tag-chip avatar-candidate-chip"
+                              key={"cand-" + cand.id}
+                              title={cand.evidence.join("\n")}
+                            >
+                              + {cand.displayName}
+                              <button
+                                type="button"
+                                className="cand-accept"
+                                disabled={busy}
+                                title={td("detail.avatarCandidateRegisterBtn")}
+                                onClick={() => {
+                                  void (async () => {
+                                    setBusy(true);
+                                    try {
+                                      const res = await acceptAvatarCandidate(itemId, cand.id);
+                                      props.onToast("ok", td("detail.avatarCandidateAcceptedToast", { name: cand.displayName }));
+                                      await load();
+                                      props.onChanged();
+                                      if (res.created) props.onAvatarRegistered?.();
+                                    } catch (e) {
+                                      props.onToast("bad", describeError(e));
+                                    } finally {
+                                      setBusy(false);
+                                    }
+                                  })();
+                                }}
+                              >✓</button>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                title={td("detail.avatarCandidateDismissTip")}
+                                onClick={() => guard(dismissAvatarCandidate(itemId, cand.id), td("detail.avatarCandidateDismissedToast", { name: cand.displayName }))}
+                              >×</button>
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                     <Collapsible label={td("detail.compatEvidence")} count={detail.avatars.length}>
                       <div className="asset-list">
                         {detail.avatars.map((a) => (

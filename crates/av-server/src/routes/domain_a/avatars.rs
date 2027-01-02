@@ -163,12 +163,13 @@ pub async fn create_avatar(
         for a in aliases {
             if let Some(al) = a.as_str().map(|s| s.trim()).filter(|s| !s.is_empty()) {
                 let _ = conn.execute(
-                    "INSERT INTO avatar_aliases(avatar_id, alias, alias_norm, lang, source) VALUES (?1, ?2, ?3, NULL, 'seed')",
+                    "INSERT OR IGNORE INTO avatar_aliases(avatar_id, alias, alias_norm, lang, source) VALUES (?1, ?2, ?3, NULL, 'seed')",
                     params![id, al, norm_key(al)],
                 );
             }
         }
     }
+    seed_catalog_aliases_for_avatar(&conn, id, name, booth_item_id);
     let av = get_avatar_json(&conn, id)?
         .ok_or_else(|| AppError::internal("failed to load created avatar"))?;
     Ok(Json(av))
