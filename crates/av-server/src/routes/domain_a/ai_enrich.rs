@@ -1282,13 +1282,21 @@ pub fn parse_ai_booth_scores(val: &Value) -> HashMap<String, (f64, String)> {
     map
 }
 
+static BOOTH_SEARCH_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<String, (std::time::Instant, Vec<String>)>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn normalize_booth_cache_key(query: &str) -> String {
+    query.trim().to_lowercase()
+}
+
 fn booth_search_cache_get(query: &str) -> Option<Vec<String>> {
-    use std::time::Instant;
-    static CACHE: std::sync::LazyLock<
-        std::sync::Mutex<HashMap<String, (Instant, Vec<String>)>>,
-    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
-    let guard = CACHE.lock().ok()?;
-    let (ts, ids) = guard.get(query)?;
+    let key = normalize_booth_cache_key(query);
+    if key.is_empty() {
+        return None;
+    }
+    let guard = BOOTH_SEARCH_CACHE.lock().ok()?;
+    let (ts, ids) = guard.get(&key)?;
     if ts.elapsed() < Duration::from_secs(300) {
         Some(ids.clone())
     } else {
@@ -1297,18 +1305,24 @@ fn booth_search_cache_get(query: &str) -> Option<Vec<String>> {
 }
 
 fn booth_search_cache_set(query: &str, ids: &[String]) {
-    use std::time::Instant;
-    static CACHE: std::sync::LazyLock<
-        std::sync::Mutex<HashMap<String, (Instant, Vec<String>)>>,
-    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
-    if let Ok(mut guard) = CACHE.lock() {
+    let key = normalize_booth_cache_key(query);
+    if key.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = BOOTH_SEARCH_CACHE.lock() {
         if guard.len() >= 64 {
             guard.retain(|_, (ts, _)| ts.elapsed() < Duration::from_secs(300));
             if guard.len() >= 64 {
-                guard.clear();
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, (ts, _))| *ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_key);
+                }
             }
         }
-        guard.insert(query.to_string(), (Instant::now(), ids.to_vec()));
+        guard.insert(key, (std::time::Instant::now(), ids.to_vec()));
     }
 }
 
@@ -1332,7 +1346,13 @@ pub async fn ai_find_booth_for_item_at(
     }
 
     static BOOTH_SEARCH_SEM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-    let is_live_booth = booth_base_url.starts_with("https://booth.pm");
+    let is_live_booth = url::Url::parse(booth_base_url)
+        .ok()
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| u.scheme() == "https" && (h == "booth.pm" || h.ends_with(".booth.pm")))
+        })
+        .unwrap_or(false);
 
     let mut queries: Vec<String> = Vec::new();
     let mut candidate_ids: Vec<(String, &'static str)> = Vec::new();
@@ -1376,22 +1396,23 @@ Rules:
                 if let Some(cached) = booth_search_cache_get(q) {
                     cached
                 } else {
-                    let _permit = BOOTH_SEARCH_SEM.acquire().await.ok();
                     tokio::time::sleep(Duration::from_millis(350)).await;
-                    let ids = state
-                        .booth
-                        .search_item_ids_at(booth_base_url, q, 5)
-                        .await
-                        .unwrap_or_default();
-                    booth_search_cache_set(q, &ids);
-                    ids
+                    let _permit = BOOTH_SEARCH_SEM.acquire().await.ok();
+                    match state.booth.search_item_ids_at(booth_base_url, q, 5).await {
+                        Ok(ids) => {
+                            booth_search_cache_set(q, &ids);
+                            ids
+                        }
+                        Err(e) if e.code == "RATE_LIMITED" => return Err(e),
+                        Err(_) => Vec::new(),
+                    }
                 }
             } else {
-                state
-                    .booth
-                    .search_item_ids_at(booth_base_url, q, 5)
-                    .await
-                    .unwrap_or_default()
+                match state.booth.search_item_ids_at(booth_base_url, q, 5).await {
+                    Ok(ids) => ids,
+                    Err(e) if e.code == "RATE_LIMITED" => return Err(e),
+                    Err(_) => Vec::new(),
+                }
             };
             for fid in found_ids {
                 if seen_ids.insert(fid.clone()) && candidate_ids.len() < 5 {
@@ -1403,14 +1424,19 @@ Rules:
 
     // Fetch metadata for up to 5 candidate IDs
     let mut fetched: Vec<(av_core::booth::BoothItemMeta, &'static str)> = Vec::new();
-    for (cid, src) in candidate_ids {
+    for (idx, (cid, src)) in candidate_ids.into_iter().enumerate() {
+        if is_live_booth && idx > 0 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
         let _permit = if is_live_booth {
             BOOTH_SEARCH_SEM.acquire().await.ok()
         } else {
             None
         };
-        if let Ok(meta) = state.booth.fetch_item_at(booth_base_url, &cid).await {
-            fetched.push((meta, src));
+        match state.booth.fetch_item_at(booth_base_url, &cid).await {
+            Ok(meta) => fetched.push((meta, src)),
+            Err(e) if e.code == "RATE_LIMITED" => return Err(e),
+            Err(_) => {}
         }
     }
 
@@ -1521,6 +1547,105 @@ pub async fn post_ai_find_booth_item(
     let item_id = parse_pos_i64(&id_raw, "itemId")?;
     let result = ai_find_booth_for_item_at(&state, item_id, "https://booth.pm").await?;
     Ok(Json(serde_json::to_value(result).unwrap_or_else(|_| json!({}))))
+}
+
+
+/// Phase 3: Opt-in, deduplicated, non-blocking enqueue of AI classify / BOOTH search jobs
+/// after import or scan. Never runs network/LLM I/O inline; strictly suggest-only.
+pub fn maybe_enqueue_auto_ai_jobs(conn: &Connection, item_id: i64) {
+    if item_id <= 0 {
+        return;
+    }
+    let cfg = load_ai_enrich_config(conn);
+    if !cfg.is_configured() {
+        return;
+    }
+    let auto_classify = get_setting(conn, "ai_auto_classify_on_import").as_deref() == Some("1");
+    let auto_find_booth = get_setting(conn, "ai_auto_find_booth_on_import").as_deref() == Some("1");
+    if !auto_classify && !auto_find_booth {
+        return;
+    }
+
+    let row: Option<(String, Option<String>, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT status, cat_id, cat_source, source_url FROM items WHERE id = ?1",
+            params![item_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let Some((status, cat_id, cat_source, source_url)) = row else {
+        return;
+    };
+    if status == "trashed" {
+        return;
+    }
+
+    let now = now_iso();
+    if auto_classify {
+        let missing_cat = cat_id.as_deref().map(str::trim).unwrap_or("").is_empty();
+        let user_locked = matches!(cat_source.as_deref(), Some("manual") | Some("confirmed"));
+        if missing_cat && !user_locked {
+            let needle = format!("%[{item_id}]%");
+            let dup: bool = conn
+                .query_row(
+                    "SELECT 1 FROM jobs WHERE kind = 'ai_classify'                      AND state IN ('queued','resolving','fetching','indexing')                      AND payload LIKE ?1 LIMIT 1",
+                    params![needle],
+                    |_| Ok(true),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .unwrap_or(false);
+            if !dup {
+                let payload = json!({
+                    "itemIds": [item_id],
+                    "onlyUncategorized": true,
+                    "apply": false,
+                    "limit": 1,
+                    "autoEnqueued": true,
+                })
+                .to_string();
+                if let Err(err) = conn.execute(
+                    "INSERT INTO jobs(kind, item_id, payload, state, attempts, priority, created_at) VALUES ('ai_classify', ?1, ?2, 'queued', 0, 8, ?3)",
+                    params![item_id, payload, now],
+                ) {
+                    tracing::warn!(item_id, error = %err, "failed to auto-enqueue ai_classify job");
+                }
+            }
+        }
+    }
+
+    if auto_find_booth {
+        let missing_booth = source_url.as_deref().map(str::trim).unwrap_or("").is_empty();
+        if missing_booth {
+            let needle = format!("%\"itemId\":{item_id}%");
+            let dup: bool = conn
+                .query_row(
+                    "SELECT 1 FROM jobs WHERE kind = 'ai_find_booth'                      AND state IN ('queued','resolving','fetching','indexing')                      AND payload LIKE ?1 LIMIT 1",
+                    params![needle],
+                    |_| Ok(true),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .unwrap_or(false);
+            if !dup {
+                let payload = json!({
+                    "itemId": item_id,
+                    "autoEnqueued": true,
+                })
+                .to_string();
+                if let Err(err) = conn.execute(
+                    "INSERT INTO jobs(kind, item_id, payload, state, attempts, priority, created_at) VALUES ('ai_find_booth', ?1, ?2, 'queued', 0, 8, ?3)",
+                    params![item_id, payload, now],
+                ) {
+                    tracing::warn!(item_id, error = %err, "failed to auto-enqueue ai_find_booth job");
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

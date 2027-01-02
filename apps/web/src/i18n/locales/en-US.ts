@@ -274,6 +274,8 @@ export const enUS: MessageCatalog = {
   "settings.aiTesting": "Testing…",
   "settings.aiSaveEnable": "Save & Enable Provider",
   "settings.aiAutoSnapshot": "Auto-create Time Machine snapshot before AI modifies Unity",
+  "settings.aiAutoClassifyOnImport": "Auto-queue AI classification suggestions for unclassified imports (suggest-only)",
+  "settings.aiAutoFindBoothOnImport": "Auto-search BOOTH candidates for imports missing a BOOTH link (never auto-bind)",
   "settings.aiCustomInstructions": "My Modding Preferences (auto-injected into every AI chat)",
   "settings.aiCustomInstructionsPlaceholder": "e.g. Main avatar: Manuka; keep FX Write Defaults OFF; prefer lilToon outline 0.08; prefer Modular Avatar over VRCFury.",
   "settings.aiCustomInstructionsHint": "Saved preferences are appended to the AI system prompt automatically so you don't have to repeat them.",

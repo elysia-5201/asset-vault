@@ -191,6 +191,8 @@ export interface SettingsResponse {
   agentAllowUnityWrite?: boolean;
   agentUnityWritePolicy?: UnityWritePolicy;
   agentAutoSnapshot?: boolean;
+  aiAutoClassifyOnImport?: boolean;
+  aiAutoFindBoothOnImport?: boolean;
   agentCustomInstructions?: string;
   mcpEndpointUrl?: string;
 }

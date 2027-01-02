@@ -45,22 +45,25 @@ pub(crate) async fn handle_ai_find_booth_job(
         .await
         .map_err(|e| e.message)?;
 
+    if *shutdown_rx.borrow() {
+        return Err("服务正在关闭，任务已暂停".to_string());
+    }
+
     let count = result.candidates.len();
     if let Some(top) = result.candidates.first() {
         if let Ok(conn) = state.db.conn() {
-            let detail = json!({
-                "boothItemId": top.booth_item_id,
-                "url": top.url,
-                "title": top.title,
-                "score": top.score,
-                "source": top.source,
-                "reason": top.reason,
-                "candidates": result.candidates,
-            });
-            let _ = conn.execute(
+            let score_pct = if top.score.is_finite() {
+                (top.score.clamp(0.0, 1.0) * 100.0).round() as i64
+            } else {
+                0
+            };
+            let summary = format!("{} (#{}, {}%) — {}", top.title, top.booth_item_id, score_pct, top.url);
+            if let Err(err) = conn.execute(
                 "INSERT INTO item_updates(item_id, kind, detail, created_at) VALUES (?1, 'ai_booth_candidate', ?2, ?3)",
-                params![item_id, detail.to_string(), now_iso()],
-            );
+                params![item_id, summary, now_iso()],
+            ) {
+                tracing::warn!(item_id, error = %err, "failed to record ai_booth_candidate item_update");
+            }
         }
     }
 

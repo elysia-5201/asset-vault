@@ -2354,3 +2354,113 @@ async fn e2e_ai_find_booth_local_signal_and_search_with_mocks() {
     booth_task.abort();
     handle.shutdown().await;
 }
+
+/// 13. Phase 3 Automated Low-Noise Pipeline E2E:
+///     - Settings default to false; PATCH persists true.
+///     - `maybe_enqueue_auto_ai_jobs` enqueues deduplicated suggest-only `ai_classify` and `ai_find_booth` jobs
+///       only for unclassified / missing-BOOTH items when AI is configured.
+#[tokio::test]
+async fn e2e_phase3_auto_ai_pipeline_settings_and_dedup() {
+    let tmp = TempDir::new().unwrap();
+    let handle = boot_test_server(tmp.path()).await;
+    let c = client();
+    let base = handle.url.clone();
+
+    // 1. Verify opt-in defaults are false
+    let s0: Value = c.get(format!("{base}/api/settings")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(s0["aiAutoClassifyOnImport"].as_bool(), Some(false));
+    assert_eq!(s0["aiAutoFindBoothOnImport"].as_bool(), Some(false));
+
+    // 2. Enable both toggles + configure AI endpoint via settings
+    let p_res = c
+        .put(format!("{base}/api/settings"))
+        .json(&json!({
+            "aiAutoClassifyOnImport": true,
+            "aiAutoFindBoothOnImport": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(p_res.status().is_success());
+
+    let s1: Value = c.get(format!("{base}/api/settings")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(s1["aiAutoClassifyOnImport"].as_bool(), Some(true));
+    assert_eq!(s1["aiAutoFindBoothOnImport"].as_bool(), Some(true));
+
+    // 3. Seed AI config + 2 items (1 eligible, 1 manual-locked + already bound)
+    let (item_open, item_locked) = {
+        let conn = handle.state.db.conn().unwrap();
+        let now = av_db::repo::now_iso();
+        for (k, v) in [
+            ("agent_api_base", "http://127.0.0.1:11434/v1"),
+            ("agent_model", "mock-model"),
+        ] {
+            conn.execute(
+                "INSERT INTO settings(key, value) VALUES (?1, ?2) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![k, v],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO items(uid, source_site, title, status, created_at, updated_at) \
+             VALUES ('p3-open', 'local', 'Mystery Dress', 'active', ?1, ?1)",
+            [&now],
+        )
+        .unwrap();
+        let id1 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO items(uid, source_site, source_url, title, status, cat_id, cat_source, created_at, updated_at) \
+             VALUES ('p3-locked', 'booth', 'https://booth.pm/ja/items/123456', 'Bound Outfit', 'active', 'clothing', 'manual', ?1, ?1)",
+            [&now],
+        )
+        .unwrap();
+        let id2 = conn.last_insert_rowid();
+
+        // Call twice to verify deduplication
+        av_server::routes::domain_a::ai_enrich::maybe_enqueue_auto_ai_jobs(&conn, id1);
+        av_server::routes::domain_a::ai_enrich::maybe_enqueue_auto_ai_jobs(&conn, id1);
+        av_server::routes::domain_a::ai_enrich::maybe_enqueue_auto_ai_jobs(&conn, id2);
+        (id1, id2)
+    };
+
+    {
+        let conn = handle.state.db.conn().unwrap();
+        let cls_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM jobs WHERE kind = 'ai_classify' AND payload LIKE ?1",
+                [format!("%[{item_open}]%")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let booth_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM jobs WHERE kind = 'ai_find_booth' AND payload LIKE ?1",
+                [format!("%\"itemId\":{item_open}%")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let locked_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM jobs WHERE (kind = 'ai_classify' OR kind = 'ai_find_booth') AND payload LIKE ?1",
+                [format!("%{item_locked}%")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cls_cnt, 1, "must enqueue exactly 1 deduplicated ai_classify job");
+        assert_eq!(booth_cnt, 1, "must enqueue exactly 1 deduplicated ai_find_booth job");
+        assert_eq!(locked_cnt, 0, "must skip manual-locked and already-bound items");
+
+        let cls_payload: String = conn
+            .query_row(
+                "SELECT payload FROM jobs WHERE kind = 'ai_classify' AND payload LIKE ?1",
+                [format!("%[{item_open}]%")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let parsed: Value = serde_json::from_str(&cls_payload).unwrap();
+        assert_eq!(parsed["apply"].as_bool(), Some(false), "auto-enqueued classify must be suggest-only");
+    }
+
+    handle.shutdown().await;
+}

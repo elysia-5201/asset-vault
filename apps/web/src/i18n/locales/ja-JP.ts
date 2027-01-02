@@ -274,6 +274,8 @@ export const jaJP: MessageCatalog = {
   "settings.aiTesting": "テスト中…",
   "settings.aiSaveEnable": "保存してこのプロバイダーを有効化",
   "settings.aiAutoSnapshot": "AI が Unity を変更する前に自動でタイムマシンスナップショットを作成",
+  "settings.aiAutoClassifyOnImport": "未分類素材の取り込み時に AI 分類提案を自動キュー投入（提案のみ）",
+  "settings.aiAutoFindBoothOnImport": "BOOTH リンク未設定の取り込み時に候補商品を自動検索（自動紐付けなし）",
   "settings.aiCustomInstructions": "自分の改変プリファレンス（毎回の AI チャットに自動反映）",
   "settings.aiCustomInstructionsPlaceholder": "例：メイン素体は Manuka、主 FX は WD OFF 統一、lilToon 輪郭線 0.08 好み、VRCFury より Modular Avatar を優先。",
   "settings.aiCustomInstructionsHint": "保存すると AI のシステムプロンプトに常時追加され、毎回好みを伝え直す必要がなくなります。",

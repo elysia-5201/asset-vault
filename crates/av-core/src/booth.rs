@@ -9,8 +9,11 @@ use std::time::Duration;
 static BOOTH_ID_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)(?:booth\.pm/(?:[a-z-]+/)?items/|^\s*)([1-9][0-9]{4,11})(?:[/?#\s]|$)").unwrap());
 
-static BOOTH_URL_ID_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r#"(?i)(?:booth\.pm)?/(?:[a-z]{2}(?:-[a-z]{2})?/)?items/([1-9][0-9]{4,11})(?:[^0-9]|$)"#).unwrap());
+static BOOTH_ABS_URL_ID_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r#"(?i)https?://(?:[a-z0-9-]+\.)?booth\.pm/(?:[a-z]{2}(?:-[a-z]{2})?/)?items/([1-9][0-9]{4,11})(?:[^0-9]|$)"#).unwrap());
+
+static BOOTH_SEARCH_HREF_ID_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r#"(?i)href=["'](?:https?://(?:[a-z0-9-]+\.)?booth\.pm)?/(?:[a-z]{2}(?:-[a-z]{2})?/)?items/([1-9][0-9]{4,11})(?:[^0-9]|$)"#).unwrap());
 
 const MAX_BOOTH_BODY_BYTES: usize = 2 * 1024 * 1024;
 
@@ -49,7 +52,7 @@ pub fn extract_booth_id(input: &str) -> Option<String> {
 pub fn extract_all_booth_ids(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for cap in BOOTH_URL_ID_RE.captures_iter(text) {
+    for cap in BOOTH_ABS_URL_ID_RE.captures_iter(text) {
         if let Some(m) = cap.get(1) {
             let id = m.as_str().to_string();
             if seen.insert(id.clone()) {
@@ -64,7 +67,7 @@ pub fn extract_all_booth_ids(text: &str) -> Vec<String> {
 pub fn parse_booth_search_item_ids(html: &str, max_results: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for cap in BOOTH_URL_ID_RE.captures_iter(html) {
+    for cap in BOOTH_SEARCH_HREF_ID_RE.captures_iter(html) {
         if let Some(m) = cap.get(1) {
             let id = m.as_str().to_string();
             if seen.insert(id.clone()) {
@@ -321,6 +324,9 @@ impl BoothClient {
         if status == 404 {
             return Err(AppError::not_found(format!("BOOTH 商品 #{item_id} 不存在或已下架 (HTTP 404)")));
         }
+        if status == 429 {
+            return Err(AppError::new("RATE_LIMITED", "BOOTH 请求触发限流，请稍后重试", 429));
+        }
         if !resp.status().is_success() {
             return Err(AppError::upstream(format!("BOOTH 返回 HTTP {status}")));
         }
@@ -350,6 +356,7 @@ impl BoothClient {
                         img.get("original")
                             .or_else(|| img.get("resized"))
                             .and_then(|u| u.as_str())
+                            .filter(|s| is_allowed_booth_url(s))
                             .map(|s| s.to_string())
                     })
                     .collect()
@@ -453,7 +460,7 @@ mod tests {
 
     #[test]
     fn extract_all_booth_ids_dedups_and_handles_locales() {
-        let txt = "See https://booth.pm/ja/items/6747912 and https://booth.pm/en/items/6747912?ref=x plus https://booth.pm/zh-cn/items/1234567!";
+        let txt = "See https://booth.pm/ja/items/6747912 and https://booth.pm/en/items/6747912?ref=x plus https://booth.pm/zh-cn/items/1234567! Ignore https://evil.example/items/9999999.";
         assert_eq!(extract_all_booth_ids(txt), vec!["6747912", "1234567"]);
     }
 

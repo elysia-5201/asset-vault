@@ -117,12 +117,14 @@ export function ItemDetail(props: {
   const dupSeq = useRef(0);
   const usageSeq = useRef(0);
   const translateSeq = useRef(0);
+  const aiBoothSeq = useRef(0);
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       relatedSeq.current++;
       dupSeq.current++;
+      aiBoothSeq.current++;
       usageSeq.current++;
       translateSeq.current++;
     };
@@ -172,6 +174,7 @@ export function ItemDetail(props: {
     relatedSeq.current++;
     usageSeq.current++;
     translateSeq.current++;
+    aiBoothSeq.current++;
     setRelated(null);
     setRelatedBusy(false);
     setUsage(null);
@@ -180,6 +183,9 @@ export function ItemDetail(props: {
     setDescByLang({});
     setShowDescZh(false);
     setTranslating(false);
+    setAiBoothCandidates(null);
+    setAiBoothBusy(false);
+    setBoothHint("");
   }, [itemId]);
 
   const findRelated = useCallback((loose: boolean) => {
@@ -1371,10 +1377,12 @@ export function ItemDetail(props: {
                           disabled={boothBusy || aiBoothBusy}
                           onClick={async () => {
                             if (boothBusy || aiBoothBusy) return;
+                            const seq = ++aiBoothSeq.current;
                             setAiBoothBusy(true);
                             setBoothHint("");
                             try {
                               const res = await aiFindBoothItem(itemId);
+                              if (!mountedRef.current || aiBoothSeq.current !== seq) return;
                               setAiBoothCandidates(res.candidates);
                               if (res.candidates.length === 0) {
                                 setBoothHint(t("detail.aiFindBoothEmpty"));
@@ -1382,9 +1390,10 @@ export function ItemDetail(props: {
                                 setBoothHint(t("detail.aiFindBoothFound", { count: res.candidates.length }));
                               }
                             } catch (e) {
+                              if (!mountedRef.current || aiBoothSeq.current !== seq) return;
                               setBoothHint(t("detail.aiFindBoothFailed", { err: describeError(e) }));
                             } finally {
-                              setAiBoothBusy(false);
+                              if (mountedRef.current && aiBoothSeq.current === seq) setAiBoothBusy(false);
                             }
                           }}
                         >{aiBoothBusy ? t("detail.aiFindBoothSearching") : t("detail.aiFindBoothBtn")}</button>
@@ -1396,7 +1405,7 @@ export function ItemDetail(props: {
                           {aiBoothCandidates.map((cand) => {
                             const safeUrl = safeExternalUrl(cand.url);
                             const safeThumb = safeExternalUrl(cand.thumbnailUrl);
-                            const pct = Math.round(Math.max(0, Math.min(1, cand.score)) * 100);
+                            const pct = Math.round(Math.max(0, Math.min(1, Number.isFinite(cand.score) ? cand.score : 0)) * 100);
                             return (
                               <div
                                 key={cand.boothItemId}

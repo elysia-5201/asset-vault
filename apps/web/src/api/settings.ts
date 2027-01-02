@@ -92,6 +92,8 @@ export async function updateSettings(patch: Partial<{
   agentAllowUnityWrite: boolean;
   agentUnityWritePolicy: UnityWritePolicy;
   agentAutoSnapshot: boolean;
+  aiAutoClassifyOnImport: boolean;
+  aiAutoFindBoothOnImport: boolean;
   agentCustomInstructions: string;
 }>) {
   return request<Partial<SettingsResponse>>("PUT", "/settings", patch, { timeoutMs: 30000 });

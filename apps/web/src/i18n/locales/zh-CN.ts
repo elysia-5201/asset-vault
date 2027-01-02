@@ -272,6 +272,8 @@ export const zhCN = {
   "settings.aiTesting": "测试中…",
   "settings.aiSaveEnable": "保存并启用此厂商",
   "settings.aiAutoSnapshot": "AI 修改 Unity 前自动创建时间机器快照（防改炸）",
+  "settings.aiAutoClassifyOnImport": "导入/扫描未分类素材时自动入队 AI 分类建议（仅建议，不覆盖人工标注）",
+  "settings.aiAutoFindBoothOnImport": "导入/扫描缺少 BOOTH 链接的素材时自动搜索候选商品（不自动绑定）",
   "settings.aiCustomInstructions": "我的改模偏好（每次 AI 对话自动注入）",
   "settings.aiCustomInstructionsPlaceholder": "例如：常用素体 Manuka；主 FX 统一 WD OFF；偏好 lilToon 轮廓线 0.08；优先使用 Modular Avatar 而非 VRCFury。",
   "settings.aiCustomInstructionsHint": "保存后会持久附加到 AI 系统提示词中，不必每次重复交代个人改模习惯。",
