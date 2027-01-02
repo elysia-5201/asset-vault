@@ -384,29 +384,97 @@ pub async fn scan_item_assets(
 
 // ---------- Item avatars ----------
 
+fn snap_item_avatar(conn: &Connection, item_id: i64, avatar_id: i64) -> Option<Value> {
+    conn.query_row(
+        "SELECT \"match\", confidence, evidence, source FROM item_avatars WHERE item_id=?1 AND avatar_id=?2",
+        params![item_id, avatar_id],
+        |r| {
+            Ok(json!({
+                "match": r.get::<_, String>(0)?,
+                "confidence": r.get::<_, f64>(1)?,
+                "evidence": r.get::<_, Option<String>>(2)?,
+                "source": r.get::<_, String>(3)?,
+            }))
+        },
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
 pub async fn post_item_avatars(
     State(state): State<AppState>,
     Path(item_id): Path<i64>,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
-    let conn = state.db.conn()?;
+    let mut conn = state.db.conn()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let before_item: Option<(String, Option<String>)> = tx
+        .query_row(
+            "SELECT status, updated_at FROM items WHERE id=?1",
+            [item_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((before_status, before_updated)) = before_item else {
+        return Err(ApiError(AppError::not_found("条目不存在")));
+    };
     let m = body
         .get("match")
         .and_then(|v| v.as_str())
         .unwrap_or("any");
+    let mut undo_changes = Vec::new();
+    let av_cols = ["match", "confidence", "evidence", "source"];
     if let Some(arr) = body.get("avatarIds").and_then(|v| v.as_array()) {
+        let mut seen = std::collections::HashSet::new();
         for v in arr {
             if let Some(aid) = to_pos_i64_val(Some(v)) {
-                conn.execute(
-                    "INSERT INTO item_avatars(item_id, avatar_id, match, confidence, evidence, source) VALUES (?1, ?2, ?3, 1, NULL, 'manual') \
-                     ON CONFLICT(item_id, avatar_id) DO UPDATE SET match=excluded.match, confidence=excluded.confidence, source=excluded.source",
+                if !seen.insert(aid) {
+                    continue;
+                }
+                let before_av = snap_item_avatar(&tx, item_id, aid);
+                tx.execute(
+                    "INSERT INTO item_avatars(item_id, avatar_id, \"match\", confidence, evidence, source) VALUES (?1, ?2, ?3, 1, NULL, 'manual') \
+                     ON CONFLICT(item_id, avatar_id) DO UPDATE SET \"match\"=excluded.\"match\", confidence=excluded.confidence, source=excluded.source",
                     params![item_id, aid, m],
                 )?;
+                let after_av = snap_item_avatar(&tx, item_id, aid);
+                if before_av != after_av {
+                    undo_changes.push(json!({
+                        "table": "item_avatars",
+                        "key": { "item_id": item_id, "avatar_id": aid },
+                        "columns": av_cols,
+                        "before": before_av.unwrap_or(Value::Null),
+                        "after": after_av.unwrap_or(Value::Null),
+                    }));
+                }
             }
         }
     }
-    mark_search_dirty(&conn, item_id);
-    auto_promote_ready_inbox_items(&conn, Some(item_id));
+    mark_search_dirty(&tx, item_id);
+    auto_promote_ready_inbox_items(&tx, Some(item_id));
+    let after_item: Option<(String, Option<String>)> = tx
+        .query_row(
+            "SELECT status, updated_at FROM items WHERE id=?1",
+            [item_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((after_status, after_updated)) = after_item {
+        if before_status != after_status {
+            undo_changes.push(json!({
+                "table": "items",
+                "key": { "id": item_id },
+                "columns": ["status", "updated_at"],
+                "before": { "status": before_status, "updated_at": before_updated },
+                "after": { "status": after_status, "updated_at": after_updated },
+            }));
+        }
+    }
+    if !undo_changes.is_empty() {
+        let _ = record_undo(&tx, "item_avatars", "添加适配模型", &undo_changes);
+    }
+    tx.commit()?;
     Ok(Json(Value::Array(list_item_avatars(&conn, item_id))))
 }
 
@@ -466,12 +534,31 @@ pub async fn delete_item_avatar(
     State(state): State<AppState>,
     Path((item_id, avatar_id)): Path<(i64, i64)>,
 ) -> ApiResult<Json<Value>> {
-    let conn = state.db.conn()?;
-    conn.execute(
+    let mut conn = state.db.conn()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let before_av = snap_item_avatar(&tx, item_id, avatar_id);
+    let deleted = tx.execute(
         "DELETE FROM item_avatars WHERE item_id=?1 AND avatar_id=?2",
         params![item_id, avatar_id],
     )?;
-    mark_search_dirty(&conn, item_id);
+    if deleted > 0 {
+        mark_search_dirty(&tx, item_id);
+        if let Some(b) = before_av {
+            let _ = record_undo(
+                &tx,
+                "item_avatars",
+                "移除适配模型",
+                &[json!({
+                    "table": "item_avatars",
+                    "key": { "item_id": item_id, "avatar_id": avatar_id },
+                    "columns": ["match", "confidence", "evidence", "source"],
+                    "before": b,
+                    "after": Value::Null,
+                })],
+            );
+        }
+    }
+    tx.commit()?;
     Ok(Json(json!({ "ok": true })))
 }
 

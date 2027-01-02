@@ -46,6 +46,7 @@ const orderKey = (id: number) => "av.imgorder." + id;
 export function ItemDetail(props: {
   itemId: number;
   galleryRevision?: number;
+  refreshKey?: number;
   unitySource?: UnitySelectionSource | null;
   hidden?: boolean;
   avatars: AvatarCard[];
@@ -234,7 +235,7 @@ export function ItemDetail(props: {
   useEffect(() => {
     load();
     return () => { detailRequest.current++; };
-  }, [load, props.galleryRevision]);
+  }, [load, props.galleryRevision, props.refreshKey]);
 
   const scanFiles = async () => {
     setFileScanBusy(true);

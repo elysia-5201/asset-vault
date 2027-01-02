@@ -2,9 +2,9 @@ import { safeExternalUrl } from "./shared/safe-url";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import type { AvatarMatch, CategoryNode, JobRow, LibraryRootRow, TagRow } from "@core/contracts";
 import {
-  acceptCategorySuggestion, apiMode, categoryApiMessage, checkAppUpdate, describeError, getCategories, getCategoryCounts, getHealth,
+  ApiError, acceptCategorySuggestion, apiMode, categoryApiMessage, checkAppUpdate, describeError, getCategories, getCategoryCounts, getHealth,
   getItem, getSettings, listAvatars, listItems, listJobs, listProjects, listRoots, listTags, listUndoOperations, locateItemInUnity, mediaUrl,
-  onModeChange, patchItem, recordImport, registerProject, retryConnect, setItemCategory, undoOperation, unityStatus, updateSettings, jobAction as apiJobAction,
+  onModeChange, patchItem, recordImport, redoOperation, registerProject, retryConnect, setItemCategory, undoOperation, unityStatus, updateSettings, jobAction as apiJobAction,
   type ProjectRow,
 } from "./api";
 import type { AvatarCard, CategoryCounts, CategoryStats, HealthResponse, ItemCardWeb, ItemsResponse, UpdateCheckResponse, ViewMode } from "./types";
@@ -136,6 +136,9 @@ export default function App() {
   const unityPhase = currentEditor?.isCompiling ? tc2("app.unityCompiling") : currentEditor?.isPlaying ? tc2("app.unityPlaying") : "";
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [undoVersion, setUndoVersion] = useState(0);
+  const undoStepBusyRef = useRef(false);
+  const redoStackRef = useRef<number[]>([]);
+  const knownMaxUndoIdRef = useRef(0);
   const toastSeq = useRef(1);
   const toastTimers = useRef<Map<number, ReturnType<typeof setTimeout>>>(new Map());
   useEffect(() => () => {
@@ -799,26 +802,184 @@ export default function App() {
       .catch((e) => toast("bad", describeError(e)));
   }, [loadItems, toast]);
 
-  const runUndoById = useCallback(async (undoId: number, fallbackLabel?: string) => {
+  const refreshAfterUndoRedo = useCallback(() => {
+    setUndoVersion((v) => v + 1);
+    refreshCategoryResults.current.loadItems();
+    refreshCategoryResults.current.loadCounts();
+    loadCategories();
+    loadMeta();
+    loadAvatars();
+  }, [loadAvatars, loadCategories, loadMeta]);
+
+  const runRedoById = useCallback(async (undoId: number, fallbackLabel?: string) => {
+    if (undoStepBusyRef.current) return;
+    undoStepBusyRef.current = true;
     try {
-      await undoOperation(undoId);
-      setUndoVersion((v) => v + 1);
-      refreshCategoryResults.current.loadItems();
-      refreshCategoryResults.current.loadCounts();
-      loadCategories();
-      loadMeta();
-      toast("ok", tCore("app.undone", { label: fallbackLabel || `#${undoId}` }));
-    } catch (e) { toast("bad", describeError(e)); }
-  }, [loadCategories, loadMeta, toast]);
+      await redoOperation(undoId, "strict");
+      redoStackRef.current = redoStackRef.current.filter((id) => id !== undoId);
+      refreshAfterUndoRedo();
+      toast("ok", tCore("app.redone", { label: fallbackLabel || `#${undoId}` }));
+    } catch (e) {
+      const openHist = e instanceof ApiError && e.status === 409 && e.details?.code === "REDO_STALE"
+        ? { label: tCore("app.undoHistoryBtn"), onClick: () => setMaintenanceTab("undo") }
+        : undefined;
+      toast("bad", describeError(e), openHist);
+    } finally {
+      undoStepBusyRef.current = false;
+    }
+  }, [refreshAfterUndoRedo, toast]);
+
+  const runUndoById = useCallback(async (undoId: number, fallbackLabel?: string) => {
+    if (undoStepBusyRef.current) return;
+    undoStepBusyRef.current = true;
+    try {
+      await undoOperation(undoId, "strict");
+      redoStackRef.current = [...redoStackRef.current.filter((id) => id !== undoId), undoId];
+      if (undoId > knownMaxUndoIdRef.current) knownMaxUndoIdRef.current = undoId;
+      refreshAfterUndoRedo();
+      toast("ok", tCore("app.undone", { label: fallbackLabel || `#${undoId}` }), {
+        label: tCore("app.undoRedoBtn"),
+        onClick: () => void runRedoById(undoId, fallbackLabel),
+      });
+    } catch (e) {
+      const openHist = e instanceof ApiError && e.status === 409 && e.details?.code === "UNDO_STALE"
+        ? { label: tCore("app.undoHistoryBtn"), onClick: () => setMaintenanceTab("undo") }
+        : undefined;
+      toast("bad", describeError(e), openHist);
+    } finally {
+      undoStepBusyRef.current = false;
+    }
+  }, [refreshAfterUndoRedo, runRedoById, toast]);
+
+  const stepUndo = useCallback(async () => {
+    if (undoStepBusyRef.current) return;
+    undoStepBusyRef.current = true;
+    try {
+      const { operations } = await listUndoOperations({ includeUndone: true });
+      const maxOpId = operations.reduce((m, op) => (op.id > m ? op.id : m), 0);
+      if (knownMaxUndoIdRef.current > 0 && maxOpId > knownMaxUndoIdRef.current) {
+        redoStackRef.current = [];
+      }
+      knownMaxUndoIdRef.current = maxOpId;
+      const latest = operations.find((op) => op.status === "available");
+      if (!latest) {
+        toast("info", tCore("app.noUndo"));
+        return;
+      }
+      await undoOperation(latest.id, "strict");
+      redoStackRef.current = [...redoStackRef.current.filter((id) => id !== latest.id), latest.id];
+      refreshAfterUndoRedo();
+      toast("ok", tCore("app.undone", { label: latest.label }), {
+        label: tCore("app.undoRedoBtn"),
+        onClick: () => void runRedoById(latest.id, latest.label),
+      });
+    } catch (e) {
+      const openHist = e instanceof ApiError && e.status === 409 && e.details?.code === "UNDO_STALE"
+        ? { label: tCore("app.undoHistoryBtn"), onClick: () => setMaintenanceTab("undo") }
+        : undefined;
+      toast("bad", describeError(e), openHist);
+    } finally {
+      undoStepBusyRef.current = false;
+    }
+  }, [refreshAfterUndoRedo, runRedoById, toast]);
+
+  const stepRedo = useCallback(async () => {
+    if (undoStepBusyRef.current) return;
+    undoStepBusyRef.current = true;
+    try {
+      const { operations } = await listUndoOperations({ includeUndone: true });
+      const maxOpId = operations.reduce((m, op) => (op.id > m ? op.id : m), 0);
+      if (knownMaxUndoIdRef.current > 0 && maxOpId > knownMaxUndoIdRef.current) {
+        redoStackRef.current = [];
+      }
+      knownMaxUndoIdRef.current = maxOpId;
+
+      const byId = new Map(operations.map((op) => [op.id, op]));
+      let target: (typeof operations)[number] | undefined;
+      while (redoStackRef.current.length > 0) {
+        const candId = redoStackRef.current[redoStackRef.current.length - 1]!;
+        const cand = byId.get(candId);
+        if (cand && cand.status === "undone") {
+          target = cand;
+          break;
+        }
+        redoStackRef.current.pop();
+      }
+      if (!target) {
+        const latestAvail = operations.find((op) => op.status === "available");
+        const candidates = operations
+          .filter((op) => (
+            op.status === "undone"
+            && Boolean(op.undone_at)
+            && (!latestAvail || (op.id > latestAvail.id && op.undone_at! > latestAvail.created_at))
+          ))
+          .sort((a, b) => (b.undone_at ?? "").localeCompare(a.undone_at ?? "") || b.id - a.id);
+        target = candidates[0];
+      }
+      if (!target) {
+        toast("info", tCore("app.noRedo"));
+        return;
+      }
+      await redoOperation(target.id, "strict");
+      redoStackRef.current = redoStackRef.current.filter((id) => id !== target!.id);
+      refreshAfterUndoRedo();
+      toast("ok", tCore("app.redone", { label: target.label }), {
+        label: tCore("batch.undo"),
+        onClick: () => void runUndoById(target!.id, target!.label),
+      });
+    } catch (e) {
+      const openHist = e instanceof ApiError && e.status === 409 && e.details?.code === "REDO_STALE"
+        ? { label: tCore("app.undoHistoryBtn"), onClick: () => setMaintenanceTab("undo") }
+        : undefined;
+      toast("bad", describeError(e), openHist);
+    } finally {
+      undoStepBusyRef.current = false;
+    }
+  }, [refreshAfterUndoRedo, runUndoById, toast]);
 
   const undoLatest = useCallback(async () => {
-    try {
-      const { operations } = await listUndoOperations();
-      const latest = operations.find((op) => op.status === "available");
-      if (!latest) { toast("info", tCore("app.noUndo")); return; }
-      await runUndoById(latest.id, latest.label);
-    } catch (e) { toast("bad", describeError(e)); }
-  }, [runUndoById, toast]);
+    await stepUndo();
+  }, [stepUndo]);
+
+  // Global Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y step undo & redo for library actions
+  useEffect(() => {
+    const onUndoKey = (e: KeyboardEvent) => {
+      if (e.isComposing || mode !== "live" || workspaceMode !== "library") return;
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      const key = e.key.toLowerCase();
+      const isUndo = !e.shiftKey && key === "z";
+      const isRedo = (e.shiftKey && key === "z") || (!e.shiftKey && key === "y");
+      if (!isUndo && !isRedo) return;
+      if (
+        previewPanel || settingsPanel || loadoutOpen || !!updateInfo
+        || shortcutsOpen || cardLightbox !== null || managerOpen
+        || workbenchOpen || maintenanceTab !== null
+      ) {
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      if (
+        tag === "input"
+        || tag === "textarea"
+        || tag === "select"
+        || target?.isContentEditable
+        || Boolean(target?.closest?.("input, textarea, select, [contenteditable='true']"))
+      ) {
+        return;
+      }
+      e.preventDefault();
+      if (e.repeat) return;
+      if (isUndo) void stepUndo();
+      else void stepRedo();
+    };
+    window.addEventListener("keydown", onUndoKey);
+    return () => window.removeEventListener("keydown", onUndoKey);
+  }, [
+    mode, workspaceMode, previewPanel, settingsPanel, loadoutOpen, updateInfo,
+    shortcutsOpen, cardLightbox, managerOpen, workbenchOpen, maintenanceTab,
+    stepUndo, stepRedo,
+  ]);
 
   const openCardWorkbench = useCallback((item: ItemCardWeb) => {
     setWorkbenchLoadout(null);
@@ -1580,6 +1741,7 @@ export default function App() {
             onLocateInUnity={locateItemInUnity}
             itemId={selectedItemId} avatars={avatars} projects={projects} onClose={closeItemDetail}
             galleryRevision={detailGalleryJobId}
+            refreshKey={undoVersion}
             onChanged={refreshAfterItemChange} onToast={toast} importedIds={importedIds} onMarkImported={markImported}
             onOpenItem={setSelectedItemId}
             prevItemId={prevItemId}

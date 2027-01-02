@@ -369,6 +369,7 @@ export function batchDeleteItems(body: { itemIds: number[]; force?: boolean; per
   requested: number;
   deleted: number;
   failed: { itemId: number; reason: string; code?: string }[];
+  undoId?: number | null;
 }> {
   return request("POST", "/items/batch-delete", body);
 }
@@ -376,6 +377,7 @@ export function batchRestoreItems(body: { itemIds: number[] }): Promise<{
   requested: number;
   restored: number;
   failed: { itemId: number; reason: string }[];
+  undoId?: number | null;
 }> {
   return request("POST", "/items/batch-restore", body);
 }

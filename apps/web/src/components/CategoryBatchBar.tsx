@@ -239,11 +239,13 @@ export function CategoryBatchBar(props: {
       const r = await batchDeleteItems({ itemIds: ids, permanent, force: permanent });
       let totalDeleted = r.deleted;
       let remainingFailed = r.failed;
+      let lastUndoId = r.undoId ?? null;
       if (!permanent && remainingFailed.length > 0) {
         const depIds = remainingFailed.filter((f) => f.code === "ITEM_HAS_DEPENDENCIES").map((f) => f.itemId);
         if (depIds.length > 0 && window.confirm(tc2("batch.confirmTrashDeps", { count: depIds.length }))) {
           const r2 = await batchDeleteItems({ itemIds: depIds, force: true });
           totalDeleted += r2.deleted;
+          if (r2.undoId) lastUndoId = r2.undoId;
           const retriedSet = new Set(depIds);
           remainingFailed = [...remainingFailed.filter((f) => !retriedSet.has(f.itemId)), ...r2.failed];
         }
@@ -252,6 +254,9 @@ export function CategoryBatchBar(props: {
       setFailed(remainingFailed);
       setNote(tc2("batch.resultNote", { req: ids.length, ok: totalDeleted, fail: remainingFailed.length }));
       const actionLabel = permanent ? tc2("batch.batchPermanentLabel") : tc2("batch.moveToTrash", { count: ids.length });
+      const undoAction: ToastAction | undefined = !permanent && totalDeleted > 0 && lastUndoId && props.onUndoById
+        ? { label: tc2("batch.undo"), onClick: () => props.onUndoById!(lastUndoId!, actionLabel) }
+        : undefined;
       props.onToast(
         remainingFailed.length ? "bad" : "ok",
         tc2("batch.toastDeleted", {
@@ -260,6 +265,7 @@ export function CategoryBatchBar(props: {
           total: ids.length,
           tail: remainingFailed.length ? tc2("batch.toastDeleteFail", { fail: remainingFailed.length }) : tc2("batch.toastDeleteKept"),
         }),
+        undoAction,
       );
       props.onDone(remainingFailed.map((f) => f.itemId));
     } catch (e) {
@@ -281,9 +287,13 @@ export function CategoryBatchBar(props: {
       setHistoryVersion((v) => v + 1);
       setFailed(r.failed);
       setNote(tc2("batch.restoreResultNote", { req: r.requested, ok: r.restored, fail: r.failed.length }));
+      const undoAction: ToastAction | undefined = r.restored > 0 && r.undoId && props.onUndoById
+        ? { label: tc2("batch.undo"), onClick: () => props.onUndoById!(r.undoId!, tc2("batch.restoreSelected", { count: r.restored })) }
+        : undefined;
       props.onToast(
         r.failed.length ? "bad" : "ok",
         tc2("batch.toastRestored", { ok: r.restored, req: r.requested, tail: r.failed.length ? tc2("batch.toastDeleteFail", { fail: r.failed.length }) : "" }),
+        undoAction,
       );
       props.onDone(r.failed.map((f) => f.itemId));
     } catch (e) {

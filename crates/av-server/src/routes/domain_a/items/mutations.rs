@@ -162,6 +162,53 @@ fn parse_batch_ids(raw: Option<&Value>) -> Result<Vec<i64>, AppError> {
     Ok(ids)
 }
 
+fn snap_item_cols(conn: &Connection, id: i64, cols: &[&str]) -> Option<Value> {
+    if cols.is_empty() {
+        return None;
+    }
+    let select_list = cols
+        .iter()
+        .map(|c| format!("\"{c}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!("SELECT {select_list} FROM items WHERE id = ?1");
+    conn.query_row(&sql, [id], |r| {
+        let mut map = serde_json::Map::new();
+        for (i, &col) in cols.iter().enumerate() {
+            let v = match r.get_ref(i)? {
+                rusqlite::types::ValueRef::Null => Value::Null,
+                rusqlite::types::ValueRef::Integer(n) => json!(n),
+                rusqlite::types::ValueRef::Real(f) => json!(f),
+                rusqlite::types::ValueRef::Text(b) => json!(String::from_utf8_lossy(b)),
+                rusqlite::types::ValueRef::Blob(b) => json!(b),
+            };
+            map.insert(col.to_string(), v);
+        }
+        Ok(Value::Object(map))
+    })
+    .optional()
+    .ok()
+    .flatten()
+}
+
+fn short_item_title(conn: &Connection, id: i64) -> String {
+    let raw: String = conn
+        .query_row("SELECT title FROM items WHERE id = ?1", [id], |r| r.get(0))
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        format!("#{id}")
+    } else if trimmed.chars().count() > 22 {
+        let prefix: String = trimmed.chars().take(22).collect();
+        format!("{prefix}…")
+    } else {
+        trimmed.to_string()
+    }
+}
+
 pub async fn batch_delete_items(
     State(state): State<AppState>,
     Json(body): Json<Value>,
@@ -172,19 +219,54 @@ pub async fn batch_delete_items(
     let mut conn = state.db.conn()?;
     let mut deleted = 0usize;
     let mut failed = Vec::new();
-    for id in &ids {
-        let r = if permanent {
-            purge_item_tx(
+    if permanent {
+        for id in &ids {
+            match purge_item_tx(
                 &mut conn,
                 *id,
                 force,
                 "仅允许彻底删除回收站中的素材（或显式强制删除）",
-            )
-        } else {
-            update_item_status_trashed_check(&conn, *id, force)
-        };
-        match r {
-            Ok(_) => deleted += 1,
+            ) {
+                Ok(_) => deleted += 1,
+                Err(e) => {
+                    let mut f = json!({ "itemId": id, "reason": e.message });
+                    if let Some(code) = e.details.as_ref().and_then(|d| d.get("code")) {
+                        f["code"] = code.clone();
+                    }
+                    failed.push(f);
+                }
+            }
+        }
+        return Ok(Json(json!({
+            "requested": ids.len(),
+            "deleted": deleted,
+            "failed": failed,
+            "undoId": Value::Null,
+        })));
+    }
+
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let trash_cols = ["status", "updated_at"];
+    let mut undo_changes = Vec::new();
+    for id in &ids {
+        let before = snap_item_cols(&tx, *id, &trash_cols);
+        match update_item_status_trashed_check(&tx, *id, force) {
+            Ok(_) => {
+                mark_search_dirty(&tx, *id);
+                let after = snap_item_cols(&tx, *id, &trash_cols);
+                if let (Some(b), Some(a)) = (before, after) {
+                    if b.get("status") != a.get("status") {
+                        undo_changes.push(json!({
+                            "table": "items",
+                            "key": { "id": id },
+                            "columns": trash_cols,
+                            "before": b,
+                            "after": a,
+                        }));
+                    }
+                }
+                deleted += 1;
+            }
             Err(e) => {
                 let mut f = json!({ "itemId": id, "reason": e.message });
                 if let Some(code) = e.details.as_ref().and_then(|d| d.get("code")) {
@@ -194,7 +276,19 @@ pub async fn batch_delete_items(
             }
         }
     }
-    Ok(Json(json!({ "requested": ids.len(), "deleted": deleted, "failed": failed })))
+    let undo_id = if !undo_changes.is_empty() {
+        let label = format!("批量移入回收站（{} 条）", undo_changes.len());
+        record_undo(&tx, "item_trash_batch", &label, &undo_changes)
+    } else {
+        None
+    };
+    tx.commit()?;
+    Ok(Json(json!({
+        "requested": ids.len(),
+        "deleted": deleted,
+        "failed": failed,
+        "undoId": undo_id,
+    })))
 }
 
 pub async fn batch_set_universal(
@@ -295,22 +389,38 @@ pub async fn batch_restore_items(
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     let ids = parse_batch_ids(body.get("itemIds"))?;
-    let conn = state.db.conn()?;
+    let mut conn = state.db.conn()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let restore_cols = ["status", "updated_at"];
     let mut restored = 0usize;
     let mut failed = Vec::new();
+    let mut undo_changes = Vec::new();
     for id in &ids {
-        let status: Option<String> = conn
+        let before = snap_item_cols(&tx, *id, &restore_cols);
+        let status: Option<String> = tx
             .query_row("SELECT status FROM items WHERE id=?1", [id], |r| r.get(0))
             .optional()?;
         match status.as_deref() {
             None => failed.push(json!({ "itemId": id, "reason": "条目不存在" })),
             Some("trashed") => {
-                conn.execute(
+                tx.execute(
                     "UPDATE items SET status='active', updated_at=?1 WHERE id=?2",
                     params![now_iso(), id],
                 )?;
-                sync_items_fts(&conn, *id);
-                mark_search_dirty(&conn, *id);
+                sync_items_fts(&tx, *id);
+                mark_search_dirty(&tx, *id);
+                let after = snap_item_cols(&tx, *id, &restore_cols);
+                if let (Some(b), Some(a)) = (before, after) {
+                    if b != a {
+                        undo_changes.push(json!({
+                            "table": "items",
+                            "key": { "id": id },
+                            "columns": restore_cols,
+                            "before": b,
+                            "after": a,
+                        }));
+                    }
+                }
                 restored += 1;
             }
             Some(_) => failed.push(json!({
@@ -320,7 +430,19 @@ pub async fn batch_restore_items(
             })),
         }
     }
-    Ok(Json(json!({ "requested": ids.len(), "restored": restored, "failed": failed })))
+    let undo_id = if !undo_changes.is_empty() {
+        let label = format!("批量从回收站恢复（{} 条）", undo_changes.len());
+        record_undo(&tx, "item_restore_batch", &label, &undo_changes)
+    } else {
+        None
+    };
+    tx.commit()?;
+    Ok(Json(json!({
+        "requested": ids.len(),
+        "restored": restored,
+        "failed": failed,
+        "undoId": undo_id,
+    })))
 }
 
 pub async fn patch_item(
@@ -328,7 +450,7 @@ pub async fn patch_item(
     Path(id): Path<i64>,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
-    let conn = state.db.conn()?;
+    let mut conn = state.db.conn()?;
     let Some(obj) = body.as_object() else {
         let d = get_item_detail(&conn, id)?.ok_or_else(|| AppError::not_found("条目不存在"))?;
         return Ok(Json(d));
@@ -345,12 +467,32 @@ pub async fn patch_item(
         "id_confidence", "id_match_method", "source_url", "canonical_url", "source_item_id",
         "source_site", "source_gone", "last_checked_at",
     ];
+    const UNDO_PATCH_ALLOWED: &[&str] = &[
+        "title", "title_ja", "shop_name", "shop_subdomain", "author", "price_text", "price_yen",
+        "purchased", "published_at", "category_name", "category_parent", "description", "adult",
+        "status", "rating", "favorite", "notes", "cover_image_id", "compat_declared_count", "is_universal",
+        "source_url", "canonical_url", "source_item_id", "source_site", "source_gone",
+    ];
+    const CAT_EXTRA_COLS: &[&str] = &[
+        "cat_id", "cat_sub_id", "cat_source", "cat_confidence", "cat_reason", "cat_evidence", "cat_assigned_at",
+        "cat_suggest_id", "cat_suggest_sub_id", "cat_suggest_confidence", "cat_suggest_reason",
+        "cat_suggest_evidence", "cat_suggest_at", "is_universal", "universal_source", "status", "updated_at",
+    ];
     let mut sets: Vec<String> = Vec::new();
     let mut vals: Vec<SqlVal> = Vec::new();
     let mut setting_trashed = false;
+    let mut snap_cols: Vec<&'static str> = Vec::new();
+    let push_col = |cols: &mut Vec<&'static str>, c: &'static str| {
+        if !cols.contains(&c) {
+            cols.push(c);
+        }
+    };
     for (k, v) in obj {
         if !ALLOWED.contains(&k.as_str()) {
             continue;
+        }
+        if let Some(&allowed_col) = UNDO_PATCH_ALLOWED.iter().find(|&&c| c == k.as_str()) {
+            push_col(&mut snap_cols, allowed_col);
         }
         if k == "status" && v.as_str() == Some("trashed") {
             setting_trashed = true;
@@ -369,6 +511,7 @@ pub async fn patch_item(
             };
             sets.push("is_universal = ?".to_string());
             vals.push(SqlVal::Integer(flag));
+            push_col(&mut snap_cols, "universal_source");
             continue;
         }
         let sql_v = match v {
@@ -389,20 +532,45 @@ pub async fn patch_item(
         sets.push(format!("{k} = ?"));
         vals.push(sql_v);
     }
-    if setting_trashed {
-        let cur_status: Option<String> = conn
-            .query_row("SELECT status FROM items WHERE id=?1", [id], |r| r.get(0))
-            .optional()?;
-        let Some(cs) = cur_status else {
-            return Err(ApiError(AppError::not_found("条目不存在")));
-        };
-        if cs != "trashed" && item_has_dependencies(&conn, id) {
-            return Err(ApiError(
-                AppError::conflict("此素材有工程或 Avatar 搭配记录，请先检查条目的「素材依赖」")
-                    .with_details(json!({ "code": "ITEM_HAS_DEPENDENCIES" })),
-            ));
+    let cat_trigger = obj.keys().any(|k| {
+        matches!(
+            k.as_str(),
+            "title" | "title_ja" | "description" | "shop_name" | "author" | "category_name" | "category_parent" | "tags"
+        )
+    });
+    if !snap_cols.is_empty() || cat_trigger {
+        push_col(&mut snap_cols, "status");
+        push_col(&mut snap_cols, "updated_at");
+    }
+    if cat_trigger {
+        for &c in CAT_EXTRA_COLS {
+            push_col(&mut snap_cols, c);
         }
     }
+
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let exists: Option<String> = tx
+        .query_row("SELECT status FROM items WHERE id=?1", [id], |r| r.get(0))
+        .optional()?;
+    let Some(cur_status) = exists else {
+        return Err(ApiError(AppError::not_found("条目不存在")));
+    };
+    if setting_trashed && cur_status != "trashed" && item_has_dependencies(&tx, id) {
+        return Err(ApiError(
+            AppError::conflict("此素材有工程或 Avatar 搭配记录，请先检查条目的「素材依赖」")
+                .with_details(json!({ "code": "ITEM_HAS_DEPENDENCIES" })),
+        ));
+    }
+
+    let before_snap = snap_item_cols(&tx, id, &snap_cols);
+    let before_tags: HashMap<i64, String> = if tags_in.is_some() {
+        let mut stmt = tx.prepare("SELECT tag_id, source FROM item_tags WHERE item_id = ?1")?;
+        let rows = stmt.query_map([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        rows.filter_map(|r| r.ok()).collect()
+    } else {
+        HashMap::new()
+    };
+
     if obj.contains_key("is_universal") {
         sets.push("universal_source = ?".into());
         vals.push(SqlVal::Text("manual".into()));
@@ -412,27 +580,90 @@ pub async fn patch_item(
         vals.push(SqlVal::Text(now_iso()));
         vals.push(SqlVal::Integer(id));
         let sql = format!("UPDATE items SET {} WHERE id = ?", sets.join(", "));
-        let changes = conn.execute(&sql, rusqlite::params_from_iter(vals))?;
+        let changes = tx.execute(&sql, rusqlite::params_from_iter(vals))?;
         if changes > 0 {
-            sync_items_fts(&conn, id);
+            sync_items_fts(&tx, id);
         }
     }
     if let Some(ref tags) = tags_in {
-        set_item_tags(&conn, id, tags, "manual")?;
+        set_item_tags(&tx, id, tags, "manual")?;
     }
-    let cat_trigger = obj.keys().any(|k| {
-        matches!(
-            k.as_str(),
-            "title" | "title_ja" | "description" | "shop_name" | "author" | "category_name" | "category_parent" | "tags"
-        )
-    });
     if cat_trigger {
-        let _ = super::super::classify::apply_category_evidence(&conn, id, true);
+        let _ = super::super::classify::apply_category_evidence(&tx, id, true);
     }
     let explicitly_set_inbox = obj.get("status").and_then(|v| v.as_str()) == Some("inbox");
     if !explicitly_set_inbox {
-        auto_promote_ready_inbox_items(&conn, Some(id));
+        auto_promote_ready_inbox_items(&tx, Some(id));
     }
+
+    let mut undo_changes = Vec::new();
+    let after_snap = snap_item_cols(&tx, id, &snap_cols);
+    if let (Some(b), Some(a)) = (before_snap, after_snap) {
+        if b != a {
+            undo_changes.push(json!({
+                "table": "items",
+                "key": { "id": id },
+                "columns": snap_cols,
+                "before": b,
+                "after": a,
+            }));
+        }
+    }
+    if tags_in.is_some() {
+        let after_tags: HashMap<i64, String> = {
+            let mut stmt = tx.prepare("SELECT tag_id, source FROM item_tags WHERE item_id = ?1")?;
+            let rows = stmt.query_map([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+            rows.filter_map(|r| r.ok()).collect()
+        };
+        for (&tid, old_src) in &before_tags {
+            if !after_tags.contains_key(&tid) {
+                undo_changes.push(json!({
+                    "table": "item_tags",
+                    "key": { "item_id": id, "tag_id": tid },
+                    "columns": ["source"],
+                    "before": { "source": old_src },
+                    "after": Value::Null,
+                }));
+            }
+        }
+        for (&tid, new_src) in &after_tags {
+            if !before_tags.contains_key(&tid) {
+                undo_changes.push(json!({
+                    "table": "item_tags",
+                    "key": { "item_id": id, "tag_id": tid },
+                    "columns": ["source"],
+                    "before": Value::Null,
+                    "after": { "source": new_src },
+                }));
+            }
+        }
+    }
+    if !undo_changes.is_empty() {
+        let label = if obj.len() == 1 && obj.contains_key("favorite") {
+            let fav = obj.get("favorite").and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|n| n != 0))).unwrap_or(false);
+            if fav { "收藏素材".to_string() } else { "取消收藏".to_string() }
+        } else if obj.len() == 1 && obj.contains_key("status") {
+            match obj.get("status").and_then(|v| v.as_str()) {
+                Some("active") => "标记为已整理".to_string(),
+                Some("inbox") => "移入待整理".to_string(),
+                Some("trashed") => format!("移入回收站：{}", short_item_title(&tx, id)),
+                Some("archived") => "归档素材".to_string(),
+                _ => "更新素材状态".to_string(),
+            }
+        } else if obj.len() == 1 && obj.contains_key("notes") {
+            "修改备注".to_string()
+        } else if obj.len() == 1 && obj.contains_key("title") {
+            "修改标题".to_string()
+        } else if obj.len() == 1 && obj.contains_key("is_universal") {
+            let univ = obj.get("is_universal").and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|n| n != 0))).unwrap_or(false);
+            if univ { "设为通用素材".to_string() } else { "取消通用素材".to_string() }
+        } else {
+            format!("编辑素材：{}", short_item_title(&tx, id))
+        };
+        let _ = record_undo(&tx, "item_edit", &label, &undo_changes);
+    }
+    tx.commit()?;
+
     let _ = reindex_item_search(&conn, id);
     let item = get_item_detail(&conn, id)?
         .ok_or_else(|| AppError::not_found("条目不存在"))?;
@@ -455,7 +686,31 @@ pub async fn delete_item(
             "请先将素材移入回收站，再执行彻底删除",
         )?))
     } else {
-        Ok(Json(update_item_status_trashed_check(&conn, id, force)?))
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let trash_cols = ["status", "updated_at"];
+        let before = snap_item_cols(&tx, id, &trash_cols);
+        let row = update_item_status_trashed_check(&tx, id, force)?;
+        mark_search_dirty(&tx, id);
+        let after = snap_item_cols(&tx, id, &trash_cols);
+        if let (Some(b), Some(a)) = (before, after) {
+            if b.get("status") != a.get("status") {
+                let label = format!("移入回收站：{}", short_item_title(&tx, id));
+                let _ = record_undo(
+                    &tx,
+                    "item_trash",
+                    &label,
+                    &[json!({
+                        "table": "items",
+                        "key": { "id": id },
+                        "columns": trash_cols,
+                        "before": b,
+                        "after": a,
+                    })],
+                );
+            }
+        }
+        tx.commit()?;
+        Ok(Json(row))
     }
 }
 
@@ -463,8 +718,11 @@ pub async fn restore_item(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
-    let conn = state.db.conn()?;
-    let status: Option<String> = conn
+    let mut conn = state.db.conn()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let restore_cols = ["status", "updated_at"];
+    let before = snap_item_cols(&tx, id, &restore_cols);
+    let status: Option<String> = tx
         .query_row("SELECT status FROM items WHERE id=?1", [id], |r| r.get(0))
         .optional()?;
     let Some(st) = status else {
@@ -476,13 +734,32 @@ pub async fn restore_item(
                 .with_details(json!({ "code": "NOT_TRASHED" })),
         ));
     }
-    conn.execute(
+    tx.execute(
         "UPDATE items SET status='active', updated_at=?1 WHERE id=?2",
         params![now_iso(), id],
     )?;
-    sync_items_fts(&conn, id);
-    mark_search_dirty(&conn, id);
-    let row = item_row_json(&conn, id)?.ok_or_else(|| AppError::not_found("条目不存在"))?;
+    sync_items_fts(&tx, id);
+    mark_search_dirty(&tx, id);
+    let after = snap_item_cols(&tx, id, &restore_cols);
+    if let (Some(b), Some(a)) = (before, after) {
+        if b != a {
+            let label = format!("从回收站恢复：{}", short_item_title(&tx, id));
+            let _ = record_undo(
+                &tx,
+                "item_restore",
+                &label,
+                &[json!({
+                    "table": "items",
+                    "key": { "id": id },
+                    "columns": restore_cols,
+                    "before": b,
+                    "after": a,
+                })],
+            );
+        }
+    }
+    let row = item_row_json(&tx, id)?.ok_or_else(|| AppError::not_found("条目不存在"))?;
+    tx.commit()?;
     Ok(Json(row))
 }
 
@@ -722,13 +999,43 @@ pub async fn post_item_tags(
     Path(id): Path<i64>,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
-    let conn = state.db.conn()?;
+    let mut conn = state.db.conn()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if item_row_json(&tx, id)?.is_none() {
+        return Err(ApiError(AppError::not_found("条目不存在")));
+    }
     let names: Vec<String> = body
         .get("tags")
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
         .unwrap_or_default();
-    attach_tags(&conn, id, &names, "manual")?;
+    let existing_tag_ids: HashSet<i64> = {
+        let mut stmt = tx.prepare("SELECT tag_id FROM item_tags WHERE item_id = ?1")?;
+        let rows = stmt.query_map([id], |r| r.get::<_, i64>(0))?;
+        rows.filter_map(|r| r.ok()).collect()
+    };
+    attach_tags(&tx, id, &names, "manual")?;
+    let after_tags: Vec<(i64, String)> = {
+        let mut stmt = tx.prepare("SELECT tag_id, source FROM item_tags WHERE item_id = ?1")?;
+        let rows = stmt.query_map([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        rows.filter_map(|r| r.ok()).collect()
+    };
+    let mut undo_changes = Vec::new();
+    for (tid, src) in after_tags {
+        if !existing_tag_ids.contains(&tid) {
+            undo_changes.push(json!({
+                "table": "item_tags",
+                "key": { "item_id": id, "tag_id": tid },
+                "columns": ["source"],
+                "before": Value::Null,
+                "after": { "source": src },
+            }));
+        }
+    }
+    if !undo_changes.is_empty() {
+        let _ = record_undo(&tx, "item_tags", "添加标签", &undo_changes);
+    }
+    tx.commit()?;
     let item = get_item_detail(&conn, id)?
         .ok_or_else(|| AppError::not_found("条目不存在"))?;
     Ok(Json(item))
@@ -738,16 +1045,41 @@ pub async fn delete_item_tag(
     State(state): State<AppState>,
     Path((id, tag_id)): Path<(i64, i64)>,
 ) -> ApiResult<Json<Value>> {
-    let conn = state.db.conn()?;
-    if item_row_json(&conn, id)?.is_none() {
+    let mut conn = state.db.conn()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if item_row_json(&tx, id)?.is_none() {
         return Err(ApiError(AppError::not_found("条目不存在")));
     }
-    conn.execute(
+    let existing_src: Option<String> = tx
+        .query_row(
+            "SELECT source FROM item_tags WHERE item_id=?1 AND tag_id=?2",
+            params![id, tag_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let deleted = tx.execute(
         "DELETE FROM item_tags WHERE item_id=?1 AND tag_id=?2",
         params![id, tag_id],
     )?;
-    sync_items_fts(&conn, id);
-    mark_search_dirty(&conn, id);
+    if deleted > 0 {
+        sync_items_fts(&tx, id);
+        mark_search_dirty(&tx, id);
+        if let Some(old_src) = existing_src {
+            let _ = record_undo(
+                &tx,
+                "item_tags",
+                "移除标签",
+                &[json!({
+                    "table": "item_tags",
+                    "key": { "item_id": id, "tag_id": tag_id },
+                    "columns": ["source"],
+                    "before": { "source": old_src },
+                    "after": Value::Null,
+                })],
+            );
+        }
+    }
+    tx.commit()?;
     let item = get_item_detail(&conn, id)?
         .ok_or_else(|| AppError::not_found("条目不存在"))?;
     Ok(Json(item))

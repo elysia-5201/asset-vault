@@ -1846,3 +1846,117 @@ async fn e2e_undo_hardening_category_status_parent_fk_and_empty_cols() {
 
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn e2e_step_undo_redo_everyday_single_item_and_trash_stack() {
+    let tmp = TempDir::new().unwrap();
+    let handle = boot_test_server(tmp.path()).await;
+    let c = client();
+    let base = handle.url.clone();
+
+    let (item_id, avatar_id) = {
+        let conn = handle.state.db.conn().unwrap();
+        let now = av_db::repo::now_iso();
+        conn.execute(
+            "INSERT INTO items(uid, source_site, title, status, favorite, notes, created_at, updated_at) \
+             VALUES ('step-undo-1', 'local', 'Orig Title', 'active', 0, '', ?1, ?1)",
+            [&now],
+        ).unwrap();
+        let iid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO avatars(name, name_norm, owned, created_at, updated_at) VALUES ('Manuka', 'manuka', 1, ?1, ?1)",
+            [&now],
+        ).unwrap();
+        let aid = conn.last_insert_rowid();
+        (iid, aid)
+    };
+
+    // Step 1: Favorite toggle
+    let r1 = c.patch(format!("{base}/api/items/{item_id}")).json(&json!({ "favorite": 1 })).send().await.unwrap();
+    assert!(r1.status().is_success());
+    // Step 2: Edit notes
+    let r2 = c.patch(format!("{base}/api/items/{item_id}")).json(&json!({ "notes": "my note" })).send().await.unwrap();
+    assert!(r2.status().is_success());
+    // Step 3: Set category
+    let r3 = c.post(format!("{base}/api/items/{item_id}/category")).json(&json!({ "categoryId": "clothing" })).send().await.unwrap();
+    assert!(r3.status().is_success());
+    // Step 4: Add tag
+    let r4 = c.post(format!("{base}/api/items/{item_id}/tags")).json(&json!({ "tags": ["casual"] })).send().await.unwrap();
+    assert!(r4.status().is_success());
+    // Step 5: Add avatar
+    let r5 = c.post(format!("{base}/api/items/{item_id}/avatars")).json(&json!({ "avatarIds": [avatar_id], "match": "direct" })).send().await.unwrap();
+    assert!(r5.status().is_success());
+    // Step 6: Batch soft-trash (returns undoId)
+    let r6: Value = c
+        .post(format!("{base}/api/items/batch-delete"))
+        .json(&json!({ "itemIds": [item_id] }))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(r6["deleted"].as_u64(), Some(1));
+    assert!(r6["undoId"].as_i64().is_some(), "soft batch-delete must return undoId");
+
+    // Fetch all 6 available ops (LIFO order: id DESC)
+    let ops_resp: Value = c.get(format!("{base}/api/undo")).send().await.unwrap().json().await.unwrap();
+    let ops = ops_resp["operations"].as_array().unwrap();
+    assert_eq!(ops.len(), 6, "all 6 single-step / trash operations must be recorded in undo_operations");
+
+    // Simulate pressing Ctrl+Z 6 times in LIFO order
+    let mut undone_ids = Vec::new();
+    for op in ops {
+        let oid = op["id"].as_i64().unwrap();
+        let u = c
+            .post(format!("{base}/api/undo/{oid}"))
+            .json(&json!({ "confirm": true, "mode": "strict" }))
+            .send().await.unwrap();
+        assert!(u.status().is_success(), "step undo #{oid} ({}) failed: {:?}", op["label"], u.text().await);
+        undone_ids.push(oid);
+    }
+
+    // Verify item is 100% back to initial state
+    {
+        let conn = handle.state.db.conn().unwrap();
+        let (status, fav, notes, cat_id): (String, i64, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT status, favorite, notes, cat_id FROM items WHERE id = ?1",
+                [item_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            ).unwrap();
+        let tag_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM item_tags WHERE item_id = ?1", [item_id], |r| r.get(0)).unwrap();
+        let av_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM item_avatars WHERE item_id = ?1", [item_id], |r| r.get(0)).unwrap();
+        assert_eq!(status, "active");
+        assert_eq!(fav, 0);
+        assert_eq!(notes.as_deref(), Some(""));
+        assert_eq!(cat_id, None);
+        assert_eq!(tag_cnt, 0);
+        assert_eq!(av_cnt, 0);
+    }
+
+    // Simulate pressing Ctrl+Y 6 times in reverse-LIFO order (reapplying Step 1 -> Step 6)
+    for &oid in undone_ids.iter().rev() {
+        let rd = c
+            .post(format!("{base}/api/undo/{oid}/redo"))
+            .json(&json!({ "confirm": true, "mode": "strict" }))
+            .send().await.unwrap();
+        assert!(rd.status().is_success(), "step redo #{oid} failed: {:?}", rd.text().await);
+    }
+
+    // Verify item is back to post-Step-6 state
+    {
+        let conn = handle.state.db.conn().unwrap();
+        let (status, fav, notes, cat_id): (String, i64, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT status, favorite, notes, cat_id FROM items WHERE id = ?1",
+                [item_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            ).unwrap();
+        let tag_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM item_tags WHERE item_id = ?1", [item_id], |r| r.get(0)).unwrap();
+        let av_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM item_avatars WHERE item_id = ?1", [item_id], |r| r.get(0)).unwrap();
+        assert_eq!(status, "trashed");
+        assert_eq!(fav, 1);
+        assert_eq!(notes.as_deref(), Some("my note"));
+        assert_eq!(cat_id.as_deref(), Some("clothing"));
+        assert_eq!(tag_cnt, 1);
+        assert_eq!(av_cnt, 1);
+    }
+
+    handle.shutdown().await;
+}

@@ -87,6 +87,20 @@ export function ShortcutsModal(props: { onClose: () => void }) {
           keys: <Keycap>Esc</Keycap>,
           desc: ts("shortcuts.global.esc"),
         },
+        {
+          keys: <><Keycap>Ctrl</Keycap><Sep text="+" /><Keycap>Z</Keycap></>,
+          desc: ts("shortcuts.global.undo"),
+        },
+        {
+          keys: (
+            <>
+              <Keycap>Ctrl</Keycap><Sep text="+" /><Keycap>Y</Keycap>
+              <Sep text={orLabel} />
+              <Keycap>Ctrl</Keycap><Sep text="+" /><Keycap>Shift</Keycap><Sep text="+" /><Keycap>Z</Keycap>
+            </>
+          ),
+          desc: ts("shortcuts.global.redo"),
+        },
       ],
     },
     {

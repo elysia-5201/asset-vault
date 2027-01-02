@@ -55,6 +55,16 @@ export const {
     "en-US": "Close top overlay layer by layer",
     "ja-JP": "最前面のオーバーレイを順に閉じる",
   },
+  "shortcuts.global.undo": {
+    "zh-CN": "逐步撤销上一步素材库操作（输入框内保持原生文字撤销）",
+    "en-US": "Step-undo last library action (native text undo in inputs)",
+    "ja-JP": "ライブラリの直前の操作を段階的に元に戻す（入力欄では標準動作）",
+  },
+  "shortcuts.global.redo": {
+    "zh-CN": "逐步重做已撤销的素材库操作",
+    "en-US": "Step-redo undone library action",
+    "ja-JP": "取り消したライブラリ操作を段階的にやり直す",
+  },
   "shortcuts.or": {
     "zh-CN": "或",
     "en-US": "or",

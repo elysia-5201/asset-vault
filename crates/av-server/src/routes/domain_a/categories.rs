@@ -1180,13 +1180,32 @@ pub async fn set_item_category(
     Path(id): Path<i64>,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
-    let conn = state.db.conn()?;
-    if item_row_json(&conn, id)?.is_none() {
+    let mut conn = state.db.conn()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let Some(before_snap) = snapshot_item_reclassify(&tx, id) else {
         return Err(ApiError(AppError::not_found("条目不存在")));
-    }
+    };
     let category_id = body.get("categoryId").and_then(|v| v.as_str());
     let sub_category_id = body.get("subCategoryId").and_then(|v| v.as_str());
-    set_item_category_db(&conn, id, category_id, sub_category_id, "manual", None, None, None)?;
+    set_item_category_db(&tx, id, category_id, sub_category_id, "manual", None, None, None)?;
+    if let Some(after_snap) = snapshot_item_reclassify(&tx, id) {
+        if before_snap != after_snap {
+            let label = if category_id.is_some() { "修改分类" } else { "清空分类" };
+            let _ = record_undo(
+                &tx,
+                "item_category",
+                label,
+                &[json!({
+                    "table": "items",
+                    "key": { "id": id },
+                    "columns": RECLASSIFY_UNDO_COLS,
+                    "before": before_snap,
+                    "after": after_snap,
+                })],
+            );
+        }
+    }
+    tx.commit()?;
     let item = get_item_detail(&conn, id)?
         .ok_or_else(|| AppError::not_found("条目不存在"))?;
     Ok(Json(json!({ "item": item })))
@@ -1196,8 +1215,12 @@ pub async fn accept_item_category(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
-    let conn = state.db.conn()?;
-    let sug: Option<(Option<String>, Option<String>, Option<f64>, Option<String>, Option<String>)> = conn
+    let mut conn = state.db.conn()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let Some(before_snap) = snapshot_item_reclassify(&tx, id) else {
+        return Err(ApiError(AppError::not_found("条目不存在")));
+    };
+    let sug: Option<(Option<String>, Option<String>, Option<f64>, Option<String>, Option<String>)> = tx
         .query_row(
             "SELECT cat_suggest_id, cat_suggest_sub_id, cat_suggest_confidence, cat_suggest_reason, cat_suggest_evidence FROM items WHERE id=?1",
             [id],
@@ -1211,7 +1234,7 @@ pub async fn accept_item_category(
         return Err(ApiError(AppError::invalid("该条目没有待确认的分类建议")));
     };
     set_item_category_db(
-        &conn,
+        &tx,
         id,
         Some(&sid),
         sug_sub.as_deref(),
@@ -1220,6 +1243,23 @@ pub async fn accept_item_category(
         sug_reason.as_deref(),
         sug_ev.as_deref(),
     )?;
+    if let Some(after_snap) = snapshot_item_reclassify(&tx, id) {
+        if before_snap != after_snap {
+            let _ = record_undo(
+                &tx,
+                "item_category",
+                "接受分类建议",
+                &[json!({
+                    "table": "items",
+                    "key": { "id": id },
+                    "columns": RECLASSIFY_UNDO_COLS,
+                    "before": before_snap,
+                    "after": after_snap,
+                })],
+            );
+        }
+    }
+    tx.commit()?;
     let item = get_item_detail(&conn, id)?
         .ok_or_else(|| AppError::not_found("条目不存在"))?;
     Ok(Json(json!({ "item": item })))
@@ -1229,14 +1269,32 @@ pub async fn dismiss_item_category(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
-    let conn = state.db.conn()?;
-    if item_row_json(&conn, id)?.is_none() {
+    let mut conn = state.db.conn()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let Some(before_snap) = snapshot_item_reclassify(&tx, id) else {
         return Err(ApiError(AppError::not_found("条目不存在")));
-    }
-    conn.execute(
+    };
+    tx.execute(
         "UPDATE items SET cat_suggest_id=NULL, cat_suggest_sub_id=NULL, cat_suggest_confidence=NULL, cat_suggest_reason=NULL, cat_suggest_evidence=NULL, cat_suggest_at=NULL WHERE id=?1",
         [id],
     )?;
+    if let Some(after_snap) = snapshot_item_reclassify(&tx, id) {
+        if before_snap != after_snap {
+            let _ = record_undo(
+                &tx,
+                "item_category",
+                "忽略分类建议",
+                &[json!({
+                    "table": "items",
+                    "key": { "id": id },
+                    "columns": RECLASSIFY_UNDO_COLS,
+                    "before": before_snap,
+                    "after": after_snap,
+                })],
+            );
+        }
+    }
+    tx.commit()?;
     let item = get_item_detail(&conn, id)?
         .ok_or_else(|| AppError::not_found("条目不存在"))?;
     Ok(Json(json!({ "item": item })))

@@ -32,6 +32,24 @@ fn allowed_cols(table: &str) -> Option<&'static [&'static str]> {
         ]),
         "asset_units" => Some(&["item_id"]),
         "items" => Some(&[
+            "title",
+            "title_ja",
+            "shop_name",
+            "shop_subdomain",
+            "author",
+            "price_text",
+            "price_yen",
+            "purchased",
+            "published_at",
+            "category_name",
+            "category_parent",
+            "description",
+            "adult",
+            "rating",
+            "favorite",
+            "notes",
+            "cover_image_id",
+            "source_gone",
             "cat_id",
             "cat_sub_id",
             "cat_source",
@@ -471,7 +489,12 @@ async fn execute_undo_or_redo(
         let select_sql = if cols.is_empty() {
             format!("SELECT 1 FROM {table} WHERE {where_clause}")
         } else {
-            format!("SELECT {} FROM {table} WHERE {where_clause}", cols.join(", "))
+            let quoted_cols = cols
+                .iter()
+                .map(|c| format!("\"{c}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("SELECT {quoted_cols} FROM {table} WHERE {where_clause}")
         };
         let current: Option<Map<String, Value>> = tx
             .query_row(&select_sql, rusqlite::params_from_iter(key_vals), |r| {
@@ -669,6 +692,11 @@ async fn execute_undo_or_redo(
                 retagged.insert(iid);
             }
         }
+        if table == "item_avatars" {
+            if let Some(iid) = key_obj.get("item_id").and_then(|v| v.as_i64()) {
+                search_dirty_items.insert(iid);
+            }
+        }
         if table == "items" {
             if let Some(iid) = key_obj.get("id").and_then(|v| v.as_i64()) {
                 retagged.insert(iid);
@@ -742,12 +770,17 @@ async fn execute_undo_or_redo(
             } else {
                 let mut ins_cols: Vec<&str> = expected_keys.to_vec();
                 ins_cols.extend(cols.iter().copied());
+                let quoted_ins_cols = ins_cols
+                    .iter()
+                    .map(|c| format!("\"{c}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 let marks = vec!["?"; ins_cols.len()].join(", ");
                 let mut ins_vals = key_vals;
                 for col in &cols {
                     ins_vals.push(json_to_sql(target_state.get(*col).unwrap_or(&Value::Null)));
                 }
-                let sql = format!("INSERT INTO {table}({}) VALUES ({marks})", ins_cols.join(", "));
+                let sql = format!("INSERT INTO {table}({quoted_ins_cols}) VALUES ({marks})");
                 tx.execute(&sql, rusqlite::params_from_iter(ins_vals))
                     .map_err(|e| map_constraint_err(e, stale_code, stale_msg, table, key_obj))?;
             }
@@ -755,7 +788,7 @@ async fn execute_undo_or_redo(
         }
         let set_clause = cols
             .iter()
-            .map(|col| format!("{col} = ?"))
+            .map(|col| format!("\"{col}\" = ?"))
             .collect::<Vec<_>>()
             .join(", ");
         let mut upd_vals: Vec<SqlVal> = cols
