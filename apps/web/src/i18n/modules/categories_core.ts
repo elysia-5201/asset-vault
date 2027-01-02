@@ -216,6 +216,35 @@ export const { messages: coreMessages, tm: tCore, useModuleT: useCoreT } = creat
     "ja-JP": "現在のタイトル／タグで再推定しました（高信頼度は自動適用、手動／確認済みは提案のみ）",
   },
   "catEdit.resuggestAction": { "zh-CN": "重新推断分类", "en-US": "Reclassify", "ja-JP": "カテゴリ再推定" },
+  "catEdit.field.ai": { "zh-CN": "AI 推断", "en-US": "AI", "ja-JP": "AI 推定" },
+  "catEdit.aiClassifyBtn": { "zh-CN": "AI 分类建议", "en-US": "AI Classify", "ja-JP": "AI 分類提案" },
+  "catEdit.aiClassifying": { "zh-CN": "AI 分析中…", "en-US": "Analyzing…", "ja-JP": "AI 分析中…" },
+  "catEdit.aiClassifyDone": {
+    "zh-CN": "AI 分析完成（关联/候选模型 +{avatars}）：{reason}",
+    "en-US": "AI analysis done (+{avatars} avatar matches/candidates): {reason}",
+    "ja-JP": "AI 分析完了（モデル関連/候補 +{avatars}）：{reason}",
+  },
+  "catEdit.aiClassifyNoChange": {
+    "zh-CN": "AI 未发现新的分类或模型建议",
+    "en-US": "AI found no new category or avatar suggestions",
+    "ja-JP": "AI は新しいカテゴリ・モデル提案を見つけませんでした",
+  },
+  "catEdit.aiClassifyFailed": {
+    "zh-CN": "AI 分类失败：{err}",
+    "en-US": "AI classification failed: {err}",
+    "ja-JP": "AI 分類に失敗しました：{err}",
+  },
+  "batch.aiClassifyBtn": { "zh-CN": "AI 批量分类建议", "en-US": "AI Batch Classify", "ja-JP": "AI 一括分類提案" },
+  "batch.aiClassifyQueued": {
+    "zh-CN": "已提交 AI 分类后台任务（待分析 {count} 条，可在任务队列查看进度）",
+    "en-US": "Queued AI classification job ({count} items; check Jobs for progress)",
+    "ja-JP": "AI 分類バックグラウンドジョブを登録しました（{count} 件、ジョブ画面で進捗を確認できます）",
+  },
+  "batch.aiClassifyNone": {
+    "zh-CN": "没有需要 AI 分类的条目",
+    "en-US": "No items eligible for AI classification",
+    "ja-JP": "AI 分類対象の項目がありません",
+  },
   "catEdit.apiMissingHint": {
     "zh-CN": "后端未提供分类接口：这里显示的是「不可用」，不代表该条目未分类。接口上线后点「重新检测」即可。",
     "en-US": "Category API is unavailable on backend; this does not mean the item is uncategorized. Click Recheck once available.",

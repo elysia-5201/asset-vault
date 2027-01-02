@@ -1,3 +1,4 @@
+pub mod ai_enrich;
 mod assets;
 mod avatars;
 mod categories;
@@ -23,6 +24,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/items/merge", post(items::merge_items))
         .route("/api/items/translate-library", post(items::start_translate_library))
         .route("/api/translate/text", post(items::translate_text_handler))
+        .route("/api/items/ai-classify/batch", post(ai_enrich::post_ai_classify_batch))
         .route("/api/items/category/batch", post(categories::batch_item_category))
         .route("/api/items/tags/batch", post(categories::batch_item_tags))
         .route(
@@ -65,6 +67,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/items/{id}/link-booth", post(items::link_booth))
         .route("/api/items/{id}/check-update", post(items::check_item_update))
         .route("/api/items/{id}/translate", post(items::translate_item_handler))
+        .route("/api/items/{id}/ai-classify", post(ai_enrich::post_ai_classify_item))
         .route("/api/items/{id}/category", post(categories::set_item_category))
         .route(
             "/api/items/{id}/category/accept",

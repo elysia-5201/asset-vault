@@ -937,6 +937,7 @@ export const zhCN = {
   "jobs.kindDownload": "下载",
   "jobs.kindMatchAvatars": "头像匹配",
   "jobs.kindTranslateLibrary": "全库翻译",
+  "jobs.kindAiClassify": "AI 分类建议",
   "jobs.kindOwnershipGallery": "同步 BOOTH 图集",
   "jobs.attempts": "尝试 {attempts}/{max}",
   "jobs.pauseItem": "暂停",

@@ -12,6 +12,7 @@ mod search_indexer;
 
 use handlers::import::{handle_check_update_job, handle_import_file_job, handle_import_url_job};
 use handlers::scan::{handle_match_avatars_job, handle_scan_job, handle_workbench_scan_job};
+use handlers::ai_classify::handle_ai_classify_job;
 use handlers::translate::handle_translate_library_job;
 use handlers::unity::handle_unity_import_job;
 use lease::{
@@ -204,6 +205,7 @@ async fn execute_job(
         "scan" => handle_scan_job(state, job).await,
         "match_avatars" => handle_match_avatars_job(state, job).await,
         "translate_library" => handle_translate_library_job(state, job, shutdown_rx).await,
+        "ai_classify" => handle_ai_classify_job(state, job, shutdown_rx).await,
         other => Err(format!("unhandled job kind: {other}")),
     }
 }

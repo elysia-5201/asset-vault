@@ -939,6 +939,7 @@ export const jaJP: MessageCatalog = {
   "jobs.kindDownload": "ダウンロード",
   "jobs.kindMatchAvatars": "アバター照合",
   "jobs.kindTranslateLibrary": "一括翻訳",
+  "jobs.kindAiClassify": "AI 分類提案",
   "jobs.kindOwnershipGallery": "BOOTH 画像同期",
   "jobs.attempts": "試行 {attempts}/{max}",
   "jobs.pauseItem": "一時停止",

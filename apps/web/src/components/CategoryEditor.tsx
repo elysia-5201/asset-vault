@@ -7,7 +7,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { CategoryEvidenceHit, CategoryNode, CategoryRefSource } from "@core/contracts";
 import {
-  acceptCategorySuggestion, categoryApiMessage, describeError, dismissCategorySuggestion, getCategories,
+  acceptCategorySuggestion, aiClassifyItem, categoryApiMessage, describeError, dismissCategorySuggestion, getCategories,
   isCategoryApiMissing, reclassifyCategories, setItemCategory, undoOperation,
 } from "../api";
 import type { ToastAction } from "./ui";
@@ -211,6 +211,42 @@ export function CategoryEditor(props: {
       .catch((e) => props.onToast("bad", categoryApiMessage(e, tc2("catEdit.resuggestAction"))))
       .finally(() => { setBusy(false); props.onBusy?.(false); });
   };
+  const aiClassify = () => {
+    if (busy) return;
+    setBusy(true); props.onBusy?.(true);
+    aiClassifyItem(itemId, { apply: false })
+      .then((res) => {
+        const undoAction: ToastAction | undefined = res.undoId
+          ? {
+              label: tc2("batch.undo"),
+              onClick: async () => {
+                try {
+                  await undoOperation(res.undoId!);
+                  props.onSaved();
+                  props.onToast("ok", tc2("app.undone", { label: tc2("catEdit.aiClassifyBtn") }));
+                } catch (e) {
+                  props.onToast("bad", describeError(e));
+                }
+              },
+            }
+          : undefined;
+        if (res.suggested || res.applied || res.avatarsLinked > 0 || res.candidatesAdded > 0) {
+          props.onToast(
+            "ok",
+            tc2("catEdit.aiClassifyDone", {
+              avatars: res.avatarsLinked + res.candidatesAdded,
+              reason: res.reason || "-",
+            }),
+            undoAction,
+          );
+        } else {
+          props.onToast("info", tc2("catEdit.aiClassifyNoChange"));
+        }
+        props.onSaved();
+      })
+      .catch((e) => props.onToast("bad", tc2("catEdit.aiClassifyFailed", { err: describeError(e) })))
+      .finally(() => { setBusy(false); props.onBusy?.(false); });
+  };
 
   const src = cat?.source ?? null;
   const evRows = evidenceRows(cat?.evidence ?? null, tc);
@@ -269,6 +305,7 @@ export function CategoryEditor(props: {
             </label>
             <button className="btn tiny" disabled={!dirty || busy || !!catErr} onClick={save}>{busy ? t("common.saving") : t("common.save")}</button>
             <button className="btn tiny" disabled={busy || !!catErr} title="/api/categories/reclassify" onClick={resuggest}>{t("detail.resuggest")}</button>
+            <button className="btn tiny ghost" disabled={busy || !!catErr} onClick={aiClassify}>{busy ? tc2("catEdit.aiClassifying") : tc2("catEdit.aiClassifyBtn")}</button>
           </div>
 
           <div className="row wrap" style={{ gap: "6px", marginTop: "6px", alignItems: "center" }}>

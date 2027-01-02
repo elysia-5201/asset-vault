@@ -939,6 +939,7 @@ export const enUS: MessageCatalog = {
   "jobs.kindDownload": "Download",
   "jobs.kindMatchAvatars": "Match Avatars",
   "jobs.kindTranslateLibrary": "Translate Library",
+  "jobs.kindAiClassify": "AI Classify",
   "jobs.kindOwnershipGallery": "Sync BOOTH Gallery",
   "jobs.attempts": "Attempt {attempts}/{max}",
   "jobs.pauseItem": "Pause",

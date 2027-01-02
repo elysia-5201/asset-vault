@@ -175,7 +175,7 @@ fn split_into_chunks(text: &str, max_chars: usize) -> Vec<String> {
     chunks
 }
 
-fn build_openai_endpoint(api_base: &str) -> String {
+pub fn build_openai_endpoint(api_base: &str) -> String {
     let base = api_base.trim().trim_end_matches('/');
     if base.ends_with("/chat/completions") {
         return base.to_string();

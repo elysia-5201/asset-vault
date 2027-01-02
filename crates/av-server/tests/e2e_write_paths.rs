@@ -1960,3 +1960,218 @@ async fn e2e_step_undo_redo_everyday_single_item_and_trash_stack() {
 
     handle.shutdown().await;
 }
+
+/// 11. Phase 1 AI classification + compatible avatar suggestion E2E (mock OpenAI server):
+///     - Single-item suggest writes cat_suggest_id, links registered avatar, adds unregistered candidate, and supports Undo.
+///     - Manual-locked item (cat_source='manual', universal_source='manual') is protected even with apply=true.
+///     - Batch endpoint enqueues `ai_classify` job and worker executes it with progress updates.
+#[tokio::test]
+async fn e2e_ai_classify_single_and_batch_with_mock_llm() {
+    use axum::{routing::post as axum_post, Json as AxumJson, Router as AxumRouter};
+
+    // Start local mock OpenAI chat completions server
+    let mock_app = AxumRouter::new().route(
+        "/v1/chat/completions",
+        axum_post(|| async {
+            AxumJson(json!({
+                "id": "chatcmpl-mock-1",
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": "{\"cat_id\":\"clothing\",\"cat_sub_id\":null,\"cat_confidence\":0.92,\"is_universal\":false,\"avatars\":[{\"name\":\"Shinano\",\"confidence\":0.95,\"evidence\":\"Title mentions Shinano\"},{\"name\":\"Mamehinata\",\"confidence\":0.88,\"evidence\":\"Compatible with Mamehinata\"}],\"reason\":\"Summer dress outfit for Shinano\"}"
+                    }
+                }]
+            }))
+        }),
+    );
+    let mock_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_task = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_app).await;
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let handle = boot_test_server(tmp.path()).await;
+    let c = client();
+    let base = handle.url.clone();
+
+    // Pause background worker so we can drive batch job deterministically
+    let _ = c.post(format!("{base}/api/pipeline/pause")).send().await.unwrap();
+
+    // Configure AI settings pointing to our local mock server
+    {
+        let conn = handle.state.db.conn().unwrap();
+        for (k, v) in [
+            ("agent_api_base", format!("http://{mock_addr}/v1")),
+            ("agent_api_key", "sk-test-mock".to_string()),
+            ("agent_model", "mock-model".to_string()),
+        ] {
+            conn.execute(
+                "INSERT INTO settings(key, value) VALUES (?1, ?2) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![k, v],
+            )
+            .unwrap();
+        }
+    }
+
+    // Register Shinano in avatars table (Mamehinata remains unregistered -> goes to candidates)
+    let av: Value = c
+        .post(format!("{base}/api/avatars"))
+        .json(&json!({ "name": "Shinano" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let shinano_id = av["id"].as_i64().expect("shinano avatar id");
+
+    // Seed 2 items: item_open (unclassified) and item_manual (manually locked)
+    let (item_open, item_manual) = {
+        let conn = handle.state.db.conn().unwrap();
+        let now = av_db::repo::now_iso();
+        conn.execute(
+            "INSERT INTO items(uid, source_site, title, status, created_at, updated_at) \
+             VALUES ('ai-cls-1', 'local', 'Summer Dress for Shinano', 'active', ?1, ?1)",
+            [&now],
+        )
+        .unwrap();
+        let id1 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO items(uid, source_site, title, status, cat_id, cat_source, is_universal, universal_source, created_at, updated_at) \
+             VALUES ('ai-cls-2', 'local', 'Locked Hair Asset', 'active', 'hair', 'manual', 1, 'manual', ?1, ?1)",
+            [&now],
+        )
+        .unwrap();
+        let id2 = conn.last_insert_rowid();
+        (id1, id2)
+    };
+
+    // 1. Single-item suggest mode (apply=false)
+    let resp1: Value = c
+        .post(format!("{base}/api/items/{item_open}/ai-classify"))
+        .json(&json!({ "apply": false }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resp1["categoryId"].as_str(), Some("clothing"), "resp1={resp1}");
+    assert_eq!(resp1["suggested"].as_bool(), Some(true));
+    assert_eq!(resp1["applied"].as_bool(), Some(false));
+    assert_eq!(resp1["avatarsLinked"].as_u64(), Some(1));
+    assert_eq!(resp1["candidatesAdded"].as_u64(), Some(1));
+    let undo_id = resp1["undoId"].as_i64().expect("undoId must be returned");
+
+    {
+        let conn = handle.state.db.conn().unwrap();
+        let (cat_id, suggest_id): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT cat_id, cat_suggest_id FROM items WHERE id = ?1",
+                [item_open],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(cat_id, None, "suggest mode must not overwrite cat_id");
+        assert_eq!(suggest_id.as_deref(), Some("clothing"));
+        let av_src: String = conn
+            .query_row(
+                "SELECT source FROM item_avatars WHERE item_id = ?1 AND avatar_id = ?2",
+                rusqlite::params![item_open, shinano_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(av_src, "auto");
+        let cand_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM item_avatar_candidates WHERE item_id = ?1 AND state = 'pending'",
+                [item_open],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cand_cnt, 1, "unregistered avatar must be added as pending candidate");
+    }
+
+    // 2. Undo single-item AI classification -> restores cat_suggest_id=NULL & removes AI avatar link
+    let undo_res = c
+        .post(format!("{base}/api/undo/{undo_id}"))
+        .json(&json!({ "confirm": true, "mode": "strict" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(undo_res.status().is_success(), "undo failed: {:?}", undo_res.text().await);
+    {
+        let conn = handle.state.db.conn().unwrap();
+        let suggest_id: Option<String> = conn
+            .query_row("SELECT cat_suggest_id FROM items WHERE id = ?1", [item_open], |r| r.get(0))
+            .unwrap();
+        let av_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM item_avatars WHERE item_id = ?1", [item_open], |r| r.get(0))
+            .unwrap();
+        assert_eq!(suggest_id, None, "undo must clear cat_suggest_id");
+        assert_eq!(av_cnt, 0, "undo must remove AI-linked item_avatars row");
+    }
+
+    // 3. Manual-locked item protection even with apply=true
+    let resp2: Value = c
+        .post(format!("{base}/api/items/{item_manual}/ai-classify"))
+        .json(&json!({ "apply": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resp2["protected"].as_bool(), Some(true), "manual item must be protected: {resp2}");
+    assert_eq!(resp2["applied"].as_bool(), Some(false));
+    {
+        let conn = handle.state.db.conn().unwrap();
+        let (cat_id, cat_source, is_univ): (Option<String>, Option<String>, i64) = conn
+            .query_row(
+                "SELECT cat_id, cat_source, is_universal FROM items WHERE id = ?1",
+                [item_manual],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(cat_id.as_deref(), Some("hair"));
+        assert_eq!(cat_source.as_deref(), Some("manual"));
+        assert_eq!(is_univ, 1);
+    }
+
+    // 4. Batch enqueue + deterministic worker run with apply=true
+    let batch_resp: Value = c
+        .post(format!("{base}/api/items/ai-classify/batch"))
+        .json(&json!({ "itemIds": [item_open], "apply": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let job_id = batch_resp["jobId"].as_i64().expect("batch jobId");
+    let run_res = c
+        .post(format!("{base}/api/jobs/{job_id}/run"))
+        .send()
+        .await
+        .unwrap();
+    assert!(run_res.status().is_success(), "batch job run failed: {:?}", run_res.text().await);
+
+    {
+        let conn = handle.state.db.conn().unwrap();
+        let (cat_id, cat_source): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT cat_id, cat_source FROM items WHERE id = ?1",
+                [item_open],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(cat_id.as_deref(), Some("clothing"));
+        assert_eq!(cat_source.as_deref(), Some("auto"));
+    }
+
+    mock_task.abort();
+    handle.shutdown().await;
+}
