@@ -1094,6 +1094,435 @@ pub async fn post_ai_classify_batch(
     })))
 }
 
+// ============================================================================
+// Phase 2: AI BOOTH Link Search & Verification (L1 Local -> L2 Recall -> L3 Verify)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiBoothCandidate {
+    pub booth_item_id: String,
+    pub url: String,
+    pub title: String,
+    pub shop_name: Option<String>,
+    pub price: Option<String>,
+    pub thumbnail_url: Option<String>,
+    pub score: f64,
+    pub source: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiFindBoothResult {
+    pub item_id: i64,
+    pub queries: Vec<String>,
+    pub local_signal_ids: Vec<String>,
+    pub candidates: Vec<AiBoothCandidate>,
+}
+
+/// L1: extract BOOTH IDs and short README snippets from DB metadata & bounded archive entries.
+pub fn extract_local_booth_signals(conn: &Connection, item_id: i64) -> (Vec<String>, Vec<String>) {
+    let mut ids: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push_ids = |text: &str| {
+        for id in av_core::booth::extract_all_booth_ids(text) {
+            if seen.insert(id.clone()) && ids.len() < 8 {
+                ids.push(id);
+            }
+        }
+    };
+
+    if let Ok((title, title_ja, desc, notes)) = conn.query_row(
+        "SELECT COALESCE(title,''), COALESCE(title_ja,''), COALESCE(description,''), COALESCE(notes,'') \
+         FROM items WHERE id = ?1",
+        params![item_id],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        },
+    ) {
+        push_ids(&title);
+        push_ids(&title_ja);
+        push_ids(&desc);
+        push_ids(&notes);
+    }
+
+    if let Ok(mut st) = conn.prepare(
+        "SELECT path FROM assets WHERE item_id = ?1 AND status <> 'trashed' ORDER BY id LIMIT 20",
+    ) {
+        if let Ok(rows) = st.query_map(params![item_id], |r| r.get::<_, String>(0)) {
+            for p in rows.flatten() {
+                push_ids(&p);
+            }
+        }
+    }
+
+    let mut archive_candidates: Vec<(String, String)> = Vec::new();
+    if let Ok(mut st) = conn.prepare(
+        "SELECT a.path, e.entry_path FROM archive_entries e \
+         JOIN assets a ON a.id = e.asset_id \
+         WHERE a.item_id = ?1 AND a.status = 'present' AND e.is_dir = 0 \
+         ORDER BY CASE \
+           WHEN LOWER(e.entry_path) LIKE '%.url' OR LOWER(e.entry_path) LIKE '%.webloc' THEN 0 \
+           WHEN LOWER(e.entry_path) LIKE '%readme%' THEN 1 \
+           WHEN LOWER(e.entry_path) LIKE '%manual%' OR LOWER(e.entry_path) LIKE '%info%' THEN 2 \
+           ELSE 9 END, LENGTH(e.entry_path) ASC \
+         LIMIT 40",
+    ) {
+        if let Ok(rows) = st.query_map(params![item_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }) {
+            for (ap, ep) in rows.flatten() {
+                push_ids(&ep);
+                let low = ep.to_ascii_lowercase();
+                let is_signal_file = low.ends_with(".url")
+                    || low.ends_with(".webloc")
+                    || ((low.ends_with(".txt") || low.ends_with(".md"))
+                        && (low.contains("readme") || low.contains("manual") || low.contains("info")));
+                if is_signal_file && archive_candidates.len() < 3 {
+                    archive_candidates.push((ap, ep));
+                }
+            }
+        }
+    }
+
+    let mut excerpts: Vec<String> = Vec::new();
+    if !archive_candidates.is_empty() {
+        if let Ok(tmp) = tempfile::tempdir() {
+            for (idx, (archive_path, entry_path)) in archive_candidates.into_iter().enumerate() {
+                let ap = std::path::Path::new(&archive_path);
+                if !ap.is_file() {
+                    continue;
+                }
+                let dest = tmp.path().join(format!("sig_{idx}.txt"));
+                if av_core::archive::extract_archive_entry_to_file(ap, &entry_path, &dest, 64 * 1024)
+                    .is_ok()
+                {
+                    if let Ok(bytes) = std::fs::read(&dest) {
+                        let txt = String::from_utf8_lossy(&bytes);
+                        push_ids(&txt);
+                        let snippet: String = txt
+                            .lines()
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty())
+                            .take(12)
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                            .chars()
+                            .take(600)
+                            .collect();
+                        if !snippet.is_empty() {
+                            excerpts.push(format!("[{entry_path}]\n{snippet}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (ids, excerpts)
+}
+
+pub fn parse_ai_search_queries(val: &Value) -> Vec<String> {
+    val.get("queries")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            let mut out = Vec::new();
+            let mut seen = HashSet::new();
+            for item in arr {
+                if let Some(q) = item.as_str() {
+                    let trimmed: String = q.trim().chars().take(80).collect();
+                    let k = trimmed.to_lowercase();
+                    if trimmed.chars().count() >= 2 && seen.insert(k) {
+                        out.push(trimmed);
+                        if out.len() >= 3 {
+                            break;
+                        }
+                    }
+                }
+            }
+            out
+        })
+        .unwrap_or_default()
+}
+
+pub fn parse_ai_booth_scores(val: &Value) -> HashMap<String, (f64, String)> {
+    let mut map = HashMap::new();
+    if let Some(arr) = val.get("rankings").and_then(|v| v.as_array()) {
+        for row in arr {
+            let Some(id) = row
+                .get("booth_item_id")
+                .or_else(|| row.get("id"))
+                .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_i64().map(|n| n.to_string())))
+            else {
+                continue;
+            };
+            let raw_score = row.get("score").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let score = if raw_score.is_finite() {
+                raw_score.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let reason: String = row
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .take(180)
+                .collect();
+            map.insert(id.trim().to_string(), (score, reason));
+        }
+    }
+    map
+}
+
+fn booth_search_cache_get(query: &str) -> Option<Vec<String>> {
+    use std::time::Instant;
+    static CACHE: std::sync::LazyLock<
+        std::sync::Mutex<HashMap<String, (Instant, Vec<String>)>>,
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+    let guard = CACHE.lock().ok()?;
+    let (ts, ids) = guard.get(query)?;
+    if ts.elapsed() < Duration::from_secs(300) {
+        Some(ids.clone())
+    } else {
+        None
+    }
+}
+
+fn booth_search_cache_set(query: &str, ids: &[String]) {
+    use std::time::Instant;
+    static CACHE: std::sync::LazyLock<
+        std::sync::Mutex<HashMap<String, (Instant, Vec<String>)>>,
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = CACHE.lock() {
+        if guard.len() >= 64 {
+            guard.retain(|_, (ts, _)| ts.elapsed() < Duration::from_secs(300));
+            if guard.len() >= 64 {
+                guard.clear();
+            }
+        }
+        guard.insert(query.to_string(), (Instant::now(), ids.to_vec()));
+    }
+}
+
+pub async fn ai_find_booth_for_item_at(
+    state: &AppState,
+    item_id: i64,
+    booth_base_url: &str,
+) -> AppResult<AiFindBoothResult> {
+    let (cfg, ctx, local_ids, readme_excerpts) = {
+        let conn = state.db.conn()?;
+        let cfg = load_ai_enrich_config(&conn);
+        let ctx = build_item_ai_context(&conn, item_id)?;
+        let (local_ids, excerpts) = extract_local_booth_signals(&conn, item_id);
+        (cfg, ctx, local_ids, excerpts)
+    };
+
+    if !cfg.is_configured() && local_ids.is_empty() {
+        return Err(AppError::invalid(
+            "尚未配置 AI 模型接口，且本地未检测到 BOOTH 链接线索",
+        ));
+    }
+
+    static BOOTH_SEARCH_SEM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let is_live_booth = booth_base_url.starts_with("https://booth.pm");
+
+    let mut queries: Vec<String> = Vec::new();
+    let mut candidate_ids: Vec<(String, &'static str)> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+
+    for lid in &local_ids {
+        if seen_ids.insert(lid.clone()) && candidate_ids.len() < 5 {
+            candidate_ids.push((lid.clone(), "local_signal"));
+        }
+    }
+
+    // L2: AI query distillation + BOOTH public search recall when local signals are absent or sparse
+    if candidate_ids.len() < 3 && cfg.is_configured() {
+        let q_sys = "\
+You generate concise BOOTH.pm search queries for a local VRChat 3D asset.
+Return ONLY valid JSON (no markdown): {\"queries\": [\"q1\", \"q2\"]}
+Rules:
+1. Return 1 to 3 short search keywords (usually the core product name and/or shop name, stripping version numbers, file extensions, and generic words like zip/unitypackage/v1.0).
+2. Preserve Japanese or English names exactly when present.";
+        let q_user = format!(
+            "Title: {}\nTitle (JA): {}\nShop: {}\nAsset Files: {}\nArchive Paths:\n{}\nREADME Excerpts:\n{}",
+            ctx.title,
+            ctx.title_ja,
+            ctx.shop_name,
+            ctx.asset_names.join(", "),
+            ctx.archive_paths.iter().take(15).cloned().collect::<Vec<_>>().join("\n"),
+            readme_excerpts.join("\n---\n"),
+        );
+        if let Ok(q_val) = call_ai_json_completion(&cfg, q_sys, &q_user, 200).await {
+            queries = parse_ai_search_queries(&q_val);
+        }
+        if queries.is_empty() && !ctx.title.trim().is_empty() {
+            queries.push(ctx.title.trim().chars().take(60).collect());
+        }
+
+        for q in &queries {
+            if candidate_ids.len() >= 5 {
+                break;
+            }
+            let found_ids = if is_live_booth {
+                if let Some(cached) = booth_search_cache_get(q) {
+                    cached
+                } else {
+                    let _permit = BOOTH_SEARCH_SEM.acquire().await.ok();
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    let ids = state
+                        .booth
+                        .search_item_ids_at(booth_base_url, q, 5)
+                        .await
+                        .unwrap_or_default();
+                    booth_search_cache_set(q, &ids);
+                    ids
+                }
+            } else {
+                state
+                    .booth
+                    .search_item_ids_at(booth_base_url, q, 5)
+                    .await
+                    .unwrap_or_default()
+            };
+            for fid in found_ids {
+                if seen_ids.insert(fid.clone()) && candidate_ids.len() < 5 {
+                    candidate_ids.push((fid, "booth_search"));
+                }
+            }
+        }
+    }
+
+    // Fetch metadata for up to 5 candidate IDs
+    let mut fetched: Vec<(av_core::booth::BoothItemMeta, &'static str)> = Vec::new();
+    for (cid, src) in candidate_ids {
+        let _permit = if is_live_booth {
+            BOOTH_SEARCH_SEM.acquire().await.ok()
+        } else {
+            None
+        };
+        if let Ok(meta) = state.booth.fetch_item_at(booth_base_url, &cid).await {
+            fetched.push((meta, src));
+        }
+    }
+
+    if fetched.is_empty() {
+        return Ok(AiFindBoothResult {
+            item_id,
+            queries,
+            local_signal_ids: local_ids,
+            candidates: Vec::new(),
+        });
+    }
+
+    // L3: AI cross-verification & scoring
+    let mut ai_scores: HashMap<String, (f64, String)> = HashMap::new();
+    if cfg.is_configured() {
+        let cand_text = fetched
+            .iter()
+            .map(|(m, src)| {
+                let files = m
+                    .files
+                    .iter()
+                    .take(8)
+                    .map(|f| f.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let tags = m.tags.iter().take(12).cloned().collect::<Vec<_>>().join(", ");
+                format!(
+                    "- ID: {} | Source: {} | Title: {} | Shop: {} | Price: {} | Tags: {} | Files: {}",
+                    m.item_id,
+                    src,
+                    m.title,
+                    m.shop_name.as_deref().unwrap_or(""),
+                    m.price.as_deref().unwrap_or(""),
+                    tags,
+                    files
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let v_sys = "\
+You match a local VRChat 3D asset against candidate BOOTH.pm listings.
+Return ONLY valid JSON (no markdown):
+{\"rankings\": [{\"booth_item_id\": \"<id>\", \"score\": 0.0_to_1.0, \"reason\": \"<concise 1-sentence reason in Chinese>\"}]}
+Rules:
+1. Score based on title similarity, shop/author match, downloadable file names, and README signals.
+2. Strong local_signal ID matches should only score low if the listing is clearly unrelated (e.g. a dependency or base avatar link).";
+        let v_user = format!(
+            "Local Asset:\nTitle: {}\nShop: {}\nAsset Files: {}\nArchive Paths:\n{}\nREADME Excerpts:\n{}\n\nCandidates:\n{}",
+            ctx.title,
+            ctx.shop_name,
+            ctx.asset_names.join(", "),
+            ctx.archive_paths.iter().take(20).cloned().collect::<Vec<_>>().join("\n"),
+            readme_excerpts.join("\n---\n"),
+            cand_text,
+        );
+        if let Ok(v_val) = call_ai_json_completion(&cfg, v_sys, &v_user, 600).await {
+            ai_scores = parse_ai_booth_scores(&v_val);
+        }
+    }
+
+    let mut candidates: Vec<AiBoothCandidate> = fetched
+        .into_iter()
+        .map(|(m, src)| {
+            let (score, reason) = ai_scores
+                .remove(&m.item_id)
+                .unwrap_or_else(|| {
+                    if src == "local_signal" {
+                        (0.85, "来自本地压缩包/元数据中的直接 BOOTH 链接线索".to_string())
+                    } else {
+                        (0.5, "来自 BOOTH 关键词搜索召回".to_string())
+                    }
+                });
+            AiBoothCandidate {
+                url: m.canonical_url,
+                booth_item_id: m.item_id,
+                title: m.title,
+                shop_name: m.shop_name,
+                price: m.price,
+                thumbnail_url: m.images.into_iter().next(),
+                score: (score * 100.0).round() / 100.0,
+                source: src.to_string(),
+                reason,
+            }
+        })
+        .collect();
+
+    candidates.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    candidates.truncate(3);
+
+    Ok(AiFindBoothResult {
+        item_id,
+        queries,
+        local_signal_ids: local_ids,
+        candidates,
+    })
+}
+
+/// POST /api/items/{id}/ai-find-booth
+pub async fn post_ai_find_booth_item(
+    State(state): State<AppState>,
+    AxumPath(id_raw): AxumPath<String>,
+) -> ApiResult<Json<Value>> {
+    let item_id = parse_pos_i64(&id_raw, "itemId")?;
+    let result = ai_find_booth_for_item_at(&state, item_id, "https://booth.pm").await?;
+    Ok(Json(serde_json::to_value(result).unwrap_or_else(|_| json!({}))))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

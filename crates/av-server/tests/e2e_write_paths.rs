@@ -2179,3 +2179,178 @@ async fn e2e_ai_classify_single_and_batch_with_mock_llm() {
     mock_task.abort();
     handle.shutdown().await;
 }
+
+/// 12. Phase 2 AI BOOTH Link Search & Verification E2E (mock LLM + mock BOOTH server):
+///     - L1 extracts BOOTH ID from README.txt inside a local zip archive.
+///     - L2 distills query via LLM, recalls second candidate from mock BOOTH search HTML, fetches JSON meta.
+///     - L3 scores and ranks candidates via LLM and returns Top-3 sorted by score desc.
+#[tokio::test]
+async fn e2e_ai_find_booth_local_signal_and_search_with_mocks() {
+    use axum::{
+        extract::Path as AxumPath,
+        http::header,
+        response::{Html, IntoResponse},
+        routing::{get as axum_get, post as axum_post},
+        Json as AxumJson, Router as AxumRouter,
+    };
+
+    // Mock OpenAI server: returns query distillation for query prompt, rankings for verification prompt
+    let mock_llm = AxumRouter::new().route(
+        "/v1/chat/completions",
+        axum_post(|AxumJson(req): AxumJson<Value>| async move {
+            let sys = req
+                .pointer("/messages/0/content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let content = if sys.contains("search queries") {
+                r#"{"queries":["Starlight Dress"]}"#
+            } else {
+                r#"{"rankings":[{"booth_item_id":"6747912","score":0.96,"reason":"压缩包 README 含精确商品链接且标题一致"},{"booth_item_id":"7111222","score":0.42,"reason":"仅关键词部分相似"}]}"#
+            };
+            AxumJson(json!({
+                "id": "chatcmpl-booth-mock",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": content }
+                }]
+            }))
+        }),
+    );
+    let llm_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let llm_addr = llm_listener.local_addr().unwrap();
+    let llm_task = tokio::spawn(async move {
+        let _ = axum::serve(llm_listener, mock_llm).await;
+    });
+
+    // Mock BOOTH server: search HTML + item JSON endpoints
+    let mock_booth = AxumRouter::new()
+        .route(
+            "/ja/search/{query}",
+            axum_get(|| async {
+                Html(
+                    r#"<html><body>
+                        <a href="https://booth.pm/ja/items/7111222">Other Dress</a>
+                        <a href="/ja/items/6747912">Starlight Dress</a>
+                    </body></html>"#,
+                )
+            }),
+        )
+        .route(
+            "/ja/items/{id_json}",
+            axum_get(|AxumPath(id_json): AxumPath<String>| async move {
+                let id = id_json.trim_end_matches(".json");
+                let payload = if id == "6747912" {
+                    json!({
+                        "name": "Starlight Dress for Shinano",
+                        "description": "Cute dress",
+                        "price": "¥ 1,500",
+                        "shop": { "name": "MoonAtelier" },
+                        "category": { "name": "3D Clothing" },
+                        "tags": [{ "name": "Shinano" }, { "name": "VRChat" }],
+                        "images": [{ "original": "https://booth.pximg.net/test-starlight.png" }],
+                        "variations": []
+                    })
+                } else {
+                    json!({
+                        "name": "Unrelated Accessory",
+                        "description": "Something else",
+                        "price": "¥ 500",
+                        "shop": { "name": "OtherShop" },
+                        "category": { "name": "3D Props" },
+                        "tags": [{ "name": "VRChat" }],
+                        "images": [],
+                        "variations": []
+                    })
+                };
+                ([(header::CONTENT_TYPE, "application/json")], payload.to_string()).into_response()
+            }),
+        );
+    let booth_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let booth_addr = booth_listener.local_addr().unwrap();
+    let booth_task = tokio::spawn(async move {
+        let _ = axum::serve(booth_listener, mock_booth).await;
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let handle = boot_test_server(tmp.path()).await;
+
+    // Prepare local zip with README containing a BOOTH URL
+    let lib_dir = tmp.path().join("booth-lib");
+    std::fs::create_dir_all(&lib_dir).unwrap();
+    let zip_path = lib_dir.join("Starlight_Dress_v1.zip");
+    write_minimal_zip(
+        &zip_path,
+        "Starlight/README.txt",
+        b"Official page: https://booth.pm/ja/items/6747912\nThanks for purchasing!",
+    );
+
+    let item_id = {
+        let conn = handle.state.db.conn().unwrap();
+        let now = av_db::repo::now_iso();
+        for (k, v) in [
+            ("agent_api_base", format!("http://{llm_addr}/v1")),
+            ("agent_api_key", "sk-test-booth".to_string()),
+            ("agent_model", "mock-model".to_string()),
+        ] {
+            conn.execute(
+                "INSERT INTO settings(key, value) VALUES (?1, ?2) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![k, v],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO library_roots(path, path_norm, mode, enabled, created_at) VALUES (?1, ?2, 'index_in_place', 1, ?3)",
+            rusqlite::params![
+                lib_dir.to_string_lossy().to_string(),
+                av_core::pathnorm::normalize_path(&lib_dir.to_string_lossy()),
+                now
+            ],
+        )
+        .unwrap();
+        let root_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO items(uid, source_site, title, status, created_at, updated_at) \
+             VALUES ('booth-find-1', 'local', 'Starlight Dress', 'active', ?1, ?1)",
+            [&now],
+        )
+        .unwrap();
+        let item_id = conn.last_insert_rowid();
+        let zstr = zip_path.to_string_lossy().to_string();
+        conn.execute(
+            "INSERT INTO assets(item_id, kind, container, path, path_norm, root_id, size, status, discovered_by, first_seen, index_state) \
+             VALUES (?1, 'archive', 'zip', ?2, ?3, ?4, 256, 'present', 'manual', ?5, 'done')",
+            rusqlite::params![item_id, zstr, av_core::pathnorm::normalize_path(&zstr), root_id, now],
+        )
+        .unwrap();
+        let asset_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO archive_entries(asset_id, entry_path, is_dir) VALUES (?1, 'Starlight/README.txt', 0)",
+            [asset_id],
+        )
+        .unwrap();
+        item_id
+    };
+
+    let res = av_server::routes::domain_a::ai_enrich::ai_find_booth_for_item_at(
+        &handle.state,
+        item_id,
+        &format!("http://{booth_addr}"),
+    )
+    .await
+    .expect("ai_find_booth_for_item_at must succeed");
+
+    assert_eq!(res.local_signal_ids, vec!["6747912"]);
+    assert_eq!(res.queries, vec!["Starlight Dress"]);
+    assert_eq!(res.candidates.len(), 2);
+    assert_eq!(res.candidates[0].booth_item_id, "6747912");
+    assert_eq!(res.candidates[0].source, "local_signal");
+    assert!(res.candidates[0].score > 0.9);
+    assert_eq!(res.candidates[0].url, "https://booth.pm/ja/items/6747912");
+    assert_eq!(res.candidates[1].booth_item_id, "7111222");
+    assert_eq!(res.candidates[1].source, "booth_search");
+
+    llm_task.abort();
+    booth_task.abort();
+    handle.shutdown().await;
+}

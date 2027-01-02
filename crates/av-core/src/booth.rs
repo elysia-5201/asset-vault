@@ -9,6 +9,11 @@ use std::time::Duration;
 static BOOTH_ID_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)(?:booth\.pm/(?:[a-z-]+/)?items/|^\s*)([1-9][0-9]{4,11})(?:[/?#\s]|$)").unwrap());
 
+static BOOTH_URL_ID_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r#"(?i)(?:booth\.pm)?/(?:[a-z]{2}(?:-[a-z]{2})?/)?items/([1-9][0-9]{4,11})(?:[^0-9]|$)"#).unwrap());
+
+const MAX_BOOTH_BODY_BYTES: usize = 2 * 1024 * 1024;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BoothItemMeta {
@@ -38,6 +43,39 @@ pub fn extract_booth_id(input: &str) -> Option<String> {
         .captures(input.trim())
         .and_then(|c| c.get(1))
         .map(|m| m.as_str().to_string())
+}
+
+/// Extract all unique BOOTH item IDs from URLs or text (e.g. README, .url, .webloc).
+pub fn extract_all_booth_ids(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for cap in BOOTH_URL_ID_RE.captures_iter(text) {
+        if let Some(m) = cap.get(1) {
+            let id = m.as_str().to_string();
+            if seen.insert(id.clone()) {
+                out.push(id);
+            }
+        }
+    }
+    out
+}
+
+/// Parse candidate BOOTH item IDs from a BOOTH search HTML page.
+pub fn parse_booth_search_item_ids(html: &str, max_results: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for cap in BOOTH_URL_ID_RE.captures_iter(html) {
+        if let Some(m) = cap.get(1) {
+            let id = m.as_str().to_string();
+            if seen.insert(id.clone()) {
+                out.push(id);
+                if out.len() >= max_results {
+                    break;
+                }
+            }
+        }
+    }
+    out
 }
 
 pub fn is_allowed_booth_url(raw: &str) -> bool {
@@ -261,12 +299,17 @@ impl BoothClient {
     }
 
     pub async fn fetch_item(&self, item_id: &str) -> AppResult<BoothItemMeta> {
+        self.fetch_item_at("https://booth.pm", item_id).await
+    }
+
+    pub async fn fetch_item_at(&self, base_url: &str, item_id: &str) -> AppResult<BoothItemMeta> {
         let item_id = item_id.trim();
         if item_id.is_empty() || item_id.len() > 16 || !item_id.chars().all(|c| c.is_ascii_digit()) {
             return Err(AppError::invalid("无效的 BOOTH 商品编号"));
         }
+        let base = base_url.trim_end_matches('/');
         let canonical_url = format!("https://booth.pm/ja/items/{item_id}");
-        let json_url = format!("https://booth.pm/ja/items/{item_id}.json");
+        let json_url = format!("{base}/ja/items/{item_id}.json");
         let resp = self
             .client()
             .get(&json_url)
@@ -281,9 +324,8 @@ impl BoothClient {
         if !resp.status().is_success() {
             return Err(AppError::upstream(format!("BOOTH 返回 HTTP {status}")));
         }
-        let v: serde_json::Value = resp
-            .json()
-            .await
+        let bytes = read_bounded_body(resp, MAX_BOOTH_BODY_BYTES).await?;
+        let v: serde_json::Value = serde_json::from_slice(&bytes)
             .map_err(|e| AppError::upstream(format!("BOOTH JSON 解析失败: {e}")))?;
         let title = v.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
         let description = v.get("description").and_then(|x| x.as_str()).map(|s| s.to_string());
@@ -342,5 +384,87 @@ impl BoothClient {
             images,
             files,
         })
+    }
+
+    pub async fn search_item_ids(&self, query: &str, max_results: usize) -> AppResult<Vec<String>> {
+        self.search_item_ids_at("https://booth.pm", query, max_results).await
+    }
+
+    pub async fn search_item_ids_at(
+        &self,
+        base_url: &str,
+        query: &str,
+        max_results: usize,
+    ) -> AppResult<Vec<String>> {
+        let q = query.trim();
+        if q.is_empty() || max_results == 0 {
+            return Ok(Vec::new());
+        }
+        let base = base_url.trim_end_matches('/');
+        let mut target = url::Url::parse(&format!("{base}/ja/search/"))
+            .map_err(|e| AppError::internal(format!("构造 BOOTH 搜索 URL 失败: {e}")))?;
+        target
+            .path_segments_mut()
+            .map_err(|_| AppError::internal("BOOTH 搜索 URL 不可拼接路径"))?
+            .pop_if_empty()
+            .push(q);
+        target.set_query(Some("sort=new"));
+        let resp = self
+            .client()
+            .get(target)
+            .header("Accept", "text/html,application/xhtml+xml")
+            .send()
+            .await
+            .map_err(|e| AppError::upstream(format!("BOOTH 搜索请求失败: {e}")))?;
+        let status = resp.status().as_u16();
+        if status == 429 {
+            return Err(AppError::new("RATE_LIMITED", "BOOTH 搜索触发限流，请稍后重试", 429));
+        }
+        if !resp.status().is_success() {
+            return Err(AppError::upstream(format!("BOOTH 搜索返回 HTTP {status}")));
+        }
+        let bytes = read_bounded_body(resp, MAX_BOOTH_BODY_BYTES).await?;
+        let html = String::from_utf8_lossy(&bytes);
+        Ok(parse_booth_search_item_ids(&html, max_results))
+    }
+}
+
+async fn read_bounded_body(mut resp: reqwest::Response, max_bytes: usize) -> AppResult<Vec<u8>> {
+    if resp.content_length().unwrap_or(0) > max_bytes as u64 {
+        return Err(AppError::upstream("BOOTH 响应体积超出安全上限"));
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| AppError::upstream(format!("读取 BOOTH 响应失败: {e}")))?
+    {
+        if out.len() + chunk.len() > max_bytes {
+            return Err(AppError::upstream("BOOTH 响应体积超出安全上限"));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_all_booth_ids_dedups_and_handles_locales() {
+        let txt = "See https://booth.pm/ja/items/6747912 and https://booth.pm/en/items/6747912?ref=x plus https://booth.pm/zh-cn/items/1234567!";
+        assert_eq!(extract_all_booth_ids(txt), vec!["6747912", "1234567"]);
+    }
+
+    #[test]
+    fn parse_booth_search_item_ids_respects_limit_and_dedups() {
+        let html = r#"
+            <a href="https://booth.pm/ja/items/5551111">Item A</a>
+            <a href="/ja/items/5551111">Item A dup</a>
+            <a href="/en/items/6662222">Item B</a>
+            <a href="https://shop.booth.pm/items/7773333">Item C</a>
+        "#;
+        assert_eq!(parse_booth_search_item_ids(html, 2), vec!["5551111", "6662222"]);
     }
 }

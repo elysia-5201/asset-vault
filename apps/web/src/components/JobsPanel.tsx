@@ -32,6 +32,7 @@ const KIND_KEY: Record<string, TranslationKey> = {
   match_avatars: "jobs.kindMatchAvatars",
   translate_library: "jobs.kindTranslateLibrary",
   ai_classify: "jobs.kindAiClassify",
+  ai_find_booth: "jobs.kindAiFindBooth",
 };
 
 export function isOwnershipGalleryJob(job: JobRow): boolean {

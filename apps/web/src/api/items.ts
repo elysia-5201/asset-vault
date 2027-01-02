@@ -940,3 +940,25 @@ export const aiClassifyItem = (id: number, body: { apply?: boolean } = {}) =>
 
 export const startAiClassifyBatch = (body: { itemIds?: number[]; onlyUncategorized?: boolean; apply?: boolean; limit?: number } = {}) =>
   request<{ ok: boolean; jobId: number | null; pendingCount?: number; reused?: boolean }>("POST", "/items/ai-classify/batch", body);
+
+export interface AiBoothCandidate {
+  boothItemId: string;
+  url: string;
+  title: string;
+  shopName: string | null;
+  price: string | null;
+  thumbnailUrl: string | null;
+  score: number;
+  source: string;
+  reason: string;
+}
+
+export interface AiFindBoothResult {
+  itemId: number;
+  queries: string[];
+  localSignalIds: string[];
+  candidates: AiBoothCandidate[];
+}
+
+export const aiFindBoothItem = (id: number) =>
+  request<AiFindBoothResult>("POST", `/items/${id}/ai-find-booth`, {}, { timeoutMs: 75000 });

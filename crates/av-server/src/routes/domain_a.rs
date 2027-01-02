@@ -68,6 +68,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/items/{id}/check-update", post(items::check_item_update))
         .route("/api/items/{id}/translate", post(items::translate_item_handler))
         .route("/api/items/{id}/ai-classify", post(ai_enrich::post_ai_classify_item))
+        .route("/api/items/{id}/ai-find-booth", post(ai_enrich::post_ai_find_booth_item))
         .route("/api/items/{id}/category", post(categories::set_item_category))
         .route(
             "/api/items/{id}/category/accept",
